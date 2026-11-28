@@ -210,10 +210,15 @@ export const apiAcceptsRefTokens = (pathname: string): boolean =>
 /**
  * Where the API takes an agent's token for one branch's markers. The paths
  * only say where such a token is a credential at all; which endpoints and
- * which branch is `api/agent-token.ts`.
+ * which branch is `api/agent-token.ts`. The branch page itself is here
+ * because every MCP tool that works on a branch reads it first to find the
+ * page (`AGENT_ENDPOINTS`' `branches.get`, held to the token's own branch by
+ * `ownPageOnly`); without it the token is refused there as no credential at
+ * all, and the tool says the credential was not accepted.
  */
 const AGENT_TOKEN_API_PATHS = [
   ...REF_TOKEN_API_PATHS,
+  new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}$`),
   new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}/findings$`),
 ];
 

@@ -530,6 +530,8 @@ describe("authenticateRequest before any credential is looked up", () => {
       "/api/repos/acme/infra/branches/work%2Fa/instructions",
       "/api/repos/acme/infra/branches/work%2Fa/instructions/i_1/answered",
       "/api/repos/acme/infra/branches/work%2Fa/findings",
+      // Its branch's page, which every MCP tool on a branch reads first.
+      "/api/repos/acme/infra/branches/work%2Fa",
     ]) {
       expect(apiAcceptsAgentTokens(path), path).toBe(true);
     }
@@ -540,7 +542,8 @@ describe("authenticateRequest before any credential is looked up", () => {
       "/api/repos/acme/infra/branches/work%2Fa/review-runs",
       "/api/repos/acme/infra/branches/work%2Fa/agent/token",
       "/api/repos/acme/infra/branches/work%2Fa/merge",
-      "/api/repos/acme/infra/branches/work%2Fa",
+      "/api/repos/acme/infra/branches/work%2Fa/versions",
+      "/api/repos/acme/infra/branches",
       "/api/repos/acme/infra",
       "/api/session",
     ]) {
