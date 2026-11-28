@@ -23,8 +23,8 @@ import { useRepoRef } from "../../layout/RepoLayout";
 import { optional } from "../review/optional";
 import { CodePageSkeleton } from "./CodePageSkeleton";
 import { ReviewHistory } from "./ReviewHistory";
-import { blobQuery, latestCommitQuery } from "./requests";
-import { RenderedMarkdown, isMarkdownPath } from "./ReadmePanel";
+import { blobQuery, isMarkdownPath, latestCommitQuery } from "./requests";
+import { RenderedMarkdown } from "./ReadmePanel";
 import { CodeRefPicker, CommitStrip, PathBreadcrumbs } from "./shared";
 
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/i;

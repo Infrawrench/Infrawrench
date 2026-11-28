@@ -1,5 +1,6 @@
 import { Outlet, createFileRoute } from "@tanstack/react-router";
 import { RepoLayout } from "../../../layout/RepoLayout";
+import { warmRepository } from "../../../features/code/warm";
 
 function RepositoryRoute() {
   const { owner, repo } = Route.useParams();
@@ -10,4 +11,8 @@ function RepositoryRoute() {
   );
 }
 
-export const Route = createFileRoute("/$owner/$repo")({ component: RepositoryRoute });
+export const Route = createFileRoute("/$owner/$repo")({
+  component: RepositoryRoute,
+  // Not awaited: the layout shows its skeleton until the repository lands.
+  loader: ({ params }) => warmRepository({ owner: params.owner, repo: params.repo }),
+});

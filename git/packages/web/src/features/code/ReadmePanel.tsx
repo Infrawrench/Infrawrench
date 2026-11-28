@@ -1,5 +1,4 @@
 import { useQuery } from "@tanstack/react-query";
-import { queries } from "../../api/queries";
 import { AppLink } from "../../components/AppLink";
 import { Icon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
@@ -8,8 +7,7 @@ import { Loading } from "../../components/states";
 import { paths, type RepoRef } from "../../lib/paths";
 import { rawUrl } from "../../lib/raw";
 import { resolveRelative } from "../../lib/refs";
-
-export const isMarkdownPath = (path: string): boolean => /\.(md|markdown|mdx)$/i.test(path);
+import { blobQuery, isMarkdownPath } from "./requests";
 
 /**
  * A Markdown file rendered in place: relative links go to the file they name
@@ -54,7 +52,7 @@ export function ReadmePanel({
   commitOid: string;
   path: string;
 }) {
-  const blob = useQuery(queries.contents.blob({ params: repo, query: { ref: commitOid, path } }));
+  const blob = useQuery(blobQuery(repo, commitOid, path));
   const name = path.slice(path.lastIndexOf("/") + 1);
   return (
     <Panel>

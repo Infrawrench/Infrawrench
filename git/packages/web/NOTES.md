@@ -76,6 +76,8 @@ const list = usePages(["issues", "list", request], (cursor) =>
 - Request numbers are numbers (`limit: 50`), flags are the contract's `"true"`/`"false"` strings.
 - After changing the contract's routes: `pnpm --filter @infrawrench/git-web generate:routes` (a test fails until `routes.gen.ts` matches). The client carries no Effect at runtime; import values from the contract only when they are plain functions or constants (`names.ts`, `urls.ts`), and everything else as `import type`.
 - If the contract lacks something, do not edit it from here. Note it and work around it.
+- **A page's first requests start in its route's `loader`**, not when its component mounts: the loader is in the first download (`autoCodeSplitting` splits only components), so its requests go out while the page's code is still loading and do not wait for the layout above. `features/code/warm.ts` is the pattern: request exactly the queries the page reads (`features/code/requests.ts`), never await them in the loader, and leave errors to the page. A request that only needs the URL must not wait for one that does not need to come first (the front page asks for the default branch's listing with no `ref`, beside the repository).
+- **The first download** is `main.tsx`, the root route and every route file's non-component options (`validateSearch`, `loader`). A value imported there from the contract must come from a module with no `Schema` in it (`urls.ts`, `languages.ts`, `repository-lists.ts`): one from `schemas/*` brings Effect with it, about 20 KB brotli.
 
 ## The dev mock
 

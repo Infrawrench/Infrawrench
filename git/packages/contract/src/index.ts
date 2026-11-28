@@ -18,6 +18,7 @@ export * from "./t3-connect";
 export * from "./trailers";
 export * from "./bots";
 export * from "./languages";
+export * from "./repository-lists";
 export * from "./schemas/common";
 export * from "./schemas/people";
 export * from "./schemas/repository";

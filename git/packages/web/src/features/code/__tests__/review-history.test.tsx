@@ -248,7 +248,10 @@ describe("the commit a branch page was merged as", () => {
   it("has no such section on any other commit, or when the server does not serve it", async () => {
     serve();
     open("/acme/infra/commit/142a748f467b577da2264d9f429f7079299a03e3");
-    expect(await screen.findByText("network: optional VPC flow logs", {}, wait)).toBeTruthy();
+    // The heading: the sidebar links the branch by the same words once its list lands.
+    expect(
+      await screen.findByRole("heading", { name: "network: optional VPC flow logs" }, wait),
+    ).toBeTruthy();
     await screen.findByRole("region", { name: "Changes" }, wait).catch(() => null);
     expect(screen.queryByRole("region", { name: "Review" })).toBeNull();
 

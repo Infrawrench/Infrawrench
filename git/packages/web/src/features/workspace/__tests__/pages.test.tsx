@@ -253,9 +253,10 @@ describe("the sidebar", () => {
     );
     expect(sections.getByRole("link", { name: "Code" }).getAttribute("aria-current")).toBe("page");
     expect(screen.queryByRole("link", { name: /Pull/ })).toBeNull();
-    expect(sidebar().getByRole("link", { name: "infra" }).getAttribute("aria-current")).toBe(
-      "page",
-    );
+    // The sidebar's list is its own request, which can land after the page.
+    expect(
+      (await sidebar().findByRole("link", { name: "infra" }, wait)).getAttribute("aria-current"),
+    ).toBe("page");
     // Named once, in the bar, with its lock: the page has no header of its own.
     const bar = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
     expect(bar.getByRole("link", { name: "infra" }).getAttribute("href")).toBe("/acme/infra");

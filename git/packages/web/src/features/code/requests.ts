@@ -10,11 +10,27 @@
 import { queries, queryClient } from "../../api/queries";
 import type { RepoRef } from "../../lib/paths";
 
-export const treeQuery = (repo: RepoRef, ref: string, path: string) =>
-  queries.contents.tree({ params: repo, query: { ref, path, lastCommits: "false" } });
+/** The branch and tag names a code page's address is split by (`WithRefAndPath`). */
+export const refsQuery = (repo: RepoRef) =>
+  queries.contents.listRefs({ params: repo, query: { limit: 100 } });
+
+/** A folder at `ref`; at `null`, the default branch, which needs no repository read first. */
+export const treeQuery = (repo: RepoRef, ref: string | null, path: string) =>
+  queries.contents.tree({
+    params: repo,
+    query: ref === null ? { path, lastCommits: "false" } : { ref, path, lastCommits: "false" },
+  });
 
 export const blobQuery = (repo: RepoRef, ref: string, path: string) =>
   queries.contents.blob({ params: repo, query: { ref, path, lastCommit: "false" } });
+
+/** The per-entry commits the listing left out. Asked by commit id: the answer never changes. */
+export const treeLastCommitsQuery = (repo: RepoRef, commitOid: string, path: string) => ({
+  ...queries.contents.treeLastCommits({ params: repo, query: { ref: commitOid, path } }),
+  staleTime: Infinity,
+});
+
+export const isMarkdownPath = (path: string): boolean => /\.(md|markdown|mdx)$/i.test(path);
 
 /** A path's newest commit, and the commit count at the root. Ask it by commit id: the answer never changes. */
 export const latestCommitQuery = (repo: RepoRef, commitOid: string, path: string) => ({

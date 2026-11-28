@@ -7,13 +7,12 @@ import {
   type Repository,
   type ResolvedRef,
 } from "@infrawrench/git-contract";
-import { queries } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
 import { CommitChecks } from "../../components/CommitChecks";
 import { buttonClass } from "../../components/Button";
 import { Breadcrumbs, CopyButton, Segmented, type Crumb } from "../../components/controls";
 import { CodePageSkeleton } from "./CodePageSkeleton";
-import { prefetchEntry } from "./requests";
+import { prefetchEntry, refsQuery } from "./requests";
 import { Icon } from "../../components/icons";
 import { Popover } from "../../components/Menu";
 import { CommitAuthors, RelativeTime } from "../../components/people";
@@ -41,7 +40,7 @@ export function WithRefAndPath({
   splat: string;
   children: (resolved: RefAndPath) => ReactNode;
 }) {
-  const refs = useQuery(queries.contents.listRefs({ params: repo, query: { limit: 100 } }));
+  const refs = useQuery(refsQuery(repo));
   if (splat === "") return <>{children({ ref: repository.defaultBranch, path: "" })}</>;
   if (refs.data === undefined) {
     return refs.error ? <ErrorState error={refs.error} /> : <CodePageSkeleton kind="table" />;

@@ -3,6 +3,7 @@
  */
 import { Schema } from "effect";
 import { REPO_ACCESS_LEVELS } from "../http/annotations";
+import { REPOSITORY_LIST_TYPES, REPOSITORY_SORTS } from "../repository-lists";
 import { IsoDateTime, Visibility } from "./common";
 import { NamespaceRef } from "./people";
 
@@ -174,11 +175,9 @@ export const RepositoryUpdate = Schema.Struct({
 }).annotate({ identifier: "RepositoryUpdate" });
 export type RepositoryUpdate = typeof RepositoryUpdate.Type;
 
-export const REPOSITORY_SORTS = ["pushed", "name", "stars", "created"] as const;
 export const RepositorySort = Schema.Literals(REPOSITORY_SORTS);
 export type RepositorySort = typeof RepositorySort.Type;
 
-export const REPOSITORY_LIST_TYPES = ["all", "sources", "forks", "archived", "private"] as const;
 export const RepositoryListType = Schema.Literals(REPOSITORY_LIST_TYPES);
 export type RepositoryListType = typeof RepositoryListType.Type;
 

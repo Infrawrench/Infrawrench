@@ -7,7 +7,6 @@ import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Repository, TreeEntry, TreeListing } from "@infrawrench/git-contract";
 import { ApiError } from "../../api/client";
-import { queries } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
 import { LanguageLabel } from "../../components/Badge";
 import { Icon, type IconName } from "../../components/icons";
@@ -24,7 +23,7 @@ import { CodePageSkeleton } from "./CodePageSkeleton";
 import { EmptyRepository } from "./EmptyRepository";
 import { Languages } from "./Languages";
 import { ReadmePanel } from "./ReadmePanel";
-import { latestCommitQuery, prefetchEntry, treeQuery } from "./requests";
+import { latestCommitQuery, prefetchEntry, treeLastCommitsQuery, treeQuery } from "./requests";
 import { CloneMenu, CodeRefPicker, CommitStrip, PathBreadcrumbs } from "./shared";
 import { showBidi } from "../../lib/bidi";
 
@@ -42,7 +41,11 @@ const ENTRY_KIND: Record<TreeEntry["type"], string> = {
   submodule: "Submodule",
 };
 
-export function TreePage({ refName, path }: { refName: string; path: string }) {
+/**
+ * `refName` null is the default branch: the repository's front page, whose
+ * listing is asked without waiting for the repository (`warm.ts`).
+ */
+export function TreePage({ refName, path }: { refName: string | null; path: string }) {
   const repository = useRepository();
   const repo = useRepoRef();
   const go = useGo();
@@ -58,8 +61,8 @@ export function TreePage({ refName, path }: { refName: string; path: string }) {
   // A file's path under /tree is a link someone edited by hand: show the file.
   const isFile = tree.error instanceof ApiError && tree.error.code === "not_a_directory";
   useEffect(() => {
-    if (isFile) go(paths.blob(repo, refName, path), { replace: true });
-  }, [isFile, go, repo.owner, repo.repo, refName, path]);
+    if (isFile) go(paths.blob(repo, refName ?? repository.defaultBranch, path), { replace: true });
+  }, [isFile, go, repo.owner, repo.repo, refName, repository.defaultBranch, path]);
 
   if (repository.isEmpty) {
     return (
@@ -147,12 +150,8 @@ function FileTable({
   // history a step per request and says when it is done, so keep asking
   // until it is: one answer is often only part of the column.
   const rest = useQuery({
-    ...queries.contents.treeLastCommits({
-      params: repo,
-      query: { ref: listing.ref.commitOid, path: listing.path },
-    }),
+    ...treeLastCommitsQuery(repo, listing.ref.commitOid, listing.path),
     enabled: !listing.lastCommitsComplete,
-    staleTime: Infinity,
     refetchInterval: (query) =>
       query.state.data !== undefined &&
       !query.state.data.complete &&
