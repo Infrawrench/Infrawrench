@@ -1,7 +1,7 @@
 /**
  * Starting work: the agent that will write the branch, then what the forge
  * needs to start it. For T3 Code that is the model a new thread runs, the
- * ask, the branch to start from and the new branch's name: the forge makes
+ * title and the ask, the branch to start from and the new branch's name: the forge makes
  * the branch and its page, starts the thread and goes to the page. The model
  * is always asked for (`T3Model.tsx`): the project's default to begin with,
  * and a choice the Start button waits for when the project has none. Another agent starts work itself, with
@@ -29,7 +29,7 @@ import { useRepoRef, useRepository } from "../../layout/RepoLayout";
 import { paths } from "../../lib/paths";
 import { signInHref, useSession } from "../../lib/session";
 import { McpSetup } from "./Agent";
-import { branchNameFor } from "./branch";
+import { branchNameFor, titleFor } from "./branch";
 import { isUnavailable, optional } from "./optional";
 import { useT3ModelFields } from "./T3Model";
 
@@ -44,6 +44,7 @@ export function StartWorkPage() {
   const go = useGo();
   const signedIn = session.data?.user != null;
 
+  const [title, setTitle] = useState("");
   const [ask, setAsk] = useState("");
   const [base, setBase] = useState(repository.defaultBranch);
   const [branch, setBranch] = useState("");
@@ -82,8 +83,10 @@ export function StartWorkPage() {
       choice === "t3" && environment !== null && threads.data !== undefined && thread === null,
   });
 
-  // Until the person names the branch, it follows the ask's first line.
-  const name = named ? branch : branchNameFor(ask);
+  // Until the person titles the page, the title is the ask's first line, and
+  // until they name the branch, it follows the title.
+  const titled = title.trim();
+  const name = named ? branch : branchNameFor(titled === "" ? ask : titled);
 
   const agentOf = (): AgentLinkSet | undefined => {
     if (choice === "t3" && environment !== null) {
@@ -109,6 +112,7 @@ export function StartWorkPage() {
         params: repo,
         payload: {
           ask: ask.trim(),
+          ...(titled === "" ? {} : { title: titled }),
           base,
           ...(name.trim() === "" ? {} : { branch: name.trim() }),
           ...(agent === undefined ? {} : { agent }),
@@ -258,6 +262,18 @@ export function StartWorkPage() {
                 {model.fields}
               </div>
             )}
+            <Field label="Title">
+              {(control) => (
+                <Input
+                  {...control}
+                  value={title}
+                  maxLength={256}
+                  autoComplete="off"
+                  placeholder={titleFor(ask) ?? "The ask's first line"}
+                  onChange={(event) => setTitle(event.target.value)}
+                />
+              )}
+            </Field>
             <MarkdownEditor
               label="Ask"
               placeholder="What should change"

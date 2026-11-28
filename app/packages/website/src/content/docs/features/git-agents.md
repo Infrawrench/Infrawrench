@@ -19,6 +19,8 @@ With **T3 Code**, pick the environment and the model, write what you want done, 
 
 **Model** lists the environment's providers and their models by name. It starts at the default model of the environment's project for the repository. A project with no default model starts with nothing chosen, and **Start work** waits until you pick one. **Reasoning** appears beside it for a model that has reasoning levels, starts at the project's level or the model's own, and offers only the levels that model supports. Neither field is shown when you pick an existing thread under **Thread**, because that thread already has its model.
 
+**Title** is the page's title. Leave it empty and the page takes the ask's first line, shown greyed in the field. **Branch** follows the title until you change it.
+
 <insert [Start work on git.infrawrench.com with T3 Code selected under Agent: the Environment, Thread and Project pickers, the Model picker open with models grouped under Codex and Claude, the Reasoning picker beside it set to High, the Ask editor with a few lines written, Start from set to main, the Branch field holding the name made from the ask, and the Start work button] here>
 
 With **Another agent**, the page shows how to install the forge's [MCP server](./git-agents-and-mcp.md) in Claude Code, Codex and Cursor, each with a copy button, and there is nothing to submit. Ask the agent for the change in its own session. It creates the branch and its page with its `start_work` tool.

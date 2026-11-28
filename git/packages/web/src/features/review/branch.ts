@@ -362,6 +362,18 @@ export function instructionFor(
   return matches[matches.length - 1] ?? null;
 }
 
+/**
+ * The title a page is given when none is typed: the ask's first line without
+ * Markdown's heading marks, as the forge makes it. Null for an empty ask.
+ */
+export function titleFor(ask: string): string | null {
+  const line = ask
+    .split("\n")
+    .map((each) => each.replace(/^#+\s*/, "").trim())
+    .find((each) => each !== "");
+  return line === undefined ? null : line;
+}
+
 /** `my-new-feature` from an ask's first line, for a branch name to start from. */
 export function branchNameFor(ask: string): string {
   const words = (ask.split("\n")[0] ?? "")

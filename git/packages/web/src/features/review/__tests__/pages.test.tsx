@@ -654,6 +654,37 @@ describe("start work", () => {
       await screen.findByText("Claude Opus 5.5, high reasoning (picked automatically)", {}, wait),
     ).toBeTruthy();
   });
+
+  it("takes a title apart from the ask, and names the branch from it", async () => {
+    serve();
+    const router = open("/acme/infra/start");
+    const ask = await screen.findByPlaceholderText("What should change", {}, wait);
+    const title = screen.getByLabelText("Title") as HTMLInputElement;
+    fireEvent.change(ask, { target: { value: "## Drain the old NAT gateway\n\nThen remove it." } });
+    // Untitled, the page takes the ask's first line.
+    expect(title.placeholder).toBe("Drain the old NAT gateway");
+    expect((screen.getByLabelText("Branch") as HTMLInputElement).value).toBe(
+      "work/drain-the-old-nat-gateway",
+    );
+    fireEvent.change(title, { target: { value: "chore(net): retire the NAT gateway" } });
+    expect((screen.getByLabelText("Branch") as HTMLInputElement).value).toBe(
+      "work/chore-net-retire-the-nat-gateway",
+    );
+    await modelField(screen, "Claude Opus 5.5");
+    fireEvent.click(screen.getByRole("button", { name: "Start work" }));
+    await waitFor(
+      () =>
+        expect(pathOf(router)).toBe("/acme/infra/branches/work/chore-net-retire-the-nat-gateway"),
+      wait,
+    );
+    const made = await api.branches.get({
+      params: { owner: "acme", repo: "infra", branch: "work/chore-net-retire-the-nat-gateway" },
+    });
+    expect(made).toMatchObject({
+      title: "chore(net): retire the NAT gateway",
+      body: "## Drain the old NAT gateway\n\nThen remove it.",
+    });
+  });
 });
 
 describe("repository review settings", () => {
