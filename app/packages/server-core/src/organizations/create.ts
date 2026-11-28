@@ -15,7 +15,9 @@ import { eq } from "drizzle-orm";
 
 import { db } from "../db/client";
 import { dashboards, organizationMembers, organizations } from "../db/schema";
-import { getSystemRole } from "../permissions";
+// The role rows alone: the permissions barrel loads the resolver, whose
+// break-glass and alerting graph reaches every provider plugin.
+import { getSystemRole } from "../permissions/system-role-rows";
 import { ensureDefaultScorecard } from "../scorecards/store";
 
 export interface CreateOrganizationInput {
