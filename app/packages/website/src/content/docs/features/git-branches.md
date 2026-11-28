@@ -79,12 +79,12 @@ Each push to the branch makes a new version and updates the page: its commits, i
 
 Above the files, the page lists what there is to read about the version, so you can follow the change before opening any of it:
 
-| Group                    | What it holds                                                                                         |
-| ------------------------ | ----------------------------------------------------------------------------------------------------- |
-| **Doubts and decisions** | What the agent was unsure of, then the choices it made. They come first and are marked down the side. |
-| **Findings**             | What reviewers and CI jobs found on this version, open ones first.                                    |
-| **Comments**             | Review comments on lines of this diff.                                                                |
-| **Steps**                | The rest of the agent's record, in the order it was written: the ask, steps, evidence and notes.      |
+| Group                    | What it holds                                                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| **Doubts and decisions** | What the agent was unsure of, then the choices it made. They come first and are marked down the side.                                |
+| **Findings**             | What reviewers and CI jobs found on this version, open ones first.                                                                   |
+| **Comments**             | Review comments on lines of this diff.                                                                                               |
+| **Steps**                | The rest of the agent's record, in the order it was written: the ask, steps, evidence and notes. Closed until you click its heading. |
 
 A note about a file names it, with its lines when it has them: `modules/network/main.tf:101` or `modules/network/main.tf:97-103`. Click that to open the file at those lines.
 

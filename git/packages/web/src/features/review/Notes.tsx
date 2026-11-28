@@ -4,12 +4,14 @@
  * lines, then the rest of the trace in the order the agent recorded it. Each
  * is a card that names the file and lines it is about, and shows those lines
  * when it says the code is needed to follow it (`needsCode`). The diffs
- * themselves come after, closed.
+ * themselves come after, closed, and so do the steps, which a reader opens
+ * when the rest leaves them wanting the story.
  */
-import { lazy, Suspense, useMemo, type ReactNode } from "react";
+import { lazy, Suspense, useId, useMemo, useState, type ReactNode } from "react";
 import type { DiffFile, ReviewFinding, ReviewThread, TraceEntry } from "@infrawrench/git-contract";
 import { AppLink } from "../../components/AppLink";
 import { diffFileId } from "../../components/DiffView";
+import { Icon } from "../../components/icons";
 import { useRepoRef } from "../../layout/RepoLayout";
 import { showBidi } from "../../lib/bidi";
 import { formatLineHash } from "../../lib/lines";
@@ -112,15 +114,48 @@ function Code({ file, place }: { file: DiffFile | undefined; place: NotePlace | 
   );
 }
 
-function Group({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+const heading = "text-xs font-semibold uppercase tracking-wide text-on-surface-muted";
+
+function Group({
+  title,
+  count,
+  collapsible = false,
+  children,
+}: {
+  title: string;
+  count: number;
+  /** Closed until the reader opens it. */
+  collapsible?: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(!collapsible);
+  const body = useId();
   if (count === 0) return null;
+  const label = (
+    <>
+      {title}
+      <span className="font-mono font-normal tabular-nums">{count}</span>
+    </>
+  );
   return (
     <section aria-label={title} className="space-y-2">
-      <h3 className="flex items-baseline gap-2 text-xs font-semibold uppercase tracking-wide text-on-surface-muted">
-        {title}
-        <span className="font-mono font-normal tabular-nums">{count}</span>
-      </h3>
-      {children}
+      {collapsible ? (
+        <h3 className={heading}>
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-controls={body}
+            onClick={() => setOpen((was) => !was)}
+            className="flex items-baseline gap-2 uppercase hover:text-on-surface"
+          >
+            <Icon name={open ? "chevronDown" : "chevronRight"} size={12} className="self-center" />
+            {label}
+          </button>
+        </h3>
+      ) : (
+        <h3 className={`flex items-baseline gap-2 ${heading}`}>{label}</h3>
+      )}
+      {open ? <div id={body}>{children}</div> : null}
     </section>
   );
 }
@@ -236,7 +271,7 @@ export function ReviewNotes({
           ))}
         </ul>
       </Group>
-      <Group title="Steps" count={steps.length}>
+      <Group title="Steps" count={steps.length} collapsible>
         <ol className="space-y-2">{steps.map(traceCard)}</ol>
       </Group>
     </section>

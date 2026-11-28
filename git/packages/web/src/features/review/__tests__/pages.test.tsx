@@ -213,6 +213,12 @@ describe("a branch page's address", () => {
   });
 });
 
+/** The notes' steps start closed: open them. */
+async function openSteps() {
+  const group = await screen.findByRole("region", { name: "Steps" }, wait);
+  fireEvent.click(within(group).getByRole("button", { name: /Steps/ }));
+}
+
 describe("the branch page", () => {
   it("is the rail, the ask, the trace and the merge block", async () => {
     serve();
@@ -238,6 +244,7 @@ describe("the branch page", () => {
     expect(page.queryByText("#12")).toBeNull();
     // It opens on what changed since v2, with v3's trace above its lines.
     expect(await screen.findByText("v2 to v3", { exact: false }, wait)).toBeTruthy();
+    await openSteps();
     expect(await screen.findByText("and the diagram redrawn", { exact: false }, wait)).toBeTruthy();
     // The merge box holds on the must-fix finding and offers an administrator the override.
     const merge = screen.getByRole("region", { name: "Merge" });
@@ -262,6 +269,7 @@ describe("the branch page", () => {
       "textContent",
       expect.stringContaining("rebased between v1 and v2"),
     );
+    await openSteps();
     expect(
       await screen.findByText("Staging peers with shared services", { exact: false }, wait),
     ).toBeTruthy();
@@ -754,9 +762,14 @@ describe("a version's notes and its files", () => {
       }),
     ).toBeTruthy();
     expect(within(notes).getByRole("region", { name: "Comments" })).toBeTruthy();
-    const steps = within(within(notes).getByRole("region", { name: "Steps" })).getAllByRole(
-      "listitem",
-    );
+    // The steps start closed, and open when asked.
+    const group = within(notes).getByRole("region", { name: "Steps" });
+    expect(within(group).queryAllByRole("listitem")).toEqual([]);
+    const toggle = within(group).getByRole("button", { name: /Steps/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const steps = within(group).getAllByRole("listitem");
     expect(steps[0]!.textContent).toContain("Ask");
     expect(steps[1]!.textContent).toContain("modules/network/variables.tf:35-43");
     // An entry about no file has no place to name.
