@@ -35,7 +35,7 @@ import { getNamespaceForUser } from "../db/namespaces";
 import { agentMayCall, isAgentEndpoint } from "./agent-token";
 import { orgPermissions } from "../db/organizations";
 import { getRepository, toRepoForAccess } from "../db/repositories";
-import { AuthRef, type AuthState, RepoRef, inScope } from "./context";
+import { AuthRef, type AuthState, PendingRepoRef, RepoRef, inScope } from "./context";
 import { RequestErrorsLive } from "./errors";
 
 const routeParam = Effect.fnUntraced(function* (name: string) {
@@ -59,6 +59,13 @@ const holdsOrgPermission = async (
   if (principal.kind !== "user" || principal.via !== "session") return false;
   const granted = await orgPermissions(organizationId, principal.userId, { withElevation: true });
   return hasPermission(granted, permission);
+};
+
+/** `:owner/:repo`, and what `principal` may do there. Null when there is no such repository. */
+const resolveRepository = async (principal: Principal, owner: string, name: string) => {
+  const found = await getRepository(owner, name);
+  if (!found) return null;
+  return { found, decision: await repoAccess.detail(principal, toRepoForAccess(found)) };
 };
 
 /** Groups a signed-in person may call before they have a username. */
@@ -86,24 +93,43 @@ const AGENT_SESSION_SECRETS = new Set(["access", "resolve", "smudge", "clean"]);
 
 export const AuthenticationLive = Layer.succeed(Authentication)((httpEffect, { endpoint, group }) =>
   Effect.gen(function* () {
-    const authenticated = yield* inScope(async (inv) => {
+    const result = yield* inScope(async (inv) => {
       const result = await inv.authenticate(inv.request, inv.env);
       // On every answer from here on, refusals included: WorkOS has already
       // rotated the refresh token behind a refreshed session.
       inv.cookies.push(...result.setCookies);
-      const principal = result.principal;
+      return result;
+    });
+    if (result.refused) return yield* unauthorized("That credential was not accepted");
+
+    const principal = result.principal;
+    // Now that it is known who is asking: their budget for this kind of request.
+    const limited = yield* inScope((inv) => inv.admit(inv.request, principal));
+    if (limited !== null) return HttpServerResponse.raw(limited);
+
+    // The repository in the path and the caller's username are independent
+    // reads, each a round trip or more to Postgres: the repository's is
+    // started here, beside the username's, and `RepositoryAccess` takes it
+    // up rather than starting it after this has finished. Nothing is
+    // answered from it here; it is only begun once the caller is let in.
+    const owner = yield* routeParam("owner");
+    const repo = yield* routeParam("repo");
+    const { authenticated, pending } = yield* inScope(async () => {
+      const lookup =
+        owner !== undefined && repo !== undefined
+          ? resolveRepository(principal, owner, repo)
+          : null;
+      // Read by `RepositoryAccess`, or by nobody when this answer is a refusal.
+      lookup?.catch(() => undefined);
       const username =
         principal.kind === "user"
           ? ((await getNamespaceForUser(principal.userId))?.slug ?? null)
           : null;
-      return { ...result, username } satisfies AuthState;
+      return {
+        authenticated: { ...result, username } satisfies AuthState,
+        pending: lookup === null ? null : { owner: owner!, repo: repo!, lookup },
+      };
     });
-    if (authenticated.refused) return yield* unauthorized("That credential was not accepted");
-
-    const principal = authenticated.principal;
-    // Now that it is known who is asking: their budget for this kind of request.
-    const limited = yield* inScope((inv) => inv.admit(inv.request, principal));
-    if (limited !== null) return HttpServerResponse.raw(limited);
     if (
       principal.kind === "job" &&
       !JOB_GROUPS.has(group.identifier) &&
@@ -156,6 +182,7 @@ export const AuthenticationLive = Layer.succeed(Authentication)((httpEffect, { e
     return yield* httpEffect.pipe(
       Effect.provideService(Caller, toCaller(principal, authenticated.username)),
       Effect.provideService(AuthRef, authenticated),
+      Effect.provideService(PendingRepoRef, pending),
     );
   }),
 );
@@ -172,11 +199,12 @@ export const RepositoryAccessLive = Layer.succeed(RepositoryAccess)(
       const auth = yield* AuthRef;
       const owner = (yield* routeParam("owner")) ?? "";
       const name = (yield* routeParam("repo")) ?? "";
-      const resolved = yield* inScope(async () => {
-        const found = await getRepository(owner, name);
-        if (!found) return null;
-        return { found, decision: await repoAccess.detail(auth.principal, toRepoForAccess(found)) };
-      });
+      const pending = yield* PendingRepoRef;
+      const resolved = yield* inScope(() =>
+        pending !== null && pending.owner === owner && pending.repo === name
+          ? pending.lookup
+          : resolveRepository(auth.principal, owner, name),
+      );
       // Missing and unreadable are one answer, so a private repository does not leak.
       if (!resolved || resolved.decision.access === "none") {
         return yield* notFound("Repository not found");

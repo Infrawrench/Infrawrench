@@ -78,12 +78,17 @@ const lookup: FactsLookup = (page, env, ctx) =>
  * What `page` shows a signed-out visitor, from the edge cache or a lookup.
  * Null for nothing to show, and for a lookup that failed or took too long
  * (which is not kept, so the next request tries again).
+ *
+ * With `wait: false` a miss is not waited for: it answers null at once and
+ * the lookup carries on after the response, filling the cache for the next
+ * request (`pageFetch` says who that is for).
  */
 export async function factsFor(
   page: OgPage,
   env: Env,
   ctx: Ctx,
   find: FactsLookup = lookup,
+  options: { readonly wait?: boolean } = {},
 ): Promise<OgFacts | null> {
   if (!needsLookup(page)) return null;
   const cache = await openCache();
@@ -96,24 +101,42 @@ export async function factsFor(
       // A damaged entry is looked up again.
     }
   }
-  let facts: OgFacts | null;
-  try {
-    facts = await timeout(find(page, env, ctx), LOOKUP_TIMEOUT_MS);
-  } catch (error) {
-    console.warn(`[git] link preview lookup failed: ${describeError(error)}`);
+  const looked = (async (): Promise<OgFacts | null> => {
+    let facts: OgFacts | null;
+    try {
+      facts = await timeout(find(page, env, ctx), LOOKUP_TIMEOUT_MS);
+    } catch (error) {
+      console.warn(`[git] link preview lookup failed: ${describeError(error)}`);
+      return null;
+    }
+    if (cache) {
+      const entry = new Response(JSON.stringify({ facts }), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": `public, max-age=${FACTS_SECONDS}`,
+        },
+      });
+      ctx.waitUntil(cache.put(key, entry).catch(() => undefined));
+    }
+    return facts;
+  })();
+  if (options.wait === false) {
+    ctx.waitUntil(looked);
     return null;
   }
-  if (cache) {
-    const entry = new Response(JSON.stringify({ facts }), {
-      headers: {
-        "content-type": "application/json",
-        "cache-control": `public, max-age=${FACTS_SECONDS}`,
-      },
-    });
-    ctx.waitUntil(cache.put(key, entry).catch(() => undefined));
-  }
-  return facts;
+  return looked;
 }
+
+/**
+ * Whether a page's shell may go out before its preview's lookup on a miss:
+ * when a person asked for it themselves (`Sec-Fetch-User: ?1`, sent only for
+ * a navigation the person started). They are not reading the tags, and the
+ * shell is the first thing the page waits for. A link preview's fetcher
+ * starts nothing on a person's behalf, so it never sends that header and
+ * still waits, as before; the person's request has filled the cache for it.
+ */
+export const answersBeforeLookup = (request: Request): boolean =>
+  request.headers.get("sec-fetch-user") === "?1";
 
 const htmlRewriter = (): Rewriter =>
   new (globalThis as unknown as { HTMLRewriter: new () => Rewriter }).HTMLRewriter();
@@ -143,7 +166,11 @@ export async function pageFetch(
       const refused = await admissionFor(env)
         .refuse(counted)
         .catch(() => null);
-      if (refused === null) facts = await factsFor(page, env, ctx, options.find);
+      if (refused === null) {
+        facts = await factsFor(page, env, ctx, options.find, {
+          wait: !answersBeforeLookup(request),
+        });
+      }
     }
     edits = shellEdits(await pageMeta(page, facts, siteOrigin(env)));
   } catch (error) {

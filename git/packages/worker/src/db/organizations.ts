@@ -84,9 +84,19 @@ export const orgPermissions = async (
   const grants = options.withElevation
     ? approvedGrants(organizationId, userId, now)
     : Promise.resolve<GrantFacts[]>([]);
-  const [membership] = await db
-    .select({ roleId: organizationMembers.roleId, legacyRole: organizationMembers.role })
+  // The membership and its role in one round trip: a role the row names but
+  // that is gone reads as no role, as it did when they were two reads.
+  const [row] = await db
+    .select({
+      roleId: organizationMembers.roleId,
+      legacyRole: organizationMembers.role,
+      foundRoleId: roles.id,
+      isSystem: roles.isSystem,
+      systemKey: roles.systemKey,
+      permissions: roles.permissions,
+    })
     .from(organizationMembers)
+    .leftJoin(roles, eq(roles.id, organizationMembers.roleId))
     .where(
       and(
         eq(organizationMembers.userId, userId),
@@ -94,22 +104,16 @@ export const orgPermissions = async (
       ),
     )
     .limit(1);
-  if (!membership) {
+  if (!row) {
     await grants;
     return [];
   }
-  const [role] = membership.roleId
-    ? await db
-        .select({
-          isSystem: roles.isSystem,
-          systemKey: roles.systemKey,
-          permissions: roles.permissions,
-        })
-        .from(roles)
-        .where(eq(roles.id, membership.roleId))
-        .limit(1)
-    : [];
-  return effectivePermissions(membership, role ?? null, await grants, now);
+  const membership = { roleId: row.roleId, legacyRole: row.legacyRole };
+  const role =
+    row.foundRoleId === null || row.isSystem === null
+      ? null
+      : { isSystem: row.isSystem, systemKey: row.systemKey, permissions: row.permissions };
+  return effectivePermissions(membership, role, await grants, now);
 };
 
 export interface UserOrganization {

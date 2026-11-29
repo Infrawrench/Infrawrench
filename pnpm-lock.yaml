@@ -55,6 +55,7 @@ packageExtensionsChecksum: sha256-ei3jLnUxokONz+I93eRBuhBqNFJfDTawJfQ/7MmPYu4=
 patchedDependencies:
   '@generaltranslation/react-core@11.1.6': 82ed717a142061bb078761a91b4d10a7962b07fccea2c0af6024e2b91e4e6653
   '@tsc-rs/typescript@0.8.0': 9cc9538baa11d2f109137f7adaf757cc7023c5f87f7414fa612203a3b6eaea8b
+  postgres@3.4.9: ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09
 
 importers:
 
@@ -861,13 +862,13 @@ importers:
         version: 5.0.1(supports-color@10.2.2)
       drizzle-orm:
         specifier: ^0.45.2
-        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9)(sql.js@1.14.1)
+        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09))(sql.js@1.14.1)
       kill-emudhra:
         specifier: ^0.1.1
         version: 0.1.1
       postgres:
         specifier: ^3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
       ssh2:
         specifier: ^1.17.0
         version: 1.17.0
@@ -1155,13 +1156,13 @@ importers:
         version: 5.0.1(supports-color@10.2.2)
       drizzle-orm:
         specifier: ^0.45.2
-        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9)(sql.js@1.14.1)
+        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09))(sql.js@1.14.1)
       kill-emudhra:
         specifier: ^0.1.1
         version: 0.1.1
       postgres:
         specifier: ^3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
       ssh2:
         specifier: ^1.17.0
         version: 1.17.0
@@ -1718,10 +1719,10 @@ importers:
         version: 0.2.1(ws@8.21.3)
       drizzle-orm:
         specifier: ^0.45.2
-        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9)(sql.js@1.14.1)
+        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09))(sql.js@1.14.1)
       postgres:
         specifier: ^3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
       ssh2:
         specifier: ^1.17.0
         version: 1.17.0
@@ -1974,7 +1975,7 @@ importers:
         version: 5.0.1(supports-color@10.2.2)
       drizzle-orm:
         specifier: ^0.45.2
-        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9)(sql.js@1.14.1)
+        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09))(sql.js@1.14.1)
       effect:
         specifier: 'catalog:'
         version: 4.1.2
@@ -1998,7 +1999,7 @@ importers:
         version: 8.22.0
       postgres:
         specifier: ^3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
       react:
         specifier: ^19.2.8
         version: 19.2.8
@@ -2384,7 +2385,7 @@ importers:
         version: 2.4.1
       drizzle-orm:
         specifier: ^0.45.2
-        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9)(sql.js@1.14.1)
+        version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09))(sql.js@1.14.1)
       effect:
         specifier: 'catalog:'
         version: 4.1.2
@@ -23440,7 +23441,7 @@ snapshots:
       obug: 2.1.4
       std-env: 4.2.0
       tinyrainbow: 3.1.1
-      vitest: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@26.2.0)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@2.3.0))(vite@6.4.6(@types/node@26.2.0)(jiti@2.7.0)(lightningcss@1.33.0)(terser@5.51.2)(tsx@4.23.11)(yaml@2.9.0))
+      vitest: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@26.2.0)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@2.3.0))(vite@8.3.8(@types/node@26.2.0)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.11)(yaml@2.9.0))
 
   '@vitest/expect@4.1.12':
     dependencies:
@@ -25139,7 +25140,7 @@ snapshots:
       esbuild: 0.25.12
       tsx: 4.23.11
 
-  drizzle-orm@0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9)(sql.js@1.14.1):
+  drizzle-orm@0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09))(sql.js@1.14.1):
     optionalDependencies:
       '@cloudflare/workers-types': 5.20260808.1
       '@libsql/client': 0.14.0
@@ -25151,7 +25152,7 @@ snapshots:
       gel: 2.2.0(supports-color@10.2.2)
       mysql2: 3.23.2(@types/node@22.20.1)
       pg: 8.22.0
-      postgres: 3.4.9
+      postgres: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
       sql.js: 1.14.1
 
   dset@3.1.4: {}
@@ -28807,7 +28808,7 @@ snapshots:
     dependencies:
       xtend: 4.0.2
 
-  postgres@3.4.9: {}
+  postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09): {}
 
   posthog-js@1.442.1(@types/react@19.3.0)(preact-render-to-string@6.6.5(preact@11.0.0-beta.0))(react@19.3.1):
     dependencies:

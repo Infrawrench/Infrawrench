@@ -110,6 +110,8 @@ export interface GitApiHandler {
     env: Env,
     ctx: { waitUntil(promise: Promise<unknown>): void },
   ): Promise<Response>;
+  /** Builds the router now rather than on the first request (`src/index.ts` says when). */
+  warm(): void;
 }
 
 export const makeGitApi = (options: GitApiOptions = {}): GitApiHandler => {
@@ -125,6 +127,9 @@ export const makeGitApi = (options: GitApiOptions = {}): GitApiHandler => {
   const build = () => HttpRouter.toWebHandler(App, { disableLogger: true });
 
   return {
+    warm() {
+      web ??= build();
+    },
     async handle(request, env, ctx) {
       web ??= build();
       const invocation: Invocation = {

@@ -184,13 +184,16 @@ export function BranchLayout({
   const go = useGo();
   const page = useQuery({
     ...branchPageQuery(repo, branchKey),
-    // While a trial merge or a check runs, the merge box asks again.
-    refetchInterval: (query) =>
-      query.state.data !== undefined &&
-      query.state.data.state === "open" &&
-      deriveMergeBox(query.state.data.mergeability, query.state.data.baseRef).poll
-        ? 4000
-        : false,
+    // While a trial merge or a check runs, the merge box asks again: soon for
+    // the trial, which the page stops waiting for when the repository's
+    // storage is slow to wake (`PAGE_TRIAL_WAIT_MS` in the worker) and which
+    // is usually done by the next ask.
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (data === undefined || data.state !== "open") return false;
+      if (data.mergeability.state === "checking") return 1500;
+      return deriveMergeBox(data.mergeability, data.baseRef).poll ? 4000 : false;
+    },
   });
   usePageTitle(
     page.data && `${page.data.title} · ${headLabel(page.data)}`,

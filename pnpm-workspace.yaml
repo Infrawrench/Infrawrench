@@ -111,6 +111,17 @@ patchedDependencies:
   #    and flushes (then clears) the queue after every commit, as before.
   # Drop each part once react-core is stable there itself.
   "@generaltranslation/react-core@11.1.6": patches/@generaltranslation__react-core@11.1.6.patch
+  # A parameterised statement this connection has not prepared yet goes out
+  # in one round trip (Parse, Describe, Bind, Execute) when every parameter is
+  # null, a primitive, a Date or bytes, instead of Parse and Describe first
+  # and Bind once the server answers. Upstream describes first to learn the
+  # parameter types for serializing, which only an array or an object needs:
+  # Drizzle hands everything else over already serialized. Upstream also
+  # stops pipelining behind a describing query. A Worker opens a new
+  # connection per invocation (`runtime/edge-invocation.ts`), so nothing is
+  # ever prepared there and every query paid two round trips, one at a time
+  # per connection. Drop it if upstream skips the describe on its own.
+  postgres@3.4.9: patches/postgres@3.4.9.patch
 
 allowBuilds:
   better-sqlite3: true

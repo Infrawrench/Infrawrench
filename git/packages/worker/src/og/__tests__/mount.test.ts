@@ -93,6 +93,30 @@ describe("a page's tags", () => {
     }
   });
 
+  it("do not hold up a person's own navigation for a lookup, and still look it up", async () => {
+    const generic = await tagsFor("/", async () => null);
+    let finish: (facts: OgFacts) => void = () => undefined;
+    const find = vi.fn<FactsLookup>(() => new Promise<OgFacts>((resolve) => (finish = resolve)));
+    const kept: Promise<unknown>[] = [];
+    const answer = await pageFetch(
+      new Request("https://git.infrawrench.com/acme/platform-infra", {
+        headers: { "sec-fetch-user": "?1" },
+      }),
+      env,
+      { waitUntil: (promise) => void kept.push(promise) },
+      shell(),
+      { find, rewriter: recorder },
+    );
+    expect(await answer.text()).toBe(generic);
+    expect(find).toHaveBeenCalledTimes(1);
+    finish(FIXTURES["repository"]!);
+    await Promise.all(kept);
+    // A preview's fetcher, which starts nothing on a person's behalf, waits as before.
+    expect(await tagsFor("/acme/platform-infra", only("acme", FIXTURES["repository"]!))).not.toBe(
+      generic,
+    );
+  });
+
   it("leave a shell alone that is not theirs to change, when making them fails", async () => {
     const answer = await pageFetch(
       new Request("https://git.infrawrench.com/acme/platform-infra"),

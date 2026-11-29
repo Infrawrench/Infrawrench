@@ -25,6 +25,7 @@ import { type RepoAccessLevel, forbidden } from "@infrawrench/git-contract";
 import type { Authenticated } from "../auth/authenticate";
 import type { Admit } from "../http/admission";
 import { ANONYMOUS, type Principal } from "../auth/principal";
+import type { RepoAccessDecision } from "../auth/access";
 import type { RepositoryWithOwner } from "../db/repositories";
 import type { Env } from "../env";
 import type { RepoLocator, RepoReader } from "../repo/reader";
@@ -87,6 +88,24 @@ export interface RepoState {
 }
 
 export const RepoRef = Context.Reference<RepoState | null>("infrawrench/git/Repo", {
+  defaultValue: () => null,
+});
+
+/**
+ * The lookup of `:owner/:repo` and of the caller's access to it, started by
+ * `Authentication` once it knows who is asking so that it runs beside the
+ * username's, and finished by `RepositoryAccess`, which decides on it.
+ */
+export interface PendingRepo {
+  readonly owner: string;
+  readonly repo: string;
+  readonly lookup: Promise<{
+    readonly found: RepositoryWithOwner;
+    readonly decision: RepoAccessDecision;
+  } | null>;
+}
+
+export const PendingRepoRef = Context.Reference<PendingRepo | null>("infrawrench/git/PendingRepo", {
   defaultValue: () => null,
 });
 

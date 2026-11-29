@@ -23,7 +23,7 @@ import {
   versionsForPull,
 } from "../../db/review";
 import type { RepoCx } from "../context";
-import { mergeabilityDetail } from "./branch-pages";
+import { PAGE_TRIAL_WAIT_MS, mergeabilityDetail } from "./branch-pages";
 import { iso, isoOrNull, peopleById } from "./repositories";
 
 export const versionViews = async (
@@ -105,7 +105,7 @@ export const branchPageState = async (
       pull.headRepositoryId ? pendingTraceCount(pull.headRepositoryId, pull.headRef) : 0,
       findingsCount(pull.issueId),
       getReviewSettings(cx.repo.repository.id),
-      mergeabilityDetail(cx, found),
+      mergeabilityDetail(cx, found, { trialWaitMs: PAGE_TRIAL_WAIT_MS }),
     ]);
   const latest = versions.at(-1) ?? null;
   // A mark from a lineage before this one is of a branch that was made again.

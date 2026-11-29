@@ -44,6 +44,8 @@ export interface FakeStorage {
   readonly commits: Map<string, { message: string; email: string }>;
   /** Head commits whose merge into anything conflicts. */
   readonly conflicting: Set<string>;
+  /** Head commits whose trial merge answers only once this settles: a storage slow to wake. */
+  readonly heldTrials: Map<string, Promise<void>>;
   /** Head commits every base already has, and how (`landed`); any other head is not in. */
   readonly landings: Map<string, "contained" | "applied">;
   /** What `commitRange` answers for a head commit. */
@@ -76,6 +78,7 @@ export const fakeStorage = (): FakeStorage => {
   const repositories = new Map<string, FakeRepository>();
   const commits = new Map<string, { message: string; email: string }>();
   const conflicting = new Set<string>();
+  const heldTrials = new Map<string, Promise<void>>();
   const landings = new Map<string, "contained" | "applied">();
   const ranges = new Map<string, string[]>();
   const merges: MergeInput[] = [];
@@ -440,6 +443,7 @@ export const fakeStorage = (): FakeStorage => {
           ? null
           : { oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, section: "", lines: [] },
       mergeability: async ({ baseRef, headOid }) => {
+        await heldTrials.get(headOid);
         const baseOid = repo().branches.get(baseRef);
         if (!baseOid) throw new RepoReaderError("ref_not_found");
         return {
@@ -550,6 +554,7 @@ export const fakeStorage = (): FakeStorage => {
     repositories,
     commits,
     conflicting,
+    heldTrials,
     landings,
     ranges,
     merges,

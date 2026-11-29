@@ -45,6 +45,9 @@ const terraform = lazy(() => import("./terraform/mount"));
 const mcp = lazy(() => import("./mcp/mount"));
 const og = lazy(() => import("./og/mount"));
 
+/** How long after a page's shell the API starts loading on its isolate (`routes.page`). */
+const WARM_AFTER_SHELL_MS = 20;
+
 /** The cron expression of the instruction sweep, as `wrangler.jsonc` spells it. */
 const INSTRUCTIONS_CRON = "*/2 * * * *";
 
@@ -120,7 +123,22 @@ const routes: Routes = {
 
   // Link previews, as a signed-out visitor sees the page: the tags in a page's
   // shell, and the image they name (`og/mount.ts`).
-  page: async (request, env, ctx, shell) => (await og()).pageFetch(request, env, ctx, shell),
+  page: async (request, env, ctx, shell) => {
+    const page = await (await og()).pageFetch(request, env, ctx, shell);
+    // A page's shell is the first request of a visit, and the page's API
+    // calls follow it once its script has loaded. An isolate that has not
+    // served the API yet spends 100 ms and more of CPU loading it (the module
+    // graph and the router), so that starts once the shell is on its way
+    // (the wait keeps it off the shell's own CPU), rather than on the first
+    // API call that lands here. Once loaded, `api()` answers from memory.
+    ctx.waitUntil(
+      new Promise((resolve) => setTimeout(resolve, WARM_AFTER_SHELL_MS))
+        .then(api)
+        .then((handler) => handler.warm())
+        .catch(() => undefined),
+    );
+    return page;
+  },
   ogImage: async (request, env, ctx) => (await og()).ogImageFetch(request, env, ctx),
 };
 

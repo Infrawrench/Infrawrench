@@ -5,6 +5,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { writeGitCommitStatus } from "@infrawrench/server-core/ci/status";
+import { PAGE_TRIAL_WAIT_MS } from "../../api/views/branch-pages";
 import { type Person, type World, configured, makeWorld, pagePath } from "./world";
 
 vi.mock("../../events/ci", () => ({
@@ -72,6 +73,37 @@ describe.skipIf(!configured)("merging, against a real Postgres", () => {
   };
   const blockers = (mergeability: { blockers: Array<{ code: string }> }) =>
     mergeability.blockers.map((blocker) => blocker.code);
+
+  it("shows a page without waiting on a slow trial merge, and merges only on its answer", async () => {
+    const s = await scene("slow-trial");
+    const past = () => new Promise((resolve) => setTimeout(resolve, PAGE_TRIAL_WAIT_MS + 250));
+    const hold = () => {
+      let wake: () => void = () => undefined;
+      world.storage.heldTrials.set(s.head, new Promise<void>((resolve) => (wake = resolve)));
+      return () => wake();
+    };
+
+    // The page answers `checking` once it has waited its while (the harness
+    // also waits for what the handler left running, so the trial is let go).
+    let wake = hold();
+    const asked = world.call("GET", s.path, { as: alice });
+    await past();
+    wake();
+    const page = await asked;
+    expect(page.status).toBe(200);
+    expect(page.body.mergeability.state).toBe("checking");
+    expect(blockers(page.body.mergeability)).toContain("checking");
+    // The answer it left running is on the row, and the page reads it next time.
+    expect((await world.call("GET", s.path, { as: alice })).body.mergeability.state).toBe("clean");
+
+    // Merging decides on the trial's answer, however long it takes.
+    wake = hold();
+    const merging = s.merge(alice);
+    await past();
+    wake();
+    expect((await merging).status).toBe(200);
+    world.storage.heldTrials.delete(s.head);
+  });
 
   it("holds a merge until the required status and the required approval are in", async () => {
     const s = await scene("guarded", {

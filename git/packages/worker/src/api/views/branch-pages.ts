@@ -43,7 +43,7 @@ import {
 import { pageKeys } from "../../db/branch-pages";
 import { visibleRepositoriesById } from "../../db/repository-lists";
 import { findingsCount, getReviewSettings, latestVersionNumbers } from "../../db/review";
-import { RepoReaderError } from "../../repo/reader";
+import { type ReaderMergeability, RepoReaderError } from "../../repo/reader";
 import type { RepoCx } from "../context";
 import { bypasses, mayPush } from "../protection";
 import { headRepositoryOf } from "../repos";
@@ -163,6 +163,14 @@ export const allowedMethodsOf = (repository: RepoCx["repo"]["repository"]): Merg
       })[method],
   );
 
+/**
+ * How long a page waits for its trial merge before it says `checking`. A
+ * repository's object answers in well under this once it is awake; waking
+ * one (reading its packs back) is what takes seconds, and the page should
+ * not be blank for that.
+ */
+export const PAGE_TRIAL_WAIT_MS = 750;
+
 export interface MergeabilityDetail {
   readonly mergeability: Mergeability;
   readonly protection: BranchProtection | null;
@@ -177,42 +185,80 @@ export interface MergeabilityDetail {
 export const mergeabilityDetail = async (
   cx: RepoCx,
   { thread, pull }: PullRequestWithThread,
+  options: {
+    /**
+     * How long to wait for the trial merge before answering `checking`, for
+     * a page that shows the answer and asks again while it is `checking`
+     * (the page and its state). The trial carries on, its answer is kept on
+     * the row and by the repository's object, and the next ask finds it.
+     * Unset waits for it: merging decides on this answer.
+     */
+    readonly trialWaitMs?: number;
+  } = {},
 ): Promise<MergeabilityDetail> => {
   const { repository } = cx.repo;
-  const [rules, statusRows, standing, head, findings, reviewSettings] = await Promise.all([
+  const open = thread.state === "open";
+  // The trial merge is the repository's object's to run, and needs nothing
+  // read below: it goes out first, beside the reads, not after them.
+  const trial =
+    open && pull.headRepositoryId !== null
+      ? cx.git
+          .mergeability({
+            baseRef: pull.baseRef,
+            headRepositoryId: pull.headRepositoryId,
+            headOid: pull.headOid,
+          })
+          .then(
+            (answer) => ({ answer, error: null }),
+            (error: unknown) => ({ answer: null, error }),
+          )
+      : null;
+  // Keeps the trial's answer on the row when it differs from what is there.
+  const keep = async (answer: ReaderMergeability): Promise<void> => {
+    if (
+      pull.mergeableState !== answer.state ||
+      pull.mergeableHeadOid !== answer.headOid ||
+      pull.mergeableBaseOid !== answer.baseOid
+    ) {
+      await setMergeable(pull.issueId, answer);
+    }
+  };
+  const waited =
+    trial === null || options.trialWaitMs === undefined
+      ? trial
+      : Promise.race([
+          trial,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), options.trialWaitMs)),
+        ]);
+  const [rules, statusRows, standing, head, findings, reviewSettings, tried] = await Promise.all([
     listProtectedBranches(repository.id),
     statusesForCommit(repository.id, pull.headOid),
     standingReviews(pull.issueId),
     headRepositoryOf(cx, pull.headRepositoryId),
     findingsCount(pull.issueId),
     getReviewSettings(repository.id),
+    waited,
   ]);
   const protection = protectionFor(rules, pull.baseRef);
-  const open = thread.state === "open";
   const headExists = pull.headRepositoryId !== null && pull.headRefExists;
 
   let state = pull.mergeableState;
   let conflictFiles: readonly string[] = pull.conflictFiles;
   let behindBy = 0;
-  if (open && pull.headRepositoryId !== null) {
-    try {
-      const trial = await cx.git.mergeability({
-        baseRef: pull.baseRef,
-        headRepositoryId: pull.headRepositoryId,
-        headOid: pull.headOid,
-      });
-      state = trial.state;
-      conflictFiles = trial.conflictFiles;
-      behindBy = trial.behindBy;
-      if (
-        pull.mergeableState !== trial.state ||
-        pull.mergeableHeadOid !== trial.headOid ||
-        pull.mergeableBaseOid !== trial.baseOid
-      ) {
-        await setMergeable(pull.issueId, trial);
-      }
-    } catch (error) {
-      if (!(error instanceof RepoReaderError)) throw error;
+  if (trial !== null && tried === null) {
+    // Still running: said as `checking`, and kept on the row when it lands.
+    state = "checking";
+    conflictFiles = [];
+    cx.background(trial.then(({ answer }) => (answer === null ? undefined : keep(answer))));
+  } else if (tried !== null) {
+    if (tried.answer !== null) {
+      const answer = tried.answer;
+      state = answer.state;
+      conflictFiles = answer.conflictFiles;
+      behindBy = answer.behindBy;
+      await keep(answer);
+    } else {
+      if (!(tried.error instanceof RepoReaderError)) throw tried.error;
       // Not known right now is not the stored answer for an older pair of heads.
       state = "unknown";
       conflictFiles = [];
@@ -311,7 +357,7 @@ export const pageDetail = async (cx: RepoCx, found: PullRequestWithThread): Prom
   const [[summary], { person }, { mergeability }, head, pending, extra] = await Promise.all([
     pageSummaries(cx, [found]),
     threadFieldsFor([thread]),
-    mergeabilityDetail(cx, found),
+    mergeabilityDetail(cx, found, { trialWaitMs: PAGE_TRIAL_WAIT_MS }),
     headRepositoryOf(cx, pull.headRepositoryId),
     cx.userId ? getPendingReview(pull.issueId, cx.userId) : Promise.resolve(null),
     peopleById([pull.mergedByUserId]),
