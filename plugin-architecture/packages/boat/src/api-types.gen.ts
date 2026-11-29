@@ -522,6 +522,8 @@ export interface components {
         };
         CreateSandboxEnvironmentRequest: {
             name: string;
+            /** @default true */
+            safeForThirdParties?: boolean;
         };
         CreateSandboxRequest: {
             /** @default 1 */
@@ -544,6 +546,8 @@ export interface components {
             }[];
             from?: string;
             hostedPorts?: components["schemas"]["HostPortRequest"][];
+            /** @default false */
+            keepFiles?: boolean;
             labels?: {
                 [key: string]: string;
             };
@@ -966,6 +970,8 @@ export interface components {
             environment?: string;
             /** @default false */
             failFast?: boolean;
+            /** @default false */
+            keepFiles?: boolean;
             noEnv?: boolean;
             ttlSeconds?: number | null;
             /** @enum {string} */
@@ -1926,6 +1932,8 @@ export interface operations {
                     environment?: string;
                     /** @default false */
                     failFast?: boolean;
+                    /** @default false */
+                    keepFiles?: boolean;
                     labels?: {
                         [key: string]: string;
                     };
