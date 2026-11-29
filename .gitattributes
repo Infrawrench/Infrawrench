@@ -1,0 +1,2 @@
+infra/terraform/terraform.tfstate filter=iwsecret diff=iwsecret merge=iwsecret
+infra/ci-runners/terraform.tfstate filter=iwsecret diff=iwsecret merge=iwsecret
