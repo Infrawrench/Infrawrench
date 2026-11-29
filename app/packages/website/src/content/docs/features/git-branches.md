@@ -187,6 +187,14 @@ The merge box lists what stands in the way: missing approvals, failing required 
 
 You can edit the commit title and message before confirming a merge commit or a squash. **Delete branch after merge** removes the branch. An administrator chooses which methods a repository offers, and the default, under **Settings > General**.
 
+### Merge conflicts
+
+When a push to a branch or to the branch its page is against leaves the page conflicting with its base, the conflicts are sent to the branch's agent as an instruction: which files conflict, against which commit of the base, and to rebase onto the base (or merge it in), resolve them, and push. It is sent once for each conflict, and not again while the agent still has one. When a later push makes the page merge cleanly, the instruction is marked answered by that version. A page with no agent named gets nothing.
+
+Next to the conflicting files in the merge box, **Send to agent** sends them by hand, with a note if you want to add one. A repository's administrator can stop the automatic ones with **Send merge conflicts to the agent** under **Settings > Review**. It is on by default.
+
+<insert [The merge box of a branch page that conflicts with main: the row "This branch has conflicts" listing two files, with the Send to agent button on its right, and the Instructions section beside it showing a queued instruction that starts "Merge conflicts: feature/rate-limits no longer merges cleanly into main"] here>
+
 ### Merged without the merge box
 
 A branch doesn't have to be merged from its page. When a push brings everything a branch changes into the branch its page is against, the page is marked merged and the branch is deleted, however the change got there: a squash, merge or rebase made on your machine, a cherry-pick, or a fast-forward. The forge goes by the content: the branch counts as merged when merging it again would change nothing, or when one commit makes the same change as the whole branch (the same files, the same lines removed and added), so a squash still counts after later commits edited around it. The page names who pushed and the commit that brought the change in, and keeps its versions, review comments and findings like any merged page.

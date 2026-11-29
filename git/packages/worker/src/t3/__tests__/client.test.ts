@@ -673,5 +673,24 @@ describe("what a T3 Code thread is told", () => {
     expect(message).toContain("https://infrawrench.com/skills/infrawrench-git.md");
     expect(message).not.toMatch(CREDENTIAL);
     expect(message).not.toContain(String.fromCharCode(0x2014));
+    expect(message).toContain("A reviewer sent an instruction for the branch");
+  });
+
+  it("tells a thread the forge found conflicts, and how to push a rebased branch", () => {
+    const message = instructionMessage(
+      target,
+      { id: "ins_2", body: "Merge conflicts: ...", source: "conflict", createdByUserId: null },
+      "https://git.example.test",
+    );
+    expect(message).toContain("The forge found merge conflicts on the branch");
+    expect(message).toContain("git push --force-with-lease origin work/add-rate-limits");
+    // A person who sent them is still a reviewer.
+    const sent = instructionMessage(
+      target,
+      { id: "ins_3", body: "Merge conflicts: ...", source: "conflict", createdByUserId: "u_1" },
+      "https://git.example.test",
+    );
+    expect(sent).toContain("A reviewer sent an instruction for the branch");
+    expect(sent).toContain("--force-with-lease");
   });
 });

@@ -645,27 +645,42 @@ const environmentOfLink = async (link: {
 };
 
 /**
- * What a thread is told when a reviewer sends an instruction. It carries the
+ * What a thread is told when a reviewer sends an instruction, or the forge
+ * sends the branch's merge conflicts (`review/conflicts.ts`). It carries the
  * tools' setup again: the thread may be one a person named, which never got
  * the first message, and a token asked for hours ago has run out.
  */
 export const instructionMessage = (
   target: MarkerTarget,
-  instruction: { readonly id: string; readonly body: string },
+  instruction: {
+    readonly id: string;
+    readonly body: string;
+    readonly source?: string;
+    readonly createdByUserId?: string | null;
+  },
   siteOrigin: string,
 ): string => {
   const { owner, name } = target.repository;
   const page = `${siteOrigin}${pagePath({ owner, repo: name }, target.key)}`;
   const id = instruction.id;
+  const conflict = instruction.source === "conflict";
+  const who =
+    conflict && (instruction.createdByUserId ?? null) === null
+      ? "The forge found merge conflicts on"
+      : "A reviewer sent an instruction for";
+  // A rebase rewrites the branch, which a plain push refuses.
+  const push = conflict
+    ? `\`git push --force-with-lease origin ${target.branch}\` (a plain \`git push\` after a merge)`
+    : `\`git push origin ${target.branch}\``;
   return [
-    `A reviewer sent an instruction for the branch \`${target.branch}\` (${page}). Its id is ${id}.`,
+    `${who} the branch \`${target.branch}\` (${page}). Its id is ${id}.`,
     instruction.body,
     [
       `With the \`infrawrench-git\` tools (\`repository\` \`${owner}/${name}\`, \`branch\` \`${target.branch}\`, \`instruction_id\` \`${id}\`):`,
       "",
       `1. \`mark_instruction_delivered\` now, so the reviewer sees you have it.`,
       `2. Do the work. Record it with \`record_trace\`: a \`step\` for what you changed, a \`decision\` with its reason and what you ruled out, \`evidence\` for each check you ran (command, exit code, the output that shows the result), a \`doubt\` for what you could not verify.`,
-      `3. \`mark_instruction_answered\`, then \`git push origin ${target.branch}\`. If you decide not to do what was asked, record a \`decision\` saying why, then mark it answered.`,
+      `3. \`mark_instruction_answered\`, then ${push}. If you decide not to do what was asked, record a \`decision\` saying why, then mark it answered.`,
     ].join("\n"),
     `If the tools are missing or answer 401 (the token lasts six hours), run this in the worktree, then go on. It asks the forge for a token for this branch's trace, instructions and findings with the Git credential this machine has; never print the token or the file.`,
     markerSetup(target, siteOrigin),

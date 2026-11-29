@@ -46,7 +46,7 @@ export type GitFindingSeverity = "must_fix" | "should_fix" | "note";
 export type GitFindingStatus = "open" | "fixed" | "dismissed";
 export type GitReviewRunStatus = "queued" | "running" | "done" | "failed";
 export type GitInstructionStatus = "queued" | "delivered" | "answered" | "dismissed";
-export type GitInstructionSource = "review_comment" | "finding" | "text";
+export type GitInstructionSource = "review_comment" | "finding" | "text" | "conflict";
 export type GitAgentKind = "infrawrench" | "t3" | "mcp";
 export type GitT3EnvironmentStatus = "pending" | "connected" | "error";
 
@@ -490,6 +490,8 @@ export const gitReviewSettings = pgTable("git_review_settings", {
   reviewerKinds: jsonb("reviewer_kinds").$type<string[]>().notNull().default(["general"]),
   /** An open must-fix finding holds a merge until an administrator overrides it. */
   mustFixBlocksMerge: boolean("must_fix_blocks_merge").notNull().default(true),
+  /** A branch page that stops merging cleanly into its base is sent to its agent to resolve. */
+  conflictsToAgent: boolean("conflicts_to_agent").notNull().default(true),
   updatedByUserId: text("updated_by_user_id").references(() => users.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),

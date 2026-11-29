@@ -59,6 +59,24 @@ export const listInstructions = (
     )
     .orderBy(asc(gitInstructions.createdAt), asc(gitInstructions.id));
 
+/**
+ * A pull request's `conflict` instructions that are still with the agent
+ * (queued or delivered), the forge's and people's: one is enough while it is
+ * open.
+ */
+export const openConflictInstructions = (pullRequestId: string): Promise<InstructionRow[]> =>
+  db
+    .select()
+    .from(gitInstructions)
+    .where(
+      and(
+        eq(gitInstructions.pullRequestId, pullRequestId),
+        eq(gitInstructions.source, "conflict"),
+        inArray(gitInstructions.status, ["queued", "delivered"]),
+      ),
+    )
+    .orderBy(asc(gitInstructions.createdAt), asc(gitInstructions.id));
+
 /** An instruction, only if it belongs to the pull request in the path. */
 export const getInstruction = async (
   pullRequestId: string,

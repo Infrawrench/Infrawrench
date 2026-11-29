@@ -568,7 +568,7 @@ const listInstructions: ToolDefinition = {
   name: "list_instructions",
   title: "What reviewers sent back to you",
   description:
-    "Lists the instructions on a branch: review comments, findings and notes that a reviewer sent to the agent that writes the branch. Call it when you pick a branch up, and after each push, to see what you have been asked to change. By default it lists what is still to do (`queued` and `delivered`). For each one you take on, call mark_instruction_delivered so the reviewer sees you have it, do the work, record it with record_trace, and call mark_instruction_answered before you push.",
+    "Lists the instructions on a branch: review comments, findings and notes that a reviewer sent to the agent that writes the branch, and the branch's merge conflicts with its base (`source` `conflict`, sent by the forge when a push leaves the branch conflicting: rebase onto the base or merge it in, resolve them, and push with `--force-with-lease` after a rebase). Call it when you pick a branch up, and after each push, to see what you have been asked to change. By default it lists what is still to do (`queued` and `delivered`). For each one you take on, call mark_instruction_delivered so the reviewer sees you have it, do the work, record it with record_trace, and call mark_instruction_answered before you push.",
   inputSchema: object(
     {
       repository: REPOSITORY,

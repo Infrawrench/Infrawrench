@@ -2,7 +2,9 @@
  * Instructions: what a reviewer sent to the agent that wrote the branch
  * (`git_instructions`, `db/instructions.ts`).
  *
- * - **Sending** takes a review thread, a finding or plain text. What the
+ * - **Sending** takes a review thread, a finding, plain text, or the
+ *   branch's merge conflicts as they are now (`conflict`, which the forge
+ *   also sends by itself: `review/conflicts.ts`). What the
  *   agent is told is written out when it is sent (the thread or the finding
  *   as it read then, and the reviewer's own words after it), so a later edit
  *   or a pruned version does not change what was asked. It is queued, and
@@ -33,8 +35,10 @@ import {
   insertInstruction,
   listInstructions,
 } from "../../db/instructions";
-import type { PullRequestWithThread } from "../../db/pulls";
+import { type PullRequestWithThread, claimConflictReport } from "../../db/pulls";
 import { versionsForPull } from "../../db/review";
+import { type ReaderMergeability, RepoReaderError } from "../../repo/reader";
+import { conflictBody } from "../../review/conflicts";
 import {
   commentInstruction,
   deliverInstructions,
@@ -43,6 +47,51 @@ import {
 import { pageOr404 } from "../branch-page";
 import { type RepoCx, repoOp } from "../context";
 import { iso, isoOrNull, peopleById } from "../views/repositories";
+
+/**
+ * The page's conflicts as they are now, for a person to send by hand. Claims
+ * the pair of heads too, so the automatic watch does not send them again.
+ */
+const conflictInstruction = async (
+  cx: RepoCx,
+  found: PullRequestWithThread,
+  extra: string,
+): Promise<{ body: string }> => {
+  const { pull } = found;
+  if (pull.headRepositoryId === null || !pull.headRefExists) {
+    throw unprocessable("This branch page's branch is gone: there is nothing to merge");
+  }
+  let trial: ReaderMergeability;
+  try {
+    trial = await cx.git.mergeability({
+      baseRef: pull.baseRef,
+      headRepositoryId: pull.headRepositoryId,
+      headOid: pull.headOid,
+    });
+  } catch (error) {
+    if (error instanceof RepoReaderError) {
+      throw unprocessable("The conflicts cannot be checked right now. Try again in a moment");
+    }
+    throw error;
+  }
+  if (trial.state !== "conflicting") {
+    throw unprocessable(
+      `This branch merges cleanly into ${pull.baseRef}: there is nothing to resolve`,
+    );
+  }
+  await claimConflictReport(pull.issueId, trial);
+  return {
+    body: conflictBody(
+      {
+        baseRef: pull.baseRef,
+        baseOid: trial.baseOid,
+        headRef: pull.headRef,
+        conflictFiles: trial.conflictFiles,
+      },
+      extra,
+    ),
+  };
+};
 
 const instructionOr404 = async (
   found: PullRequestWithThread,
@@ -116,6 +165,8 @@ export const InstructionsHandlers = HttpApiBuilder.group(GitApi, "instructions",
         if (payload.source === "text") {
           if (extra === "") throw badRequest("Say what the agent should do");
           body = extra;
+        } else if (payload.source === "conflict") {
+          ({ body } = await conflictInstruction(cx, found, extra));
         } else if (payload.source === "review_comment") {
           if (!payload.reviewCommentId) {
             throw badRequest("Name the review comment to send");

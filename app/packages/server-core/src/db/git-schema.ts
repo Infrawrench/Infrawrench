@@ -739,6 +739,13 @@ export const gitPullRequests = pgTable(
     mergeableHeadOid: text("mergeable_head_oid"),
     mergeableBaseOid: text("mergeable_base_oid"),
     conflictFiles: jsonb("conflict_files").$type<string[]>().notNull().default([]),
+    /**
+     * The `headOid` and `baseOid` whose conflicts the branch's agent was last
+     * sent (`worker/src/review/conflicts.ts`): claimed in one conditional
+     * update, so a pair of heads is sent once however many pushes look at it.
+     */
+    conflictSentHeadOid: text("conflict_sent_head_oid"),
+    conflictSentBaseOid: text("conflict_sent_base_oid"),
     commitsCount: integer("commits_count").notNull().default(0),
     additions: integer("additions").notNull().default(0),
     deletions: integer("deletions").notNull().default(0),

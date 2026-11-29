@@ -54,8 +54,9 @@ function Switch({
 
 /**
  * How a repository's branches are reviewed: whether each gets a page at its
- * first push, whether review agents read each version and which, and
- * whether a must-fix finding holds a merge.
+ * first push, whether review agents read each version and which, whether a
+ * must-fix finding holds a merge, and whether a page's merge conflicts are
+ * sent to its agent.
  */
 export function ReviewSettingsPage() {
   const repo = useRepoRef();
@@ -87,6 +88,18 @@ export function ReviewSettingsPage() {
                   busy={saving("mustFixBlocksMerge")}
                   disabled={locked}
                   onChange={(next) => change.mutate({ mustFixBlocksMerge: next })}
+                />
+              </SettingsRow>
+              <SettingsRow
+                title="Send merge conflicts to the agent"
+                detail="When a push leaves a branch page conflicting with its base"
+              >
+                <Switch
+                  label="Send merge conflicts to the agent"
+                  on={current.conflictsToAgent}
+                  busy={saving("conflictsToAgent")}
+                  disabled={locked}
+                  onChange={(next) => change.mutate({ conflictsToAgent: next })}
                 />
               </SettingsRow>
               {change.error ? (

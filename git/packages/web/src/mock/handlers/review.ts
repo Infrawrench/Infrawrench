@@ -811,13 +811,30 @@ export default defineMockHandlers({
 
   instructions: {
     send: ({ params, payload }) => {
-      const { repo, page, state } = open(params.owner, params.repo, params.branch);
+      const {
+        repo,
+        thread: pageThread,
+        page,
+        state,
+      } = open(params.owner, params.repo, params.branch);
       const user = requireWrite(repo);
       let body = payload.body?.trim() ?? "";
       let findingId: string | null = null;
       let reviewCommentId: string | null = null;
       if (payload.source === "text") {
         if (body === "") throw badRequest("Say what the agent should do");
+      } else if (payload.source === "conflict") {
+        const { conflictFiles } = mergeabilityOf(repo, pageThread);
+        if (conflictFiles.length === 0) {
+          throw unprocessable(`This branch merges cleanly into ${page.baseRef}`);
+        }
+        body = [
+          `Merge conflicts: \`${page.headRef}\` no longer merges cleanly into \`${page.baseRef}\`.`,
+          `Conflicting files:\n\n${conflictFiles.map((path) => `- \`${path}\``).join("\n")}`,
+          body,
+        ]
+          .filter((part) => part !== "")
+          .join("\n\n");
       } else if (payload.source === "finding") {
         const found = findingAt(state, payload.findingId ?? "");
         findingId = found.id;
@@ -1017,6 +1034,9 @@ export default defineMockHandlers({
       if (payload.reviewerKinds !== undefined) settings.reviewerKinds = [...payload.reviewerKinds];
       if (payload.mustFixBlocksMerge !== undefined) {
         settings.mustFixBlocksMerge = payload.mustFixBlocksMerge;
+      }
+      if (payload.conflictsToAgent !== undefined) {
+        settings.conflictsToAgent = payload.conflictsToAgent;
       }
       return presentSettings(repo);
     },

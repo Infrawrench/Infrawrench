@@ -302,7 +302,10 @@ export class InstructionsGroup extends HttpApiGroup.make("instructions")
       error: [BadRequest, UnprocessableEntity],
     })
       .annotate(RequiredAccess, "write")
-      .annotate(OpenApi.Summary, "Send a comment, a finding or a note to the authoring agent")
+      .annotate(
+        OpenApi.Summary,
+        "Send a comment, a finding, the merge conflicts or a note to the authoring agent",
+      )
       .annotate(SuccessDescription, "The instruction, queued"),
     HttpApiEndpoint.get("list", "/:branch/instructions", {
       params: BranchParams,

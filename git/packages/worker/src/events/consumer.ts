@@ -6,7 +6,8 @@
  * requests whose head or base moved (new head, timeline entry, mergeability
  * back to unknown, stale approvals dismissed); the branch's version and its
  * page (`events/versions.ts`) and the review agents' run on it
- * (`events/reviews.ts`); the issues a commit on the
+ * (`events/reviews.ts`); the merge conflicts of pages the push left
+ * conflicting, sent to their agents (`review/conflicts.ts`); the issues a commit on the
  * default branch closes (`Fixes #12`) or mentions; Infrawrench CI
  * (NOTES-ci.md section 1); and the Terraform runs the push asks for.
  *
@@ -41,6 +42,7 @@ import type { Env, GitEvent, GitPushEvent } from "../env";
 import { type RepoReader, RepoReaderError } from "../repo/reader";
 import { type RepoReaderFactory, repoReaderFor } from "../repo/select";
 import { announcePullRequest, announcePush } from "./ci";
+import { watchBaseConflicts, watchConflicts } from "../review/conflicts";
 import { queueReviewForVersion } from "./reviews";
 import { queueMergeApplies, queuePullRequestPlans, scanAhead } from "./terraform";
 import { settleBasePush, settleDeletedHead } from "./landed";
@@ -176,6 +178,8 @@ const syncHead = async (
   await announcePullRequest(base, synced, "synchronize", cx.repo, cx.username);
   // The page's cost change from configuration, priced before anyone opens it.
   await scanAhead(baseReader, base.repository.id, [update.newOid, pull.mergeBaseOid]);
+  // Still conflicting with its base after this push: its agent is told (`review/conflicts.ts`).
+  await watchConflicts(cx.env, baseReader, pull.issueId);
   // A fork's head never queues a plan in its base (`plansPullRequest`).
   if (!plansPullRequest(base.repository.id, pull.headRepositoryId)) return;
   await queuePullRequestPlans({
@@ -308,6 +312,8 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
   }
   // The pages based on this branch whose changes it now has, however they got there, are merged.
   await settleBasePush(cx, branch, update.oldOid, pulls);
+  // The pages the push left conflicting with this branch go to their agents to resolve.
+  await watchBaseConflicts(cx.env, cx.reader, { repositoryId: repository.id, branch, pulls });
 
   if (branch === repository.defaultBranch && commits) await applyCommitMessages(cx, commits);
 

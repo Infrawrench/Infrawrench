@@ -901,6 +901,7 @@ export function reviewSettingsOf(repo: RepositoryRecord) {
       reviewAgentsEnabled: `${repo.owner.slug}/${repo.name}` === "acme/infra",
       reviewerKinds: ["general", "security", "terraform", "intent"],
       mustFixBlocksMerge: true,
+      conflictsToAgent: true,
     };
     settings.set(repo.id, found);
   }

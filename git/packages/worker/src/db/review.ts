@@ -410,12 +410,14 @@ export interface ReviewSettingsValue {
   readonly reviewAgentsEnabled: boolean;
   readonly reviewerKinds: readonly string[];
   readonly mustFixBlocksMerge: boolean;
+  readonly conflictsToAgent: boolean;
 }
 
 export const DEFAULT_REVIEW_SETTINGS: ReviewSettingsValue = {
   reviewAgentsEnabled: false,
   reviewerKinds: ["general"],
   mustFixBlocksMerge: true,
+  conflictsToAgent: true,
 };
 
 /** A repository's review settings: its row, or the defaults when it has none. */
@@ -430,6 +432,7 @@ export const getReviewSettings = async (repositoryId: string): Promise<ReviewSet
         reviewAgentsEnabled: row.reviewAgentsEnabled,
         reviewerKinds: row.reviewerKinds,
         mustFixBlocksMerge: row.mustFixBlocksMerge,
+        conflictsToAgent: row.conflictsToAgent,
       }
     : DEFAULT_REVIEW_SETTINGS;
 };
@@ -444,6 +447,7 @@ export const updateReviewSettings = async (
     reviewAgentsEnabled: next.reviewAgentsEnabled,
     reviewerKinds: [...next.reviewerKinds],
     mustFixBlocksMerge: next.mustFixBlocksMerge,
+    conflictsToAgent: next.conflictsToAgent,
     updatedByUserId: userId,
     updatedAt: new Date(),
   };
@@ -465,6 +469,18 @@ export const getAgentLink = async (pullRequestId: string): Promise<AgentLinkRow 
     .where(eq(gitAgentLinks.pullRequestId, pullRequestId))
     .limit(1);
   return row ?? null;
+};
+
+/** Which of these pull requests have an agent named. */
+export const pullRequestsWithAgents = async (
+  pullRequestIds: readonly string[],
+): Promise<Set<string>> => {
+  if (pullRequestIds.length === 0) return new Set();
+  const rows = await db
+    .select({ pullRequestId: gitAgentLinks.pullRequestId })
+    .from(gitAgentLinks)
+    .where(inArray(gitAgentLinks.pullRequestId, [...pullRequestIds]));
+  return new Set(rows.map((row) => row.pullRequestId));
 };
 
 export const setAgentLink = async (link: {

@@ -31,6 +31,7 @@ import {
 } from "./merge-box";
 import { refreshBranchPage } from "./BranchLayout";
 import { tallySentence } from "../review/branch";
+import { SendToAgentButton } from "../review/Instructions";
 
 const TONE_CLASS: Record<RowTone, string> = {
   success: "text-success",
@@ -363,7 +364,9 @@ export function MergeBox({
       <Row
         row={model.branch}
         actions={
-          mergeability.canUpdateBranch ? (
+          mergeability.state === "conflicting" ? (
+            <SendToAgentButton from={{ source: "conflict" }} />
+          ) : mergeability.canUpdateBranch ? (
             <div className="flex">
               <Button
                 className="rounded-r-none"

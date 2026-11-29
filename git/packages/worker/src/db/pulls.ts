@@ -183,6 +183,33 @@ export const setMergeable = async (
   return updated.length > 0;
 };
 
+/**
+ * Claim sending the conflicts of `headOid` against `baseOid` to the branch's
+ * agent: false when they were sent already, or the head has moved on since
+ * the trial merge read it. One conditional update, so two pushes looking at
+ * the same pair of heads at once send it once.
+ */
+export const claimConflictReport = async (
+  issueId: string,
+  pair: { readonly headOid: string; readonly baseOid: string },
+): Promise<boolean> => {
+  const updated = await db
+    .update(gitPullRequests)
+    .set({ conflictSentHeadOid: pair.headOid, conflictSentBaseOid: pair.baseOid })
+    .where(
+      and(
+        eq(gitPullRequests.issueId, issueId),
+        eq(gitPullRequests.headOid, pair.headOid),
+        or(
+          sql`${gitPullRequests.conflictSentHeadOid} is distinct from ${pair.headOid}`,
+          sql`${gitPullRequests.conflictSentBaseOid} is distinct from ${pair.baseOid}`,
+        ),
+      ),
+    )
+    .returning({ issueId: gitPullRequests.issueId });
+  return updated.length > 0;
+};
+
 export const updatePullRequest = async (
   issueId: string,
   patch: {

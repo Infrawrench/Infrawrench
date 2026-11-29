@@ -53,6 +53,10 @@ export const ReviewSettings = Schema.Struct({
   mustFixBlocksMerge: Schema.Boolean.annotate({
     description: "An open must-fix finding holds a merge until an administrator overrides it.",
   }),
+  conflictsToAgent: Schema.Boolean.annotate({
+    description:
+      "When a push to a branch page or to its base leaves the page conflicting with its base, the branch's agent is sent the conflicts to resolve (a `conflict` instruction). On by default.",
+  }),
   availableReviewerKinds: Schema.Array(Schema.String).annotate({
     description: "The reviewers this server can run.",
   }),
@@ -63,6 +67,7 @@ export const ReviewSettingsUpdate = Schema.Struct({
   reviewAgentsEnabled: Schema.optionalKey(Schema.Boolean),
   reviewerKinds: Schema.optionalKey(Schema.Array(ReviewerKindName).check(Schema.isMaxLength(16))),
   mustFixBlocksMerge: Schema.optionalKey(Schema.Boolean),
+  conflictsToAgent: Schema.optionalKey(Schema.Boolean),
 }).annotate({ identifier: "ReviewSettingsUpdate" });
 export type ReviewSettingsUpdate = typeof ReviewSettingsUpdate.Type;
 
@@ -578,9 +583,11 @@ export const InstructionStatus = Schema.Literals(INSTRUCTION_STATUSES).annotate(
 });
 export type InstructionStatus = typeof InstructionStatus.Type;
 
-export const INSTRUCTION_SOURCES = ["review_comment", "finding", "text"] as const;
+export const INSTRUCTION_SOURCES = ["review_comment", "finding", "text", "conflict"] as const;
 export const InstructionSource = Schema.Literals(INSTRUCTION_SOURCES).annotate({
   identifier: "InstructionSource",
+  description:
+    "`review_comment` and `finding` carry what they came from, `text` is a reviewer's own words, and `conflict` is the branch's merge conflicts with its base: sent by the forge when a push leaves the page conflicting (`createdBy` null), or by a person.",
 });
 export type InstructionSource = typeof InstructionSource.Type;
 
@@ -614,7 +621,7 @@ export const InstructionCreate = Schema.Struct({
   body: Schema.optionalKey(
     NonEmptyMarkdown.annotate({
       description:
-        "What the agent is told. Needed for `text`; for the others it is added to the comment or the finding.",
+        "What the agent is told. Needed for `text`; for the others it is added to the comment, the finding or the list of conflicts.",
     }),
   ),
 }).annotate({ identifier: "InstructionCreate" });

@@ -1513,6 +1513,13 @@
       "when": 1795911114101,
       "tag": "0215_git_ready_when_checks_pass",
       "breakpoints": true
+    },
+    {
+      "idx": 216,
+      "version": "7",
+      "when": 1795915677782,
+      "tag": "0216_git_conflicts_to_agent",
+      "breakpoints": true
     }
   ]
 }

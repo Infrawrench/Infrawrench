@@ -3,7 +3,8 @@
  *
  * **Delivery is one function, {@link deliverInstructions}, over rows.**
  * Whoever queues an instruction (a reviewer through the API, the review
- * runner for a must-fix finding) inserts a `queued` row and calls it with the
+ * runner for a must-fix finding, the conflict watch for a page that stopped
+ * merging cleanly: `review/conflicts.ts`) inserts a `queued` row and calls it with the
  * pull request; it does not matter who made the row. What it does depends on
  * the branch's agent (`git_agent_links.kind`):
  *
