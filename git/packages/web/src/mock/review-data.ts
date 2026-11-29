@@ -902,6 +902,7 @@ export function reviewSettingsOf(repo: RepositoryRecord) {
       reviewerKinds: ["general", "security", "terraform", "intent"],
       mustFixBlocksMerge: true,
       conflictsToAgent: true,
+      ciFailuresToAgent: true,
     };
     settings.set(repo.id, found);
   }

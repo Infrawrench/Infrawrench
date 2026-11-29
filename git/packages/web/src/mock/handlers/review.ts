@@ -835,6 +835,20 @@ export default defineMockHandlers({
         ]
           .filter((part) => part !== "")
           .join("\n\n");
+      } else if (payload.source === "ci_failure") {
+        const failed = mergeabilityOf(repo, pageThread).checks.statuses.filter(
+          (status) => status.state === "failure",
+        );
+        if (failed.length === 0) {
+          throw unprocessable("No check has failed on this branch's head: there is nothing to fix");
+        }
+        body = [
+          `Checks failed: ${failed.length === 1 ? "1 check" : `${failed.length} checks`} on \`${page.headRef}\`.`,
+          `Failed:\n\n${failed.map((status) => `- \`${status.context}\``).join("\n")}`,
+          body,
+        ]
+          .filter((part) => part !== "")
+          .join("\n\n");
       } else if (payload.source === "finding") {
         const found = findingAt(state, payload.findingId ?? "");
         findingId = found.id;
@@ -1037,6 +1051,9 @@ export default defineMockHandlers({
       }
       if (payload.conflictsToAgent !== undefined) {
         settings.conflictsToAgent = payload.conflictsToAgent;
+      }
+      if (payload.ciFailuresToAgent !== undefined) {
+        settings.ciFailuresToAgent = payload.ciFailuresToAgent;
       }
       return presentSettings(repo);
     },

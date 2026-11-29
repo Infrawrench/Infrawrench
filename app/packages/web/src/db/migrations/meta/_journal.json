@@ -1527,6 +1527,13 @@
       "when": 1795956164933,
       "tag": "0217_git_secret_readers",
       "breakpoints": true
+    },
+    {
+      "idx": 218,
+      "version": "7",
+      "when": 1795970783674,
+      "tag": "0218_git_ci_failures_to_agent",
+      "breakpoints": true
     }
   ]
 }

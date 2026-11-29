@@ -411,6 +411,7 @@ export interface ReviewSettingsValue {
   readonly reviewerKinds: readonly string[];
   readonly mustFixBlocksMerge: boolean;
   readonly conflictsToAgent: boolean;
+  readonly ciFailuresToAgent: boolean;
 }
 
 export const DEFAULT_REVIEW_SETTINGS: ReviewSettingsValue = {
@@ -418,6 +419,7 @@ export const DEFAULT_REVIEW_SETTINGS: ReviewSettingsValue = {
   reviewerKinds: ["general"],
   mustFixBlocksMerge: true,
   conflictsToAgent: true,
+  ciFailuresToAgent: true,
 };
 
 /** A repository's review settings: its row, or the defaults when it has none. */
@@ -433,6 +435,7 @@ export const getReviewSettings = async (repositoryId: string): Promise<ReviewSet
         reviewerKinds: row.reviewerKinds,
         mustFixBlocksMerge: row.mustFixBlocksMerge,
         conflictsToAgent: row.conflictsToAgent,
+        ciFailuresToAgent: row.ciFailuresToAgent,
       }
     : DEFAULT_REVIEW_SETTINGS;
 };
@@ -448,6 +451,7 @@ export const updateReviewSettings = async (
     reviewerKinds: [...next.reviewerKinds],
     mustFixBlocksMerge: next.mustFixBlocksMerge,
     conflictsToAgent: next.conflictsToAgent,
+    ciFailuresToAgent: next.ciFailuresToAgent,
     updatedByUserId: userId,
     updatedAt: new Date(),
   };

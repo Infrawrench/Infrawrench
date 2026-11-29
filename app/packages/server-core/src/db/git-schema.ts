@@ -799,6 +799,12 @@ export const gitPullRequests = pgTable(
      */
     conflictSentHeadOid: text("conflict_sent_head_oid"),
     conflictSentBaseOid: text("conflict_sent_base_oid"),
+    /**
+     * The `headOid` whose failing checks the branch's agent was last sent
+     * (`git/ci-failures-to-agent.ts`): claimed in one conditional update, so a
+     * head's failures are sent once however many statuses land on it.
+     */
+    ciFailureSentHeadOid: text("ci_failure_sent_head_oid"),
     commitsCount: integer("commits_count").notNull().default(0),
     additions: integer("additions").notNull().default(0),
     deletions: integer("deletions").notNull().default(0),

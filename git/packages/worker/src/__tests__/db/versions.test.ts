@@ -184,6 +184,7 @@ describe.skipIf(!configured)("versions of a branch, against a real Postgres", ()
       reviewerKinds: ["general"],
       mustFixBlocksMerge: true,
       conflictsToAgent: true,
+      ciFailuresToAgent: true,
       availableReviewerKinds: ["general", "security", "tests", "terraform", "intent"],
     });
     const changed = await world.call("PATCH", `${repo}/review-settings`, {

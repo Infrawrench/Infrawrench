@@ -55,8 +55,8 @@ function Switch({
 /**
  * How a repository's branches are reviewed: whether each gets a page at its
  * first push, whether review agents read each version and which, whether a
- * must-fix finding holds a merge, and whether a page's merge conflicts are
- * sent to its agent.
+ * must-fix finding holds a merge, and whether a page's merge conflicts and
+ * failing checks are sent to its agent.
  */
 export function ReviewSettingsPage() {
   const repo = useRepoRef();
@@ -100,6 +100,18 @@ export function ReviewSettingsPage() {
                   busy={saving("conflictsToAgent")}
                   disabled={locked}
                   onChange={(next) => change.mutate({ conflictsToAgent: next })}
+                />
+              </SettingsRow>
+              <SettingsRow
+                title="Send failing checks to the agent"
+                detail="When a branch page's checks fail, to fix or say why not"
+              >
+                <Switch
+                  label="Send failing checks to the agent"
+                  on={current.ciFailuresToAgent}
+                  busy={saving("ciFailuresToAgent")}
+                  disabled={locked}
+                  onChange={(next) => change.mutate({ ciFailuresToAgent: next })}
                 />
               </SettingsRow>
               {change.error ? (

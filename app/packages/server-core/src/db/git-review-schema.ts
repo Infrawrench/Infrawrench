@@ -46,7 +46,8 @@ export type GitFindingSeverity = "must_fix" | "should_fix" | "note";
 export type GitFindingStatus = "open" | "fixed" | "dismissed";
 export type GitReviewRunStatus = "queued" | "running" | "done" | "failed";
 export type GitInstructionStatus = "queued" | "delivered" | "answered" | "dismissed";
-export type GitInstructionSource = "review_comment" | "finding" | "text" | "conflict";
+export type GitInstructionSource =
+  "review_comment" | "finding" | "text" | "conflict" | "ci_failure";
 export type GitAgentKind = "infrawrench" | "t3" | "mcp";
 export type GitT3EnvironmentStatus = "pending" | "connected" | "error";
 
@@ -355,7 +356,7 @@ export const gitMergeOverrides = pgTable(
   }),
 );
 
-/** Something a reviewer sent to the agent that wrote the branch: a comment, a finding, or words of their own. */
+/** Something a reviewer (or the forge) sent to the agent that wrote the branch: a comment, a finding, words of their own, merge conflicts or failing checks. */
 export const gitInstructions = pgTable(
   "git_instructions",
   {
@@ -492,6 +493,8 @@ export const gitReviewSettings = pgTable("git_review_settings", {
   mustFixBlocksMerge: boolean("must_fix_blocks_merge").notNull().default(true),
   /** A branch page that stops merging cleanly into its base is sent to its agent to resolve. */
   conflictsToAgent: boolean("conflicts_to_agent").notNull().default(true),
+  /** A branch page whose checks fail on its head is sent to its agent to fix, or to say why not. */
+  ciFailuresToAgent: boolean("ci_failures_to_agent").notNull().default(true),
   updatedByUserId: text("updated_by_user_id").references(() => users.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),

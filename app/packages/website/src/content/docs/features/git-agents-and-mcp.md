@@ -113,21 +113,21 @@ For Codex, set `bearer_token_env_var` on the server in `~/.codex/config.toml`. F
 
 ## Tools
 
-| Tool                          | What it does                                                                                                    |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `whoami`                      | Says whose credential the connection uses and whether it can write.                                             |
-| `list_my_branches`            | Lists open branches that involve you and have something you have not looked at.                                 |
-| `get_branch`                  | Reads a branch's page, its state, its versions, and how many instructions and findings are open.                |
-| `get_version_diff`            | Reads a diff of a version: the whole change, what that version changed, or everything since an earlier version. |
-| `record_trace`                | Records the ask, steps, decisions, evidence and doubts of the work on a branch.                                 |
-| `list_instructions`           | Lists what reviewers sent to the agent that writes the branch.                                                  |
-| `mark_instruction_delivered`  | Says an instruction has reached the agent.                                                                      |
-| `mark_instruction_answered`   | Says which version answers an instruction. Left out, it is the next push.                                       |
-| `mark_ready_when_checks_pass` | Asks that the branch's draft page be marked ready for review by itself once its checks pass.                    |
-| `list_findings`               | Lists what review agents and CI jobs found on a branch.                                                         |
-| `report_finding`              | Reports a review agent's findings on a version.                                                                 |
-| `start_work`                  | Creates a branch and its page, as a draft, from an ask, before any code exists.                                 |
-| `upload_media`                | Uploads an image or a video and answers the Markdown that shows it.                                             |
+| Tool                          | What it does                                                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `whoami`                      | Says whose credential the connection uses and whether it can write.                                                       |
+| `list_my_branches`            | Lists open branches that involve you and have something you have not looked at.                                           |
+| `get_branch`                  | Reads a branch's page, its state, its versions, and how many instructions and findings are open.                          |
+| `get_version_diff`            | Reads a diff of a version: the whole change, what that version changed, or everything since an earlier version.           |
+| `record_trace`                | Records the ask, steps, decisions, evidence and doubts of the work on a branch.                                           |
+| `list_instructions`           | Lists what reviewers sent to the agent that writes the branch, and the merge conflicts and failing checks the forge sent. |
+| `mark_instruction_delivered`  | Says an instruction has reached the agent.                                                                                |
+| `mark_instruction_answered`   | Says which version answers an instruction. Left out, it is the next push.                                                 |
+| `mark_ready_when_checks_pass` | Asks that the branch's draft page be marked ready for review by itself once its checks pass.                              |
+| `list_findings`               | Lists what review agents and CI jobs found on a branch.                                                                   |
+| `report_finding`              | Reports a review agent's findings on a version.                                                                           |
+| `start_work`                  | Creates a branch and its page, as a draft, from an ask, before any code exists.                                           |
+| `upload_media`                | Uploads an image or a video and answers the Markdown that shows it.                                                       |
 
 Tools take a repository as `owner/name` and a branch by its name.
 

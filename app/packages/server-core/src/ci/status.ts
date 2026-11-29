@@ -25,6 +25,7 @@ import type { CiEvent } from "@infrawrench/client-core";
 import { orgAppUrl } from "../app-url.js";
 import { db } from "../db/client.js";
 import { ciRuns, gitCommitStatuses } from "../db/schema.js";
+import { sendFailedChecksToAgentsQuietly } from "../git/ci-failures-to-agent.js";
 import { markReadyWhereChecksPassQuietly } from "../git/ready-when-checks-pass.js";
 import { checkName, type CheckUpdate } from "./checks.js";
 import {
@@ -69,6 +70,9 @@ export type GitStatusWriter = (status: GitCommitStatus) => Promise<void>;
  * the newest report, so a rerun's status names the rerun.
  * A success can be the last check a draft waited on, so it then marks ready
  * the drafts that asked to be (`git/ready-when-checks-pass.ts`).
+ * A finished check can be the last one of a head that failed, so it then
+ * queues the failures for the agent of the head's page
+ * (`git/ci-failures-to-agent.ts`).
  */
 export const writeGitCommitStatus: GitStatusWriter = async (status) => {
   const { repositoryId, sha, context, state, description, targetUrl } = status;
@@ -91,6 +95,9 @@ export const writeGitCommitStatus: GitStatusWriter = async (status) => {
     });
   // A draft that asked to be marked ready once its checks pass may be now.
   if (state === "success") await markReadyWhereChecksPassQuietly(repositoryId, sha);
+  // The last check of a failing head to settle hands the failures to the
+  // page's agent (`git/ci-failures-to-agent.ts`); the forge's sweep delivers it.
+  if (state !== "pending") await sendFailedChecksToAgentsQuietly(repositoryId, sha);
 };
 
 let writer: GitStatusWriter = writeGitCommitStatus;

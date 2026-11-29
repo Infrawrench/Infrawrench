@@ -7,7 +7,9 @@
  * back to unknown, stale approvals dismissed); the branch's version and its
  * page (`events/versions.ts`) and the review agents' run on it
  * (`events/reviews.ts`); the merge conflicts of pages the push left
- * conflicting, sent to their agents (`review/conflicts.ts`); the issues a commit on the
+ * conflicting, sent to their agents (`review/conflicts.ts`), and the
+ * failing checks of a head that already has them (`review/ci-failures.ts`);
+ * the issues a commit on the
  * default branch closes (`Fixes #12`) or mentions; Infrawrench CI
  * (NOTES-ci.md section 1); and the Terraform runs the push asks for.
  *
@@ -42,6 +44,7 @@ import type { Env, GitEvent, GitPushEvent } from "../env";
 import { type RepoReader, RepoReaderError } from "../repo/reader";
 import { type RepoReaderFactory, repoReaderFor } from "../repo/select";
 import { announcePullRequest, announcePush } from "./ci";
+import { watchFailedChecks } from "../review/ci-failures";
 import { watchBaseConflicts, watchConflicts } from "../review/conflicts";
 import { queueReviewForVersion } from "./reviews";
 import { queueMergeApplies, queuePullRequestPlans, scanAhead } from "./terraform";
@@ -299,6 +302,8 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
   // statuses are the base repository's, which a fork's page is in.
   for (const repositoryId of new Set(heads.map(({ pull }) => pull.repositoryId))) {
     await markReadyWhereChecksPassQuietly(repositoryId, update.newOid);
+    // Or whose checks have already failed: the page's agent is told (`review/ci-failures.ts`).
+    await watchFailedChecks(cx.env, repositoryId, update.newOid);
   }
   // The review agents read the new version, where the repository has them on.
   for (const found of opened ? [opened] : heads) {

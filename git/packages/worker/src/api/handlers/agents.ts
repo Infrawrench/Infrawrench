@@ -196,6 +196,7 @@ const settingsView = (settings: ReviewSettingsValue) => ({
   reviewerKinds: [...settings.reviewerKinds],
   mustFixBlocksMerge: settings.mustFixBlocksMerge,
   conflictsToAgent: settings.conflictsToAgent,
+  ciFailuresToAgent: settings.ciFailuresToAgent,
   availableReviewerKinds: [...REVIEWER_KINDS],
 });
 
@@ -223,6 +224,9 @@ export const ReviewSettingsHandlers = HttpApiBuilder.group(GitApi, "reviewSettin
                 : {}),
               ...(payload.conflictsToAgent !== undefined
                 ? { conflictsToAgent: payload.conflictsToAgent }
+                : {}),
+              ...(payload.ciFailuresToAgent !== undefined
+                ? { ciFailuresToAgent: payload.ciFailuresToAgent }
                 : {}),
             },
             cx.userId,

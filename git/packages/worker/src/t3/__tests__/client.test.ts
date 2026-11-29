@@ -693,4 +693,16 @@ describe("what a T3 Code thread is told", () => {
     expect(sent).toContain("A reviewer sent an instruction for the branch");
     expect(sent).toContain("--force-with-lease");
   });
+
+  it("tells a thread its checks failed, with a plain push", () => {
+    const message = instructionMessage(
+      target,
+      { id: "ins_4", body: "Checks failed: ...", source: "ci_failure", createdByUserId: null },
+      "https://git.example.test",
+    );
+    expect(message).toContain("Checks failed on the branch `work/add-rate-limits`");
+    expect(message).toContain("git push origin work/add-rate-limits");
+    expect(message).not.toContain("--force-with-lease");
+    expect(message).toContain("If you decide not to do what was asked, record a `decision`");
+  });
 });

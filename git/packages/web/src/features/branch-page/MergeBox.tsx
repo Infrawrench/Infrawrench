@@ -342,6 +342,9 @@ export function MergeBox({
           row={model.checks}
           actions={
             <>
+              {model.checks.tone === "danger" ? (
+                <SendToAgentButton from={{ source: "ci_failure" }} />
+              ) : null}
               <AppLink
                 href={paths.branchPage(repo, page.key, { tab: "checks" })}
                 className="text-xs text-on-surface-secondary hover:underline"

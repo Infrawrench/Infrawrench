@@ -208,6 +208,19 @@ Next to the conflicting files in the merge box, **Send to agent** sends them by 
 
 <insert [The merge box of a branch page that conflicts with main: the row "This branch has conflicts" listing two files, with the Send to agent button on its right, and the Instructions section beside it showing a queued instruction that starts "Merge conflicts: feature/rate-limits no longer merges cleanly into main"] here>
 
+### Failing checks
+
+When the checks on a branch's newest commit fail, the failures are sent to the branch's agent as an instruction. It waits until no check on that commit is still running, so one instruction lists every check that failed, each with a link to its run, and any that were cancelled or did not run. The agent then does one of two things:
+
+- **Fixes it.** When the branch caused the failure, it fixes the code (or the test, when the test is what is wrong), runs the check again, and pushes.
+- **Leaves it.** When the branch did not cause it (a flaky test, an outage, a failure the base branch has too), it changes nothing, records a decision saying why on the branch's trace, and marks the instruction answered.
+
+It is sent once for each commit. A check that was cancelled or did not run is not a failure of the code, so it does not send one by itself. When a later commit fails too, its instruction replaces the earlier one. When every check on a later commit passes, the instruction is marked answered by that version, and when a rerun of the same commit passes, it is withdrawn. A page with no agent named gets nothing.
+
+Next to the checks in the merge box, **Send to agent** sends the failures by hand, with a note if you want to add one. A repository's administrator can stop the automatic ones with **Send failing checks to the agent** under **Settings > Review**. It is on by default.
+
+<insert [The merge box of a branch page whose checks failed: the row "Some checks failed" with the Send to agent button on its right, and the Instructions section beside it showing a queued instruction that starts "Checks failed: 2 checks on feature/rate-limits"] here>
+
 ### Merged without the merge box
 
 A branch doesn't have to be merged from its page. When a push brings everything a branch changes into the branch its page is against, the page is marked merged and the branch is deleted, however the change got there: a squash, merge or rebase made on your machine, a cherry-pick, or a fast-forward. The forge goes by the content: the branch counts as merged when merging it again would change nothing, or when one commit makes the same change as the whole branch (the same files, the same lines removed and added), so a squash still counts after later commits edited around it. The page names who pushed and the commit that brought the change in, and keeps its versions, review comments and findings like any merged page.

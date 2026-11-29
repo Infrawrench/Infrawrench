@@ -2,9 +2,10 @@
  * Instructions: what a reviewer sent to the agent that wrote the branch
  * (`git_instructions`, `db/instructions.ts`).
  *
- * - **Sending** takes a review thread, a finding, plain text, or the
+ * - **Sending** takes a review thread, a finding, plain text, the
  *   branch's merge conflicts as they are now (`conflict`, which the forge
- *   also sends by itself: `review/conflicts.ts`). What the
+ *   also sends by itself: `review/conflicts.ts`), or the checks failing on
+ *   its head (`ci_failure`, likewise: `review/ci-failures.ts`). What the
  *   agent is told is written out when it is sent (the thread or the finding
  *   as it read then, and the reviewer's own words after it), so a later edit
  *   or a pruned version does not change what was asked. It is queued, and
@@ -18,6 +19,12 @@
  * - **Only people** send and withdraw. A job's token does neither.
  */
 import { HttpApiBuilder } from "effect/http-api";
+import {
+  ciFailureBody,
+  claimCiFailureReport,
+  headStatuses,
+  repositoryNames,
+} from "@infrawrench/server-core/git/ci-failures-to-agent";
 import {
   GitApi,
   type Instruction,
@@ -91,6 +98,42 @@ const conflictInstruction = async (
       extra,
     ),
   };
+};
+
+/**
+ * The checks failing on the page's head as they are now, for a person to
+ * send by hand. Claims the head too, so the automatic watch does not send
+ * them again.
+ */
+const ciFailureInstruction = async (
+  found: PullRequestWithThread,
+  extra: string,
+): Promise<{ body: string }> => {
+  const { pull } = found;
+  const [statuses, repository, versions] = await Promise.all([
+    headStatuses(pull.repositoryId, pull.headOid),
+    repositoryNames(pull.repositoryId),
+    versionsForPull(pull),
+  ]);
+  const body =
+    repository === null
+      ? null
+      : ciFailureBody(
+          {
+            headRef: pull.headRef,
+            headOid: pull.headOid,
+            versionNumber:
+              versions.filter((row) => row.tipOid === pull.headOid).at(-1)?.number ?? null,
+            repository,
+            statuses,
+          },
+          extra,
+        );
+  if (body === null) {
+    throw unprocessable("No check has failed on this branch's head: there is nothing to fix");
+  }
+  await claimCiFailureReport(pull.issueId, pull.headOid);
+  return { body };
 };
 
 const instructionOr404 = async (
@@ -167,6 +210,8 @@ export const InstructionsHandlers = HttpApiBuilder.group(GitApi, "instructions",
           body = extra;
         } else if (payload.source === "conflict") {
           ({ body } = await conflictInstruction(cx, found, extra));
+        } else if (payload.source === "ci_failure") {
+          ({ body } = await ciFailureInstruction(found, extra));
         } else if (payload.source === "review_comment") {
           if (!payload.reviewCommentId) {
             throw badRequest("Name the review comment to send");

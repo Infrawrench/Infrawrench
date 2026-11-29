@@ -58,6 +58,10 @@ export const ReviewSettings = Schema.Struct({
     description:
       "When a push to a branch page or to its base leaves the page conflicting with its base, the branch's agent is sent the conflicts to resolve (a `conflict` instruction). On by default.",
   }),
+  ciFailuresToAgent: Schema.Boolean.annotate({
+    description:
+      "When a branch page's checks fail on its head (once none is still pending), the branch's agent is sent the failing checks to fix, or to say why the failure is not the branch's (a `ci_failure` instruction). On by default.",
+  }),
   availableReviewerKinds: Schema.Array(Schema.String).annotate({
     description: "The reviewers this server can run.",
   }),
@@ -69,6 +73,7 @@ export const ReviewSettingsUpdate = Schema.Struct({
   reviewerKinds: Schema.optionalKey(Schema.Array(ReviewerKindName).check(Schema.isMaxLength(16))),
   mustFixBlocksMerge: Schema.optionalKey(Schema.Boolean),
   conflictsToAgent: Schema.optionalKey(Schema.Boolean),
+  ciFailuresToAgent: Schema.optionalKey(Schema.Boolean),
 }).annotate({ identifier: "ReviewSettingsUpdate" });
 export type ReviewSettingsUpdate = typeof ReviewSettingsUpdate.Type;
 
@@ -584,11 +589,17 @@ export const InstructionStatus = Schema.Literals(INSTRUCTION_STATUSES).annotate(
 });
 export type InstructionStatus = typeof InstructionStatus.Type;
 
-export const INSTRUCTION_SOURCES = ["review_comment", "finding", "text", "conflict"] as const;
+export const INSTRUCTION_SOURCES = [
+  "review_comment",
+  "finding",
+  "text",
+  "conflict",
+  "ci_failure",
+] as const;
 export const InstructionSource = Schema.Literals(INSTRUCTION_SOURCES).annotate({
   identifier: "InstructionSource",
   description:
-    "`review_comment` and `finding` carry what they came from, `text` is a reviewer's own words, and `conflict` is the branch's merge conflicts with its base: sent by the forge when a push leaves the page conflicting (`createdBy` null), or by a person.",
+    "`review_comment` and `finding` carry what they came from, `text` is a reviewer's own words, `conflict` is the branch's merge conflicts with its base: sent by the forge when a push leaves the page conflicting (`createdBy` null), or by a person, and `ci_failure` is the checks that failed on the branch's head: sent by the forge once they have settled (`createdBy` null), or by a person. The agent fixes the branch, or records why the failure is not the branch's and marks it answered.",
 });
 export type InstructionSource = typeof InstructionSource.Type;
 
@@ -622,7 +633,7 @@ export const InstructionCreate = Schema.Struct({
   body: Schema.optionalKey(
     NonEmptyMarkdown.annotate({
       description:
-        "What the agent is told. Needed for `text`; for the others it is added to the comment, the finding or the list of conflicts.",
+        "What the agent is told. Needed for `text`; for the others it is added to the comment, the finding, the list of conflicts or the list of failing checks.",
     }),
   ),
 }).annotate({ identifier: "InstructionCreate" });

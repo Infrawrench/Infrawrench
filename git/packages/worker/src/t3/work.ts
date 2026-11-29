@@ -656,7 +656,8 @@ const environmentOfLink = async (link: {
 
 /**
  * What a thread is told when a reviewer sends an instruction, or the forge
- * sends the branch's merge conflicts (`review/conflicts.ts`). It carries the
+ * sends the branch's merge conflicts (`review/conflicts.ts`) or its failing
+ * checks (`review/ci-failures.ts`). It carries the
  * tools' setup again: the thread may be one a person named, which never got
  * the first message, and a token asked for hours ago has run out.
  */
@@ -674,10 +675,13 @@ export const instructionMessage = (
   const page = `${siteOrigin}${pagePath({ owner, repo: name }, target.key)}`;
   const id = instruction.id;
   const conflict = instruction.source === "conflict";
+  const byForge = (instruction.createdByUserId ?? null) === null;
   const who =
-    conflict && (instruction.createdByUserId ?? null) === null
+    conflict && byForge
       ? "The forge found merge conflicts on"
-      : "A reviewer sent an instruction for";
+      : instruction.source === "ci_failure" && byForge
+        ? "Checks failed on"
+        : "A reviewer sent an instruction for";
   // A rebase rewrites the branch, which a plain push refuses.
   const push = conflict
     ? `\`git push --force-with-lease origin ${target.branch}\` (a plain \`git push\` after a merge)`

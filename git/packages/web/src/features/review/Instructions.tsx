@@ -1,7 +1,8 @@
 /**
  * What reviewers sent back to the agent that writes the branch: the list,
  * the box for a note in the reviewer's own words, and the "Send to agent"
- * button a review thread, a finding and the merge box's conflicts carry.
+ * button a review thread, a finding and the merge box's conflicts and
+ * failing checks carry.
  */
 import { createContext, useContext, useState, type FormEvent } from "react";
 import { useMutation } from "@tanstack/react-query";
@@ -57,11 +58,12 @@ export function InstructionBadge({ instruction }: { instruction: Instruction }) 
 type Source =
   | { readonly source: "review_comment"; readonly reviewCommentId: string }
   | { readonly source: "finding"; readonly findingId: string }
-  | { readonly source: "conflict" };
+  | { readonly source: "conflict" }
+  | { readonly source: "ci_failure" };
 
 /**
- * Sends a review thread, a finding or the branch's merge conflicts to the
- * agent, with a note if the reviewer has one.
+ * Sends a review thread, a finding, the branch's merge conflicts or its
+ * failing checks to the agent, with a note if the reviewer has one.
  */
 export function SendToAgentButton({ from }: { from: Source }) {
   const repo = useRepoRef();
