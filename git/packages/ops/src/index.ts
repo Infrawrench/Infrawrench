@@ -6,6 +6,7 @@ export * from "./history/range";
 export * from "./history/log";
 export * from "./tree/path";
 export * from "./tree/last-commits";
+export * from "./tree/attributes";
 export * from "./diff/lines";
 export * from "./diff/xdiff";
 export * from "./diff/hunks";

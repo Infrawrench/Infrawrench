@@ -225,7 +225,7 @@ export async function* receivePack(ctx: Context): AsyncGenerator<Uint8Array, voi
     }
     const candidates = commands.filter((command) => command.error === null);
     if (ctx.hooks && candidates.length > 0) {
-      const refused = await ctx.hooks.check(candidates.map(toUpdate), { pushOptions });
+      const refused = await ctx.hooks.check(candidates.map(toUpdate), { pushOptions, reader });
       for (const command of candidates) command.error = refused.get(command.name) ?? null;
     }
     const atomic = capabilities.has("atomic");

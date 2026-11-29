@@ -136,6 +136,43 @@ export async function diffFile(
   };
 }
 
+/**
+ * The hunks between two texts that are not objects of the repository: a
+ * secret file's plaintext, which never becomes one. Null when either side is
+ * binary or over the line bound.
+ */
+export function diffContents(
+  oldData: Uint8Array,
+  newData: Uint8Array,
+  options: Omit<DiffOptions, "renames" | "threshold" | "copies"> & {
+    readonly maxLines?: number;
+  } = {},
+): readonly DiffHunk[] | null {
+  if (isBinary(oldData) || isBinary(newData)) return null;
+  const oldLines = splitLines(oldData);
+  const newLines = splitLines(newData);
+  const maxLines = options.maxLines ?? 400_000;
+  if (oldLines.count > maxLines || newLines.count > maxLines) return null;
+  const { changes } = diffLines(oldLines, newLines, options);
+  const change: FileChange = {
+    status: "modified",
+    oldPath: null,
+    newPath: null,
+    old: null,
+    new: null,
+  };
+  return renderFileDiff({
+    change,
+    binary: false,
+    tooLarge: false,
+    oldLines,
+    newLines,
+    hunks: buildHunks(oldLines, newLines, changes, options),
+    additions: 0,
+    deletions: 0,
+  }).hunks;
+}
+
 /** A raw file diff as the lines a page shows. */
 export function renderFileDiff(raw: RawFileDiff, skipped = false): FileDiff {
   const hunks: DiffHunk[] = raw.hunks.map((hunk) => {

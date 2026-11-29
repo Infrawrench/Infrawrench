@@ -76,6 +76,13 @@ const SESSION_ONLY = new Set(["account", "t3"]);
  * comments or changes settings through the API.
  */
 const JOB_GROUPS = new Set(["statuses", "traces", "instructions", "findings"]);
+/**
+ * And, for an app agent session's branch-bound token (`ref`) alone, what
+ * its checkout's secret file filter calls. Whether it may read is the
+ * person who started the session's `secretAccess`, asked on every call
+ * (`auth/secret-access.ts`); nothing else is widened.
+ */
+const AGENT_SESSION_SECRETS = new Set(["access", "resolve", "smudge", "clean"]);
 
 export const AuthenticationLive = Layer.succeed(Authentication)((httpEffect, { endpoint, group }) =>
   Effect.gen(function* () {
@@ -100,7 +107,12 @@ export const AuthenticationLive = Layer.succeed(Authentication)((httpEffect, { e
     if (
       principal.kind === "job" &&
       !JOB_GROUPS.has(group.identifier) &&
-      !isAgentEndpoint(principal, group.identifier, endpoint.identifier)
+      !isAgentEndpoint(principal, group.identifier, endpoint.identifier) &&
+      !(
+        principal.ref &&
+        group.identifier === "secrets" &&
+        AGENT_SESSION_SECRETS.has(endpoint.identifier)
+      )
     ) {
       return yield* forbidden("A CI job token reads over Git and reports commit statuses");
     }

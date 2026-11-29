@@ -219,6 +219,8 @@ COMMANDS
   git                 the org's namespace on git.infrawrench.com: plan limits & usage (cloud only)
   git repos           its repositories: visibility, CI on the default branch, open PRs, last
                       push, size & address
+  git secret          secret files in this checkout: install (the filter, diff, merge driver
+                      & pre-push upload), add <path|glob>, status [--json]
   github-issues       findings filed as GitHub issues, open first, with any pull request
   github-issues settings  repository routing, Terraform sources and each GitHub App
                       installation's granted permissions (cloud only)

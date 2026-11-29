@@ -155,6 +155,12 @@ Recording needs write access to the repository.
 
 Tokens, keys and passwords in an entry are replaced with `***` before it is stored: known token formats, private key blocks, passwords in URLs, `Authorization` and `Cookie` headers, values given to names such as `TOKEN` or `PASSWORD`, and random-looking values given to configuration names. This catches common mistakes. It cannot recognise every secret, so do not record one on purpose.
 
+### Secret files
+
+When a branch has [secret files](./git-secret-files.md), `get_branch` and `start_work` list them (`secretFiles`: each path, its mode and whether you can read it) with the rules for them (`secretRules`), and a T3 Code thread's first message has the same list. Paths and rules only: an agent reads the contents through its own checkout, after `infrawrench git secret install`, when the person it works for is a reader.
+
+An agent may read and edit secret files in its checkout. It must never put a value from one into a trace entry, a finding, an instruction answer, a commit message, a branch's title or description, or command output it records: it refers to a secret by its path and key name ("changed `database.password` in `config/prod.yaml`"). In case one slips, the forge replaces the values of the branch's secret files with `***` in trace entries and findings before they are stored, and the entry says so. An agent session's push that copies a value into a file that is not secret is refused, naming the file.
+
 ### Limits
 
 - An entry's text is at most 32 KB.

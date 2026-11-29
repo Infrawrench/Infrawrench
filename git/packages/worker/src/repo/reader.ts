@@ -67,7 +67,12 @@ import type {
   TreeListing,
 } from "@infrawrench/git-contract";
 import type { TerraformSnapshot } from "@infrawrench/git-terraform";
+import type { SecretMode, SecretObject } from "@infrawrench/client-core/git-secret-files";
 import type { GitEventActor } from "../env";
+import type { SecretLookup, SecretState, StoredSecrets } from "./do/secrets";
+import type { BranchSecretFile, RevealedSecretFile, SecretFileVersion } from "./queries/secrets";
+
+export type { SecretLookup, SecretState, StoredSecrets, RevealedSecretFile, SecretFileVersion };
 
 /** What `languages` answers. */
 export interface RepositoryLanguages {
@@ -738,6 +743,56 @@ export interface RepoReader {
     readonly toOid: string;
     readonly anchors: readonly LineAnchor[];
   }): Promise<readonly MappedLine[]>;
+
+  // Secret files (`do/secrets.ts`, `queries/secrets.ts`). Access is the
+  // caller's: only the API's secret routes call these, after `secretAccess`.
+
+  /** The repository's HMAC key, made on first use. Readers' CLIs clean with it. */
+  secretKey(): Promise<Uint8Array>;
+  /** Stores objects whose ids the client computed; an id that does not check out is refused. */
+  putSecrets(input: {
+    readonly objects: readonly SecretObject[];
+    readonly createdBy: string | null;
+  }): Promise<StoredSecrets>;
+  /** Contents by id, in the order asked. */
+  getSecrets(ids: readonly string[]): Promise<readonly SecretLookup[]>;
+  /** Whether each id is held, purged or unknown. */
+  hasSecrets(ids: readonly string[]): Promise<Readonly<Record<string, SecretState>>>;
+  /** Cleans a file on the server and stores what it names: the write-without-read route. */
+  cleanSecret(input: {
+    readonly path: string;
+    readonly content: Uint8Array;
+    readonly whole: boolean;
+    readonly createdBy: string | null;
+  }): Promise<{
+    readonly mode: SecretMode;
+    readonly blob: Uint8Array;
+    readonly stored: StoredSecrets;
+  }>;
+  /** What the files at paths of a commit are, as secret files. No plaintext. */
+  secretVersions(input: {
+    readonly commit: RefInput;
+    readonly paths: readonly string[];
+  }): Promise<readonly SecretFileVersion[]>;
+  /** The plaintext of the secret files at paths of a commit. */
+  revealSecrets(input: {
+    readonly commit: RefInput;
+    readonly paths: readonly string[];
+  }): Promise<readonly RevealedSecretFile[]>;
+  /** The plaintext for committed pointers and skeletons, by what they name. */
+  smudgeSecrets(
+    files: ReadonlyArray<{ readonly path: string; readonly blob: Uint8Array }>,
+  ): Promise<readonly RevealedSecretFile[]>;
+  /** The secret files at a ref, for an agent working on the branch. No plaintext. */
+  secretFiles(input: { readonly ref: RefInput }): Promise<{
+    readonly files: readonly BranchSecretFile[];
+    readonly truncated: boolean;
+  }>;
+  /** Purges every object the secret file at a path of a commit names. */
+  purgeSecrets(input: {
+    readonly commit: RefInput;
+    readonly path: string;
+  }): Promise<{ readonly purged: readonly string[]; readonly mode: SecretMode | null }>;
 }
 
 const refuse = (): Promise<never> =>
@@ -787,6 +842,16 @@ export const unavailableRepoReader: RepoReader = {
   pruneVersions: refuse,
   versionDiff: refuse,
   mapLines: refuse,
+  secretKey: refuse,
+  putSecrets: refuse,
+  getSecrets: refuse,
+  hasSecrets: refuse,
+  cleanSecret: refuse,
+  secretVersions: refuse,
+  revealSecrets: refuse,
+  smudgeSecrets: refuse,
+  secretFiles: refuse,
+  purgeSecrets: refuse,
 };
 
 /** Whether an error is the storage saying it is not there (yet). */

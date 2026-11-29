@@ -201,6 +201,29 @@ describe("what a reviewer is shown", () => {
     expect(text).toContain('cursor "next"');
   });
 
+  it("is told which files are secret, by path, so a pointer is not a finding", () => {
+    const brief = reviewBrief({
+      kind: "general",
+      repository: "acme/api",
+      number: 7,
+      title: "t",
+      body: "",
+      baseRef: "main",
+      headRef: "x",
+      version: 1,
+      previousVersion: null,
+      forced: false,
+      stats: null,
+      agent: null,
+      traceEntries: 0,
+      ownOpenFindings: 0,
+      fork: false,
+      secretFiles: ["config/prod.yaml", "id_rsa"],
+    });
+    expect(brief).toContain("These are secret files");
+    expect(brief).toContain("`config/prod.yaml`, `id_rsa`");
+  });
+
   it("is told what it reviews, with the author's words fenced off", () => {
     const brief = reviewBrief({
       kind: "intent",

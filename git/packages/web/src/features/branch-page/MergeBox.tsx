@@ -18,6 +18,7 @@ import { Menu } from "../../components/Menu";
 import { InlineError } from "../../components/states";
 import { CheckStateIcon } from "../../components/StatusIcons";
 import { useRepoRef, useRepository } from "../../layout/RepoLayout";
+import { showBidi } from "../../lib/bidi";
 import { checkHref } from "../../lib/checks";
 import { plural, shortOid } from "../../lib/format";
 import { paths } from "../../lib/paths";
@@ -402,10 +403,18 @@ export function MergeBox({
           ) : undefined
         }
       >
-        {mergeability.conflictFiles.length > 0 ? (
-          <ul className="mt-2 space-y-0.5 font-mono text-xs text-on-surface-secondary">
-            {mergeability.conflictFiles.map((path) => (
-              <li key={path}>{path}</li>
+        {model.conflicts.length > 0 ? (
+          <ul className="mt-2 space-y-0.5 text-xs text-on-surface-secondary">
+            {model.conflicts.map((conflict) => (
+              <li key={conflict.path}>
+                <span className="font-mono">{showBidi(conflict.path)}</span>
+                {conflict.note !== null ? (
+                  <span className="mt-0.5 mb-1 flex items-start gap-1.5 text-on-surface-muted">
+                    <Icon name="lock" size={12} className="mt-0.5" />
+                    {conflict.note}
+                  </span>
+                ) : null}
+              </li>
             ))}
           </ul>
         ) : null}

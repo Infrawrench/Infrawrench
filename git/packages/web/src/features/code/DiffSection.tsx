@@ -2,8 +2,9 @@
  * The files-changed half of a commit or comparison: the stats line, the file
  * list, the unified/split switch and the diff, a page of files at a time.
  */
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import type { Diff, DiffFile, DiffFileSummary } from "@infrawrench/git-contract";
+import { api } from "../../api/client";
 import { usePages } from "../../api/queries";
 import { Segmented } from "../../components/controls";
 import { DiffStat, DiffView, diffFileId, type DiffLayout } from "../../components/DiffView";
@@ -75,6 +76,19 @@ export function DiffSection({
     return { ...page, items: page.files };
   });
   const headOid = diff.pages[0]?.headOid;
+  const baseOid = diff.pages[0]?.baseOid ?? null;
+  // A reader's reveal of a secret file: its plaintext's diff, which the server records.
+  const revealSecret = useCallback(
+    async (file: DiffFile) => {
+      if (baseOid === null || headOid === undefined) return [];
+      const answer = await api.secrets.diff({
+        params: repo,
+        query: { base: baseOid, head: headOid, path: file.path },
+      });
+      return answer.hunks;
+    },
+    [repo.owner, repo.repo, baseOid, headOid],
+  );
   return (
     <section aria-label="Changes" className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -117,9 +131,14 @@ export function DiffSection({
                       ) : null}
                       {file.path}
                     </span>
+                    {file.secret ? (
+                      <span role="img" aria-label="Secret file" className="inline-flex">
+                        <Icon name="lock" size={12} className="text-on-surface-faint" />
+                      </span>
+                    ) : null}
                     {file.binary ? (
                       <span className="text-on-surface-faint">Binary</span>
-                    ) : (
+                    ) : file.secret?.mode === "file" ? null : (
                       <DiffStat additions={file.additions} deletions={file.deletions} />
                     )}
                   </a>
@@ -144,8 +163,10 @@ export function DiffSection({
             repo={repo}
             files={diff.items}
             headOid={headOid}
+            baseOid={baseOid}
             layout={layout}
             loadFile={fetchFile}
+            revealSecret={revealSecret}
           />
           <LoadMore pages={diff} label="More files" />
         </>

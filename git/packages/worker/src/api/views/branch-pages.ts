@@ -219,6 +219,17 @@ export const mergeabilityDetail = async (
     }
   }
 
+  // A conflict in a secret file is resolved locally by someone who can read it; the page says so.
+  let secretConflictFiles: string[] = [];
+  if (conflictFiles.length > 0 && pull.headRepositoryId === repository.id) {
+    const versions = await cx.git
+      .secretVersions({ commit: pull.headOid, paths: conflictFiles.slice(0, 100) })
+      .catch(() => []);
+    secretConflictFiles = versions
+      .filter((version) => version.mode !== null)
+      .map((version) => version.path);
+  }
+
   const statuses = await statusViews(statusRows);
   const required = (protection?.requiredStatusContexts ?? []).map((context) => ({
     context,
@@ -256,6 +267,7 @@ export const mergeabilityDetail = async (
     mergeability: {
       state,
       conflictFiles: [...conflictFiles],
+      secretConflictFiles,
       behindBy,
       checks: {
         state: combinedState(statusRows.map((row) => row.state)),

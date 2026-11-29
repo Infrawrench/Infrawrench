@@ -6,7 +6,7 @@
  * `renderAfterLine`, `renderBeforeLine` and `lineAction` rather than by
  * copying this file.
  */
-import { Fragment, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useMemo, useState, type ReactNode } from "react";
 import type { DiffFile, DiffHunk, DiffLine } from "@infrawrench/git-contract";
 import { api } from "../api/client";
 import { queryClient } from "../api/queries";
@@ -14,12 +14,15 @@ import { expandGap, gapAt, hunkHeader, sideText, splitRows } from "../lib/diff-r
 import { plural } from "../lib/format";
 import { languageOfPath, useHighlight, type Token } from "../lib/highlight";
 import { paths, type RepoRef } from "../lib/paths";
+import { useReveal } from "../lib/reveal";
+import { canRevealDiff, secretDiffNotice } from "../lib/secret-files";
 import { AppLink } from "./AppLink";
-import { Badge } from "./Badge";
+import { Badge, SecretBadge } from "./Badge";
 import { Button } from "./Button";
 import { CodeLine, linesOf } from "./CodeView";
 import { Icon } from "./icons";
 import { Panel } from "./Panel";
+import { InlineError } from "./states";
 import { showBidi } from "../lib/bidi";
 
 export type DiffLayout = "unified" | "split";
@@ -57,7 +60,14 @@ export interface DiffViewProps {
   readonly files: ReadonlyArray<DiffFile>;
   /** The commit of the new side: where hidden lines and "View file" come from. */
   readonly headOid: string;
+  /** The commit of the old side, which a secret file's revealed diff is against. Null: none. */
+  readonly baseOid?: string | null | undefined;
   readonly layout: DiffLayout;
+  /**
+   * A secret file's plaintext diff (`secrets.diff`), for a reader who asks.
+   * Absent: a secret file shows what its committed blob is and no more.
+   */
+  readonly revealSecret?: (file: DiffFile) => Promise<ReadonlyArray<DiffHunk>>;
   /** Fetches one file with its hunks, for a file left out as too large. */
   readonly loadFile?: (path: string) => Promise<DiffFile | undefined>;
   /** A row under a line: a review thread. Return null for none. */
@@ -96,8 +106,10 @@ function DiffFileView({
   file: initial,
   repo,
   headOid,
+  baseOid,
   layout,
   loadFile,
+  revealSecret,
   renderAfterLine,
   renderBeforeLine,
   lineAction,
@@ -108,11 +120,24 @@ function DiffFileView({
   const [expanded, setExpanded] = useState<DiffHunk[] | null>(null);
   const [newText, setNewText] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
-  const hunks = expanded ?? file.hunks;
+  // A secret file: its committed blob's diff, or its plaintext's once a reader reveals it.
+  const secret = file.secret ?? null;
+  const loadSecret = useCallback(
+    () => (revealSecret ? revealSecret(file) : Promise.resolve<ReadonlyArray<DiffHunk>>([])),
+    [revealSecret, file],
+  );
+  const secretView = useReveal(loadSecret, `${baseOid ?? ""}..${headOid}:${file.path}`);
+  const revealed = secretView.reveal.state === "shown" ? secretView.reveal.value : null;
+  const canReveal = revealSecret !== undefined && canRevealDiff(secret, baseOid);
+  const notice = revealed === null ? secretDiffNotice(file) : null;
+  const hunks = revealed ?? expanded ?? file.hunks;
   const language = languageOfPath(file.path);
   const oldTokens = useSideTokens(hunks, "old", language);
   const newTokens = useSideTokens(hunks, "new", language);
-  const canExpand = file.status !== "added" && file.status !== "deleted" && !file.binary;
+  // A secret file's hidden lines would be its blob's, which is not what its diff shows.
+  const canExpand =
+    file.status !== "added" && file.status !== "deleted" && !file.binary && secret === null;
+  const masked = secret !== null;
 
   const reveal = async (gapIndex: number, direction: "up" | "down" | "all") => {
     let text = newText;
@@ -222,7 +247,38 @@ function DiffFileView({
             {file.oldMode} → {file.newMode}
           </Badge>
         ) : null}
-        {file.binary ? null : <DiffStat additions={file.additions} deletions={file.deletions} />}
+        {secret !== null ? <SecretBadge purged={secret.purged} /> : null}
+        {file.binary || (secret?.mode === "file" && revealed === null) ? null : (
+          <DiffStat additions={file.additions} deletions={file.deletions} />
+        )}
+        {canReveal ? (
+          revealed !== null ? (
+            <>
+              <Badge tone="warning">
+                <Icon name="unlock" size={10} />
+                Revealed
+              </Badge>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={secretView.hide}
+                aria-label={`Hide ${file.path}`}
+              >
+                Hide
+              </Button>
+            </>
+          ) : (
+            <Button
+              size="sm"
+              busy={secretView.reveal.state === "busy"}
+              onClick={secretView.show}
+              aria-label={`Reveal ${file.path}`}
+            >
+              <Icon name="eye" size={12} />
+              Reveal
+            </Button>
+          )
+        ) : null}
         {file.status !== "deleted" ? (
           <AppLink
             href={paths.blob(repo, headOid, file.path)}
@@ -232,9 +288,18 @@ function DiffFileView({
           </AppLink>
         ) : null}
       </div>
-      {collapsed ? null : file.binary ? (
+      {collapsed ? null : secretView.reveal.state === "failed" ? (
+        <div className="px-3 py-4">
+          <InlineError error={secretView.reveal.error} />
+        </div>
+      ) : notice !== null ? (
+        <p className="flex items-center gap-2 px-3 py-4 text-xs text-on-surface-muted">
+          <Icon name="lock" size={12} />
+          {notice}
+        </p>
+      ) : file.binary ? (
         <p className="px-3 py-4 text-xs text-on-surface-muted">Binary file</p>
-      ) : file.tooLarge ? (
+      ) : file.tooLarge && revealed === null ? (
         <div className="flex items-center gap-3 px-3 py-4 text-xs text-on-surface-muted">
           <span>This diff is large.</span>
           {loadFile ? (
@@ -301,12 +366,14 @@ function DiffFileView({
                               line={row.left}
                               side="old"
                               tokens={oldTokens}
+                              masked={masked}
                               action={row.left && lineAction ? lineAction(file, row.left) : null}
                             />
                             <SplitCell
                               line={row.right}
                               side="new"
                               tokens={newTokens}
+                              masked={masked}
                               action={
                                 row.right && row.right !== row.left && lineAction
                                   ? lineAction(file, row.right)
@@ -350,6 +417,7 @@ function DiffFileView({
                                   ? oldTokens.get(line.oldLine ?? 0)
                                   : newTokens.get(line.newLine ?? 0)
                               }
+                              masked={masked}
                               action={lineAction ? lineAction(file, line) : null}
                             />
                             {extra ? (
@@ -432,10 +500,12 @@ function NoNewline() {
 function UnifiedRow({
   line,
   tokens,
+  masked,
   action,
 }: {
   line: DiffLine;
   tokens: ReadonlyArray<Token> | undefined;
+  masked: boolean;
   action: ReactNode;
 }) {
   return (
@@ -450,7 +520,7 @@ function UnifiedRow({
           <span className="sr-only">{MARK_LABEL[line.type]}</span>
           <span aria-hidden="true">{MARK[line.type]}</span>
         </span>
-        <CodeLine text={line.content} tokens={tokens} />
+        <CodeLine text={line.content} tokens={tokens} masked={masked} />
         {line.noNewlineAtEnd === true ? <NoNewline /> : null}
       </td>
     </tr>
@@ -461,11 +531,13 @@ function SplitCell({
   line,
   side,
   tokens,
+  masked,
   action,
 }: {
   line: DiffLine | null;
   side: "old" | "new";
   tokens: ReadonlyMap<number, ReadonlyArray<Token>>;
+  masked: boolean;
   action: ReactNode;
 }) {
   if (line === null) {
@@ -492,7 +564,11 @@ function SplitCell({
           <span className="sr-only">{MARK_LABEL[line.type]}</span>
           <span aria-hidden="true">{MARK[line.type]}</span>
         </span>
-        <CodeLine text={line.content} tokens={number === null ? undefined : tokens.get(number)} />
+        <CodeLine
+          text={line.content}
+          tokens={number === null ? undefined : tokens.get(number)}
+          masked={masked}
+        />
         {line.noNewlineAtEnd === true ? <NoNewline /> : null}
       </td>
     </>

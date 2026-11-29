@@ -30,9 +30,18 @@ import type {
 import { formatBranchKey, parseBranchKey } from "@infrawrench/git-contract";
 import { notFound, type Mutable } from "./define";
 import { accessTo, currentUser, gitOf, repositories, type RepositoryRecord } from "./db";
-import { aheadBehind, ancestors, diffCommits, mergeBase, statsOf, type GitFixture } from "./git";
+import {
+  aheadBehind,
+  ancestors,
+  diffCommits,
+  mergeBase,
+  secretBlobOf,
+  statsOf,
+  type GitFixture,
+} from "./git";
 import { combine, statusesFor } from "./ci-data";
-import { copyObjects, mergeCommits } from "./git-write";
+import { copyObjects, mergeCommits, textAt } from "./git-write";
+import { SECRET_PAGE_BRANCH } from "./secrets-seed";
 import { findingsGate } from "./review-data";
 import { hoursAgo, newId, person, ruleFor } from "./settings-data";
 import { terraformOf } from "./terraform-data";
@@ -987,6 +996,29 @@ const GENERIC_TITLES = [
   "Round amounts once, at the end",
 ];
 
+/** `acme/billing-events`: a page whose branch conflicts with `main` on secret files (`secrets-seed.ts`). */
+function seedSecretPage(repo: RepositoryRecord, store: RepoThreads): void {
+  if (gitOf(repo).branches[SECRET_PAGE_BRANCH] === undefined) return;
+  store.threads.push(
+    build(store, {
+      number: store.nextNumber,
+      title: "Rotate the ledger's signing key",
+      by: "priya",
+      hours: 2,
+      body: "",
+      page: {
+        draft: false,
+        baseRef: "main",
+        headRef: SECRET_PAGE_BRANCH,
+        frozenHeadOid: null,
+        frozenBaseOid: null,
+        merged: null,
+      },
+    }),
+  );
+  store.nextNumber++;
+}
+
 function seedGeneric(repo: RepositoryRecord, store: RepoThreads): void {
   const count = repo.openIssueCount;
   for (let index = 0; index < count; index++) {
@@ -1027,6 +1059,7 @@ export function threadsOf(repo: RepositoryRecord): RepoThreads {
   else if (key === "acme/edge-router") seedEdgeRouter(repo, store);
   else if (key === "mara/repo-testing") seedRepoTesting(store);
   else seedGeneric(repo, store);
+  if (key === "acme/billing-events") seedSecretPage(repo, store);
   syncCounts(repo);
   return store;
 }
@@ -1308,6 +1341,12 @@ export function mergeabilityOf(repo: RepositoryRecord, thread: ThreadRecord): Me
     open && refs.headRefExists && behindBy > 0
       ? mergeCommits(refs.fx, refs.baseOid, refs.headOid).conflicts
       : [];
+  // A secret file on either side: its plaintext conflicts, which only a reader can resolve.
+  const secretConflictFiles = conflictFiles.filter((path) =>
+    [refs.baseOid, refs.headOid].some(
+      (oid) => secretBlobOf(path, textAt(refs.fx, oid, path)) !== null,
+    ),
+  );
 
   const blockers: Array<Mergeability["blockers"][number]> = [];
   const block = (code: Mergeability["blockers"][number]["code"], message: string) =>
@@ -1368,6 +1407,7 @@ export function mergeabilityOf(repo: RepositoryRecord, thread: ThreadRecord): Me
     state:
       !open || !refs.headRefExists ? "unknown" : conflictFiles.length > 0 ? "conflicting" : "clean",
     conflictFiles,
+    ...(secretConflictFiles.length > 0 ? { secretConflictFiles } : {}),
     behindBy,
     checks: { state: combine(statuses), statuses, required },
     reviews,

@@ -197,6 +197,11 @@ const review = async (
   try {
     const agent = await getAgentLink(pull.issueId);
     const traceEntries = await traceEntryCount(version.id);
+    // Paths only: a reviewer is told which files are secret, never what is in them.
+    const secretFiles = await reader
+      .secretFiles({ ref: version.tipOid })
+      .then((found) => found.files.map((file) => file.path))
+      .catch(() => []);
     for (const kind of kinds) {
       const newer = await overtakenBy(loaded);
       if (newer !== null) {
@@ -248,6 +253,7 @@ const review = async (
           agent: agent?.displayName ?? null,
           traceEntries,
           ownOpenFindings: ownOpen.length,
+          secretFiles,
           fork,
         },
         { deadline: startedAt + limits.deadlineMs, now },

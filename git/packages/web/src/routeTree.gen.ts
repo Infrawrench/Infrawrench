@@ -57,6 +57,7 @@ import { Route as OwnerRepoSettingsLabelsRouteImport } from './routes/$owner/$re
 import { Route as OwnerRepoSettingsMilestonesRouteImport } from './routes/$owner/$repo/settings.milestones'
 import { Route as OwnerRepoSettingsMirrorsRouteImport } from './routes/$owner/$repo/settings.mirrors'
 import { Route as OwnerRepoSettingsReviewRouteImport } from './routes/$owner/$repo/settings.review'
+import { Route as OwnerRepoSettingsSecretsRouteImport } from './routes/$owner/$repo/settings.secrets'
 import { Route as OwnerRepoTreeSplatRouteImport } from './routes/$owner/$repo/tree.$'
 import { Route as OwnerRepoCiRunsRunIdRouteImport } from './routes/$owner/$repo/ci.runs.$runId'
 import { Route as OwnerRepoInfrastructureWorkspaceIndexRouteImport } from './routes/$owner/$repo/infrastructure.$workspace.index'
@@ -315,6 +316,12 @@ const OwnerRepoSettingsReviewRoute = OwnerRepoSettingsReviewRouteImport.update({
   path: '/review',
   getParentRoute: () => OwnerRepoSettingsRoute,
 } as any)
+const OwnerRepoSettingsSecretsRoute =
+  OwnerRepoSettingsSecretsRouteImport.update({
+    id: '/secrets',
+    path: '/secrets',
+    getParentRoute: () => OwnerRepoSettingsRoute,
+  } as any)
 const OwnerRepoTreeSplatRoute = OwnerRepoTreeSplatRouteImport.update({
   id: '/tree/$',
   path: '/tree/$',
@@ -420,6 +427,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/settings/milestones': typeof OwnerRepoSettingsMilestonesRoute
   '/$owner/$repo/settings/mirrors': typeof OwnerRepoSettingsMirrorsRoute
   '/$owner/$repo/settings/review': typeof OwnerRepoSettingsReviewRoute
+  '/$owner/$repo/settings/secrets': typeof OwnerRepoSettingsSecretsRoute
   '/$owner/$repo/tree/$': typeof OwnerRepoTreeSplatRoute
   '/$owner/$repo/branches/': typeof OwnerRepoBranchesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
@@ -477,6 +485,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/settings/milestones': typeof OwnerRepoSettingsMilestonesRoute
   '/$owner/$repo/settings/mirrors': typeof OwnerRepoSettingsMirrorsRoute
   '/$owner/$repo/settings/review': typeof OwnerRepoSettingsReviewRoute
+  '/$owner/$repo/settings/secrets': typeof OwnerRepoSettingsSecretsRoute
   '/$owner/$repo/tree/$': typeof OwnerRepoTreeSplatRoute
   '/$owner/$repo/branches': typeof OwnerRepoBranchesIndexRoute
   '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
@@ -539,6 +548,7 @@ export interface FileRoutesById {
   '/$owner/$repo/settings/milestones': typeof OwnerRepoSettingsMilestonesRoute
   '/$owner/$repo/settings/mirrors': typeof OwnerRepoSettingsMirrorsRoute
   '/$owner/$repo/settings/review': typeof OwnerRepoSettingsReviewRoute
+  '/$owner/$repo/settings/secrets': typeof OwnerRepoSettingsSecretsRoute
   '/$owner/$repo/tree/$': typeof OwnerRepoTreeSplatRoute
   '/$owner/$repo/branches/': typeof OwnerRepoBranchesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
@@ -602,6 +612,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/milestones'
     | '/$owner/$repo/settings/mirrors'
     | '/$owner/$repo/settings/review'
+    | '/$owner/$repo/settings/secrets'
     | '/$owner/$repo/tree/$'
     | '/$owner/$repo/branches/'
     | '/$owner/$repo/ci/'
@@ -659,6 +670,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/milestones'
     | '/$owner/$repo/settings/mirrors'
     | '/$owner/$repo/settings/review'
+    | '/$owner/$repo/settings/secrets'
     | '/$owner/$repo/tree/$'
     | '/$owner/$repo/branches'
     | '/$owner/$repo/ci'
@@ -720,6 +732,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/milestones'
     | '/$owner/$repo/settings/mirrors'
     | '/$owner/$repo/settings/review'
+    | '/$owner/$repo/settings/secrets'
     | '/$owner/$repo/tree/$'
     | '/$owner/$repo/branches/'
     | '/$owner/$repo/ci/'
@@ -1092,6 +1105,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoSettingsReviewRouteImport
       parentRoute: typeof OwnerRepoSettingsRoute
     }
+    '/$owner/$repo/settings/secrets': {
+      id: '/$owner/$repo/settings/secrets'
+      path: '/secrets'
+      fullPath: '/$owner/$repo/settings/secrets'
+      preLoaderRoute: typeof OwnerRepoSettingsSecretsRouteImport
+      parentRoute: typeof OwnerRepoSettingsRoute
+    }
     '/$owner/$repo/tree/$': {
       id: '/$owner/$repo/tree/$'
       path: '/tree/$'
@@ -1202,6 +1222,7 @@ interface OwnerRepoSettingsRouteChildren {
   OwnerRepoSettingsMilestonesRoute: typeof OwnerRepoSettingsMilestonesRoute
   OwnerRepoSettingsMirrorsRoute: typeof OwnerRepoSettingsMirrorsRoute
   OwnerRepoSettingsReviewRoute: typeof OwnerRepoSettingsReviewRoute
+  OwnerRepoSettingsSecretsRoute: typeof OwnerRepoSettingsSecretsRoute
   OwnerRepoSettingsIndexRoute: typeof OwnerRepoSettingsIndexRoute
 }
 
@@ -1215,6 +1236,7 @@ const OwnerRepoSettingsRouteChildren: OwnerRepoSettingsRouteChildren = {
   OwnerRepoSettingsMilestonesRoute: OwnerRepoSettingsMilestonesRoute,
   OwnerRepoSettingsMirrorsRoute: OwnerRepoSettingsMirrorsRoute,
   OwnerRepoSettingsReviewRoute: OwnerRepoSettingsReviewRoute,
+  OwnerRepoSettingsSecretsRoute: OwnerRepoSettingsSecretsRoute,
   OwnerRepoSettingsIndexRoute: OwnerRepoSettingsIndexRoute,
 }
 

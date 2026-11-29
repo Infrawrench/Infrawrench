@@ -1,0 +1,282 @@
+/**
+ * `infrawrench git secret` end to end: the standalone CLI built as it ships
+ * (`scripts/build-cli.mjs`), run by the real `git` as its filter, textconv,
+ * merge driver and pre-push hook, against a small stand-in for the forge's
+ * `/secrets/*` routes that keeps contents the way the forge does (ids
+ * checked against the repository's key). Nothing leaves 127.0.0.1.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { type Server, createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  cleanSecretFile,
+  expectedSecretObjectId,
+  importSecretKey,
+  smudgeSecretFile,
+} from "@infrawrench/client-core/git-secret-files";
+
+const hasGit = spawnSync("git", ["--version"]).status === 0;
+const CANARY = "e2e-canary-secret-71f3";
+
+interface Forge {
+  readonly url: string;
+  readonly store: Map<string, Uint8Array>;
+  readonly calls: string[];
+  close(): Promise<void>;
+}
+
+async function startForge(): Promise<Forge> {
+  const raw = new Uint8Array(32).fill(3);
+  const key = await importSecretKey(raw);
+  const store = new Map<string, Uint8Array>();
+  const calls: string[] = [];
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", async () => {
+      const route = (req.url ?? "").replace(/^\/api\/repos\/o\/r\/secrets\//, "");
+      calls.push(`${req.method} ${route}`);
+      const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+      const access =
+        token === "reader-token" ? "read" : token === "writer-token" ? "write" : "none";
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : null;
+      const send = (status: number, value: unknown) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      if (route === "access") return send(200, { access });
+      if (route === "key")
+        return access === "read"
+          ? send(200, { key: Buffer.from(raw).toString("base64") })
+          : send(403, { error: "no" });
+      if (access === "none") return send(403, { error: "no" });
+      if (route === "clean") {
+        const cleaned = await cleanSecretFile(
+          key,
+          body.path,
+          new Uint8Array(Buffer.from(body.content, "base64")),
+          { whole: body.whole === true },
+        );
+        for (const object of cleaned.objects) store.set(object.id, object.content);
+        return send(200, {
+          mode: cleaned.mode,
+          blob: Buffer.from(cleaned.blob).toString("base64"),
+        });
+      }
+      if (route === "objects") {
+        const stored: string[] = [];
+        const refused: Array<{ id: string; reason: string }> = [];
+        for (const object of body.objects) {
+          const content = new Uint8Array(Buffer.from(object.content, "base64"));
+          const expected = await expectedSecretObjectId(key, { ...object, content });
+          if (expected !== object.id) refused.push({ id: object.id, reason: "id_mismatch" });
+          else {
+            store.set(object.id, content);
+            stored.push(object.id);
+          }
+        }
+        return send(200, { stored, refused });
+      }
+      if (route === "smudge") {
+        if (access !== "read") return send(403, { error: "no" });
+        return send(200, {
+          files: body.files.map((file: { path: string; blob: string }) => {
+            const smudged = smudgeSecretFile(
+              file.path,
+              new Uint8Array(Buffer.from(file.blob, "base64")),
+              (id) => store.get(id),
+            );
+            return {
+              path: file.path,
+              mode: "file",
+              content: smudged.missing.length
+                ? null
+                : Buffer.from(smudged.content).toString("base64"),
+              purged: false,
+              missing: smudged.missing.length > 0,
+            };
+          }),
+        });
+      }
+      send(404, { error: "no route" });
+    });
+  });
+  const port = await new Promise<number>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve((server.address() as { port: number }).port)),
+  );
+  return {
+    url: `http://127.0.0.1:${port}`,
+    store,
+    calls,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+describe.skipIf(!hasGit)("infrawrench git secret, run by git", () => {
+  let dir: string;
+  let cli: string;
+  let forge: Forge;
+  let bare: string;
+
+  const env = (token: string): NodeJS.ProcessEnv => ({
+    PATH: process.env.PATH,
+    HOME: dir,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: join(dir, "gitconfig"),
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_AUTHOR_NAME: "A",
+    GIT_AUTHOR_EMAIL: "a@example.com",
+    GIT_COMMITTER_NAME: "A",
+    GIT_COMMITTER_EMAIL: "a@example.com",
+    INFRAWRENCH_GIT_TOKEN: token,
+    NO_COLOR: "1",
+  });
+  // Asynchronous: the stand-in forge answers from this process while git runs.
+  const exec = (command: string, args: string[], cwd: string, token: string) =>
+    new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn(command, args, { cwd, env: env(token) });
+      const out: Buffer[] = [];
+      const err: Buffer[] = [];
+      child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+      child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+      child.on("close", (status) =>
+        resolve({
+          status,
+          stdout: Buffer.concat(out).toString(),
+          stderr: Buffer.concat(err).toString(),
+        }),
+      );
+    });
+  const git = (cwd: string, token: string, ...args: string[]) => exec("git", args, cwd, token);
+  const ok = async (cwd: string, token: string, ...args: string[]) => {
+    const run = await git(cwd, token, ...args);
+    if (run.status !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`);
+    return run.stdout;
+  };
+  const install = async (cwd: string, token: string) => {
+    const run = await exec(
+      "sh",
+      ["-c", `${cli} git secret install --command ${JSON.stringify(cli)}`],
+      cwd,
+      token,
+    );
+    expect(run.status, run.stderr).toBe(0);
+  };
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "iwsecret-e2e-"));
+    writeFileSync(join(dir, "gitconfig"), "");
+    const out = join(dir, "cli");
+    const build = spawnSync("node", ["scripts/build-cli.mjs", "--dev", "--out", out], {
+      cwd: join(__dirname, "..", ".."),
+    });
+    if (build.status !== 0) throw new Error(build.stderr.toString());
+    cli = `node ${join(out, "infrawrench.cjs")}`;
+    forge = await startForge();
+    // The remote names the forge's repository; pushes go to a bare repository beside it.
+    bare = join(dir, "remote.git");
+    spawnSync("git", ["init", "-q", "--bare", "-b", "main", bare]);
+  }, 120_000);
+  afterAll(async () => {
+    await forge?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const checkout = async (name: string, token: string): Promise<string> => {
+    const work = join(dir, name);
+    mkdirSync(work);
+    await ok(work, token, "init", "-q", "-b", "main");
+    await ok(work, token, "config", "remote.origin.url", bare);
+    await ok(work, token, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+    await ok(work, token, "config", "iwsecret.url", `${forge.url}/o/r.git`);
+    await install(work, token);
+    return work;
+  };
+
+  it("cleans, uploads before the push, and smudges for a reader", async () => {
+    const work = await checkout("reader", "reader-token");
+    writeFileSync(
+      join(work, ".gitattributes"),
+      "*.yaml filter=iwsecret diff=iwsecret merge=iwsecret\nid_rsa filter=iwsecret diff=iwsecret merge=iwsecret\n",
+    );
+    writeFileSync(join(work, "config.yaml"), `db:\n  password: ${CANARY}\n  port: 5432\n`);
+    writeFileSync(join(work, "id_rsa"), `${CANARY}-key\n`);
+    await ok(work, "reader-token", "add", "-A");
+    await ok(work, "reader-token", "commit", "-q", "-m", "secrets");
+    const committed = await ok(work, "reader-token", "show", "HEAD:config.yaml");
+    expect(committed).not.toContain(CANARY);
+    expect(committed).toMatch(/password: "iwsecret:1:[0-9a-f]{64}"/);
+    expect(await ok(work, "reader-token", "show", "HEAD:id_rsa")).toMatch(
+      /^infrawrench-secret 1\nid [0-9a-f]{64}\n$/,
+    );
+    // Nothing reached the forge yet: a reader cleans locally and queues.
+    expect(forge.store.size).toBe(0);
+    await ok(work, "reader-token", "push", "-q", "origin", "main");
+    expect(forge.store.size).toBe(3);
+    // The working tree is plaintext, and the diff textconv shows it.
+    expect(readFileSync(join(work, "config.yaml"), "utf8")).toContain(CANARY);
+
+    const clone = join(dir, "reader-clone");
+    mkdirSync(clone);
+    await ok(clone, "reader-token", "init", "-q", "-b", "main");
+    await ok(clone, "reader-token", "config", "iwsecret.url", `${forge.url}/o/r.git`);
+    await install(clone, "reader-token");
+    await ok(clone, "reader-token", "fetch", "-q", bare, "main");
+    const before = forge.calls.filter((call) => call.endsWith("smudge")).length;
+    await ok(clone, "reader-token", "checkout", "-q", "-B", "main", "FETCH_HEAD");
+    expect(readFileSync(join(clone, "config.yaml"), "utf8")).toBe(
+      `db:\n  password: ${CANARY}\n  port: 5432\n`,
+    );
+    expect(readFileSync(join(clone, "id_rsa"), "utf8")).toBe(`${CANARY}-key\n`);
+    // Delayed smudges go to the forge together.
+    expect(
+      forge.calls.filter((call) => call.endsWith("smudge")).length - before,
+    ).toBeLessThanOrEqual(2);
+    expect((await git(clone, "reader-token", "status", "--porcelain")).stdout).toBe("");
+  });
+
+  it("leaves pointers for someone who cannot read, with one line and no failure, and cleans through the forge", async () => {
+    const work = join(dir, "writer");
+    mkdirSync(work);
+    await ok(work, "writer-token", "init", "-q", "-b", "main");
+    await ok(work, "writer-token", "config", "iwsecret.url", `${forge.url}/o/r.git`);
+    await install(work, "writer-token");
+    await ok(work, "writer-token", "fetch", "-q", bare, "main");
+    const checkedOut = await git(
+      work,
+      "writer-token",
+      "checkout",
+      "-q",
+      "-B",
+      "main",
+      "FETCH_HEAD",
+    );
+    expect(checkedOut.status).toBe(0);
+    expect(checkedOut.stderr).toMatch(/left 2 secret files as pointers \(you cannot read them\)/);
+    expect(readFileSync(join(work, "id_rsa"), "utf8")).toMatch(/^infrawrench-secret 1\n/);
+    expect((await git(work, "writer-token", "status", "--porcelain")).stdout).toBe("");
+
+    // A writer replaces a file without reading it: the forge cleans.
+    writeFileSync(join(work, "id_rsa"), `${CANARY}-replaced\n`);
+    await ok(work, "writer-token", "add", "id_rsa");
+    expect(await ok(work, "writer-token", "show", ":id_rsa")).toMatch(/^infrawrench-secret 1\n/);
+    expect(forge.calls).toContain("POST clean");
+  });
+
+  it("merges skeletons without reading, and tells a non-reader a real conflict needs a reader", async () => {
+    const work = join(dir, "writer");
+    await ok(work, "writer-token", "commit", "-q", "-am", "replace key");
+    await ok(work, "writer-token", "checkout", "-q", "-b", "other", "HEAD~1");
+    writeFileSync(join(work, "id_rsa"), `${CANARY}-other\n`);
+    await ok(work, "writer-token", "commit", "-q", "-am", "other key");
+    const merged = await git(work, "writer-token", "merge", "-q", "main", "-m", "merge");
+    expect(merged.status).not.toBe(0);
+    expect(merged.stderr + merged.stdout).toContain(
+      "a secret file conflicts; someone who can read it has to resolve it locally",
+    );
+    expect(merged.stderr + merged.stdout).not.toContain(CANARY);
+  });
+});

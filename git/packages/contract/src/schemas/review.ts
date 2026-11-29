@@ -10,6 +10,7 @@
  * known values documented, so an older client reads a newer server.
  */
 import { Schema } from "effect";
+import { AgentSecretFile } from "./secret-info";
 import { BranchKey, IsoDateTime, Oid, Page } from "./common";
 import { Diff, DiffStats, StatusState } from "./git";
 import { UserRef } from "./people";
@@ -673,6 +674,12 @@ export const BranchPageState = Schema.Struct({
     reviewAgentsEnabled: Schema.Boolean,
     mustFixBlocksMerge: Schema.Boolean,
   }),
+  secretFiles: Schema.optionalKey(
+    Schema.Array(AgentSecretFile).annotate({
+      description:
+        "The secret files at the branch's head. Their values must never appear in anything written to the forge (traces, findings, answers, commit messages, titles and descriptions).",
+    }),
+  ),
 }).annotate({ identifier: "BranchPageState" });
 export type BranchPageState = typeof BranchPageState.Type;
 

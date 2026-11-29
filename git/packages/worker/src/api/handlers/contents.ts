@@ -4,6 +4,7 @@
  * what Postgres knows (people, statuses, branch pages, protected branches)
  * and decides who may change a branch.
  */
+import { secretAccessOf } from "./secrets";
 import { HttpApiBuilder } from "effect/http-api";
 import {
   type Branch,
@@ -12,6 +13,7 @@ import {
   accessAtLeast,
   badRequest,
   botByUsername,
+  forbidden,
   isValidRefName,
   ok,
   unprocessable,
@@ -379,6 +381,10 @@ export const ContentsHandlers = HttpApiBuilder.group(GitApi, "contents", (handle
       "blame",
       repoOp(async (cx, { query }) => {
         const blame = await cx.git.blame({ ref: query.ref, path: query.path });
+        // A secret file's blame is its readers': which keys changed when says a lot.
+        if (blame.blob.secret && (await secretAccessOf(cx)) !== "read") {
+          throw forbidden("Only the repository's secret readers can blame a secret file");
+        }
         const decorate = await commitDecorator(
           cx.repo.repository.id,
           Object.values(blame.commits),

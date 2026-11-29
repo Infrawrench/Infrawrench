@@ -22,6 +22,7 @@ import { CliSession } from "../effect/session";
 import { spreadBody, wire } from "../effect/wire";
 import { c, safe, type Column } from "../output";
 import { formatChangeTime } from "../format";
+import { secret } from "./git-secret";
 
 const Overview = wire<GitForgeOverview>()(
   Schema.Struct({
@@ -199,5 +200,5 @@ export const git = Command.make("git", {}, showOverview).pipe(
   Command.withDescription(
     "The organization's namespace on git.infrawrench.com and its usage against the plan",
   ),
-  Command.withSubcommands([repos]),
+  Command.withSubcommands([repos, secret]),
 );

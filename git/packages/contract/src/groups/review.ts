@@ -17,6 +17,7 @@
  *   `findings.report` and `findings.updateRun`.
  */
 import { Schema } from "effect";
+import { AgentSecretFile } from "../schemas/secret-info";
 import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
 import {
   AllowedWhenArchived,
@@ -400,6 +401,7 @@ export class AgentsGroup extends HttpApiGroup.make("agents")
         page: BranchPage,
         branch: Schema.String,
         agent: Schema.NullOr(AgentLink),
+        secretFiles: Schema.optionalKey(Schema.Array(AgentSecretFile)),
       }),
       error: [BadRequest, Conflict, UnprocessableEntity],
     })

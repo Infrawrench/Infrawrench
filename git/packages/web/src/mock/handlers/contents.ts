@@ -38,6 +38,7 @@ import {
   rawDataUrl,
   readmeIn,
   resolveRef,
+  secretInfoOf,
   statsOf,
   summarize,
   summaryOf,
@@ -53,6 +54,7 @@ function fileBlob(fx: GitFixture, ref: string | undefined, path: string): FileBl
   const { mode, oid, blob } = blobAt(fx, resolved.commitOid, path);
   const text = blob.binary ? null : blob.text;
   const lfs = text === null ? null : LFS_POINTER.exec(text);
+  const secret = secretInfoOf(fx, path, text);
   return {
     ref: resolved,
     path,
@@ -67,6 +69,7 @@ function fileBlob(fx: GitFixture, ref: string | undefined, path: string): FileBl
     lfs: lfs ? { oid: lfs[1]!, size: Number(lfs[2]) } : null,
     rawUrl: rawDataUrl(blob, path),
     lastCommit: summarize(fx, lastCommitFor(fx, resolved.commitOid, path)),
+    ...(secret === null ? {} : { secret }),
   };
 }
 
@@ -481,6 +484,9 @@ export default defineMockHandlers({
       const fx = gitOf(findRepository(params.owner, params.repo));
       const blob = fileBlob(fx, query.ref, query.path);
       if (blob.text === null) throw mockError(422, "Binary files have no blame", "not_a_file");
+      if (blob.secret && !blob.secret.readable) {
+        throw mockError(403, "Only the repository's secret readers can blame a secret file");
+      }
       const { ranges, commits } = blameOf(fx, blob.ref.commitOid, query.path);
       return { ref: blob.ref, path: query.path, ranges, commits, blob };
     },

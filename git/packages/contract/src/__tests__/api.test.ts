@@ -68,7 +68,9 @@ const OPEN = new Set([
  * Writes a CI job's token makes with the `read` it has: the handler takes a
  * person with `write` or the job, and refuses everyone else.
  */
-const JOB_WRITES = new Set(["traces.record"]);
+// Asked with a job token too: a trace, and an agent session's secret file filter (decided by
+// the handler's `secretAccess`, for the person who started the session).
+const JOB_WRITES = new Set(["traces.record", "secrets.resolve", "secrets.smudge"]);
 
 describe("GitApi", () => {
   it("has every group's endpoints", () => {

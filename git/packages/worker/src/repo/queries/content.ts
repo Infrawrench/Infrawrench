@@ -1,4 +1,5 @@
 /** Directories and files at a ref: the code page. */
+import { SecretMarks } from "./secret-marks";
 import type {
   CommitSummary,
   FileBlob,
@@ -315,15 +316,18 @@ export async function tree(
     ref: dir.ref,
     path: dir.path,
     oid: dir.oid,
-    entries: listed.map((entry) => ({
-      name: entry.name,
-      path: prefix + entry.name,
-      type: TYPE_OF[entry.mode],
-      mode: entry.mode,
-      oid: entry.oid,
-      size: sizes.get(entry.oid) ?? null,
-      lastCommit: commits.get(resolved.get(entry.name) ?? "") ?? null,
-    })),
+    entries: await new SecretMarks(session).entries(
+      dir.rootTree,
+      listed.map((entry) => ({
+        name: entry.name,
+        path: prefix + entry.name,
+        type: TYPE_OF[entry.mode],
+        mode: entry.mode,
+        oid: entry.oid,
+        size: sizes.get(entry.oid) ?? null,
+        lastCommit: commits.get(resolved.get(entry.name) ?? "") ?? null,
+      })),
+    ),
     truncated: dir.entries.length > listed.length,
     lastCommit: input.lastCommits ? await lastChange(session, dir.ref.commitOid, dir.path) : null,
     lastCommitsComplete: complete,
@@ -421,6 +425,7 @@ async function fileAt(
     lfs,
     rawUrl: rawUrl(locator, ref.commitOid, path),
     lastCommit: options.lastCommit ? await lastChange(session, ref.commitOid, path) : null,
+    secret: await new SecretMarks(session).of(rootTree, path, entry, bytes),
   };
 }
 

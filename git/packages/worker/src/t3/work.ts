@@ -31,6 +31,7 @@
  * ({@link markerSetup}): a token for its one branch's markers, in exchange
  * for the Git credential its machine already has (`api/agent-token.ts`).
  */
+import { type AgentSecretFile, gitSecretAgentHandoff } from "@infrawrench/client-core";
 import type { T3ModelChoice, T3Models, T3Thread } from "@infrawrench/git-contract";
 import { branchPagePath, httpCloneUrl } from "@infrawrench/git-contract";
 import { pageKey } from "../db/branch-pages";
@@ -339,6 +340,12 @@ export interface WorkToStart {
   readonly baseRef: string;
   /** The model the person chose. Without one the project's default runs, or one picked here. */
   readonly model?: T3ModelChoice | undefined;
+  /**
+   * The branch's secret files: paths and modes only. The thread reads them
+   * through its own checkout with the filter and its own credential; nothing
+   * of their contents is in this message.
+   */
+  readonly secretFiles?: readonly AgentSecretFile[] | undefined;
 }
 
 /** The longest ask sent whole. T3 Code takes 120,000 characters of first message. */
@@ -478,6 +485,9 @@ export const workPrompt = (work: WorkToStart, siteOrigin: string): string => {
       `- Do not start another branch for this work and do not push to \`${work.baseRef}\`.`,
       `- Pushing uses the Git credentials this machine already has for ${host}: none were sent with this message. If a push is refused for lack of them, stop and say so.`,
     ].join("\n"),
+    ...(work.secretFiles && work.secretFiles.length > 0
+      ? [gitSecretAgentHandoff(work.secretFiles)]
+      : []),
     "## Reporting to the reviewers",
     reportingGuide(work, siteOrigin),
   ].join("\n\n");

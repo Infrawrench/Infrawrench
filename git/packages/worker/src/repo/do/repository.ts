@@ -48,6 +48,8 @@ import { selectByOid, selectEverything, streamPack, streamWhole } from "./pack-s
 import type { Bucket, EventSink, RepoStorage, Sql } from "./platform";
 import { type PushPolicy, checkPush } from "./policy";
 import { getMeta, migrate, setMeta } from "./schema";
+import { checkSecretPush } from "./secret-push";
+import { type SecretSealer, SecretStore } from "./secrets";
 import {
   type StoredVersion,
   dropVersions,
@@ -151,6 +153,12 @@ export interface RepositoryDeps {
    * `Repository`. Without it nothing can be copied across.
    */
   readonly peer?: (repoId: string) => PeerRepository;
+  /**
+   * How secret files' contents are sealed at rest (`secrets.ts`): server-core's
+   * `encrypt` under `ENCRYPTION_MASTER_KEY` in the Durable Object. Without it
+   * the secret store refuses to store or read anything.
+   */
+  readonly sealer?: SecretSealer;
 }
 
 export interface InitOptions {
@@ -226,6 +234,7 @@ export class Repository {
   private readonly sql: Sql;
   private readonly now: () => number;
   private store: PackStore | null = null;
+  private secretStore: SecretStore | null = null;
   private repacking: Promise<boolean> | null = null;
 
   constructor(private readonly deps: RepositoryDeps) {
@@ -288,6 +297,22 @@ export class Repository {
       throw new Error("HEAD must name a branch");
     }
     setMeta(this.sql, "head", ref);
+  }
+
+  /** The secret file store (`secrets.ts`), bound to this repository. */
+  get secrets(): SecretStore {
+    const repoId = this.packs.repoId;
+    if (this.secretStore?.repoId !== repoId) {
+      this.secretStore = new SecretStore(
+        this.sql,
+        this.deps.storage,
+        this.deps.bucket,
+        repoId,
+        this.deps.sealer ?? null,
+        this.now,
+      );
+    }
+    return this.secretStore;
   }
 
   /** Another repository, as this one was given the means to reach it. */
@@ -812,10 +837,29 @@ export class Repository {
 
   /** The policy around a push: protected branches before, the event after. */
   hooks(actor: GitEventActor | null, policy: PushPolicy | null): ReceiveHooks {
+    let reached: readonly string[] = [];
     return {
       // Without a policy the namespace rule still holds: a push never writes `refs/pull/*`.
-      check: async (updates) => checkPush(policy, updates),
+      check: async (updates, { reader }) => {
+        const refused = checkPush(policy, updates);
+        const allowed = updates.filter((update) => !refused.has(update.name));
+        if (allowed.length === 0) return refused;
+        // Secret files: no plaintext at a marked path, no id this store does not hold.
+        const secrets = await checkSecretPush({
+          reader,
+          updates: allowed,
+          existing: [...new Set(this.listRefs().map((ref) => ref.peeled ?? ref.oid))],
+          store: this.secrets,
+          // A branch-bound token is an agent session's.
+          agent: policy?.onlyRef != null,
+        });
+        reached = secrets.reached;
+        for (const [name, reason] of secrets.refused) refused.set(name, reason);
+        return refused;
+      },
       after: async (applied) => {
+        // What the push committed is kept by the store's sweep from now on.
+        if (reached.length > 0) this.secrets.markReached(reached);
         // Not waited for: the push is answered while the trees are read.
         this.warm(applied);
         await this.announce(actor, applied);
@@ -1241,6 +1285,8 @@ export class Repository {
     for (const row of this.packs.rows("garbage")) sooner(row.state_at + this.limits.garbageGraceMs);
     for (const row of this.packs.rows("incoming"))
       sooner(row.created_at + this.limits.incomingStaleMs);
+    const secretExpiry = this.secrets.nextExpiry();
+    if (secretExpiry !== null) sooner(secretExpiry);
     if (due === null) return;
     const current = await this.deps.storage.getAlarm();
     if (current === null || current > due)
@@ -1272,6 +1318,8 @@ export class Repository {
       store.forget(row.id);
       deleted++;
     }
+    // Secret uploads nothing committed: a week after they were stored.
+    deleted += await this.secrets.collect();
     const repacked =
       store.rows("live").length > this.limits.repackAbovePacks ? await this.repack() : false;
     await this.scheduleMaintenance();
@@ -1384,9 +1432,11 @@ export class Repository {
     }
     await this.deps.storage.deleteAlarm();
     await this.deps.storage.deleteAll();
-    // The tables went with the data; the object may be asked to hold a new repository at once.
+    // The tables went with the data, secret_objects and the secret key among them; the
+    // object may be asked to hold a new repository at once.
     migrate(this.deps.storage);
     this.store = null;
+    this.secretStore = null;
     return { deletedFiles };
   }
 

@@ -179,3 +179,37 @@ describe("rowAbove", () => {
     expect(rowAbove(file, 6, "unified")).toBeNull();
   });
 });
+
+describe("a secret file's patch", () => {
+  const token = `"iwsecret:1:${"cd".repeat(32)}"`;
+  const skeleton = [
+    {
+      oldStart: 1,
+      oldLines: 2,
+      newStart: 1,
+      newLines: 2,
+      section: "",
+      lines: [
+        context(1, 1, "database:"),
+        del(2, `  password: ${token}`),
+        add(2, `  password: ${token} # rotated`),
+      ],
+    },
+  ];
+
+  it("writes each token as the mask, so the renderer never draws one", () => {
+    const patch = patchOf(
+      fileOf(skeleton, {
+        path: "config/app.yaml",
+        secret: { mode: "structured", readable: true, purged: false },
+      }),
+    );
+    expect(patch).not.toContain("iwsecret:1:");
+    expect(patch).toContain(`-  password: "••••••"\n`);
+    expect(patch).toContain(`+  password: "••••••" # rotated\n`);
+  });
+
+  it("leaves the same text alone in a file that is not a secret file", () => {
+    expect(patchOf(fileOf(skeleton, { path: "config/app.yaml" }))).toContain(token);
+  });
+});

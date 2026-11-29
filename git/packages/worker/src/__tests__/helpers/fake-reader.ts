@@ -31,6 +31,8 @@ export interface FakeRepository {
   readonly versions: ReaderVersion[];
   /** Versions `pruneVersions` was asked to forget, as `branch lineage/number`. */
   readonly pruned: string[];
+  /** Secret files by path, with their plaintext: what `revealSecrets` answers at every commit. */
+  readonly secretFiles: Map<string, string>;
   defaultBranch: string;
   destroyed: boolean;
 }
@@ -91,6 +93,7 @@ export const fakeStorage = (): FakeStorage => {
         filesAt: new Map(),
         versions: [],
         pruned: [],
+        secretFiles: new Map(),
         defaultBranch: "main",
         destroyed: false,
       };
@@ -165,7 +168,7 @@ export const fakeStorage = (): FakeStorage => {
     const resolve = (ref: string | undefined): ResolvedRef => {
       const state = repo();
       if (state.branches.size === 0) throw new RepoReaderError("repository_empty");
-      const name = ref ?? state.defaultBranch;
+      const name = (ref ?? state.defaultBranch).replace(/^refs\/heads\//, "");
       const oid = state.branches.get(name);
       if (oid) return { name, kind: "branch", fullName: `refs/heads/${name}`, commitOid: oid };
       if (/^[0-9a-f]{40}$/.test(name)) {
@@ -232,8 +235,61 @@ export const fakeStorage = (): FakeStorage => {
       return (hash >>> 0).toString(16).padStart(40, "7");
     };
 
+    const secretVersion = (commit: string | undefined, path: string, reveal: boolean) => {
+      const commitOid = resolve(commit).commitOid;
+      const text = repo().secretFiles.get(path);
+      const id = `${path.length.toString(16).padStart(64, "0")}`;
+      return text === undefined
+        ? {
+            path,
+            commitOid,
+            blobOid: null,
+            mode: null,
+            ids: [],
+            purged: [],
+            missing: [],
+            content: null,
+          }
+        : {
+            path,
+            commitOid,
+            blobOid: hex(path.length),
+            mode: "file" as const,
+            ids: [id],
+            purged: [],
+            missing: [],
+            content: reveal ? new TextEncoder().encode(text) : null,
+          };
+    };
     return {
       ...unavailableRepoReader,
+      secretKey: async () => new Uint8Array(32).fill(5),
+      putSecrets: async ({ objects }) => ({ stored: objects.map((o) => o.id), refused: [] }),
+      cleanSecret: async () => ({
+        mode: "file",
+        blob: new TextEncoder().encode(`infrawrench-secret 1\nid ${"a".repeat(64)}\n`),
+        stored: { stored: ["a".repeat(64)], refused: [] },
+      }),
+      hasSecrets: async (ids) => Object.fromEntries(ids.map((id) => [id, "stored" as const])),
+      secretVersions: async ({ commit, paths }) =>
+        paths.map((path) => {
+          const { content: _content, ...rest } = secretVersion(commit, path, false);
+          return rest;
+        }),
+      secretFiles: async () => ({
+        files: [...repo().secretFiles.keys()].map((path) => ({
+          path,
+          mode: "file" as const,
+          purged: false,
+        })),
+        truncated: false,
+      }),
+      revealSecrets: async ({ commit, paths }) =>
+        paths.map((path) => secretVersion(commit, path, true)),
+      purgeSecrets: async ({ path }) =>
+        repo().secretFiles.delete(path)
+          ? { purged: ["a".repeat(64)], mode: "file" as const }
+          : { purged: [], mode: null },
       terraformFiles: async ({ ref }) => {
         const { commitOid } = resolve(ref);
         terraformReads.push(commitOid);

@@ -3,9 +3,15 @@
  * and the diff renderer, which reads a patch: the file as patch text, the old
  * file's text worked back from the new one, and the line an annotation that
  * belongs above a line is hung under. Pure functions, no renderer in them.
+ *
+ * Everything of a repository the renderer draws is written here, a secret
+ * file's revealed plaintext included: a secret file's tokens are written as
+ * a mask (`lib/secret-tokens.ts`), since the renderer's lines are its own
+ * and can hold no chip.
  */
 import type { DiffFile, DiffHunk } from "@infrawrench/git-contract";
 import { showBidi } from "../../../lib/bidi";
+import { maskSecretTokens } from "../../../lib/secret-tokens";
 
 const range = (start: number, count: number): string =>
   count === 1 ? String(start) : `${start},${count}`;
@@ -18,10 +24,12 @@ const headerPath = (path: string): string => showBidi(path).replace(/[\r\n\t]/g,
  * rest of the site writes them, and no carriage return for the parser to
  * split on.
  */
-export const patchLine = (content: string): string => showBidi(content).replace(/\r/g, "");
+export const patchLine = (content: string, masked = false): string =>
+  showBidi(masked ? maskSecretTokens(content) : content).replace(/\r/g, "");
 
-/** One file's hunks as a patch, the way Git prints them. */
+/** One file's hunks as a patch, the way Git prints them. A secret file's tokens are masked. */
 export function patchOf(file: DiffFile): string {
+  const masked = file.secret !== undefined && file.secret !== null;
   const oldPath = headerPath(file.oldPath ?? file.path);
   const newPath = headerPath(file.path);
   const out = [`diff --git a/${oldPath} b/${newPath}`];
@@ -35,13 +43,13 @@ export function patchOf(file: DiffFile): string {
   out.push(file.status === "added" ? "--- /dev/null" : `--- a/${oldPath}`);
   out.push(file.status === "deleted" ? "+++ /dev/null" : `+++ b/${newPath}`);
   for (const hunk of file.hunks) {
-    const section = hunk.section === "" ? "" : ` ${patchLine(hunk.section)}`;
+    const section = hunk.section === "" ? "" : ` ${patchLine(hunk.section, masked)}`;
     out.push(
       `@@ -${range(hunk.oldStart, hunk.oldLines)} +${range(hunk.newStart, hunk.newLines)} @@${section}`,
     );
     for (const line of hunk.lines) {
       const sign = line.type === "add" ? "+" : line.type === "delete" ? "-" : " ";
-      out.push(`${sign}${patchLine(line.content)}`);
+      out.push(`${sign}${patchLine(line.content, masked)}`);
       if (line.noNewlineAtEnd === true) out.push("\\ No newline at end of file");
     }
   }

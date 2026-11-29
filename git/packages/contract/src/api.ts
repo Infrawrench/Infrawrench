@@ -9,6 +9,7 @@ import { ContentsGroup } from "./groups/contents";
 import { IssueImportsGroup } from "./groups/imports";
 import { IssuesGroup, LabelsGroup, MilestonesGroup } from "./groups/issues";
 import { MirrorsGroup } from "./groups/mirrors";
+import { SecretsGroup } from "./groups/secrets";
 import { NamespacesGroup } from "./groups/namespaces";
 import { BranchesGroup } from "./groups/branches";
 import { RepositoriesGroup, RepositoryListsGroup } from "./groups/repositories";
@@ -55,6 +56,7 @@ export const GIT_API_GROUPS = [
   ProtectedBranchesGroup,
   DeployKeysGroup,
   MirrorsGroup,
+  SecretsGroup,
   IssueImportsGroup,
   AccountGroup,
   StatusesGroup,
@@ -87,6 +89,7 @@ export class GitApi extends withApiDefaults(
     .add(ProtectedBranchesGroup)
     .add(DeployKeysGroup)
     .add(MirrorsGroup)
+    .add(SecretsGroup)
     .add(IssueImportsGroup)
     .add(AccountGroup)
     .add(StatusesGroup)
@@ -125,6 +128,7 @@ export class RepositorySettingsApi extends withApiDefaults(
     .add(ProtectedBranchesGroup)
     .add(DeployKeysGroup)
     .add(MirrorsGroup)
+    .add(SecretsGroup)
     .add(IssueImportsGroup),
 ) {}
 export class AccountApi extends withApiDefaults(HttpApi.make("git-account").add(AccountGroup)) {}

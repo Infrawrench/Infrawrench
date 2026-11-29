@@ -47,6 +47,11 @@ export function RepoSettingsLayout({ children }: { children: ReactNode }) {
               href: paths.repoSettings(repo, "review"),
               icon: <Icon name="eye" size={13} />,
             },
+            {
+              label: "Secret files",
+              href: paths.repoSettings(repo, "secrets"),
+              icon: <Icon name="lock" size={13} />,
+            },
             // Deploy keys are SSH keys: none while Git over SSH is turned off.
             ...(repository.sshCloneUrl !== null
               ? [

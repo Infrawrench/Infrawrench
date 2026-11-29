@@ -21,7 +21,15 @@ import {
   Repository,
   type RepositoryLimits,
 } from "../../src/repo/do/repository";
+import { SEALER } from "../../src/repo/do/sealer";
+import type { SecretSealer } from "../../src/repo/do/secrets";
 import { MemoryBucket, type NodeStorage, nodeStorage } from "./node-platform";
+
+/** A master key for the tests' sealing, the way the Durable Object has `ENCRYPTION_MASTER_KEY`. */
+export function testSealer(): SecretSealer {
+  process.env.ENCRYPTION_MASTER_KEY ??= Buffer.alloc(32, 7).toString("base64");
+  return SEALER;
+}
 
 export interface NodeRepo {
   readonly repository: Repository;
@@ -44,6 +52,7 @@ export async function startNodeRepo(
     bucket?: MemoryBucket;
     now?: () => number;
     peer?: (repoId: string) => PeerRepository;
+    sealer?: SecretSealer;
   } = {},
 ): Promise<NodeRepo> {
   const bucket = options.bucket ?? new MemoryBucket();
@@ -58,6 +67,7 @@ export async function startNodeRepo(
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.peer ? { peer: options.peer } : {}),
+    sealer: options.sealer ?? testSealer(),
   });
   repository.open(repoId);
   const state: { policy: PushPolicy | null } = { policy: null };

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CommitStatus, Mergeability, StatusState } from "@infrawrench/git-contract";
-import { checkRows, deriveMergeBox } from "../merge-box";
+import { SECRET_CONFLICT_NOTE, checkRows, deriveMergeBox } from "../merge-box";
 
 const status = (context: string, state: StatusState): CommitStatus => ({
   id: context,
@@ -226,5 +226,37 @@ describe("checkRows", () => {
       "a passed",
     ]);
     expect(rows.every((row) => !row.required)).toBe(true);
+  });
+});
+
+describe("conflicting files", () => {
+  it("says of a secret file that a reader has to resolve it, and nothing of its contents", () => {
+    const model = deriveMergeBox(
+      blocked(["conflicts"], {
+        state: "conflicting",
+        behindBy: 2,
+        conflictFiles: ["README.md", "secrets/production.env", "config/ledger.yaml"],
+        secretConflictFiles: ["secrets/production.env", "config/ledger.yaml"],
+      }),
+      "main",
+    );
+    expect(model.branch).toMatchObject({ title: "This branch has conflicts", detail: "3 files" });
+    expect(model.conflicts).toEqual([
+      { path: "README.md", note: null },
+      { path: "secrets/production.env", note: SECRET_CONFLICT_NOTE },
+      { path: "config/ledger.yaml", note: SECRET_CONFLICT_NOTE },
+    ]);
+    expect(SECRET_CONFLICT_NOTE).toBe(
+      "A secret file conflicts; someone who can read it has to resolve it locally.",
+    );
+  });
+
+  it("lists every conflict plainly from a server that does not mark secret files", () => {
+    const model = deriveMergeBox(
+      blocked(["conflicts"], { state: "conflicting", conflictFiles: ["a.tf"] }),
+      "main",
+    );
+    expect(model.conflicts).toEqual([{ path: "a.tf", note: null }]);
+    expect(deriveMergeBox(CLEAN, "main").conflicts).toEqual([]);
   });
 });

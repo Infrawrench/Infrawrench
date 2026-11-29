@@ -1,11 +1,11 @@
 /** A file at a ref: highlighted source with line anchors, or its image, preview or download. */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { FileBlob } from "@infrawrench/git-contract";
+import type { CommitSummary, FileBlob } from "@infrawrench/git-contract";
 import { ApiError } from "../../api/client";
 import { queries } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
-import { Badge } from "../../components/Badge";
+import { Badge, SecretBadge } from "../../components/Badge";
 import { ButtonLink, buttonClass } from "../../components/Button";
 import { CodeView } from "../../components/CodeView";
 import { CopyButton, Segmented } from "../../components/controls";
@@ -25,6 +25,7 @@ import { CodePageSkeleton } from "./CodePageSkeleton";
 import { ReviewHistory } from "./ReviewHistory";
 import { blobQuery, isMarkdownPath, latestCommitQuery } from "./requests";
 import { RenderedMarkdown } from "./ReadmePanel";
+import { SecretBlobBody } from "./SecretFile";
 import { CodeRefPicker, CommitStrip, PathBreadcrumbs } from "./shared";
 
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/i;
@@ -108,7 +109,8 @@ function BlobView({ repo, blob }: { repo: RepoRef; blob: FileBlob }) {
       History
     </AppLink>
   );
-  const markdown = isMarkdownPath(blob.path) && blob.text !== null;
+  const secret = blob.secret ?? null;
+  const markdown = isMarkdownPath(blob.path) && blob.text !== null && secret === null;
   const [mode, setMode] = useState<"preview" | "code">(() =>
     markdown && parseLineHash(window.location.hash) === null ? "preview" : "code",
   );
@@ -165,7 +167,8 @@ function BlobView({ repo, blob }: { repo: RepoRef; blob: FileBlob }) {
               >
                 <Icon name="download" size={12} />
               </a>
-              {blob.text !== null && !symlink ? (
+              {/* A secret file's blame is its readers' alone. */}
+              {blob.text !== null && !symlink && (secret === null || secret.readable) ? (
                 <ButtonLink size="sm" href={paths.blame(repo, refName, blob.path)}>
                   Blame
                 </ButtonLink>
@@ -195,10 +198,14 @@ function BlobView({ repo, blob }: { repo: RepoRef; blob: FileBlob }) {
               ]}
             />
           ) : null}
-          <span>
-            {blob.lineCount !== null ? `${plural(blob.lineCount, "line")} · ` : ""}
-            {formatBytes(blob.size)}
-          </span>
+          {secret !== null ? <SecretBadge purged={secret.purged} /> : null}
+          {/* A whole secret file's blob is its pointer: its size says nothing. */}
+          {secret?.mode !== "file" ? (
+            <span>
+              {blob.lineCount !== null ? `${plural(blob.lineCount, "line")} · ` : ""}
+              {formatBytes(blob.size)}
+            </span>
+          ) : null}
           {blob.mode === "100755" ? <Badge tone="outline">Executable</Badge> : null}
           {symlink ? <Badge tone="outline">Symbolic link</Badge> : null}
           {blob.lfs !== null ? <Badge tone="outline">Git LFS</Badge> : null}
@@ -213,6 +220,7 @@ function BlobView({ repo, blob }: { repo: RepoRef; blob: FileBlob }) {
         <BlobBody
           repo={repo}
           blob={blob}
+          lastCommit={lastCommit}
           showCode={showCode}
           selected={selected}
           onSelectLine={select}
@@ -241,16 +249,21 @@ function Notice({ children, blob }: { children: string; blob: FileBlob }) {
 function BlobBody({
   repo,
   blob,
+  lastCommit,
   showCode,
   selected,
   onSelectLine,
 }: {
   repo: RepoRef;
   blob: FileBlob;
+  lastCommit: CommitSummary | null;
   showCode: boolean;
   selected: LineRange | null;
   onSelectLine: (line: number, extend: boolean) => void;
 }) {
+  if (blob.secret) {
+    return <SecretBlobBody repo={repo} blob={blob} lastCommit={lastCommit} />;
+  }
   if (blob.lfs !== null) {
     return <Notice blob={blob}>{`Stored with Git LFS (${formatBytes(blob.lfs.size)})`}</Notice>;
   }

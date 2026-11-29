@@ -121,7 +121,11 @@ export interface ReceiveHooks {
   /** Before any ref moves: return a reason per refused update (protected branches, permissions). */
   check(
     updates: readonly ReceiveUpdate[],
-    context: { readonly pushOptions: readonly string[] },
+    context: {
+      readonly pushOptions: readonly string[];
+      /** The repository's objects with the pushed pack's, for a check that reads what was pushed. */
+      readonly reader: ObjectReader;
+    },
   ): Promise<Map<string, string>>;
   /** After refs moved. Fire-and-forget from the protocol's point of view. */
   after(applied: readonly ReceiveUpdate[]): Promise<void>;

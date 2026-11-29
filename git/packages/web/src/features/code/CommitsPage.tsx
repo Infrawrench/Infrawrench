@@ -1,4 +1,6 @@
 /** History from a ref, optionally of one path, grouped by day. */
+import type { ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import type { CommitSummary } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
 import { usePages } from "../../api/queries";
@@ -12,7 +14,9 @@ import { CommitAuthors, RelativeTime } from "../../components/people";
 import { EmptyState, ErrorState, Loading, LoadMore } from "../../components/states";
 import { dayKey, formatDate, groupConsecutive, shortOid } from "../../lib/format";
 import { paths, type RepoRef } from "../../lib/paths";
-import { useRepoRef } from "../../layout/RepoLayout";
+import { useRepoRef, useRepository } from "../../layout/RepoLayout";
+import { blobQuery } from "./requests";
+import { SecretVersion } from "./SecretFile";
 import { CodeRefPicker, PathBreadcrumbs } from "./shared";
 import { showBidi } from "../../lib/bidi";
 
@@ -21,11 +25,14 @@ export function CommitRow({
   repo,
   commit,
   path,
+  extra,
 }: {
   repo: RepoRef;
   commit: CommitSummary;
   /** When the list is a file's history: "browse" opens the file at that commit. */
   path?: string | undefined;
+  /** Before the checks: what a file's history says of its version at this commit. */
+  extra?: ReactNode;
 }) {
   return (
     <li className="flex items-center gap-3 px-3 py-2">
@@ -49,6 +56,7 @@ export function CommitRow({
           <RelativeTime iso={commit.committer.when} />
         </p>
       </div>
+      {extra}
       <CommitChecks repo={repo} oid={commit.oid} state={commit.status} />
       <div className="flex items-center rounded border border-border">
         <AppLink
@@ -84,10 +92,12 @@ export function CommitsByDay({
   repo,
   commits,
   path,
+  extra,
 }: {
   repo: RepoRef;
   commits: ReadonlyArray<CommitSummary>;
   path?: string | undefined;
+  extra?: ((commit: CommitSummary) => ReactNode) | undefined;
 }) {
   const days = groupConsecutive(commits, (commit) => dayKey(commit.committer.when));
   return (
@@ -106,7 +116,13 @@ export function CommitsByDay({
             </PanelHeader>
             <ul className="divide-y divide-border">
               {day.items.map((commit) => (
-                <CommitRow key={commit.oid} repo={repo} commit={commit} path={path} />
+                <CommitRow
+                  key={commit.oid}
+                  repo={repo}
+                  commit={commit}
+                  path={path}
+                  extra={extra?.(commit)}
+                />
               ))}
             </ul>
           </Panel>
@@ -118,6 +134,10 @@ export function CommitsByDay({
 
 export function CommitsPage({ refName, path }: { refName: string; path: string }) {
   const repo = useRepoRef();
+  const repository = useRepository();
+  // A file's history: when the file is a secret file, each version says whether it was purged.
+  const file = useQuery({ ...blobQuery(repo, refName, path), enabled: path !== "" });
+  const secretFile = path !== "" && file.data?.secret != null;
   const request = {
     params: repo,
     query: { ref: refName, ...(path === "" ? {} : { path }), limit: 30 },
@@ -158,7 +178,23 @@ export function CommitsPage({ refName, path }: { refName: string; path: string }
         </Panel>
       ) : (
         <>
-          <CommitsByDay repo={repo} commits={commits.items} path={path} />
+          <CommitsByDay
+            repo={repo}
+            commits={commits.items}
+            path={path}
+            extra={
+              secretFile
+                ? (commit) => (
+                    <SecretVersion
+                      repo={repo}
+                      commitOid={commit.oid}
+                      path={path}
+                      canPurge={repository.viewer.canAdminister}
+                    />
+                  )
+                : undefined
+            }
+          />
           <LoadMore pages={commits} label="Older commits" />
         </>
       )}

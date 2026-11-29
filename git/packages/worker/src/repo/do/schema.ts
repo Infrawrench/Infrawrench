@@ -71,6 +71,23 @@ const MIGRATIONS: readonly string[] = [
      number INTEGER NOT NULL,
      tip TEXT
    ) WITHOUT ROWID;`,
+  // Secret files' contents (`secrets.ts`): one row per stored file or value,
+  // named by its HMAC id. `sealed` holds the sealed bytes of an inline
+  // object; an `r2` one is at `repos/<repoId>/secrets/<id>`. A purged row
+  // keeps its id and loses its contents. `reached_at` is set once a push or
+  // a merge committed something that names it; an upload without one is
+  // deleted after a week.
+  `CREATE TABLE secret_objects (
+     id TEXT PRIMARY KEY,
+     kind TEXT NOT NULL,
+     size INTEGER NOT NULL,
+     location TEXT NOT NULL,
+     sealed TEXT,
+     created_by TEXT,
+     created_at INTEGER NOT NULL,
+     reached_at INTEGER,
+     purged_at INTEGER
+   ) WITHOUT ROWID;`,
 ];
 
 /** Brings the schema up to date. Synchronous, so it runs in the constructor. */

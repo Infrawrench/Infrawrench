@@ -1,4 +1,6 @@
 /** Commits with what they changed, comparisons, and the diffs of both. */
+import { SecretMarks } from "./secret-marks";
+import { secretMerger } from "../do/secret-merge";
 import type { Diff, DiffFile, DiffHunk, ResolvedRef } from "@infrawrench/git-contract";
 import { GitError, type ObjectId } from "@infrawrench/git-core";
 import {
@@ -176,11 +178,12 @@ export async function diffPage(
 ): Promise<Diff> {
   const summary = await summarise(session, oldTree, newTree, options.whitespace);
   const rendering = lineOptions(options);
-  const answer = (files: DiffFile[], nextCursor: string | null): Diff => ({
+  const marks = new SecretMarks(session);
+  const answer = async (files: DiffFile[], nextCursor: string | null): Promise<Diff> => ({
     baseOid,
     headOid,
     stats: summary.stats,
-    files,
+    files: await marks.files(oldTree, newTree, files).catch(() => files),
     nextCursor,
   });
   if (options.path !== undefined) {
@@ -257,7 +260,11 @@ export async function commit(cx: ReaderContext, sha: string): Promise<ReaderComm
   return {
     commit: commitShape(oid, found),
     stats: summary.stats,
-    files: summary.counts.map((counts, index) => fileSummary(summary.changes[index]!, counts)),
+    files: await new SecretMarks(session).files(
+      parent ? await treeOf(session, parent) : null,
+      found.tree,
+      summary.counts.map((counts, index) => fileSummary(summary.changes[index]!, counts)),
+    ),
     filesTruncated: summary.truncated,
     branches: session.refs
       .filter((ref) => ref.name.startsWith(BRANCH) && ref.oid === oid)
@@ -366,7 +373,9 @@ export async function trialMerge(
     `trial:${baseOid}:${headOid}`,
     async (): Promise<Trial | { readonly refused: string }> => {
       try {
-        const merged = await mergeCommits(session.cache, baseOid, headOid);
+        const merged = await mergeCommits(session.cache, baseOid, headOid, {
+          secretMerger: secretMerger(session.cx.repo.secrets, { store: false }),
+        });
         return {
           conflictFiles: [...new Set(merged.conflicts.map((conflict) => conflict.path))],
           mergeBaseOid: merged.bases[0] ?? null,
@@ -407,7 +416,11 @@ export async function compare(cx: ReaderContext, input: CompareInput): Promise<R
     commits: listed.entries.reverse().map((entry) => summaryOf(entry.oid, entry.commit)),
     commitsTruncated: listed.hasMore || listed.truncated,
     stats: summary.stats,
-    files: summary.counts.map((each, index) => fileSummary(summary.changes[index]!, each)),
+    files: await new SecretMarks(session).files(
+      mergeBaseOid ? await treeOf(session, mergeBaseOid) : null,
+      await treeOf(session, head.commitOid),
+      summary.counts.map((each, index) => fileSummary(summary.changes[index]!, each)),
+    ),
     filesTruncated: summary.truncated,
     mergeable:
       counts.ahead === 0

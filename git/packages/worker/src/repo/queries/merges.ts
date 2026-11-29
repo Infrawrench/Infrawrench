@@ -37,6 +37,8 @@ import {
   type UpdateBranchInput,
   type UpdateBranchOutcome,
 } from "../reader";
+import type { SecretMerger } from "@infrawrench/git-ops";
+import { secretMerger } from "../do/secret-merge";
 import { trialMerge } from "./diffs";
 import { moveRef } from "./refs";
 import {
@@ -158,7 +160,9 @@ export async function landed(
     }
     let landing: Landing | null;
     try {
-      landing = await landedIn(cache, baseOid, head);
+      landing = await landedIn(cache, baseOid, head, {
+        secretMerger: secretMerger(cx.repo.secrets, { store: false }),
+      });
     } catch (error) {
       // Over the limits, or something of it missing: this head cannot be told, the others still can.
       if (!(error instanceof GitError)) throw error;
@@ -166,7 +170,13 @@ export async function landed(
     }
     heads.push(
       landing
-        ? await landedAt(cache, line, head, landing)
+        ? await landedAt(
+            cache,
+            line,
+            head,
+            landing,
+            secretMerger(cx.repo.secrets, { store: false }),
+          )
         : await squashedAs(cache, changes, baseOid, head, input.since),
     );
   }
@@ -303,6 +313,7 @@ async function landedAt(
   line: FirstParents,
   head: ObjectId,
   atTip: Landing,
+  merger: SecretMerger,
 ): Promise<{ readonly landing: Landing; readonly commitOid: string }> {
   let found: { readonly landing: Landing; readonly commitOid: string } = {
     landing: atTip,
@@ -318,7 +329,7 @@ async function landedAt(
         hi = line.length;
         break;
       }
-      const landing = await landedIn(cache, oid, head);
+      const landing = await landedIn(cache, oid, head, { secretMerger: merger });
       if (landing) {
         lo = back;
         found = { landing, commitOid: oid };
@@ -327,7 +338,7 @@ async function landedAt(
     while (hi - lo > 1) {
       const mid = Math.floor((lo + hi) / 2);
       const oid = (await line.at(mid))!;
-      const landing = await landedIn(cache, oid, head);
+      const landing = await landedIn(cache, oid, head, { secretMerger: merger });
       if (landing) {
         lo = mid;
         found = { landing, commitOid: oid };
@@ -375,7 +386,12 @@ export async function merge(cx: ReaderContext, input: MergeInput): Promise<Merge
           baseOid,
           input.headOid,
           { author: committer, committer, message },
-          { fastForward: "never", theirs: input.headOid.slice(0, 7), ours: input.baseRef },
+          {
+            fastForward: "never",
+            theirs: input.headOid.slice(0, 7),
+            ours: input.baseRef,
+            secretMerger: secretMerger(cx.repo.secrets, { store: true }),
+          },
         );
       } else if (input.method === "squash") {
         const head = await session.cache.commit(input.headOid);
@@ -390,11 +406,16 @@ export async function merge(cx: ReaderContext, input: MergeInput): Promise<Merge
           baseOid,
           input.headOid,
           { author, committer, message },
-          { theirs: input.headOid.slice(0, 7), ours: input.baseRef },
+          {
+            theirs: input.headOid.slice(0, 7),
+            ours: input.baseRef,
+            secretMerger: secretMerger(cx.repo.secrets, { store: true }),
+          },
         );
       } else {
         outcome = await rebaseMerge(session.cache, baseOid, input.headOid, committer, {
           maxCommits: cx.limits.rebaseCommits,
+          secretMerger: secretMerger(cx.repo.secrets, { store: true }),
         });
       }
     } catch (error) {
@@ -450,10 +471,16 @@ export async function updateBranch(
               committer,
               message: `Merge branch '${input.baseRef}' into ${input.headRef}\n`,
             },
-            { fastForward: "never", ours: input.headRef, theirs: input.baseRef },
+            {
+              fastForward: "never",
+              ours: input.headRef,
+              theirs: input.baseRef,
+              secretMerger: secretMerger(cx.repo.secrets, { store: true }),
+            },
           )
         : await rebaseMerge(session.cache, baseOid, headOid, committer, {
             maxCommits: cx.limits.rebaseCommits,
+            secretMerger: secretMerger(cx.repo.secrets, { store: true }),
           });
   } catch (error) {
     return limited(error);

@@ -14,6 +14,11 @@
       "types": "./dist/tunnel-form.d.ts",
       "import": "./dist/tunnel-form.js",
       "require": "./dist/tunnel-form.cjs"
+    },
+    "./git-secret-files": {
+      "types": "./dist/git-secret-files.d.ts",
+      "import": "./dist/git-secret-files.js",
+      "require": "./dist/git-secret-files.cjs"
     }
   },
   "main": "./dist/index.cjs",

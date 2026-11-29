@@ -35,6 +35,16 @@ A CI job can put notes on the branch's page by printing lines, with no token and
 
 `::must-fix`, `::should-fix` and `::note` become findings; `::doubt`, `::decision`, `::step` and `::evidence` become trace entries. Read `references/ci-notes.md` before writing a job that prints them: it has the parameters, the escapes, the limits, what a passing job marks fixed, and a job that turns a linter's JSON report into notes. Use this when a check already runs in CI (a linter, a type checker, a test report); use `report_finding` when you are the reviewer yourself.
 
+## Secret files
+
+A repository may have secret files (`filter=iwsecret` in `.gitattributes`): what is committed is a pointer, or a YAML or JSON skeleton whose values are `"iwsecret:1:..."` tokens. `get_branch` and `start_work` list a branch's secret files in `secretFiles` with `secretRules`. When there are any, run `infrawrench git secret install` after checking the repository out, so they are readable in your checkout (if the person you work for may read them) and uploaded when you push. A file that stays a pointer is one you cannot read: leave it as it is.
+
+- You may read and edit these files in your checkout.
+- Never put a value from them into a trace entry (asks, steps, decisions, evidence, doubts), a finding, an instruction answer, a commit message, a branch's title or description, or command output you record. Refer to a secret by its path and key name: "changed `database.password` in `config/prod.yaml`".
+- Never print one in a command whose output you record as evidence.
+- Never copy one into a file that is not secret. The forge refuses an agent's push that does.
+- When reviewing, a pointer or a token is not a placeholder or a bug: it is how the file is committed.
+
 ## Never
 
 - **Never put a secret in a trace entry, a finding or a CI note.** Tokens, keys and passwords are masked before anything is stored, but masking recognises shapes and names, not every secret, and everyone who can read the repository reads the notes. Leave them out, and do not print what a secret protects.

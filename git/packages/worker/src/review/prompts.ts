@@ -78,6 +78,12 @@ export interface ReviewBriefInput {
   readonly traceEntries: number;
   readonly ownOpenFindings: number;
   readonly fork: boolean;
+  /**
+   * The secret files at the head (`filter=iwsecret`): their committed blobs
+   * are pointers or skeletons whose values are tokens, and that is all a
+   * reviewer ever reads of them. Paths only.
+   */
+  readonly secretFiles?: readonly string[];
 }
 
 const cut = (value: string, limit: number): string =>
@@ -108,6 +114,16 @@ export const reviewBrief = (input: ReviewBriefInput): string => {
   );
   if (input.fork) {
     facts.push("The head is a fork's branch, so check logs and Terraform plans are not available.");
+  }
+  if (input.secretFiles && input.secretFiles.length > 0) {
+    facts.push(
+      `These are secret files: what is committed is a pointer, or a YAML or JSON skeleton whose values are \`"iwsecret:1:..."\` tokens, by design, and you never see their contents. Do not report a pointer or a token as a placeholder, a missing value or a mistake: ${input.secretFiles
+        .slice(0, 50)
+        .map((path) => `\`${path}\``)
+        .join(
+          ", ",
+        )}${input.secretFiles.length > 50 ? ` and ${input.secretFiles.length - 50} more` : ""}.`,
+    );
   }
   if (input.ownOpenFindings > 0) {
     facts.push(

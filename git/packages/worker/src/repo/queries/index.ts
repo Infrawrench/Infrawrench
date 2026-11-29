@@ -47,6 +47,18 @@ import {
 import type { ReaderState } from "./state";
 import { gitignoreFor, licenseFor, readmeFor } from "./templates";
 import { listVersions, mapLines, pruneVersions, versionDiff } from "./versions";
+import {
+  cleanSecret,
+  getSecrets,
+  hasSecrets,
+  purgeSecrets,
+  putSecrets,
+  revealSecrets,
+  secretKey,
+  secretVersions,
+  smudgeSecrets,
+  secretFiles,
+} from "./secrets";
 
 export { ReaderState } from "./state";
 export { DEFAULT_READER_LIMITS, type ReaderLimits } from "./session";
@@ -164,6 +176,16 @@ export function localRepoReader(
     pruneVersions: (input) => pruneVersions(cx, input),
     versionDiff: (input, diffOptions) => versionDiff(cx, input, diffOptions),
     mapLines: (input) => mapLines(cx, input),
+    secretKey: () => secretKey(cx),
+    putSecrets: (input) => putSecrets(cx, input),
+    getSecrets: (ids) => getSecrets(cx, ids),
+    hasSecrets: (ids) => hasSecrets(cx, ids),
+    cleanSecret: (input) => cleanSecret(cx, input),
+    secretVersions: (input) => secretVersions(cx, input),
+    revealSecrets: (input) => revealSecrets(cx, input),
+    smudgeSecrets: (files) => smudgeSecrets(cx, files),
+    secretFiles: (input) => secretFiles(cx, input),
+    purgeSecrets: (input) => purgeSecrets(cx, input),
   };
 }
 
@@ -207,6 +229,16 @@ export const READER_METHODS = [
   "pruneVersions",
   "versionDiff",
   "mapLines",
+  "secretKey",
+  "putSecrets",
+  "getSecrets",
+  "hasSecrets",
+  "cleanSecret",
+  "secretVersions",
+  "revealSecrets",
+  "smudgeSecrets",
+  "secretFiles",
+  "purgeSecrets",
 ] as const satisfies ReadonlyArray<keyof RepoReader>;
 export type ReaderMethod = (typeof READER_METHODS)[number];
 

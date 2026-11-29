@@ -23,6 +23,7 @@ import { CodePageSkeleton } from "./CodePageSkeleton";
 import { EmptyRepository } from "./EmptyRepository";
 import { Languages } from "./Languages";
 import { ReadmePanel } from "./ReadmePanel";
+import { SecretMark } from "./SecretFile";
 import { latestCommitQuery, prefetchEntry, treeLastCommitsQuery, treeQuery } from "./requests";
 import { CloneMenu, CodeRefPicker, CommitStrip, PathBreadcrumbs } from "./shared";
 import { showBidi } from "../../lib/bidi";
@@ -247,6 +248,7 @@ function FileTable({
                         </span>
                       </span>
                     )}
+                    {entry.secret ? <SecretMark /> : null}
                   </span>
                 </Td>
                 <Td className="max-w-0 text-on-surface-muted">

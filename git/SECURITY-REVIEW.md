@@ -314,3 +314,19 @@ All closed, in `8a0dd3bfc` unless another commit is named. `worker/src/http/__te
 - **9.5** `TERRAFORM_STATE` is bound, with migration `v2` (it landed with the runtime); `.infrawrench/ci/git.yml` tests these packages and `.github/workflows/git-deploy.yml` deploys them. `worker/README.md` no longer says otherwise.
 
 Checked and holds: no secret values in `wrangler.jsonc`, `vars` are origins and hostnames, `workers_dev` is off, the queue has a dead-letter queue; no secret has a fallback in code; the dependencies the packages declare are few, current and without install scripts (`react-markdown`, `remark-gfm`, `shiki`, `effect`, `drizzle-orm`).
+
+## 10. Secret files (after the review)
+
+Secret files (`git/README.md` "Secret files") were added after this review, with these invariants. Each names what holds it.
+
+- **Plaintext never enters a Git object**: not a blob, a pack, a mirror push, an archive, a raw file, an OG card, a review prompt, an MCP answer, a trace, a finding or a commit status. The committed blob is a pointer or a skeleton (client-core `git-secret-files.ts`); `worker/test/secret-surfaces.test.ts` puts a canary in both modes and reads the reader's answers, the raw path, the archive and a mirror's pack (which reads nothing from the store).
+- **Readers are decided by one function**, `secretAccess` (`auth/secret-access.ts`), which starts from `repoAccess` at `read` or above, so a private repository stays a 404 to outsiders. `src/auth/__tests__/secret-access.test.ts`; `src/__tests__/db/secrets.test.ts` (database).
+- **Ids are HMAC-SHA256 under a per-repository key**, checked on every upload; an id from another repository, a forged one and a purged one are refused on upload and on push. `test/secrets.test.ts`, `test/secret-push.test.ts`.
+- **When in doubt, hide more**: a structured file that does not parse, or uses a construct the scanner refuses, is stored whole; a clean re-scans and smudges its own skeleton and stores the file whole unless that gives the input back exactly. `client-core/src/__tests__/git-secret-files.test.ts`.
+- **Checkout never fails for lack of access**: the filter leaves the pointer with one line on stderr (`filter.iwsecret.required=false`). `desktop/electron/__tests__/cli-git-secret-e2e.test.ts`.
+- **Forks get no contents**: the store is keyed by repository and a fork's object starts empty with a key of its own. `test/secrets.test.ts`.
+- **Every reveal is recorded** by path and commit, never a value: `git_secret_events`, and `audit_logs` for an organisation's repository. `src/__tests__/db/secrets.test.ts` (database).
+- **An agent session reads only while the person who started it does**, asked on every call; a removed reader's agent is refused at its next request. `src/__tests__/db/secrets.test.ts` (database).
+- **Agent-written text is masked against the head's secret values**, and an agent session's push that copies one into a file that is not secret is refused. `src/__tests__/db/secrets.test.ts` (database), `test/secret-push.test.ts`.
+
+Known: `filter.iwsecret.required=false` also lets a failed clean (an offline non-reader) stage plaintext locally; the push check refuses it, and the filter says why. CI is not lent secret files (`git/SECRET-FILES-CI.md`).

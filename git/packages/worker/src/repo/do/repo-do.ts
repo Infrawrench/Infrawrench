@@ -41,6 +41,7 @@ import type { Env } from "../../env";
 import { describeError } from "../../http/log";
 import type { MirrorPlan, MirrorPlanOptions } from "../../mirror/plan";
 import { tarArchive } from "./archive";
+import { SEALER } from "./sealer";
 import { bigReads } from "./big-reads";
 import { ARCHIVE_URL, type ArchiveCall, CALL_HEADER, type GitCall, SERVE_URL } from "./call";
 import { type ReaderReply, ReaderState, callReader, localRepoReader } from "../queries";
@@ -89,6 +90,7 @@ export class RepoDO extends DurableObject<Env> {
       storage: ctx.storage as unknown as RepoStorage,
       events: env.EVENTS,
       peer: (repoId) => this.peer(repoId),
+      sealer: SEALER,
     });
   }
 

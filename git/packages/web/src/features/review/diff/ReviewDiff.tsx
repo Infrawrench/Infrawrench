@@ -24,14 +24,17 @@ import type { DiffFile, DiffHunk } from "@infrawrench/git-contract";
 import { api } from "../../../api/client";
 import { queryClient } from "../../../api/queries";
 import { AppLink } from "../../../components/AppLink";
-import { Badge } from "../../../components/Badge";
+import { Badge, SecretBadge } from "../../../components/Badge";
 import { Button } from "../../../components/Button";
 import { linesOf } from "../../../components/CodeView";
 import { DiffStat, diffFileId, type DiffLayout } from "../../../components/DiffView";
 import { Icon } from "../../../components/icons";
+import { InlineError } from "../../../components/states";
 import { showBidi } from "../../../lib/bidi";
 import { paths, type RepoRef } from "../../../lib/paths";
 import { plural } from "../../../lib/format";
+import { useReveal } from "../../../lib/reveal";
+import { canRevealDiff, secretDiffNotice } from "../../../lib/secret-files";
 import {
   focusFile,
   linesOfHunks,
@@ -63,9 +66,16 @@ export interface ReviewDiffProps {
   readonly files: ReadonlyArray<DiffFile>;
   /** The commit of the new side: where hidden lines and "View file" come from. */
   readonly headOid: string;
+  /** The commit of the old side, which a secret file's revealed diff is against. Null: none. */
+  readonly baseOid?: string | null | undefined;
   readonly layout: DiffLayout;
   /** Fetches one file with its hunks, for a file left out as too large. */
   readonly loadFile?: (path: string) => Promise<DiffFile | undefined>;
+  /**
+   * A secret file's plaintext diff (`secrets.diff`), for a reader who asks.
+   * Absent: a secret file shows what its committed blob is and no more.
+   */
+  readonly revealSecret?: (file: DiffFile) => Promise<ReadonlyArray<DiffHunk>>;
   /** The lines of a file something hangs under. Keep the array's identity while nothing changes. */
   readonly marksOf: (file: DiffFile) => ReadonlyArray<DiffMark>;
   /** What hangs under one of those lines. */
@@ -129,7 +139,7 @@ async function loadSides(repo: RepoRef, headOid: string, file: DiffFile) {
   });
   const lines = linesOf(blob.text ?? "");
   const text = (list: ReadonlyArray<string>) =>
-    list.length === 0 ? "" : `${list.map(patchLine).join("\n")}\n`;
+    list.length === 0 ? "" : `${list.map((line) => patchLine(line)).join("\n")}\n`;
   const newFile = { name: showBidi(file.path), contents: text(lines) };
   if (file.hunks.length === 0) return { oldFile: null, newFile };
   return {
@@ -148,6 +158,7 @@ function FileHeader({
   collapsed,
   notes,
   onToggle,
+  secret,
 }: {
   file: DiffFile;
   repo: RepoRef;
@@ -155,6 +166,8 @@ function FileHeader({
   collapsed: boolean;
   notes: FileNoteCount;
   onToggle: () => void;
+  /** A secret file's mark and its Reveal or Hide; null for any other file. */
+  secret: { readonly shown: boolean; readonly controls: ReactNode } | null;
 }) {
   const label = STATUS_LABEL[file.status];
   return (
@@ -191,7 +204,11 @@ function FileHeader({
         </Badge>
       ) : null}
       {label !== null ? <Badge tone="outline">{label}</Badge> : null}
-      {file.binary ? null : <DiffStat additions={file.additions} deletions={file.deletions} />}
+      {file.secret ? <SecretBadge purged={file.secret.purged} /> : null}
+      {file.binary || (file.secret?.mode === "file" && secret?.shown !== true) ? null : (
+        <DiffStat additions={file.additions} deletions={file.deletions} />
+      )}
+      {secret?.controls}
       {file.status !== "deleted" ? (
         <AppLink
           href={paths.blob(repo, headOid, file.path)}
@@ -324,8 +341,10 @@ const FileSection = memo(function FileSection({
   file: initial,
   repo,
   headOid,
+  baseOid,
   layout,
   loadFile,
+  revealSecret,
   marksOf,
   renderMark,
   onPickLines,
@@ -341,7 +360,56 @@ const FileSection = memo(function FileSection({
 }: Omit<ReviewDiffProps, "files" | "viewOf"> & FileView & { file: DiffFile }) {
   const [loaded, setLoaded] = useState<DiffFile | null>(null);
   const [busy, setBusy] = useState(false);
-  const file = loaded ?? initial;
+  const committed = loaded ?? initial;
+  // A secret file: its committed blob's diff (a skeleton's, masked; a pointer's has no
+  // lines), or its plaintext's once a reader reveals it, drawn through `patchOf` as any diff.
+  const secret = committed.secret ?? null;
+  const loadSecret = useCallback(
+    () => (revealSecret ? revealSecret(committed) : Promise.resolve<ReadonlyArray<DiffHunk>>([])),
+    [revealSecret, committed],
+  );
+  const secretView = useReveal(loadSecret, `${baseOid ?? ""}..${headOid}:${committed.path}`);
+  const revealed = secretView.reveal.state === "shown" ? secretView.reveal.value : null;
+  const file = useMemo(
+    () => (revealed === null ? committed : { ...committed, hunks: revealed, tooLarge: false }),
+    [committed, revealed],
+  );
+  const notice = revealed === null ? secretDiffNotice(committed) : null;
+  const secretHeader =
+    secret === null
+      ? null
+      : {
+          shown: revealed !== null,
+          controls:
+            revealSecret !== undefined && canRevealDiff(secret, baseOid) ? (
+              revealed !== null ? (
+                <>
+                  <Badge tone="warning">
+                    <Icon name="unlock" size={10} />
+                    Revealed
+                  </Badge>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={secretView.hide}
+                    aria-label={`Hide ${file.path}`}
+                  >
+                    Hide
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  size="sm"
+                  busy={secretView.reveal.state === "busy"}
+                  onClick={secretView.show}
+                  aria-label={`Reveal ${file.path}`}
+                >
+                  <Icon name="eye" size={12} />
+                  Reveal
+                </Button>
+              )
+            ) : null,
+        };
   const marks = marksOf(file);
   const anchors = focusOf(file);
   const collapsed = !open;
@@ -362,7 +430,8 @@ const FileSection = memo(function FileSection({
     () => loadSides(repo, headOid, file),
     [repo, headOid, file],
   );
-  const canExpand = file.status !== "added" && file.status !== "deleted";
+  // A secret file's hidden lines would be its blob's, which is not what its diff shows.
+  const canExpand = file.status !== "added" && file.status !== "deleted" && secret === null;
   const selected = useMemo<SelectedLineRange | null>(
     () =>
       picked === null || picked === undefined || picked.path !== file.path
@@ -389,7 +458,7 @@ const FileSection = memo(function FileSection({
     }
   };
 
-  const hasLines = file.hunks.length > 0;
+  const hasLines = file.hunks.length > 0 && notice === null;
   const inParts = hasLines && focused !== null && !full;
   const shared = { file, layout, marks, renderMark, onPickLines, selected };
   // With no lines to hang them on, what belongs to the file shows under its name. In parts,
@@ -408,6 +477,7 @@ const FileSection = memo(function FileSection({
         collapsed={collapsed}
         notes={notesOf(file)}
         onToggle={() => onToggle(file.path, collapsed)}
+        secret={secretHeader}
       />
       {collapsed ? null : (
         <>
@@ -427,15 +497,23 @@ const FileSection = memo(function FileSection({
           {loose.map((mark) => (
             <div key={markKey(mark)}>{renderMark(file, mark)}</div>
           ))}
+          {secretView.reveal.state === "failed" ? (
+            <div className="border-b border-border px-3 py-2">
+              <InlineError error={secretView.reveal.error} />
+            </div>
+          ) : null}
           {!hasLines ? (
             <p className="flex flex-wrap items-center gap-3 px-3 py-3 text-xs text-on-surface-muted">
-              {file.binary
-                ? "Binary file"
-                : file.tooLarge
-                  ? "This diff is large and was left out"
-                  : file.status === "renamed" || file.status === "copied"
-                    ? "Moved without changes"
-                    : "No changes to its lines"}
+              {notice !== null ? <Icon name="lock" size={12} /> : null}
+              {notice !== null
+                ? notice
+                : file.binary
+                  ? "Binary file"
+                  : file.tooLarge
+                    ? "This diff is large and was left out"
+                    : file.status === "renamed" || file.status === "copied"
+                      ? "Moved without changes"
+                      : "No changes to its lines"}
               {file.tooLarge && !file.binary && loadFile ? (
                 <Button size="sm" busy={busy} onClick={() => void load()}>
                   Load diff

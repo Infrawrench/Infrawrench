@@ -9,6 +9,8 @@ import { memo, type CSSProperties, type MouseEvent, type ReactNode } from "react
 import { bidiName, hasBidiControls, splitBidi } from "../lib/bidi";
 import { useHighlight, type Token } from "../lib/highlight";
 import { inRange, type LineRange } from "../lib/lines";
+import { hasSecretTokens, maskTokenized, splitSecretTokens } from "../lib/secret-tokens";
+import { Icon } from "./icons";
 
 /**
  * Text of a line, with any bidirectional control written out as a marked
@@ -31,32 +33,80 @@ function Visible({ text }: { text: string }): ReactNode {
   );
 }
 
-/** One line's content: its tokens when highlighted, its text otherwise. */
+/** A secret file's value, drawn in place of its token (`lib/secret-tokens.ts`). */
+export function SecretChip() {
+  return (
+    <span
+      role="img"
+      aria-label="Secret value"
+      title="Secret value"
+      className="mx-px inline-flex select-none items-center gap-0.5 rounded-sm bg-surface-sunken px-1 align-baseline font-sans text-[10px] leading-4 text-on-surface-muted"
+    >
+      <Icon name="lock" size={9} />
+      <span aria-hidden="true">••••••</span>
+    </span>
+  );
+}
+
+/** A line of a secret file: each token a chip, the rest as {@link CodeLine} draws it. */
+function MaskedLine({ text, tokens }: { text: string; tokens?: ReadonlyArray<Token> | undefined }) {
+  if (tokens === undefined || tokens.length === 0) {
+    return (
+      <>
+        {splitSecretTokens(text).map((part, index) =>
+          part.secret ? <SecretChip key={index} /> : <Visible key={index} text={part.text} />,
+        )}
+      </>
+    );
+  }
+  return (
+    <>
+      {maskTokenized(tokens).map((piece, index) =>
+        piece.kind === "secret" ? (
+          <SecretChip key={`s${piece.at}`} />
+        ) : (
+          <TokenSpan key={index} token={piece.token} />
+        ),
+      )}
+    </>
+  );
+}
+
+function TokenSpan({ token }: { token: Token }) {
+  return token.light === undefined && token.dark === undefined ? (
+    <Visible text={token.content} />
+  ) : (
+    <span
+      className={token.italic ? "tok italic" : "tok"}
+      style={{ "--tl": token.light, "--td": token.dark } as CSSProperties}
+    >
+      <Visible text={token.content} />
+    </span>
+  );
+}
+
+/**
+ * One line's content: its tokens when highlighted, its text otherwise.
+ * `masked` is for a secret file: its tokens are drawn as chips.
+ */
 export const CodeLine = memo(function CodeLine({
   text,
   tokens,
+  masked = false,
 }: {
   text: string;
   tokens?: ReadonlyArray<Token> | undefined;
+  masked?: boolean;
 }) {
+  if (masked && hasSecretTokens(text)) return <MaskedLine text={text} tokens={tokens} />;
   if (tokens === undefined || tokens.length === 0) {
     return <>{text === "" ? "\n" : <Visible text={text} />}</>;
   }
   return (
     <>
-      {tokens.map((token, index) =>
-        token.light === undefined && token.dark === undefined ? (
-          <Visible key={index} text={token.content} />
-        ) : (
-          <span
-            key={index}
-            className={token.italic ? "tok italic" : "tok"}
-            style={{ "--tl": token.light, "--td": token.dark } as CSSProperties}
-          >
-            <Visible text={token.content} />
-          </span>
-        ),
-      )}
+      {tokens.map((token, index) => (
+        <TokenSpan key={index} token={token} />
+      ))}
     </>
   );
 });
@@ -83,6 +133,8 @@ export interface CodeViewProps {
   /** A name for the table, read to screen readers. */
   readonly label: string;
   readonly wrap?: boolean;
+  /** A secret file's text: its tokens are drawn as chips. */
+  readonly masked?: boolean;
 }
 
 export function CodeView({
@@ -94,6 +146,7 @@ export function CodeView({
   marker,
   label,
   wrap = false,
+  masked = false,
 }: CodeViewProps) {
   const tokens = useHighlight(text, language);
   const lines = linesOf(text);
@@ -132,7 +185,7 @@ export function CodeView({
                     wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre"
                   }`}
                 >
-                  <CodeLine text={line} tokens={tokens?.[index]} />
+                  <CodeLine text={line} tokens={tokens?.[index]} masked={masked} />
                 </td>
               </tr>
             );

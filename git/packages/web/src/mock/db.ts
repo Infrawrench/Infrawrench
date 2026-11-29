@@ -24,6 +24,7 @@ import {
 import { mockError, notFound, unauthorized, type Mutable } from "./define";
 import { FIXTURE_PEOPLE, fixtureInstance, type FixtureName, type GitFixture } from "./git";
 import { commitTexts, textAt } from "./git-write";
+import { seedSecretFiles } from "./secrets-seed";
 
 export type MockScenario = "signed-in" | "signed-out" | "new-user" | "solo" | "new-solo";
 
@@ -476,6 +477,8 @@ const seeds: Seed[] = [
     language: "TypeScript",
     stars: 2,
     issues: 11,
+    // Open pages: #12, on secret files (`threads-data.ts` `seedSecretPage`).
+    pages: 1,
   },
   {
     owner: "acme",
@@ -680,6 +683,20 @@ function seedBranches(): void {
     },
     "docs: peering notes",
     me,
+  );
+
+  // Secret files (`secrets-seed.ts`): both kinds, a page that conflicts on them, and a
+  // public repository's for a reader who may not read them.
+  const priya = FIXTURE_PEOPLE["priya@acme.example"]!;
+  seedSecretFiles(
+    fixtureInstance(named("acme", "billing-events").id, "edge-router"),
+    { added: me, rotated: priya },
+    { onMain: "both", branch: true },
+  );
+  seedSecretFiles(
+    fixtureInstance(named("acme", "status-page").id, "edge-router"),
+    { added: me, rotated: priya },
+    { onMain: "first", branch: false },
   );
 }
 

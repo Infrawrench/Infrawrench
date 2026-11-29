@@ -34,11 +34,32 @@ export type MergeAction =
   /** The viewer has no say here (read access, a merged or closed branch). */
   | { readonly mode: "none" };
 
+/** One file the trial merge stopped on. */
+export interface ConflictRow {
+  readonly path: string;
+  /** What a secret file's conflict needs, said in place of its contents, which are never shown. */
+  readonly note: string | null;
+}
+
+/** What the merge box says under a secret file that conflicts. */
+export const SECRET_CONFLICT_NOTE =
+  "A secret file conflicts; someone who can read it has to resolve it locally.";
+
+/** The conflicting files in the order the API lists them, a secret file with its note. */
+export function conflictRows(mergeability: Mergeability): ConflictRow[] {
+  const secret = new Set(mergeability.secretConflictFiles ?? []);
+  return mergeability.conflictFiles.map((path) => ({
+    path,
+    note: secret.has(path) ? SECRET_CONFLICT_NOTE : null,
+  }));
+}
+
 export interface MergeBoxModel {
   readonly reviews: MergeRow | null;
   readonly checks: MergeRow | null;
   readonly checkRows: ReadonlyArray<CheckRow>;
   readonly branch: MergeRow;
+  readonly conflicts: ReadonlyArray<ConflictRow>;
   readonly action: MergeAction;
   /** Ask again shortly: a trial merge or a check is still running. */
   readonly poll: boolean;
@@ -176,6 +197,7 @@ export function deriveMergeBox(mergeability: Mergeability, baseRef: string): Mer
     checks: checksRow(rows),
     checkRows: rows,
     branch: branchRow(mergeability, baseRef),
+    conflicts: conflictRows(mergeability),
     action,
     poll:
       mergeability.state === "checking" ||

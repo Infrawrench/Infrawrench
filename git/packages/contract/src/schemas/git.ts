@@ -8,6 +8,7 @@
  * and no trailing newline.
  */
 import { Schema } from "effect";
+import { SecretFileInfo } from "./secret-info";
 import { BranchKey, IsoDateTime, Oid } from "./common";
 import { UserRef } from "./people";
 
@@ -140,6 +141,12 @@ export const DiffFileSummary = Schema.Struct({
   similarity: Schema.NullOr(Schema.Int).annotate({
     description: "Percent the old and new content share, for a rename or copy.",
   }),
+  secret: Schema.optionalKey(
+    Schema.NullOr(SecretFileInfo).annotate({
+      description:
+        "Set on a secret file (`filter=iwsecret`, or a pointer wherever it is). The committed blob is a pointer or a skeleton, never the plaintext; reveal it through `/secrets/resolve` or `/secrets/diff`.",
+    }),
+  ),
 }).annotate({ identifier: "DiffFileSummary" });
 export type DiffFileSummary = typeof DiffFileSummary.Type;
 
@@ -249,6 +256,12 @@ export const TreeEntry = Schema.Struct({
     description:
       "The newest commit that changed it. Null when the listing did not compute it (see `lastCommitsComplete`).",
   }),
+  secret: Schema.optionalKey(
+    Schema.NullOr(SecretFileInfo).annotate({
+      description:
+        "Set on a secret file (`filter=iwsecret`, or a pointer wherever it is). The committed blob is a pointer or a skeleton, never the plaintext; reveal it through `/secrets/resolve` or `/secrets/diff`.",
+    }),
+  ),
 }).annotate({ identifier: "TreeEntry" });
 export type TreeEntry = typeof TreeEntry.Type;
 
@@ -333,6 +346,12 @@ export const FileBlob = Schema.Struct({
     description: "Its bytes, pinned to the commit (`urls.ts` `rawPath`).",
   }),
   lastCommit: Schema.NullOr(CommitSummary),
+  secret: Schema.optionalKey(
+    Schema.NullOr(SecretFileInfo).annotate({
+      description:
+        "Set on a secret file (`filter=iwsecret`, or a pointer wherever it is). The committed blob is a pointer or a skeleton, never the plaintext; reveal it through `/secrets/resolve` or `/secrets/diff`.",
+    }),
+  ),
 }).annotate({ identifier: "FileBlob" });
 export type FileBlob = typeof FileBlob.Type;
 

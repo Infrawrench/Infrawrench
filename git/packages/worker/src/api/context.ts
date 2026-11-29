@@ -31,6 +31,7 @@ import type { RepoLocator, RepoReader } from "../repo/reader";
 import type { RepoReaderFactory } from "../repo/select";
 import { type Viewer, resolveViewer } from "./viewer";
 import { describeError } from "../http/log";
+import { fillSecretReadable } from "./secret-marks";
 
 /** One invocation of the Worker's `fetch`, as the API sees it. */
 export interface Invocation {
@@ -169,11 +170,15 @@ export const mayWriteThroughApi = (principal: Principal): boolean =>
   principal.via !== "token" ||
   (principal.scopes ?? []).includes("repo:write");
 
-const runHandler = <A>(build: (cx: Cx) => Promise<A>): Effect.Effect<A> =>
+const runHandler = <A>(
+  build: (cx: Cx) => Promise<A>,
+  options: { readonly reads?: boolean } = {},
+): Effect.Effect<A> =>
   Effect.gen(function* () {
     const auth = yield* AuthRef;
     return yield* inScope(async (inv) => {
-      if (!READS.has(inv.request.method.toUpperCase()) && !mayWriteThroughApi(auth.principal)) {
+      const reads = options.reads === true || READS.has(inv.request.method.toUpperCase());
+      if (!reads && !mayWriteThroughApi(auth.principal)) {
         throw forbidden("This token can only read: it needs the repo:write scope");
       }
       return build(makeCx(inv, auth));
@@ -193,14 +198,24 @@ export const locatorOf = ({ repository, owner }: RepositoryWithOwner): RepoLocat
 });
 
 /** {@link op} for an endpoint under `/api/repos/:owner/:repo`. */
-export const repoOp =
-  <I, A>(handler: (cx: RepoCx, input: I) => Promise<A>) =>
+export const repoOp = <I, A>(handler: (cx: RepoCx, input: I) => Promise<A>) =>
+  repoOpWith(handler, {});
+
+/**
+ * {@link repoOp} for a `POST` that changes nothing (its question does not fit
+ * a query string), so a token that may only read can ask it.
+ */
+export const repoReadOp = <I, A>(handler: (cx: RepoCx, input: I) => Promise<A>) =>
+  repoOpWith(handler, { reads: true });
+
+const repoOpWith =
+  <I, A>(handler: (cx: RepoCx, input: I) => Promise<A>, options: { readonly reads?: boolean }) =>
   (input: I): Effect.Effect<A> =>
     Effect.gen(function* () {
       const state = yield* RepoRef;
       if (state === null) return yield* Effect.die(new Error("No repository on this fiber"));
-      return yield* runHandler((cx) =>
-        handler(
+      return yield* runHandler(async (cx) => {
+        const result = await handler(
           {
             ...cx,
             repo: state.found,
@@ -209,6 +224,13 @@ export const repoOp =
             git: cx.reader(locatorOf(state.found)),
           },
           input,
-        ),
-      );
+        );
+        // Secret files the answer lists say whether this caller may reveal them.
+        await fillSecretReadable(result, async () => {
+          const { secretAccess } = await import("../auth/repo-access");
+          const { toRepoForAccess } = await import("../db/repositories");
+          return (await secretAccess(cx.principal, toRepoForAccess(state.found))) === "read";
+        });
+        return result;
+      }, options);
     });

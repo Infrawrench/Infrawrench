@@ -14,6 +14,7 @@ import type {
   DiffFile,
   DiffFileSummary,
   ResolvedRef,
+  SecretFileInfo,
   Signature,
   StatusState,
   TreeEntry,
@@ -130,6 +131,8 @@ const base: Record<FixtureName, { json: unknown; minutesAgo: number }> = {
 };
 
 const instances = new Map<string, GitFixture>();
+/** The repository each instance is, for what the secret store says about its files. */
+const owners = new WeakMap<GitFixture, string>();
 
 /**
  * The repository's own copy of a fixture, so a branch created in one mock
@@ -140,11 +143,61 @@ export function fixtureInstance(repositoryId: string, name: FixtureName): GitFix
   if (!fixture) {
     fixture = rebase(base[name].json, base[name].minutesAgo);
     instances.set(repositoryId, fixture);
+    owners.set(fixture, repositoryId);
   }
   return fixture;
 }
 
 const HEX40 = /^[0-9a-f]{40}$/;
+
+// ---------------------------------------------------------------------------
+// Secret files: a blob is one by its bytes alone, as the forge reads one
+// ("a pointer wherever it is"). What the caller may do with it is the store's
+// (`secrets-data.ts`), which sets the answer below.
+// ---------------------------------------------------------------------------
+
+const SECRET_POINTER = /^infrawrench-secret 1\nid ([0-9a-f]{64})\n$/;
+const SECRET_TOKEN = /"iwsecret:1:([0-9a-f]{64})"/g;
+
+/** A committed secret file's mode and the ids it names, or null for any other blob. */
+export function secretBlobOf(
+  path: string,
+  text: string | null,
+): { mode: SecretFileInfo["mode"]; ids: string[] } | null {
+  if (text === null) return null;
+  const pointer = SECRET_POINTER.exec(text);
+  if (pointer) return { mode: "file", ids: [pointer[1]!] };
+  if (!/\.(ya?ml|json)$/i.test(path)) return null;
+  const ids = [...text.matchAll(SECRET_TOKEN)].map((match) => match[1]!);
+  return ids.length > 0 ? { mode: "structured", ids } : null;
+}
+
+type SecretAccess = (
+  repositoryId: string,
+  ids: ReadonlyArray<string>,
+) => { readable: boolean; purged: boolean };
+let secretAccess: SecretAccess = () => ({ readable: true, purged: false });
+
+/** How `secrets-data.ts` answers whether the caller may read a file and whether it was purged. */
+export function setSecretAccess(answer: SecretAccess): void {
+  secretAccess = answer;
+}
+
+/** What a listing, a blob or a diff says about the file at `path` holding `text`. */
+export function secretInfoOf(
+  fx: GitFixture,
+  path: string,
+  text: string | null,
+): SecretFileInfo | null {
+  const blob = secretBlobOf(path, text);
+  if (blob === null) return null;
+  return { mode: blob.mode, ...secretAccess(owners.get(fx) ?? "", blob.ids) };
+}
+
+const blobText = (fx: GitFixture, oid: string | null): string | null => {
+  const blob = oid === null ? undefined : fx.blobs[oid];
+  return blob === undefined || blob.binary ? null : blob.text;
+};
 
 export function resolveRef(fx: GitFixture, ref: string | undefined): ResolvedRef {
   const name = ref === undefined || ref === "" ? fx.defaultBranch : ref;
@@ -326,6 +379,7 @@ export function listTree(
   const entries = (fx.trees[tree[1]] ?? []).map(([mode, oid, name]): TreeEntry => {
     const entryPath = path === "" ? name : `${path}/${name}`;
     const type = TYPE_OF_MODE[mode as Mode];
+    const secret = type === "blob" ? secretInfoOf(fx, entryPath, blobText(fx, oid)) : null;
     return {
       name,
       path: entryPath,
@@ -334,6 +388,7 @@ export function listTree(
       oid,
       size: type === "blob" || type === "symlink" ? (fx.blobs[oid]?.size ?? 0) : null,
       lastCommit: withLastCommits ? summarize(fx, lastCommitFor(fx, commitOid, entryPath)) : null,
+      ...(secret === null ? {} : { secret }),
     };
   });
   entries.sort(
@@ -414,7 +469,12 @@ function fileDiff(
   const oldText = textOf(fx, change.oldMode === "160000" ? null : change.oldOid);
   const newText = textOf(fx, change.newMode === "160000" ? null : change.newOid);
   const binary = oldText === null || newText === null;
-  const lines = binary || change.oldOid === change.newOid ? [] : diffLines(oldText, newText);
+  const secret = secretInfoOf(fx, change.path, change.status === "D" ? oldText : (newText ?? null));
+  // A whole secret file's diff has no lines: its blobs are pointers.
+  const lines =
+    binary || change.oldOid === change.newOid || secret?.mode === "file"
+      ? []
+      : diffLines(oldText, newText);
   const { additions, deletions } = countChanges(lines);
   return {
     path: change.path,
@@ -430,6 +490,7 @@ function fileDiff(
     similarity: change.similarity,
     hunks: withHunks ? buildHunks(lines, context) : [],
     tooLarge: false,
+    ...(secret === null ? {} : { secret }),
   };
 }
 

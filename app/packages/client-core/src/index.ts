@@ -1132,6 +1132,8 @@ export * from "./price-catalog";
 export * from "./migration-estimates";
 export * from "./infraenv";
 export * from "./infraenv-hooks";
+export * from "./git-secret-hooks";
+export * from "./git-secret-agents";
 export * from "./infraenv-client";
 export * from "./custom-costs";
 export * from "./exchange-rate-csv";

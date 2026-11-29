@@ -16,6 +16,7 @@
  * Names are `snake_case`. A tool that changes nothing says so
  * (`readOnlyHint`); none reaches outside the forge (`openWorldHint: false`).
  */
+import { GIT_SECRET_AGENT_RULES, GIT_SECRET_AGENT_SETUP } from "@infrawrench/client-core";
 import { branchPagePath } from "@infrawrench/git-contract";
 import type { Principal } from "../auth/principal";
 import { type ApiCall, ToolFailure, expectOk } from "./api";
@@ -283,7 +284,7 @@ const getBranch: ToolDefinition = {
   name: "get_branch",
   title: "A branch's state",
   description:
-    "Reads where a branch stands: its page (title, the branch it merges into, draft or not), its state (`agent_working`, `checks_failing`, `must_fix_open`, `needs_your_review`, `ready_to_merge`, `waiting`, `merged`, `closed`), its versions (one per push, oldest first), how many instructions are waiting for the agent (`openInstructions`), the findings tally, trace entries recorded since the last push, and the agent linked to it. Call it before you start on a branch someone else opened, and after a push to see what the reviewers and review agents made of it.",
+    "Reads where a branch stands: its page (title, the branch it merges into, draft or not), its state (`agent_working`, `checks_failing`, `must_fix_open`, `needs_your_review`, `ready_to_merge`, `waiting`, `merged`, `closed`), its versions (one per push, oldest first), how many instructions are waiting for the agent (`openInstructions`), the findings tally, trace entries recorded since the last push, and the agent linked to it. Call it before you start on a branch someone else opened, and after a push to see what the reviewers and review agents made of it. When the branch has secret files, `secretFiles` lists them (path, mode, whether you can read them) and `secretRules` says what you must never do with their values.",
   inputSchema: object({ repository: REPOSITORY, branch: BRANCH }, ["repository", "branch"]),
   outputSchema: output(
     {
@@ -293,6 +294,11 @@ const getBranch: ToolDefinition = {
       state: ANY_OBJECT,
       versions: LIST,
       latestVersion: { type: ["integer", "null"] },
+      secretFiles: {
+        ...LIST,
+        description: "The branch's secret files: `{ path, mode, readable }`.",
+      },
+      secretRules: { ...LIST, description: "What to do, and never do, with secret files' values." },
     },
     ["url", "key", "page", "state", "versions"],
   ),
@@ -328,6 +334,7 @@ const getBranch: ToolDefinition = {
       state: record(expectOk(state, "Reading the branch's state")),
       versions: Array.isArray(listed["versions"]) ? listed["versions"] : [],
       latestVersion: listed["latest"] ?? null,
+      ...secretsOf(record(expectOk(state, "Reading the branch's state"))["secretFiles"]),
     };
   },
 };
@@ -888,7 +895,7 @@ const startWork: ToolDefinition = {
   name: "start_work",
   title: "Start work from an ask",
   description:
-    "Creates a new branch and its page (a draft whose description is the ask) before any code exists, so the person who asked can watch the work from the first push. Call it when you are given a task in a repository and no branch exists for it yet. Then fetch, check the branch out (`git fetch origin && git switch <branch>`), record the ask with record_trace, work, and push. If the branch already exists, skip this: the page is opened at its first push. Needs a person's credential with write access; a CI job cannot start work.",
+    "Creates a new branch and its page (a draft whose description is the ask) before any code exists, so the person who asked can watch the work from the first push. Call it when you are given a task in a repository and no branch exists for it yet. Then fetch, check the branch out (`git fetch origin && git switch <branch>`), record the ask with record_trace, work, and push. If the branch already exists, skip this: the page is opened at its first push. Needs a person's credential with write access; a CI job cannot start work. When the repository has secret files, the answer lists them in `secretFiles` with `secretRules`: set up the checkout's filter as `next` says, and never put a value from them into anything you write to the forge.",
   inputSchema: object(
     {
       repository: REPOSITORY,
@@ -937,6 +944,8 @@ const startWork: ToolDefinition = {
       url: { type: "string", description: "The branch page, for a person to open." },
       page: ANY_OBJECT,
       next: { type: "string" },
+      secretFiles: LIST,
+      secretRules: LIST,
     },
     ["branch", "key", "url"],
   ),
@@ -977,10 +986,21 @@ const startWork: ToolDefinition = {
       url: pageUrl(cx.origin, repo, key),
       page: pick(page, ["key", "title", "state", "draft", "baseRef", "headRef", "createdAt"]),
       agent: started["agent"] ?? null,
-      next: `Run \`git fetch origin && git switch ${branch}\`, record the ask with record_trace, then work and push.`,
+      next:
+        `Run \`git fetch origin && git switch ${branch}\`, record the ask with record_trace, then work and push.` +
+        (Array.isArray(started["secretFiles"]) && started["secretFiles"].length > 0
+          ? ` ${GIT_SECRET_AGENT_SETUP}`
+          : ""),
+      ...secretsOf(started["secretFiles"]),
     };
   },
 };
+
+/** `secretFiles` and the rules that go with them, when a branch has any. */
+const secretsOf = (files: unknown): { secretFiles?: unknown[]; secretRules?: readonly string[] } =>
+  Array.isArray(files) && files.length > 0
+    ? { secretFiles: files, secretRules: GIT_SECRET_AGENT_RULES }
+    : {};
 
 /** Every tool, in the order `tools/list` gives them. */
 export const TOOLS: readonly ToolDefinition[] = [

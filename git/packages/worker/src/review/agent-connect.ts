@@ -31,6 +31,7 @@ import { appOrigin } from "../env";
 import { type EnvironmentRow, errorSentence, getEnvironment, t3Deps } from "../t3/environments";
 import { T3Error } from "../t3/http";
 import { FORGE_REFS, T3_REFS, projectFor, startThread } from "../t3/work";
+import { agentSecretFiles } from "../api/handlers/secrets";
 
 /** What was settled before the branch and its page were made. */
 export interface PreparedAgent {
@@ -145,6 +146,7 @@ export const connectAgent = async (
           branch: found.pull.headRef,
           baseRef: found.pull.baseRef,
           model: agent.t3Model,
+          secretFiles: await agentSecretFiles(cx, found.pull.headOid),
         },
       );
       refs[T3_REFS.thread] = started.threadId;

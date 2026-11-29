@@ -63,6 +63,19 @@ Access resolution is one function, `repoAccess(principal, repo) -> none | read |
 
 Code (tree, file with highlighting, raw, blame, history, archive download), branches, tags, compare, commits with diffs, issues (labels, milestones, assignees, comments, import from GitHub), branch pages (one for every branch: versions, diff, inline review comments, approvals, merge commit / squash / rebase, conflict check, protected branches with required approvals and required checks), stars, forks, explore and search, user and organisation pages, repository settings (rename, transfer, visibility, collaborators, deploy keys, protected branches, push mirrors, issue import, delete), personal settings (SSH keys, tokens, username). Every page has link preview tags and an image (`/-/og/...`) drawn as a signed-out visitor sees it (`packages/worker/NOTES.md` "Link previews").
 
+## Secret files
+
+A repository marks files secret with `filter=iwsecret` in `.gitattributes`. Everyone who can read it sees that a secret file exists, where, and when it changed; only its **secret readers** (its administrators and a per-repository list, `git_secret_readers`) see what is in it. It is the Git LFS architecture, not LFS-compatible on purpose: the committed blob is a pointer (`infrawrench-secret 1` and an id) or, for YAML and JSON, a skeleton whose scalar values are `"iwsecret:1:<id>"` tokens, the contents live beside the repository, and Git filters swap them. Ids are HMAC-SHA256 under a per-repository key, never plain hashes. The formats are client-core's `git-secret-files.ts`, shared by the CLI and the forge.
+
+- **The store is the repository's Durable Object** (`worker/src/repo/do/secrets.ts`): `secret_objects` in its SQLite, values and files up to 16 KiB inline, larger files in R2 at `repos/<repoId>/secrets/<id>`, all sealed under `ENCRYPTION_MASTER_KEY` bound to the repository and the id. Every stored id is recomputed; a fork starts with no readers and no objects; a purge forgets the contents and keeps the id; uploads nothing committed go after a week.
+- **Who reads is one function**, `secretAccess` (`worker/src/auth/secret-access.ts`), next to `repoAccess`, which it starts from. Writers who are not readers add and replace contents through `/secrets/clean`. An app agent session's branch token gets what the person who started the session gets, asked on every call.
+- **Pushes are checked in the Durable Object** (`repo/do/secret-push.ts`): plaintext at a marked path, and an id the store does not hold, are refused. **Merges** take a `secretMerger` (git-ops `mergeTrees`): skeletons merge as text, everything else through the plaintext, and a real conflict is a `secret` conflict named by path.
+- **Every surface that shows a file** says which files are secret (`secret` on tree entries, blobs and diff files) and never carries plaintext; raw files, archives, link previews and mirrors serve the committed blob, even to readers. Plaintext leaves only through `/secrets/resolve`, `/secrets/smudge` and `/secrets/diff`, each recorded in `git_secret_events` (and an organisation's audit log) by path and commit.
+- **The CLI's filter** is `infrawrench git secret` (`install`, `add`, `status`, and the long-running filter, textconv, merge driver and pre-push upload Git runs). A checkout never fails for lack of access: the pointer stays.
+- **CI is not lent secret files yet**: `SECRET-FILES-CI.md` is that plan.
+
+`packages/worker/NOTES.md` ("Secret files") has the decisions; the user documentation is `features/git-secret-files.md` on the website.
+
 ## Agent work review
 
 Review is what the forge is for, and a branch is the unit of it: a versioned record of work that people and agents read along the way, not only at the end.

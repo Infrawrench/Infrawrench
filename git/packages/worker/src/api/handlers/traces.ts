@@ -45,6 +45,7 @@ import {
   versionsOfBranch,
 } from "../../db/traces";
 import { TRACE_LIMITS, prepareAgent, prepareTraceEntries } from "../../review/trace";
+import { maskPayload, secretValuesAt } from "../../review/secret-values";
 import { ownBranchOnly } from "../agent-token";
 import { type RepoCx, repoOp } from "../context";
 import { iso, peopleById } from "../views/repositories";
@@ -195,7 +196,9 @@ export const TracesHandlers = HttpApiBuilder.group(GitApi, "traces", (handlers) 
             `An agent of kind \`${CI_AGENT_KIND}\` is Infrawrench CI's own: name the agent another kind`,
           );
         }
-        const prepared = prepareTraceEntries(payload.entries);
+        // A value from a secret file at the branch's head never reaches a row, even if the agent slips.
+        const secretValues = await secretValuesAt(cx.git, `refs/heads/${branch}`).catch(() => []);
+        const prepared = prepareTraceEntries(maskPayload(payload.entries, secretValues).value);
         if (!Array.isArray(prepared)) {
           throw unprocessable(
             `Entry ${prepared.index + 1} is too long: a body is at most ${TRACE_LIMITS.bodyBytes} bytes`,

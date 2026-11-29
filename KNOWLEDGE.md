@@ -6446,6 +6446,20 @@ There is one UI for everyone, in one sidebar shell. Someone signed in gets the w
 - **The forge never starts an Infrawrench agent session.** It links to the app (`externalRefs.startUrl`), the app starts the session and writes `sessionId` on the same `git_agent_links` row, and the session's credential is a job token bound to the page's branch (`ref` claim, above under "Agents: work on a forge branch").
 - **The branch page's diff and file tree are `@pierre/diffs` and `@pierre/trees`** (Apache-2.0, pinned exactly in `git/packages/web/package.json`, attribution in `git/packages/web/THIRD-PARTY-NOTICES.md`), imported by two modules under `web/src/features/review/diff/` and loaded lazily; every other diff on the site is the forge's own `DiffView`. The renderer highlights with Shiki's JavaScript engine on the main thread, so the page's policy is unchanged. Its `shiki-wasm` and `highlights` backends compile WebAssembly and would need `wasm-unsafe-eval` in `script-src`: do not switch to them. It draws lines itself, inside a shadow root, so text from a repository reaches it only through `review/diff/patch.ts`, which writes bidirectional controls out first. `git/packages/web/NOTES.md` ("Agent work review") has the rest.
 
+### Secret files (`filter=iwsecret`)
+
+The map; `git/README.md` ("Secret files") has the design and `git/packages/worker/NOTES.md` ("Secret files") the decisions.
+
+- **Formats**: client-core `git-secret-files.ts` (a subpath export, `@infrawrench/client-core/git-secret-files`, because it brings the `yaml` parser): the whole-file pointer, the structured skeleton for YAML and JSON with `"iwsecret:1:<hmac>"` tokens, `cleanSecretFile`, `smudgeSecretFile`, `inspectSecretBlob`. The pre-push hook block and the filter's Git config are `git-secret-hooks.ts`; what agents are told is `git-secret-agents.ts`.
+- **Store**: the repository's Durable Object (`repo/do/secrets.ts`, `secret_objects` in its SQLite, R2 at `repos/<repoId>/secrets/<id>`), sealed under `ENCRYPTION_MASTER_KEY` (`repo/do/sealer.ts`). Reader methods in `repo/queries/secrets.ts` (in `READER_METHODS`).
+- **Access**: `git_secret_readers` and `git_secret_events` (server-core `db/git-schema.ts`, migration `0217`); `secretAccess` in `worker/src/auth/secret-access.ts`.
+- **API**: the contract's `secrets` group (`git/packages/contract/src/groups/secrets.ts`); `secret` on `TreeEntry`, `FileBlob` and `DiffFileSummary` (`schemas/secret-info.ts`); `secretFiles` on the branch state and `startWork`.
+- **Push check, merges, marks**: `repo/do/secret-push.ts`, `repo/do/secret-merge.ts` (git-ops `mergeTrees` `secretMerger`, conflict kind `secret`), `repo/queries/secret-marks.ts`; the `.gitattributes` matcher is git-ops `tree/attributes.ts`.
+- **CLI**: `infrawrench git secret` (`desktop/electron/cli/commands/git-secret.ts`, logic in `electron/cli/git-secret/`), the long-running Git filter with `delay` batching, textconv, merge driver and pre-push upload; plain Node, so it is in the standalone CLI too. An Electron cold start is about 0.9 s against 0.17 s for the standalone build; textconv and the merge driver start once per file, so a small Node bin like `@infrawrench/infraenv` is the proposal, not built.
+- **UI**: `git/packages/web` (`features/code/SecretFile.tsx`, `features/repo-settings/SecretFilesPage.tsx`, `lib/reveal.ts`, `lib/secret-tokens.ts`); revealed text lives in component state only.
+- **Agents**: an app agent session's branch token reads while its starter does (`git_agent_links`); trace entries and findings masked against the head's values (`review/secret-values.ts`); review briefs list the secret paths.
+- **Not built**: CI and Terraform lending, `git/SECRET-FILES-CI.md`.
+
 ### Agents and MCP (`worker/src/mcp/`)
 
 `https://git.infrawrench.com/mcp` is the forge's MCP server, and the forge is its own OAuth authorization server for it. `git/README.md` ("Agents and MCP") is the product, `git/packages/worker/NOTES.md` ("MCP and OAuth") the decisions, `features/git-agents-and-mcp.md` the user documentation. What binds a change:

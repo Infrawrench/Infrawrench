@@ -20,6 +20,8 @@
  * names are refused to `report` for the reason the forge's own are: a job
  * that passes marks that name's other findings fixed.
  */
+import { maskSecrets } from "../../review/masking";
+import { maskPayload, secretValuesAt } from "../../review/secret-values";
 import { HttpApiBuilder } from "effect/http-api";
 import { CI_REVIEWER_PREFIX } from "@infrawrench/client-core";
 import { GitApi, conflict, forbidden, notFound, unprocessable } from "@infrawrench/git-contract";
@@ -97,6 +99,15 @@ const versionOr422 = (
 
 const unique = (kinds: readonly string[]): string[] => [...new Set(kinds)];
 
+/** A reported finding with what looks like a credential masked in its title and body. */
+const maskFinding = <T extends { readonly title: string; readonly body?: string | undefined }>(
+  finding: T,
+): T => ({
+  ...finding,
+  title: maskSecrets(finding.title),
+  ...(finding.body !== undefined ? { body: maskSecrets(finding.body) } : {}),
+});
+
 export const FindingsHandlers = HttpApiBuilder.group(GitApi, "findings", (handlers) =>
   handlers
     .handle(
@@ -133,6 +144,9 @@ export const FindingsHandlers = HttpApiBuilder.group(GitApi, "findings", (handle
             throw unprocessable("That run is the forge's own");
           }
         }
+        // What looks like a credential, and any value of the branch's secret files, is masked.
+        const secretValues = await secretValuesAt(cx.git, pull.headOid).catch(() => []);
+        const findings = maskPayload(payload.findings.map(maskFinding), secretValues).value;
         const written = await recordFindings(
           {
             repositoryId: pull.repositoryId,
@@ -141,7 +155,7 @@ export const FindingsHandlers = HttpApiBuilder.group(GitApi, "findings", (handle
             runId: payload.runId ?? null,
           },
           payload.reviewerKind,
-          payload.findings,
+          findings,
         );
         // Everything it finds on this version: what it found before and not now is fixed.
         if (payload.complete) {

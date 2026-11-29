@@ -52,7 +52,12 @@ export type ConflictKind =
   /** The two sides renamed the file to different names. Both names are in the result. */
   | "rename-rename"
   /** One side renamed a file onto a path the other side added. */
-  | "rename-add";
+  | "rename-add"
+  /**
+   * A secret file's plaintext conflicts (the `secretMerger` said so). The
+   * result keeps ours; only someone who can read it can resolve it.
+   */
+  | "secret";
 
 export interface MergeConflict {
   readonly path: string;
@@ -73,6 +78,33 @@ export interface MergeTreesOptions {
   readonly style?: MergeTextOptions["style"];
   readonly markerSize?: number;
   readonly limits?: Partial<Limits>;
+  /**
+   * Merges secret files, whose committed blobs are pointers or skeletons
+   * standing for contents kept elsewhere. Asked about every file both sides
+   * changed, before a text merge; null means it is not one of its files and
+   * the merge goes on as usual. This module stays pure: the merger is the
+   * caller's.
+   */
+  readonly secretMerger?: SecretMerger;
+}
+
+/** What {@link MergeTreesOptions.secretMerger} is given: the three blobs of one path. */
+export interface SecretMergeInput {
+  readonly path: string;
+  /** Null when the path is new on both sides. */
+  readonly base: Uint8Array | null;
+  readonly ours: Uint8Array;
+  readonly theirs: Uint8Array;
+}
+
+export type SecretMergeResult =
+  /** The blob to commit (a pointer or a skeleton). */
+  | { readonly merged: Uint8Array }
+  /** The contents conflict: a `secret` conflict, ours kept. */
+  | { readonly conflict: true };
+
+export interface SecretMerger {
+  merge(input: SecretMergeInput): Promise<SecretMergeResult | null>;
 }
 
 export interface MergeTreesResult {
@@ -150,6 +182,7 @@ async function mergeFileEntries(
   const baseFile = base !== null && entryKind(base.mode) === "file" ? base : null;
   let oid: ObjectId;
   let kind: ConflictKind | null = null;
+  let secret: SecretMergeResult | null = null;
   if (ours.oid === theirs.oid) oid = ours.oid;
   else if (baseFile?.oid === ours.oid) oid = theirs.oid;
   else if (baseFile?.oid === theirs.oid) oid = ours.oid;
@@ -180,6 +213,21 @@ async function mergeFileEntries(
     ) {
       oid = ours.oid;
       kind = "too-large";
+    } else if (
+      options.secretMerger &&
+      (secret = await options.secretMerger.merge({
+        path,
+        base: baseFile ? baseData : null,
+        ours: oursData,
+        theirs: theirsData,
+      })) !== null
+    ) {
+      if ("merged" in secret) {
+        oid = sink.write("blob", secret.merged, [ours.oid, theirs.oid, baseFile?.oid ?? null]);
+      } else {
+        oid = ours.oid;
+        kind = "secret";
+      }
     } else if (isBinary(baseData) || isBinary(oursData) || isBinary(theirsData)) {
       oid = ours.oid;
       kind = "binary";

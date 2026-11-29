@@ -298,6 +298,12 @@ export const Mergeability = Schema.Struct({
   conflictFiles: Schema.Array(Schema.String).annotate({
     description: "Paths that conflict, when `conflicting`.",
   }),
+  secretConflictFiles: Schema.optionalKey(
+    Schema.Array(Schema.String).annotate({
+      description:
+        "Those of `conflictFiles` that are secret files: their plaintext conflicts, and someone who can read them has to resolve it locally.",
+    }),
+  ),
   behindBy: Schema.Int.annotate({
     description: "Commits on the base the head does not have. 0 when up to date.",
   }),

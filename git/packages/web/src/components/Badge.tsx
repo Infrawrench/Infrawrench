@@ -32,6 +32,16 @@ export function Badge({
   );
 }
 
+/** A secret file (`filter=iwsecret`), or one of its versions that was purged. */
+export function SecretBadge({ purged = false }: { purged?: boolean }) {
+  return (
+    <Badge tone="outline">
+      <Icon name="lock" size={10} />
+      {purged ? "Purged" : "Secret file"}
+    </Badge>
+  );
+}
+
 export function VisibilityBadge({ visibility }: { visibility: Visibility }) {
   return (
     <Badge tone="outline">

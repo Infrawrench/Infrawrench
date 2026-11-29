@@ -563,6 +563,19 @@ export function VersionDiff({
       (await api.versions.diff({ params, query: { path, whitespace, from } })).files[0],
     [params, whitespace, from],
   );
+  // A reader's reveal of a secret file: its plaintext's diff between the diff's two sides.
+  const diffBase = first?.baseOid ?? null;
+  const revealSecret = useCallback(
+    async (file: DiffFile) => {
+      if (diffBase === null) return [];
+      const answer = await api.secrets.diff({
+        params: repo,
+        query: { base: diffBase, head: version.tipOid, path: file.path },
+      });
+      return answer.hunks;
+    },
+    [repo, diffBase, version.tipOid],
+  );
   const section = (path: string) => document.getElementById(diffFileId(path));
   // Picking a file in the tree opens it and goes to it.
   const goToFile = useCallback(
@@ -814,8 +827,10 @@ export function VersionDiff({
                   onFull={onFull}
                   onReveal={onReveal}
                   headOid={version.tipOid}
+                  baseOid={diffBase}
                   layout={layout}
                   loadFile={loadFile}
+                  revealSecret={revealSecret}
                   marksOf={marksOf}
                   renderMark={renderMark}
                   picked={picked}

@@ -461,6 +461,59 @@ export const gitCollaborators = pgTable(
 );
 
 /**
+ * Who may read a repository's secret files (`filter=iwsecret`), besides its
+ * administrators, who always may. Everyone else who can write the repository
+ * can add and replace a secret file's contents without reading them. The
+ * forge's `secretAccess` is the one place this is read, and a reader must
+ * still be able to read the repository itself.
+ */
+export const gitSecretReaders = pgTable(
+  "git_secret_readers",
+  {
+    repositoryId: text("repository_id")
+      .notNull()
+      .references(() => gitRepositories.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    addedByUserId: text("added_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    addedAt: timestamp("added_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.repositoryId, t.userId] }),
+    userIdx: index("git_secret_readers_user_idx").on(t.userId),
+  }),
+);
+
+/**
+ * Every time a secret file's plaintext left the forge, and every purge: the
+ * path and the commit, never a value. An organisation's repository also
+ * writes the app's audit log; this is the record for every repository,
+ * a person's own included, which has no organisation to write that to.
+ */
+export const gitSecretEvents = pgTable(
+  "git_secret_events",
+  {
+    id: text("id").primaryKey(),
+    repositoryId: text("repository_id")
+      .notNull()
+      .references(() => gitRepositories.id, { onDelete: "cascade" }),
+    /** Who asked: a person, or the person an agent's session acts for. */
+    userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+    /** `reveal`, `diff`, `resolve` (a checkout's filter), `key` or `purge`. */
+    action: text("action").notNull(),
+    path: text("path"),
+    commitOid: text("commit_oid"),
+    /** What carried the request: `session`, `token`, `agent`, `job`. */
+    via: text("via").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    repoCreatedIdx: index("git_secret_events_repo_created_idx").on(t.repositoryId, t.createdAt),
+  }),
+);
+
+/**
  * A person's SSH keys for Git. Separate from `ssh_keys`, the organisation's
  * keys for its servers: these only ever authenticate their owner to the forge.
  */

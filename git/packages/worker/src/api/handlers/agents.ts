@@ -14,6 +14,7 @@
  * `threadStatus`), and only there: the branch page's state stays a read of
  * Postgres.
  */
+import { agentSecretFiles } from "./secrets";
 import { HttpApiBuilder } from "effect/http-api";
 import {
   GitApi,
@@ -184,6 +185,7 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
           page: await pageDetail(cx, created),
           branch,
           agent: agent ? await agentLinkView(agent) : null,
+          secretFiles: await agentSecretFiles(cx, base.commit.oid),
         };
       }),
     ),
