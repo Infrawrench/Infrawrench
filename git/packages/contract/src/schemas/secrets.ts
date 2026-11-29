@@ -158,3 +158,29 @@ export const SecretPurgeRequest = Schema.Struct({ commit: CommitRef, path: Secre
 export const SecretPurgeAnswer = Schema.Struct({
   purged: Schema.Finite.annotate({ description: "Objects purged." }),
 });
+
+/**
+ * "Lend secret files to CI": a branch pattern on which a trusted CI run (never
+ * a fork's) may be lent the secret files its jobs name in `secret-files:`, and
+ * a Terraform run its root's secret `*.tfvars`. None means off.
+ */
+export const SecretCiLend = Schema.Struct({
+  id: Schema.String,
+  pattern: Schema.String.annotate({
+    description: "A branch name or glob: `*` within a path segment, `**` across them.",
+  }),
+  addedBy: Schema.NullOr(UserRef),
+  addedAt: IsoDateTime,
+}).annotate({ identifier: "SecretCiLend" });
+export type SecretCiLend = typeof SecretCiLend.Type;
+
+export const SecretCiLendsAnswer = Schema.Struct({
+  lends: Schema.Array(SecretCiLend),
+  limit: Schema.Finite.annotate({ description: "The most patterns a repository may list." }),
+});
+
+export const SecretCiLendRequest = Schema.Struct({
+  pattern: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)).annotate({
+    description: "A branch name or glob, such as `main` or `release/*`.",
+  }),
+});

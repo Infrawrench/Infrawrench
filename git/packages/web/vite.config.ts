@@ -36,6 +36,9 @@ export default defineConfig({
       "^/[^/]+/[^/]+/uploads(\\?|$)": WORKER,
       // Link preview images (contract `urls.ts` `ogImagePath`, worker `og/mount.ts`).
       "^/-/og/": WORKER,
+      // A CI run's secret files, which the app reads at dispatch (contract `urls.ts`
+      // `CI_SECRET_FILES_PATH`, worker `ci/secret-files.ts`), when `GIT_BASE_URL` is this server.
+      "^/-/ci/secret-files(/list)?$": WORKER,
       // Terraform writes and unlocks with a query (`state?ID=<lock>`), and Vite matches the URL with it.
       "^/[^/]+/[^/]+/terraform/[^/]+/state(/|\\?|$)": WORKER,
       // The MCP server, the authorization server its clients sign in through, and where

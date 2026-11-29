@@ -494,7 +494,7 @@ export const GIT_HOME_MOVED = "This repository no longer runs CI in this organiz
 function lendingCode() {
   return globalThis.__INFRAWRENCH_EDGE_PLUGINS__
     ? Promise.resolve(null)
-    : Promise.all([import("./lend.js"), import("./env-file.js")]);
+    : Promise.all([import("./lend.js"), import("./env-file.js"), import("./secret-files.js")]);
 }
 
 export async function dispatchRun(id: string): Promise<void> {
@@ -634,7 +634,7 @@ export async function dispatchRun(id: string): Promise<void> {
       await deferToGateway(row);
       return;
     }
-    const [{ auditLends, buildLent, fitLent }, { lendEnvFiles }] = lending;
+    const [{ auditLends, buildLent, fitLent }, { lendEnvFiles }, { lendSecretFiles }] = lending;
     // `personal`: a person's own repository is lent only what names it.
     const lendingRun = { ...row, personal, ...(linkedAccounts ? { linkedAccounts } : {}) };
     const built = await buildLent(lendingRun, access);
@@ -645,6 +645,13 @@ export async function dispatchRun(id: string): Promise<void> {
       if (files) {
         built.lent["env-files"] = files.entries;
         built.records.push(...files.records);
+      }
+      // `secret-files:`: read from the forge at the run's commit, only where
+      // an administrator lends them to CI on this branch (`secret-files.ts`).
+      const secretFiles = await lendSecretFiles(lendingRun, access);
+      if (secretFiles) {
+        built.lent["secret-files"] = secretFiles.entries;
+        built.records.push(...secretFiles.records);
       }
       // Audited as soon as it is minted or read, whatever happens to the
       // request next (a proxy that times out, a cancel while it is sent).
@@ -850,7 +857,7 @@ async function deferToGateway(row: CiRunRow): Promise<void> {
     .where(and(eq(ciRuns.id, row.id), eq(ciRuns.status, "queued")));
 }
 
-/** A job of the run names a connection, SSH key, resource or environment file to be lent. */
+/** A job of the run names a connection, SSH key, resource, environment file or secret file to be lent. */
 export function namesSomethingLent(access: readonly CiJobAccess[] | null): boolean {
   return (access ?? []).some(
     (j) =>
@@ -858,7 +865,8 @@ export function namesSomethingLent(access: readonly CiJobAccess[] | null): boole
       (j.sshKeys?.length ?? 0) > 0 ||
       Object.keys(j.resources ?? {}).length > 0 ||
       (j.envFrom?.length ?? 0) > 0 ||
-      j.envFile !== undefined,
+      j.envFile !== undefined ||
+      (j.secretFiles?.length ?? 0) > 0,
   );
 }
 

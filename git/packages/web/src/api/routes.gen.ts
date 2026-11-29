@@ -211,6 +211,9 @@ export const API_ROUTES = {
     readers: ["GET", "/api/repos/:owner/:repo/secrets/readers"],
     addReader: ["PUT", "/api/repos/:owner/:repo/secrets/readers/:username"],
     removeReader: ["DELETE", "/api/repos/:owner/:repo/secrets/readers/:username"],
+    ciLends: ["GET", "/api/repos/:owner/:repo/secrets/ci"],
+    addCiLend: ["POST", "/api/repos/:owner/:repo/secrets/ci"],
+    removeCiLend: ["DELETE", "/api/repos/:owner/:repo/secrets/ci/:id"],
     purge: ["POST", "/api/repos/:owner/:repo/secrets/purge"],
   },
   issueImports: {

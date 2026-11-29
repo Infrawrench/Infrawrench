@@ -1061,6 +1061,21 @@ fn a_helper_only_tries_for_jobs_that_may_run_anywhere() {
 }
 
 #[test]
+fn a_job_with_secret_files_stays_on_the_runner_that_has_the_run() {
+    let p = plan(
+        "name: x\njobs:\n  deploy:\n    using: builtin:ok@1\n    secret-files: [config/prod.yaml]\n  plain:\n    using: builtin:ok@1\n",
+    );
+    let deploy = p.job("deploy").unwrap();
+    // Its plaintext is lent to the primary alone, so no helper runs it,
+    // whether or not the helpers may have the run's secrets.
+    assert!(super::super::split::tied(deploy));
+    assert!(!super::super::split::shareable(deploy));
+    let plain = p.job("plain").unwrap();
+    assert!(!super::super::split::tied(plain));
+    assert!(super::super::split::shareable(plain));
+}
+
+#[test]
 fn every_pipeline_is_shared_whatever_it_says() {
     // No `split:`: the runners share it all the same, and each job runs
     // once. `b` is the helper's, so `a`'s artifacts cross.

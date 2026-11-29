@@ -257,3 +257,33 @@ describe("withPlatforms", () => {
     expect("platforms" in plain).toBe(false);
   });
 });
+
+describe("a fork's secret files", () => {
+  it("are never asked of the forge: a fork's run is sent no `lent` and the store is not read", async () => {
+    const { lendSecretFiles } = await import("../secret-files");
+    const read = vi.fn(async () => []);
+    const lends = vi.fn(async () => [{ pattern: "**", addedByUserId: "user-1" }]);
+    const access = [{ pipeline: "deploy.yml", job: "deploy", secretFiles: ["config/prod.yaml"] }];
+    const forkRun = {
+      id: "run-1",
+      organizationId: "org-1",
+      repoFullName: "acme/infra",
+      gitRepositoryId: "repo-1",
+      event: "pull-request" as const,
+      headRef: "fork-branch",
+      fromFork: true,
+      sha: "a".repeat(40),
+    };
+    expect(await lendSecretFiles(forkRun, access, { read, lends })).toBeNull();
+    expect(lends).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    // And its request carries nothing to vouch for it, so the runner fails the
+    // job that names a secret file with its own reason.
+    const body = dispatchBody(
+      { ...base, event: "pull-request", branch: "fork-branch", pullNumber: 7, fromFork: true },
+      TOKEN,
+    );
+    expect(body).not.toHaveProperty("trusted");
+    expect(body).not.toHaveProperty("lent");
+  });
+});

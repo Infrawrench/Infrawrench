@@ -65,6 +65,13 @@ export interface WorkspacePipelineInput {
    * Terraform provider read (`AWS_*`, `GOOGLE_OAUTH_ACCESS_TOKEN`, `ARM_*`).
    */
   readonly connections?: readonly string[];
+  /**
+   * The root's `*.tfvars` that are secret files (`filter=iwsecret`), by path
+   * from the repository's root, as `secret-files:` lists them. The app finds
+   * them at the run's commit; it lends them only where the repository lends
+   * secret files to CI on the run's branch, and never to a fork's run.
+   */
+  readonly secretFiles?: readonly string[];
   /** Terraform input variables that are not secret, as `TF_VAR_<name>`. */
   readonly variables?: Readonly<Record<string, string>>;
   /** Terraform input variables read from the repository's CI secrets: variable to secret name. */
@@ -148,6 +155,13 @@ function validate(input: WorkspacePipelineInput): void {
     }
   }
   if ((input.connections ?? []).length > 16) problems.push("A job is lent at most 16 connections.");
+  for (const path of input.secretFiles ?? []) {
+    if (!validRootPath(path) || path === "" || path.includes("${{")) {
+      problems.push(`The secret file ${JSON.stringify(path)} is not a path in the repository.`);
+    }
+  }
+  if ((input.secretFiles ?? []).length > 32)
+    problems.push("A job is lent at most 32 secret files.");
   for (const [name, value] of Object.entries(input.variables ?? {})) {
     if (!NAME.test(name)) problems.push(`The variable name ${JSON.stringify(name)} is not valid.`);
     // A value is data: an expression in it would be read by the runner.
@@ -307,6 +321,7 @@ export function workspacePipeline(input: WorkspacePipelineInput): { [key: string
     memory: input.memory ?? "4GiB",
   };
   if (input.connections && input.connections.length > 0) job["connections"] = input.connections;
+  if (input.secretFiles && input.secretFiles.length > 0) job["secret-files"] = input.secretFiles;
   job["env"] = env;
   job["cache"] = {
     key: `infrawrench-terraform-${release.product}-${release.version}`,

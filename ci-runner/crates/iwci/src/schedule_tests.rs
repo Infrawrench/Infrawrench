@@ -3554,6 +3554,304 @@ jobs:
     assert_eq!(ran(&exec), ["other"]);
 }
 
+/// What a secret file's plaintext holds, and its canary.
+const SECRET_CANARY: &str = "pw-canary-1234";
+const SECRET_YAML: &str = "database:\n  password: pw-canary-1234\n  port: 5432\n";
+const SECRET_POINTER: &[u8] = b"iwsecret pointer v1\n";
+
+/// A clone with the committed pointer of `config/prod.yaml`, and a
+/// directory link the commit made out of the clone.
+struct SecretWorkspace;
+
+impl Workspaces for SecretWorkspace {
+    fn build(&self, spec: &WorkspaceSpec) -> Result<BuiltWorkspace, String> {
+        let b = SnapshotBuilder::new();
+        if let Some(c) = &spec.clone {
+            b.write(format!("{}/src/a.ts", c.into), b"a").unwrap();
+            b.write(format!("{}/config/prod.yaml", c.into), SECRET_POINTER)
+                .unwrap();
+            b.symlink(format!("{}/linked", c.into), "/root").unwrap();
+        }
+        Ok(BuiltWorkspace {
+            snapshot: b.freeze(),
+            env: vec![],
+            warnings: vec![],
+            installs: vec![],
+            path: vec![],
+        })
+    }
+}
+
+type SeenFile = (Vec<u8>, Option<u32>);
+
+/// Reads `config/prod.yaml` and lets it out every way a job's text
+/// leaves: the live log, stdout and stderr, `$IWCI_OUTPUT`, a text
+/// download, and (`errs`) the runner's error. `commits` edits the file;
+/// `after` only records what it sees.
+#[derive(Default)]
+struct SecretReader {
+    /// By job: what `config/prod.yaml` held and its mode.
+    seen: Mutex<HashMap<String, SeenFile>>,
+    ran: Mutex<Vec<String>>,
+}
+
+impl Executor<String> for SecretReader {
+    fn execute(
+        &self,
+        _tool: &String,
+        _path_tools: &[Arc<String>],
+        _services: &[ServiceRun<'_, String>],
+        _action: &Action,
+        inv: Invocation<'_>,
+    ) -> Result<Execution, String> {
+        let id = inv.job.id.clone();
+        self.ran.lock().unwrap().push(id.clone());
+        let path = "/app/config/prod.yaml";
+        let data = inv.fs.read(path).unwrap_or_default();
+        let mode = inv.fs.modes().get(std::path::Path::new(path));
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (data.clone(), mode));
+        if id == "after" {
+            return Ok(Execution::default());
+        }
+        let text = String::from_utf8_lossy(&data).into_owned();
+        if let Some(log) = &inv.log {
+            log(false, text.as_bytes());
+            log(true, format!("cat: {text}").as_bytes());
+        }
+        if id == "errs" {
+            return Err(format!("the tool crashed reading {text}"));
+        }
+        if id == "commits" {
+            inv.fs
+                .write(path, format!("{text}extra: line\n").as_bytes())
+                .unwrap();
+        }
+        if id == "uses" {
+            inv.fs
+                .write(OUTPUT_PATH, format!("leak={SECRET_CANARY}\n").as_bytes())
+                .unwrap();
+        }
+        inv.fs
+            .write(
+                "/tmp/report/report.txt",
+                format!("read:\n{text}").as_bytes(),
+            )
+            .unwrap();
+        Ok(Execution {
+            exit_code: 0,
+            stdout: text.clone(),
+            stderr: format!("password was {SECRET_CANARY}\n"),
+            ..Default::default()
+        })
+    }
+}
+
+fn secret_files_lent() -> crate::lent::Lent {
+    use base64::Engine as _;
+    let lent: crate::lent::Lent = serde_json::from_value(serde_json::json!({
+        "secret-files": {
+            "config/prod.yaml": {
+                "content": base64::engine::general_purpose::STANDARD.encode(SECRET_YAML),
+                "mode": "structured"
+            },
+            "linked/prod.yaml": {
+                "content": base64::engine::general_purpose::STANDARD.encode(SECRET_YAML),
+                "mode": "structured"
+            },
+            "config/refused.yaml": {
+                "refused": "secret files are not lent to CI for acme/web on feature/x"
+            }
+        }
+    }))
+    .unwrap();
+    lent.check().unwrap();
+    lent
+}
+
+fn run_secret_files(
+    yaml: &str,
+    trusted: bool,
+) -> (
+    RunReport,
+    SecretReader,
+    Vec<LogEvent>,
+    Arc<FakeDownloads>,
+    FakeCommitter,
+) {
+    let p = plan(yaml);
+    let exec = SecretReader::default();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let downloads = Arc::new(FakeDownloads::default());
+    let commits = FakeCommitter(Mutex::default());
+    let options = Options {
+        parallelism: 4,
+        changed_paths: None,
+        base_env: vec![],
+        memory: None,
+        caches: None,
+        logs: Some(Arc::new(move |e| sink.lock().unwrap().push(e))),
+        slots: None,
+        secrets: BTreeMap::new(),
+        skip_task_cache: false,
+        durations: None,
+        split: None,
+        helping: None,
+        inflight: None,
+        machines: None,
+        spill: None,
+        remote_cache: None,
+        downloads: Some(downloads.clone() as Arc<dyn Downloads>),
+        cancel: None,
+        access: RunAccess {
+            lent: Arc::new(secret_files_lent()),
+            trusted,
+            external: None,
+        },
+    };
+    let report = run(&p, &SecretWorkspace, &FakeTools, &exec, &commits, &options);
+    let events = events.lock().unwrap().clone();
+    (report, exec, events, downloads, commits)
+}
+
+const SECRET_FILES_PIPELINE: &str = r#"
+name: x
+jobs:
+  uses:
+    using: builtin:ok@1
+    secret-files: [config/prod.yaml]
+    changes: fail
+    outputs: [leak]
+    artifacts: [config]
+    downloads: { paths: [/tmp/report, config], when: always }
+  after:
+    using: builtin:ok@1
+    needs: [uses]
+  commits:
+    using: builtin:ok@1
+    secret-files: [config/prod.yaml]
+    changes: { commit: "chore: format" }
+  errs:
+    using: builtin:ok@1
+    secret-files: [config/prod.yaml]
+  unlent:
+    using: builtin:ok@1
+    secret-files: [config/missing.yaml]
+  refused:
+    using: builtin:ok@1
+    secret-files: [config/refused.yaml]
+  no-clone:
+    using: builtin:ok@1
+    clone: false
+    secret-files: [config/prod.yaml]
+  linked:
+    using: builtin:ok@1
+    secret-files: [linked/prod.yaml]
+  plain:
+    using: builtin:ok@1
+"#;
+
+#[test]
+fn a_secret_file_reaches_its_job_in_the_clone_and_never_leaves_it() {
+    let (report, exec, events, downloads, commits) = run_secret_files(SECRET_FILES_PIPELINE, true);
+    let seen = exec.seen.lock().unwrap().clone();
+
+    // The plaintext in place of the pointer, mode 0600, for the jobs that
+    // name it; the pointer for every other job.
+    assert_eq!(status(&report, "uses"), &Status::Passed, "{report:#?}");
+    assert_eq!(seen["uses"], (SECRET_YAML.as_bytes().to_vec(), Some(0o600)));
+    assert_eq!(seen["commits"].0, SECRET_YAML.as_bytes());
+    assert_eq!(seen["plain"].0, SECRET_POINTER);
+    // Not an artifact: the job after it gets the clone's pointer.
+    assert_eq!(status(&report, "after"), &Status::Passed);
+    assert_eq!(seen["after"].0, SECRET_POINTER);
+
+    // Never a change, even rewritten: `changes: fail` passed above, and
+    // there was nothing to commit.
+    let uses = report.jobs.iter().find(|j| j.id == "uses").unwrap();
+    assert!(uses.changes.is_empty(), "{:?}", uses.changes);
+    let commit = report.jobs.iter().find(|j| j.id == "commits").unwrap();
+    assert_eq!(commit.status, Status::Passed);
+    assert!(commit.changes.is_empty() && commit.commit.is_none());
+    assert!(commits.0.lock().unwrap().is_empty());
+
+    // Downloads: only what the job wrote, masked; never the file itself.
+    let uploads = downloads.uploads.lock().unwrap();
+    let paths: Vec<&str> = uploads.iter().map(|(_, f, _)| f.path.as_str()).collect();
+    assert_eq!(paths, ["/tmp/report/report.txt"]);
+    let text = String::from_utf8_lossy(&uploads[0].1.data).into_owned();
+    assert!(uploads[0].1.masked && text.contains("***"), "{text}");
+    assert!(!text.contains(SECRET_CANARY), "{text}");
+
+    // The runner's error is masked too.
+    match status(&report, "errs") {
+        Status::Error { message } => {
+            assert!(message.contains("the tool crashed reading"), "{message}");
+            assert!(!message.contains(SECRET_CANARY), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(uses.outputs["leak"], "***");
+
+    // A file the run was not lent, or was refused, fails its job before it
+    // starts; so does one with no clone to write into, and one the commit
+    // linked out of the clone.
+    let reason = |id: &str| match status(&report, id) {
+        Status::Failed { reason } => reason.clone(),
+        other => panic!("{id}: {other:?}"),
+    };
+    assert_eq!(
+        reason("unlent"),
+        "secret file `config/missing.yaml` was not lent to this run"
+    );
+    assert_eq!(
+        reason("refused"),
+        "secret files are not lent to CI for acme/web on feature/x"
+    );
+    assert_eq!(
+        reason("no-clone"),
+        "secret files go into the repository's clone, and this job has none"
+    );
+    assert!(reason("linked").contains("behind a symbolic link"));
+    let ran = exec.ran.lock().unwrap().clone();
+    for id in ["unlent", "refused", "no-clone", "linked"] {
+        assert!(!ran.contains(&id.to_string()), "{id} ran");
+    }
+
+    // Nothing of it anywhere a report or the live log goes: lines of the
+    // file and its values, stdout, stderr, outputs and errors.
+    let everything = format!(
+        "{}{}",
+        serde_json::to_string(&report).unwrap(),
+        serde_json::to_string(&events).unwrap()
+    );
+    assert!(everything.contains("***"));
+    for leaked in [SECRET_CANARY, "password: pw-canary"] {
+        assert!(!everything.contains(leaked), "{leaked} leaked");
+    }
+    assert!(
+        events.iter().any(|e| matches!(e, LogEvent::Output { .. })),
+        "the live log was followed"
+    );
+}
+
+#[test]
+fn a_secret_file_is_never_lent_to_an_untrusted_run() {
+    let (report, exec, _, downloads, _) = run_secret_files(SECRET_FILES_PIPELINE, false);
+    for id in ["uses", "commits", "errs", "no-clone", "linked"] {
+        match status(&report, id) {
+            Status::Failed { reason } => assert_eq!(reason, crate::lent::UNTRUSTED, "{id}"),
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+    assert_eq!(status(&report, "plain"), &Status::Passed);
+    assert_eq!(exec.ran.lock().unwrap().clone(), ["plain"]);
+    assert!(downloads.uploads.lock().unwrap().is_empty());
+}
+
 #[test]
 fn a_name_the_app_refused_or_never_sent_fails_the_job_before_it_runs() {
     let p = plan(

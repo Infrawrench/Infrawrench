@@ -1,6 +1,8 @@
 # Secret files in CI and Terraform runs: the plan
 
-Phase 9 of secret files (`git/README.md` "Secret files"), split off as its own piece of work because it reaches four places that change together: the app's dispatcher (`server-core/src/ci/`), the runner (`ci-runner/`), the proxy (`app/packages/ci-proxy`) and the forge's store. Nothing below is built yet. Until it is, a job's checkout holds the committed pointers and skeletons, exactly what a non-reader's checkout holds, and a job that needs a secret file's contents fails the way it would on a laptop without the filter.
+Phase 9 of secret files (`git/README.md` "Secret files"), split off as its own piece of work because it reaches four places that change together: the app's dispatcher (`server-core/src/ci/`), the runner (`ci-runner/`), the proxy (`app/packages/ci-proxy`) and the forge's store.
+
+**Built.** Where it lives: the `sf` claim in client-core `git-job-token.ts`; the opt-in table `git_secret_ci_lends` and its rules in server-core `git/secret-ci-lends.ts`; the app's side in `server-core/src/ci/secret-files.ts` (and `terraform.ts` for the `*.tfvars`); the forge's internal route in `git/packages/worker/src/ci/secret-files.ts` (`POST /-/ci/secret-files`, and `/list`, which the Terraform generator asks); the settings section on Settings > Secret files; the runner's `secret-files:` key and `lent.secret-files` (`ci-runner/README.md`, "Secret files"). The proxy passes `lent` through as it is and needed no change. Where the build departs from the text below: a job with `secret-files:` and `cloud:` is refused when the pipeline is read (a cloud job's machine downloads an archive and is lent nothing into its clone), and a Terraform run lists the secret `*.tfvars` directly in its root, which is where Terraform reads them from. The rest of this file is the plan as it was written.
 
 ## What a job gets
 

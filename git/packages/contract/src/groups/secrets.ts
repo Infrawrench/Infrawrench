@@ -21,6 +21,9 @@ import { Ok, RepoParams } from "../schemas/common";
 import { NamespaceSlug } from "../schemas/common";
 import {
   SecretAccessAnswer,
+  SecretCiLend,
+  SecretCiLendRequest,
+  SecretCiLendsAnswer,
   SecretCleanAnswer,
   SecretCleanRequest,
   SecretDiffAnswer,
@@ -159,6 +162,47 @@ export class SecretsGroup extends HttpApiGroup.make("secrets")
       .annotate(
         OpenApi.Description,
         "From the next request, theirs and their agents'. What their checkout already has stays there: rotate the secret.",
+      )
+      .annotate(SuccessDescription, "Removed"),
+    HttpApiEndpoint.get("ciLends", "/secrets/ci", {
+      params: RepoParams,
+      success: SecretCiLendsAnswer,
+    })
+      .annotate(RequiredAccess, "admin")
+      .annotate(RequiresUser, true)
+      .annotate(AllowedWhenArchived, true)
+      .annotate(OpenApi.Summary, "Where secret files are lent to CI")
+      .annotate(
+        OpenApi.Description,
+        "The branch patterns on which a trusted Infrawrench CI run may be lent the secret files its jobs name (`secret-files:`). None means off.",
+      )
+      .annotate(SuccessDescription, "The patterns"),
+    HttpApiEndpoint.post("addCiLend", "/secrets/ci", {
+      params: RepoParams,
+      payload: SecretCiLendRequest,
+      success: SecretCiLend,
+      error: [Conflict, UnprocessableEntity],
+    })
+      .annotate(RequiredAccess, "admin")
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "Lend secret files to CI on a branch pattern")
+      .annotate(
+        OpenApi.Description,
+        "A run from a fork is never lent them. 422 for a pattern that is not one; 409 when the repository has it already or has as many as it may.",
+      )
+      .annotate(SuccessDescription, "Added"),
+    HttpApiEndpoint.delete("removeCiLend", "/secrets/ci/:id", {
+      params: { ...RepoParams, id: Schema.String },
+      success: Ok,
+      error: [NotFound],
+    })
+      .annotate(RequiredAccess, "admin")
+      .annotate(RequiresUser, true)
+      .annotate(AllowedWhenArchived, true)
+      .annotate(OpenApi.Summary, "Stop lending secret files to CI on a branch pattern")
+      .annotate(
+        OpenApi.Description,
+        "From the next run. A run already sent has its files: rotate the secret.",
       )
       .annotate(SuccessDescription, "Removed"),
     HttpApiEndpoint.post("purge", "/secrets/purge", {

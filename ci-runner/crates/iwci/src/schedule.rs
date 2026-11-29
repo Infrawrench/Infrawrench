@@ -3782,6 +3782,54 @@ fn run_job<T: Tools>(
         _ => Vec::new(),
     };
 
+    // Secret files: each one's plaintext in place of its committed
+    // pointer in the clone, mode 0600, written by the runner after the
+    // caches so nothing restored can replace it. Like the other lent files
+    // they are the job's inputs, never its changes (`changes: commit`
+    // included), artifacts, downloads or cache entries, and their values
+    // are masked with the run's secrets.
+    if !lent.secret_files.is_empty() {
+        let Some(root) = &root else {
+            return refused(
+                job,
+                "secret files go into the repository's clone, and this job has none".into(),
+                started.elapsed(),
+            );
+        };
+        let dyn_fs = fs.as_dyn();
+        for (file, data) in &lent.secret_files {
+            let path = std::path::Path::new(root).join(file);
+            // Never through a link the commit made, which could take the
+            // plaintext out of the clone, and never over a directory.
+            let mut at = PathBuf::from(root);
+            let linked = std::path::Path::new(file).components().any(|part| {
+                at.push(part);
+                dyn_fs
+                    .symlink_metadata(&at)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            });
+            if linked || dyn_fs.symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                return refused(
+                    job,
+                    format!(
+                        "the secret file `{file}` is a directory or behind a symbolic link in the clone, so it was not written"
+                    ),
+                    started.elapsed(),
+                );
+            }
+            if let Err(e) = fs.write(&path, data) {
+                return errored(
+                    job,
+                    format!("could not write the secret file `{file}`: {e}"),
+                    started.elapsed(),
+                );
+            }
+            fs.modes().set(&path, 0o600);
+            lent_paths.insert(path.clone());
+            restored.insert(path);
+        }
+    }
+
     let mut env = options.base_env.clone();
     env.push(("IWCI_JOB".into(), job.id.clone()));
     env.push(("IWCI_OUTPUT".into(), OUTPUT_PATH.into()));
@@ -4234,7 +4282,14 @@ fn run_job<T: Tools>(
         && let Some(store) = &options.caches
     {
         for active in &env_caches {
-            crate::env_cache::save(store.as_ref(), active, &fs, &mut cache_lines, saves);
+            crate::env_cache::save(
+                store.as_ref(),
+                active,
+                &fs,
+                &lent_paths,
+                &mut cache_lines,
+                saves,
+            );
         }
     }
 

@@ -34,6 +34,14 @@
  * description. The CI run writes no `Infrawrench CI / …` status of its own
  * (`status.ts`), so it never stands in for the repository's pipelines.
  *
+ * - **It is lent the root's secret `*.tfvars`**: the files directly in the
+ *   workspace's root that are secret files (`filter=iwsecret`) at the run's
+ *   commit, named by the generated pipeline (`secret-files:`), never by
+ *   anyone who can push. They are lent like any job's (`secret-files.ts`):
+ *   only where the repository lends secret files to CI on the run's branch,
+ *   never to a fork's run, and masked in the log, where a plan prints a
+ *   variable that is not `sensitive`.
+ *
  * Nothing here calls plugin code, so it runs on the edge. Lending does, and
  * `dispatchRun` already leaves such runs to the gateway's pass.
  */
@@ -64,6 +72,7 @@ import {
   type GitTimelineEventPayload,
 } from "../db/schema.js";
 import type { CheckUpdate } from "./checks.js";
+import type { SecretFileLister } from "./secret-files.js";
 import { repoKey } from "./events.js";
 import { GIT_SOURCE_INSTALLATION_ID, gitBaseUrl, gitOwnerKey, mintGitJobToken } from "./source.js";
 import { publishGitCommitStatus, type GitCommitStatusState } from "./status.js";
@@ -217,6 +226,13 @@ export interface TerraformRunPlan {
   organizationId: string;
   /** The linked accounts' names, as `connections:` lists them. */
   connections: readonly string[];
+  /** The root's secret `*.tfvars` at the run's commit, as `secret-files:` lists them. */
+  secretFiles?: readonly string[];
+}
+
+/** Whether a secret file is one of a root's variable files Terraform reads. */
+export function isTfvars(path: string): boolean {
+  return path.endsWith(".tfvars") || path.endsWith(".tfvars.json");
 }
 
 /**
@@ -249,6 +265,9 @@ export function terraformCiRun(plan: TerraformRunPlan): typeof ciRuns.$inferInse
     release,
     defaultBranch: branch,
     connections: plan.connections,
+    ...(plan.secretFiles && plan.secretFiles.length > 0
+      ? { secretFiles: plan.secretFiles.slice(0, 32) }
+      : {}),
     variables: workspace.variables,
     secretVariables: workspace.secretVariables,
     tokenSecret: TERRAFORM_JOB_TOKEN_SECRET,
@@ -446,7 +465,10 @@ export async function announceTerraformRun(runId: string): Promise<void> {
  * throws for a dispatch that did not go through: the `ci` pass retries
  * those. Returns the CI run's id, or null when the run does not start.
  */
-export async function startTerraformRun(runId: string): Promise<string | null> {
+export async function startTerraformRun(
+  runId: string,
+  options: TerraformStartOptions = {},
+): Promise<string | null> {
   const loaded = await loadRun(runId);
   if (!loaded || loaded.run.status !== "queued") return null;
   const { run, workspace, repository, namespace } = loaded;
@@ -467,6 +489,17 @@ export async function startTerraformRun(runId: string): Promise<string | null> {
       ),
     );
 
+  // The root's secret variable files at the commit: paths only, lent at
+  // dispatch only where lending is on. A listing that fails leaves the run
+  // queued; the stranded pass starts it again.
+  const list =
+    options.listSecretFiles ??
+    (async (sha: string, directory: string) => {
+      const { listSecretFiles } = await import("./secret-files.js");
+      return listSecretFiles({ gitRepositoryId: repository.id }, sha, directory);
+    });
+  const secretFiles = (await list(run.commitSha, workspace.rootPath)).filter(isTfvars);
+
   let values: typeof ciRuns.$inferInsert;
   try {
     values = terraformCiRun({
@@ -476,6 +509,7 @@ export async function startTerraformRun(runId: string): Promise<string | null> {
       namespace,
       organizationId,
       connections: [...new Set(linked.map((account) => account.name))].sort(),
+      secretFiles: secretFiles.sort(),
     });
   } catch (err) {
     if (!(err instanceof PipelineInputError)) throw err;
@@ -514,6 +548,15 @@ export async function startTerraformRun(runId: string): Promise<string | null> {
   return ciRunId;
 }
 
+/**
+ * How a run's root's secret files are listed. The forge's Worker passes its
+ * own repository reader's answer (it never calls its own public address);
+ * the app's pass leaves it out and asks the forge over HTTP.
+ */
+export interface TerraformStartOptions {
+  listSecretFiles?: SecretFileLister;
+}
+
 /** Queued runs nothing has started yet (a dispatch that threw, a Worker cut off): the pass starts them. */
 export async function startStrandedTerraformRuns(limit = 20): Promise<number> {
   const rows = await db
@@ -545,6 +588,7 @@ export async function startStrandedTerraformRuns(limit = 20): Promise<number> {
 export async function approveTerraformRun(
   runId: string,
   userId: string | null,
+  options: TerraformStartOptions = {},
 ): Promise<TerraformRunRow | null> {
   const [approved] = await db
     .update(gitTerraformRuns)
@@ -552,7 +596,7 @@ export async function approveTerraformRun(
     .where(and(eq(gitTerraformRuns.id, runId), eq(gitTerraformRuns.status, "awaiting_approval")))
     .returning();
   if (!approved) return null;
-  await startTerraformRun(runId);
+  await startTerraformRun(runId, options);
   const [row] = await db
     .select()
     .from(gitTerraformRuns)

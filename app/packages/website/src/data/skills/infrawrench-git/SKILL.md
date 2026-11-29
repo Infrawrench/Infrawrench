@@ -48,6 +48,7 @@ A repository may have secret files (`filter=iwsecret` in `.gitattributes`): what
 - Never print one in a command whose output you record as evidence.
 - Never copy one into a file that is not secret. The forge refuses an agent's push that does.
 - When reviewing, a pointer or a token is not a placeholder or a bug: it is how the file is committed.
+- A CI job that needs one names it in `secret-files:` (paths written out, at most 32). It gets the file only on a branch the repository lends secret files to CI on; turning that on is an administrator's choice in the repository's settings, never yours.
 
 ## Never
 

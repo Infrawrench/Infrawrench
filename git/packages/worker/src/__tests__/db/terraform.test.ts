@@ -122,6 +122,10 @@ describe.skipIf(!configured)("Terraform runs, against a real Postgres", () => {
   let workspaceId: string;
   const previousKey = process.env["GIT_JOB_TOKEN_KEY"];
 
+  /** The repository's reader, as the push consumer passes it. */
+  const readerOf = () =>
+    world.storage.readers(world.env, { id: repositoryId, owner: organization.slug, name: "infra" });
+
   beforeAll(async () => {
     process.env["GIT_JOB_TOKEN_KEY"] = JOB_TOKEN_KEY;
     world = makeWorld();
@@ -329,6 +333,7 @@ describe.skipIf(!configured)("Terraform runs, against a real Postgres", () => {
       headOid: pull.headOid,
       pullNumber: pull.number,
       userId: bob.id,
+      reader: readerOf(),
       fromFork: false,
     });
     expect(await runs(`&page=${encodeURIComponent(pull.key)}`)).toHaveLength(1);
@@ -420,6 +425,7 @@ describe.skipIf(!configured)("Terraform runs, against a real Postgres", () => {
       headOid,
       pullNumber: 4040,
       userId: bob.id,
+      reader: readerOf(),
       fromFork: true,
     });
     // No page has that number: the run names no page, and is found by its commit.

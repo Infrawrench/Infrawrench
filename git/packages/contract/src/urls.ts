@@ -151,6 +151,14 @@ export const terraformStatePath = (ref: RepoRef, workspace: string): string =>
  * than the reader. A namespace cannot be called `-`, so the path is never a
  * repository's.
  */
+/**
+ * Where Infrawrench CI reads a run's secret files (`POST`, with a job token
+ * bound to the commit's secret files) and lists a directory's (`/list`).
+ * Internal: only the app calls it, at a run's dispatch, and no page links
+ * to it (`worker/src/ci/secret-files.ts`).
+ */
+export const CI_SECRET_FILES_PATH = "/-/ci/secret-files";
+
 export const IMAGE_PROXY_PATH = "/-/image";
 
 export const imageProxyPath = (url: string): string =>

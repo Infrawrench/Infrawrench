@@ -21,7 +21,9 @@
  * clones the repository and pushes that one branch, and nothing else. One
  * minted for an agent's markers names a branch too (`agent`): it records
  * the branch's trace, answers its instructions and reports findings on it,
- * and reaches nothing over Git at all.
+ * and reaches nothing over Git at all. One minted for a run's secret files
+ * names a commit (`sf`): it reads the plaintext of that commit's secret
+ * files from the forge's internal CI route, and nothing else at all.
  *
  * Git sends it as the password of Basic auth, with any user name (the
  * runner sends `x-access-token`); every other route takes it as a Bearer
@@ -87,6 +89,16 @@ export interface GitJobTokenClaims {
    * with `commit`, `workspace` or `ref`.
    */
   agent?: string;
+  /**
+   * Set on a token that only reads one commit's secret files (`filter=iwsecret`)
+   * for a CI run (the commit's full id): what the app mints at dispatch for a
+   * job's `secret-files:`. Only the forge's internal CI route serves it, and
+   * only for that commit (`expect.secretFiles`); every other verifier leaves
+   * `secretFiles` out and so refuses it, so it clones nothing, opens no
+   * archive, raw file or Terraform state, and calls no API. Always `read`.
+   * Cannot be combined with `commit`, `workspace`, `ref` or `agent`.
+   */
+  secretFiles?: string;
 }
 
 /**
@@ -211,6 +223,24 @@ export async function signGitJobToken(
       "A git job token bound to a branch is not also bound to a commit or a workspace.",
     );
   }
+  if (claims.secretFiles !== undefined) {
+    if (!COMMIT.test(claims.secretFiles)) {
+      throw new Error("A git job token's secret files claim is a full commit id.");
+    }
+    if (claims.access !== "read") {
+      throw new Error("A git job token for secret files only reads.");
+    }
+    if (
+      claims.commit !== undefined ||
+      claims.workspace !== undefined ||
+      claims.ref !== undefined ||
+      claims.agent !== undefined
+    ) {
+      throw new Error(
+        "A git job token for secret files is not also bound to an archive, a workspace or a branch.",
+      );
+    }
+  }
   if (claims.agent !== undefined && !isGitJobTokenRef(claims.agent)) {
     throw new Error("A git job token's agent branch is a branch's full ref name.");
   }
@@ -242,6 +272,7 @@ export async function signGitJobToken(
         ...(claims.workspace !== undefined ? { ws: claims.workspace } : {}),
         ...(claims.ref !== undefined ? { ref: claims.ref } : {}),
         ...(claims.agent !== undefined ? { agent: claims.agent } : {}),
+        ...(claims.secretFiles !== undefined ? { sf: claims.secretFiles } : {}),
       }),
     ),
   );
@@ -273,8 +304,11 @@ export function isGitJobToken(text: string): boolean {
  * write any branch. A token for an agent's markers passes only for
  * `expect.agent` equal to its branch (or {@link ANY_GIT_JOB_TOKEN_AGENT}, for
  * a verifier that compares the branch itself): every caller that does not
- * serve markers leaves `agent` out and so refuses it, Git first of all. The claims of a refused token are never returned, so
- * nothing is decided from an unsigned payload.
+ * serve markers leaves `agent` out and so refuses it, Git first of all. A
+ * token for a commit's secret files passes only for `expect.secretFiles`
+ * equal to its commit: every caller but the forge's internal CI route leaves
+ * it out and so refuses it. The claims of a refused token are never
+ * returned, so nothing is decided from an unsigned payload.
  */
 export async function verifyGitJobToken(
   secret: string,
@@ -286,6 +320,8 @@ export async function verifyGitJobToken(
     workspace?: string | typeof ANY_GIT_JOB_TOKEN_WORKSPACE;
     ref?: string | typeof ANY_GIT_JOB_TOKEN_REF;
     agent?: string | typeof ANY_GIT_JOB_TOKEN_AGENT;
+    /** The commit whose secret files are being served: the only place an `sf` token works. */
+    secretFiles?: string;
   } = {},
   now: number = Date.now(),
 ): Promise<GitJobTokenResult> {
@@ -318,7 +354,7 @@ export async function verifyGitJobToken(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return refused("malformed");
   }
-  const { v, repo, access, run, exp, sha, ws, ref, agent } = parsed as Record<string, unknown>;
+  const { v, repo, access, run, exp, sha, ws, ref, agent, sf } = parsed as Record<string, unknown>;
   if (
     v !== 1 ||
     !validField(repo) ||
@@ -338,7 +374,15 @@ export async function verifyGitJobToken(
         !isGitJobTokenRef(agent) ||
         sha !== undefined ||
         ws !== undefined ||
-        ref !== undefined))
+        ref !== undefined)) ||
+    (sf !== undefined &&
+      (typeof sf !== "string" ||
+        !COMMIT.test(sf) ||
+        access !== "read" ||
+        sha !== undefined ||
+        ws !== undefined ||
+        ref !== undefined ||
+        agent !== undefined))
   ) {
     return refused("malformed");
   }
@@ -371,6 +415,13 @@ export async function verifyGitJobToken(
       return refused("access");
     }
   }
+  // A secret files token reads its commit's secret files and nothing else,
+  // and they are read with no other kind of token.
+  if (sf !== undefined) {
+    if (expect.secretFiles === undefined || expect.secretFiles !== sf) return refused("access");
+  } else if (expect.secretFiles !== undefined) {
+    return refused("access");
+  }
   return {
     ok: true,
     claims: {
@@ -382,6 +433,7 @@ export async function verifyGitJobToken(
       ...(ws !== undefined ? { workspace: ws } : {}),
       ...(ref !== undefined ? { ref } : {}),
       ...(agent !== undefined ? { agent } : {}),
+      ...(sf !== undefined ? { secretFiles: sf } : {}),
     },
   };
 }

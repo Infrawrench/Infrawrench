@@ -301,6 +301,11 @@ pub struct JobAccess {
     /// for the job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env_file: Option<EnvFileUse>,
+    /// `secret-files:`: the repository's secret files (`filter=iwsecret`)
+    /// the app decrypts at the run's commit and the runner writes into the
+    /// job's clone, by their paths relative to the repository's root.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub secret_files: Vec<String>,
 }
 
 /// A job's `env-file:`, checked: a path in the repository, the
@@ -337,6 +342,7 @@ impl JobAccess {
             && self.env_from.is_empty()
             && self.github_token.is_empty()
             && self.env_file.is_none()
+            && self.secret_files.is_empty()
     }
 
     /// The key a run request's `lent.github-token` has the token for this

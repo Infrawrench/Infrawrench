@@ -2374,6 +2374,104 @@ fn an_env_file_is_checked_where_it_is_written() {
 }
 
 #[test]
+fn secret_files_are_listed_for_the_app_by_path() {
+    let plan = parse(
+        r#"
+name: x
+jobs:
+  deploy:
+    using: env:bash@5
+    secret-files: [config/prod.yaml, deploy/id_ed25519]
+    run: ./deploy.sh
+  none:
+    using: env:bash@5
+    run: x
+"#,
+        &ctx(),
+    )
+    .unwrap();
+    let deploy = &plan.template("deploy").unwrap().access;
+    assert_eq!(
+        deploy.secret_files,
+        ["config/prod.yaml", "deploy/id_ed25519"]
+    );
+    // Named, so the app resolves it and a split run keeps it on its runner.
+    assert!(!deploy.is_empty());
+    // As the concurrency answer lists it, and left out when there is none.
+    let json = serde_json::to_value(deploy).unwrap();
+    assert_eq!(
+        json["secret-files"],
+        serde_json::json!(["config/prod.yaml", "deploy/id_ed25519"])
+    );
+    let none = &plan.template("none").unwrap().access;
+    assert!(none.is_empty());
+    assert!(
+        serde_json::to_value(none)
+            .unwrap()
+            .get("secret-files")
+            .is_none()
+    );
+}
+
+#[test]
+fn secret_files_are_checked_where_they_are_written() {
+    let job = |files: &str| {
+        format!("name: x\njobs:\n  a: {{ using: env:bash@5, run: x, secret-files: {files} }}\n")
+    };
+    let many = format!(
+        "[{}]",
+        (0..33)
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let long = format!("[{}]", "a".repeat(513));
+    for (yaml, needle) in [
+        (job("[]"), "names no file"),
+        (job(&many), "lists 33 files; the limit is 32"),
+        (job("[/etc/secret]"), "relative to the repository's root"),
+        (job("[a/../b]"), "without `.` or `..`"),
+        (job("[./a]"), "without `.` or `..`"),
+        (job("[a//b]"), "without `.` or `..`"),
+        (job("[config/]"), "no trailing `/`"),
+        (job("[\"config/*.yaml\"]"), "takes no glob"),
+        (job("[\"config/a?.yaml\"]"), "takes no glob"),
+        (job("[\"config/[ab].yaml\"]"), "takes no glob"),
+        (job("[\"config/{a,b}.yaml\"]"), "takes no glob"),
+        (job("[\"${{ vars.F }}\"]"), "the path is literal"),
+        (job("[\"a\\tb\"]"), "no control characters"),
+        (job("[.git/config]"), "is not a file of the repository"),
+        (job("[sub/.git/config]"), "is not a file of the repository"),
+        (job(&long), "a path has 1 to 512 bytes"),
+        (job("[a.yaml, a.yaml]"), "lists `a.yaml` twice"),
+        (job("a.yaml"), "invalid type"),
+        (
+            "name: x\njobs:\n  a: { using: env:bash@5, run: x, secret-files: [a.yaml], task-cache: true }\n"
+                .into(),
+            "a job with `secret-files:` cannot be task-cached",
+        ),
+        (
+            "name: x\njobs:\n  a: { cloud: gcp/vm, run: x, secret-files: [a.yaml] }\n".into(),
+            "a cloud job's machine gets the commit as an archive",
+        ),
+    ] {
+        assert_error(&yaml, needle);
+    }
+    // Each refusal is at the place it is written.
+    let errs = errors(&job("[/etc/secret]"));
+    assert!(
+        errs.iter().any(|e| e.contains("jobs.a.secret-files")),
+        "{errs:#?}"
+    );
+    // A path that only looks odd is a file all the same.
+    parse(
+        &job("[.env.production, \"deploy/id ed25519\", a/.gitignore]"),
+        &ctx(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn a_github_token_is_asked_for_by_permission() {
     let plan = parse(
         r#"

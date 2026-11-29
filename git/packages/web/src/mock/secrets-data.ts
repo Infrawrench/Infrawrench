@@ -6,14 +6,15 @@
  *
  * A reader is an administrator of the repository (a member of its
  * organisation, or its owner, while it is not archived) or someone on its
- * list. `acme/billing-events` lists jonas.
+ * list. `acme/billing-events` lists jonas, and lends its secret files to CI
+ * on `main`.
  */
 import type { UserRef } from "@infrawrench/git-contract";
-import { mockError, notFound } from "./define";
+import { conflict, mockError, notFound, unprocessable } from "./define";
 import { accessTo, currentUser, repositories, users, type RepositoryRecord } from "./db";
 import { entryAt, secretBlobOf, setSecretAccess, type GitFixture } from "./git";
 import { SECRET_STORE } from "./secrets-seed";
-import { daysAgo, organizationAccess, person } from "./settings-data";
+import { daysAgo, newId, organizationAccess, person } from "./settings-data";
 
 interface ReaderRecord {
   readonly user: UserRef;
@@ -21,8 +22,17 @@ interface ReaderRecord {
   readonly addedAt: string;
 }
 
+interface LendRecord {
+  readonly id: string;
+  readonly pattern: string;
+  readonly addedBy: UserRef | null;
+  readonly addedAt: string;
+}
+
 interface SecretState {
   readonly readers: ReaderRecord[];
+  /** The branch patterns CI is lent the secret files on. None means off. */
+  readonly lends: LendRecord[];
   /** Ids an administrator purged: never readable again. */
   readonly purged: Set<string>;
 }
@@ -32,11 +42,16 @@ const states = new Map<string, SecretState>();
 function stateOf(repo: RepositoryRecord): SecretState {
   let state = states.get(repo.id);
   if (!state) {
-    const seeded =
-      repo.owner.slug === "acme" && repo.name === "billing-events"
+    const billing = repo.owner.slug === "acme" && repo.name === "billing-events";
+    state = {
+      readers: billing
         ? [{ user: person("jonas"), addedBy: person("mara"), addedAt: daysAgo(3) }]
-        : [];
-    state = { readers: seeded, purged: new Set() };
+        : [],
+      lends: billing
+        ? [{ id: "lend_main", pattern: "main", addedBy: person("mara"), addedAt: daysAgo(2) }]
+        : [],
+      purged: new Set(),
+    };
     states.set(repo.id, state);
   }
   return state;
@@ -88,6 +103,55 @@ export function removeReader(repo: RepositoryRecord, username: string): void {
   const at = state.readers.findIndex((item) => item.user.username === username);
   if (at < 0) throw notFound("No such secret reader");
   state.readers.splice(at, 1);
+}
+
+/** The most branch patterns a repository may lend its secret files to CI on. */
+export const MAX_CI_LENDS = 50;
+
+export const ciLendsOf = (repo: RepositoryRecord): ReadonlyArray<LendRecord> => stateOf(repo).lends;
+
+/** Why `pattern` is not a branch pattern, in the server's words (server-core `git/secret-ci-lends.ts`). */
+function lendPatternProblem(pattern: string): string | null {
+  if (pattern.length === 0) return "A branch pattern cannot be empty.";
+  if (pattern.length > 200) return "A branch pattern is at most 200 characters.";
+  if (/[\s\u0000-\u001f\u007f]/.test(pattern)) {
+    return "A branch pattern has no spaces or control characters.";
+  }
+  if (pattern.startsWith("refs/")) {
+    return "Write the branch's name (`main`), not its ref (`refs/heads/main`).";
+  }
+  if (pattern.startsWith("/") || pattern.endsWith("/") || pattern.includes("//")) {
+    return "A branch pattern has no empty path segments.";
+  }
+  return null;
+}
+
+export function addCiLend(repo: RepositoryRecord, raw: string): LendRecord {
+  const pattern = raw.trim();
+  const problem = lendPatternProblem(pattern);
+  if (problem !== null) throw unprocessable(problem);
+  const { lends } = stateOf(repo);
+  if (lends.some((item) => item.pattern === pattern)) {
+    throw conflict(`Secret files are already lent to CI on ${pattern}`);
+  }
+  if (lends.length >= MAX_CI_LENDS) {
+    throw conflict("This repository lends secret files to CI on as many branch patterns as it may");
+  }
+  const lend = {
+    id: newId("lend"),
+    pattern,
+    addedBy: currentUser(),
+    addedAt: new Date().toISOString(),
+  };
+  lends.push(lend);
+  return lend;
+}
+
+export function removeCiLend(repo: RepositoryRecord, id: string): void {
+  const { lends } = stateOf(repo);
+  const at = lends.findIndex((item) => item.id === id);
+  if (at < 0) throw notFound("No such branch pattern");
+  lends.splice(at, 1);
 }
 
 /** The text of the file at `path` of a commit, or null when there is none or it is binary. */

@@ -500,16 +500,46 @@ export const gitSecretEvents = pgTable(
       .references(() => gitRepositories.id, { onDelete: "cascade" }),
     /** Who asked: a person, or the person an agent's session acts for. */
     userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
-    /** `reveal`, `diff`, `resolve` (a checkout's filter), `key` or `purge`. */
+    /** `reveal`, `diff`, `resolve` (a checkout's filter), `key`, `purge` or `ci` (lent to a run). */
     action: text("action").notNull(),
     path: text("path"),
     commitOid: text("commit_oid"),
-    /** What carried the request: `session`, `token`, `agent`, `job`. */
+    /** What carried the request: `session`, `token`, `agent`, `job`, or the CI run's id for `ci`. */
     via: text("via").notNull(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => ({
     repoCreatedIdx: index("git_secret_events_repo_created_idx").on(t.repositoryId, t.createdAt),
+  }),
+);
+
+/**
+ * Where a repository's secret files are lent to Infrawrench CI ("Lend secret
+ * files to CI"): one row per branch pattern an administrator allowed. No row
+ * means off. A trusted run (never a fork's) on a matching branch gets the
+ * files its jobs name in `secret-files:`, and a Terraform run the secret
+ * `*.tfvars` of its workspace's root. The app checks this at dispatch
+ * (`server-core/src/ci/secret-files.ts`) and the forge again before it
+ * answers, so a writer who can edit a pipeline cannot print a secret file
+ * from a branch nobody allowed.
+ */
+export const gitSecretCiLends = pgTable(
+  "git_secret_ci_lends",
+  {
+    id: text("id").primaryKey(),
+    repositoryId: text("repository_id")
+      .notNull()
+      .references(() => gitRepositories.id, { onDelete: "cascade" }),
+    /** A branch name or glob: `*` within a path segment, `**` across them. */
+    pattern: text("pattern").notNull(),
+    addedByUserId: text("added_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    addedAt: timestamp("added_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    repoPatternIdx: uniqueIndex("git_secret_ci_lends_repo_pattern_idx").on(
+      t.repositoryId,
+      t.pattern,
+    ),
   }),
 );
 

@@ -32,6 +32,16 @@
       "files": ["app/packages/server-core/edge/gateway-only-modules.json"],
       "from": ["test/e2e/harness.ts"],
       "why": "Bundles the Worker with the same gateway-only stubs as the app's edge build."
+    },
+    {
+      "files": ["git/packages/web/vite.config.ts"],
+      "from": ["src/ci/__tests__/routes.test.ts"],
+      "why": "Checks the development server proxies the internal CI secret files route the Worker's router serves."
+    },
+    {
+      "files": ["ci-runner/crates/iwci/tests/fixtures/secret-values.json"],
+      "from": ["src/review/__tests__/secret-values.test.ts"],
+      "why": "The masking rule's test cases, shared with the runner's port of it, which masks a CI job's secret files."
     }
   ]
 }

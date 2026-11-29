@@ -1534,6 +1534,13 @@
       "when": 1795970783674,
       "tag": "0218_git_ci_failures_to_agent",
       "breakpoints": true
+    },
+    {
+      "idx": 219,
+      "version": "7",
+      "when": 1795972297247,
+      "tag": "0219_git_secret_ci_lends",
+      "breakpoints": true
     }
   ]
 }

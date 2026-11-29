@@ -29,6 +29,11 @@ import {
   removeSecretReader,
 } from "../../db/secret-readers";
 import { userByUsername } from "../../db/users";
+import { addSecretCiLend, listSecretCiLends, removeSecretCiLend } from "../../db/secret-ci-lends";
+import {
+  MAX_SECRET_CI_LENDS,
+  secretCiLendPatternProblem,
+} from "@infrawrench/server-core/git/secret-ci-lends";
 import { hasAccess } from "../../auth/access";
 import { type SecretAccess, repoAccess, secretAccess } from "../../auth/repo-access";
 import type { Principal } from "../../auth/principal";
@@ -297,6 +302,54 @@ export const SecretsHandlers = HttpApiBuilder.group(GitApi, "secrets", (handlers
         const person = await userByUsername(params.username);
         if (!person || !(await removeSecretReader(cx.repo.repository.id, person.id))) {
           throw notFound("No such secret reader");
+        }
+        return ok;
+      }),
+    )
+    .handle(
+      "ciLends",
+      repoOp(async (cx) => {
+        const rows = await listSecretCiLends(cx.repo.repository.id);
+        const person = await peopleById(rows.map((row) => row.addedByUserId));
+        return {
+          lends: rows.map((row) => ({
+            id: row.id,
+            pattern: row.pattern,
+            addedBy: person(row.addedByUserId),
+            addedAt: iso(row.addedAt),
+          })),
+          limit: MAX_SECRET_CI_LENDS,
+        };
+      }),
+    )
+    .handle(
+      "addCiLend",
+      repoOp(async (cx, { payload }) => {
+        const pattern = payload.pattern.trim();
+        const problem = secretCiLendPatternProblem(pattern);
+        if (problem) throw unprocessable(problem);
+        const result = await addSecretCiLend(cx.repo.repository.id, pattern, cx.userId);
+        if ("refused" in result) {
+          throw conflict(
+            result.refused === "exists"
+              ? `Secret files are already lent to CI on ${pattern}`
+              : "This repository lends secret files to CI on as many branch patterns as it may",
+          );
+        }
+        const person = await peopleById([result.added.addedByUserId]);
+        return {
+          id: result.added.id,
+          pattern: result.added.pattern,
+          addedBy: person(result.added.addedByUserId),
+          addedAt: iso(result.added.addedAt),
+        };
+      }),
+    )
+    .handle(
+      "removeCiLend",
+      repoOp(async (cx, { params }) => {
+        if (!(await removeSecretCiLend(cx.repo.repository.id, params.id))) {
+          throw notFound("No such branch pattern");
         }
         return ok;
       }),

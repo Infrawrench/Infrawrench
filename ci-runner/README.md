@@ -210,6 +210,7 @@ everything through.
 | `env-from`     | Resource grants whose every exported key becomes an environment variable, by their CI name. The job's own `env:` wins.                                                                                              |
 | `github-token` | A GitHub token for the run's own repository with the permissions named (`{ contents: write, pull-requests: write }`), for gh, the API and `git push`. See [GitHub token](#github-token).                            |
 | `env-file`     | A `.infraenv` file whose variables the job gets, resolved by the app at the run's commit: a path or `{ path, environment, vars }`. See [Environment files](#environment-files).                                     |
+| `secret-files` | Secret files of the repository (`filter=iwsecret`) the job gets in its clone in place of their pointers, decrypted by the app at the run's commit: up to 32 literal paths. See [Secret files](#secret-files).       |
 
 Expressions in `name`, `cwd`, `args`, `run` and `env`, and in a service's
 `args`, `run`, `env` and `ready` `log` and `command`: `${{ matrix }}`,
@@ -409,8 +410,8 @@ in a plan or a report.
   it starts, with the app's reason ("staging is not lent to CI for
   acme/web on feature/x"), and so does an output it did not grant. A job of
   an untrusted run (a pull request from a fork) that names anything fails
-  the same way: "connections, SSH keys, resources, GitHub tokens and
-  environment files are never lent to an untrusted run".
+  the same way: "connections, SSH keys, resources, GitHub tokens,
+  environment files and secret files are never lent to an untrusted run".
 - **Only the job that names it.** Files are written into that job's own file
   system (mode `0600` unless the app says otherwise; a directory made for
   them, such as `~/.ssh`, is `0700`), never into the clone, the shared
@@ -568,6 +569,59 @@ other lend uses.
   another runner in a [split run](#split-runs).
 - `iwci run` reads it from `IWCI_LENT_FILE` like the rest of `lent` (the
   request's `env-files`, below), with `secret(...)` from `IWCI_SECRET_<NAME>`.
+
+### Secret files
+
+A repository on git.infrawrench.com can keep files encrypted
+(`filter=iwsecret` in `.gitattributes`): what is committed is a pointer, or
+a skeleton of a structured file with its values taken out, and only the
+people the repository allows read the plaintext. A job names the ones it
+needs, and gets their plaintext in its clone:
+
+```yaml
+jobs:
+  deploy:
+    using: env:bash-node@24
+    secret-files: [config/prod.yaml, deploy/id_ed25519]
+    run: ./deploy.sh
+```
+
+- **Up to 32 literal paths**, relative to the repository's root, each up to
+  512 bytes: no globs (`*`, `?`, `[ ]`, `{ }`), no `${{ }}`, no `.` or
+  `..` segments, no trailing `/` and nothing in `.git`. Each path once. The
+  app reads exactly these before the run starts (`POST /v1/concurrency`,
+  each job's `secret-files`).
+- **The app decides, never the pipeline.** A pipeline is anyone's who can
+  push, so naming a file asks for it and nothing more. At dispatch the app
+  reads the files at the run's commit from the forge's store only when the
+  repository's administrators turned on "Lend secret files to CI" for a
+  branch pattern that covers the run, and records each reveal; otherwise
+  the job fails before it starts, naming the file and the setting.
+- **In the clone, in place of the pointer.** Before the job's first step
+  the runner writes each file at its path in the job's own clone, mode
+  `0600`, after anything restored from a cache, so the job reads the
+  plaintext where the pointer was. Only the job that names it gets it;
+  every other job of the run sees the pointer. A file the commit put
+  behind a symbolic link, or a directory at its path, fails the job
+  rather than be written there, and so does a job without a clone
+  (`clone: false`).
+- **Never a change, an artifact, a download or a cache entry**, whatever
+  paths those name, even when the job rewrites the file: `changes: fail`
+  does not see it and `changes: commit` never commits it.
+- **Masked.** Each value is masked like a secret in the live log, the
+  job's output, its error messages and outputs, and its text downloads:
+  the whole file when it is secret as a whole, each line, and each
+  `key: value` or `KEY=value` value with and without its quotes, of 8
+  characters or more, which is the rule the forge masks agents' writes
+  with. A structured file's short values (a port) and its keys stay
+  readable.
+- **Never for a fork.** A pull request from a fork is sent none, and a job
+  of it with `secret-files:` fails as with any other lent name.
+- A job with `secret-files:` cannot be task-cached, is not shared with
+  another runner in a [split run](#split-runs), and cannot be a cloud job
+  (its machine gets the commit as an archive, with the pointers).
+- `iwci run` reads them from `IWCI_LENT_FILE` like the rest of `lent` (the
+  request's `secret-files`, below).
 
 ### Cloud jobs
 
@@ -5290,7 +5344,7 @@ A request body (for `runs` and `prepare`):
   "vars": { "REGION": "optional: for ${{ vars.<name> }}" },
   "no-task-cache": "optional: true runs every task-cache: job; passes still save",
   "trusted": "optional: false for a pull request from a fork; default false for a pull request, true otherwise",
-  "lent": "optional: connections, SSH keys and resource outputs lent to the jobs, by name (below)",
+  "lent": "optional: connections, SSH keys, resource outputs, environment files and secret files lent to the jobs, by name (below)",
   "split": "optional: { \"runner\": \"ci-1\" } shares the run; { \"of\": \"<run id>\", \"runner\": \"ci-2\" } helps another runner's run (below)",
   "notify": "optional, runs only: { \"url\": \"https://app.example/api/ci-notify/runs/<id>\", \"token\": \"<bearer>\" }; where to post each change of the run's state (below)"
 }
@@ -5342,6 +5396,12 @@ it is masked, and an untrusted run is given none of it:
     },
     "{\"path\":\".infraenv\"}": {
       "refused": "`CACHE_URL` in .infraenv reads restUrl of cache (upstash/redis), which is not granted to CI; grant cache to CI with the output restUrl for acme/web"
+    }
+  },
+  "secret-files": {
+    "config/prod.yaml": { "content": "<the plaintext, base64>", "mode": "structured" },
+    "deploy/id_ed25519": {
+      "refused": "secret files of acme/web are not lent to CI on feature/x; an administrator turns on Lend secret files to CI for the branch"
     }
   },
   "github-token": {
@@ -5403,11 +5463,22 @@ it is masked, and an untrusted run is given none of it:
   secret the request does not have fails the job. Up to 2,000 variables per
   file. A runner before 0.3.45 refuses a request with `env-files`, and a
   pipeline with `env-file:`, rather than run without them.
+- **Secret files** are keyed by their path relative to the repository's
+  root, exactly as a job's `secret-files:` lists it (the same rule applies
+  to the key). `content` is the file's bytes in standard base64 with
+  padding, at most 64 KiB decoded, and `mode` is how the forge stored it:
+  `file` (secret as a whole) or `structured` (keys kept visible), which
+  decides what is masked (see [Secret files](#secret-files)). A job is
+  given the entry for each path it names; one missing fails it as "secret
+  file `config/prod.yaml` was not lent to this run". A runner without
+  secret files refuses a request with `secret-files`, and a pipeline with
+  `secret-files:`, rather than run without them.
 - **Expiry.** `expires-at` (seconds since the Unix epoch), on any
   connection, key or token entry: a job that names it and starts less than
   a minute before then fails with that reason, and one whose timeout ends
   after it gets a note in its report.
-- Up to 64 entries of each kind; the whole body is at most 1 MiB.
+- Up to 64 entries of each kind; the whole body is at most 1 MiB, which
+  bounds a request's secret files together too.
 
 - **Notices.** With `notify`, the runner posts
   `{ "run": "<its id>", "state": "running" }` to `url`, with
@@ -5573,7 +5644,7 @@ it is masked, and an untrusted run is given none of it:
   it. `jobs` lists each
   job key that runs on a cloud account or is lent anything, which is what
   the app resolves before it dispatches the run:
-  `{ "key", "cloud"?: { "provider", "kind", "connection"?, "machine"?, "image"?, "region"?, "gpu"? }, "connections"?: [{ "name", "namespace"? }], "ssh-keys"?: [...], "resources"?: { "<name>": ["<output>", ...] }, "env-from"?: [...], "github-token"?: { "<permission>": "read" | "write" }, "env-file"?: { "path", "environment"?, "vars"?: { "<name>": "<value>" } } }`
+  `{ "key", "cloud"?: { "provider", "kind", "connection"?, "machine"?, "image"?, "region"?, "gpu"? }, "connections"?: [{ "name", "namespace"? }], "ssh-keys"?: [...], "resources"?: { "<name>": ["<output>", ...] }, "env-from"?: [...], "github-token"?: { "<permission>": "read" | "write" }, "env-file"?: { "path", "environment"?, "vars"?: { "<name>": "<value>" } }, "secret-files"?: ["<path>", ...] }`
   (a key is left out when empty; `cloud` holds the block as written, its
   `machine`, `image`, `region` and `gpu` possibly with `${{ matrix }}`
   still in them; `resources` includes what the job's services read). One

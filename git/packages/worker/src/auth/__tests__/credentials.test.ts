@@ -217,6 +217,7 @@ describe("CI job tokens", () => {
       workspaceId: null,
       ref: null,
       agentRef: null,
+      secretFilesCommit: null,
     });
   });
 
@@ -552,6 +553,64 @@ describe("authenticateRequest before any credential is looked up", () => {
     ]) {
       expect(apiAcceptsAgentTokens(path), path).toBe(false);
     }
+  });
+
+  it("refuses a secret files token on smart HTTP, raw files, the archive, Terraform and the API", async () => {
+    const commit = "c".repeat(40);
+    const minted = await mintJobToken(env.GIT_JOB_TOKEN_KEY, {
+      repositoryId: "repo_1",
+      write: false,
+      runId: "run_1",
+      secretFiles: commit,
+    });
+    const basic = { authorization: `Basic ${toBase64(utf8(`x-access-token:${minted}`))}` };
+    const bearer = { authorization: `Bearer ${minted}` };
+    // Raw files (nothing), smart HTTP and the JSON API (`refTokens`), Terraform
+    // (`workspaceTokens`), the MCP server and markers (`agentTokens`).
+    for (const options of [
+      {},
+      { refTokens: true },
+      { workspaceTokens: true },
+      { agentTokens: true },
+      { refTokens: true, agentTokens: true },
+    ]) {
+      for (const headers of [basic, bearer]) {
+        const result = await authenticateRequest(
+          request({ ...headers, "git-protocol": "version=2" }),
+          env,
+          options,
+        );
+        expect(result, JSON.stringify(options)).toMatchObject({
+          refused: true,
+          principal: { kind: "anonymous" },
+        });
+      }
+    }
+    const now = Math.floor(Date.now() / 1000);
+    // The archive names a commit: the same one does not open it.
+    expect(await verifyJobToken(env.GIT_JOB_TOKEN_KEY, minted, now, { commit })).toBeNull();
+    // Only the internal CI route, for that commit, takes it.
+    expect(
+      await verifyJobToken(env.GIT_JOB_TOKEN_KEY, minted, now, { secretFiles: commit }),
+    ).toMatchObject({ repositoryId: "repo_1", write: false, secretFilesCommit: commit });
+    expect(
+      await verifyJobToken(env.GIT_JOB_TOKEN_KEY, minted, now, { secretFiles: "d".repeat(40) }),
+    ).toBeNull();
+    // And that route takes no other token.
+    const plain = await mintJobToken(env.GIT_JOB_TOKEN_KEY, {
+      repositoryId: "repo_1",
+      write: true,
+    });
+    expect(
+      await verifyJobToken(env.GIT_JOB_TOKEN_KEY, plain, now, { secretFiles: commit }),
+    ).toBeNull();
+    await expect(
+      mintJobToken(env.GIT_JOB_TOKEN_KEY, {
+        repositoryId: "repo_1",
+        write: true,
+        secretFiles: commit,
+      }),
+    ).rejects.toThrow();
   });
 
   it("takes an agent's branch token on smart HTTP and its API paths, and nowhere else", async () => {

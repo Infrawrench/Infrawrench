@@ -35,7 +35,13 @@ export function valuesOf(mode: "file" | "structured", plaintext: string): string
       add(value);
       add(value.replace(/^["']|["']$/g, ""));
     } else if (mode === "structured") {
-      add(line.replace(/^\s*-\s+/, "").replace(/^["']|["'],?$/g, ""));
+      // Trimmed first, so an indented array item loses its quotes too.
+      add(
+        line
+          .trim()
+          .replace(/^-\s+/, "")
+          .replace(/^["']|["'],?$/g, ""),
+      );
     }
   }
   return [...out];

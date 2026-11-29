@@ -68,7 +68,7 @@ import { runsInOrganization } from "../../db/repositories";
 import { userByUsername } from "../../db/users";
 import { hasAccess } from "../../auth/access";
 import { appOrigin, siteOrigin } from "../../env";
-import { changedPaths, recordRun } from "../../events/terraform";
+import { changedPaths, recordRun, secretFileLister } from "../../events/terraform";
 import { RepoReaderError } from "../../repo/reader";
 import { principalName } from "../../terraform/access";
 import { type StateClientFactory, stateClient } from "../../terraform/client";
@@ -1028,7 +1028,9 @@ export const TerraformHandlers = HttpApiBuilder.group(GitApi, "terraform", (hand
           );
         }
         // Approved, it is queued and sent to Infrawrench CI.
-        const approved = await (await terraformCi()).approveTerraformRun(run.id, cx.userId);
+        const approved = await (
+          await terraformCi()
+        ).approveTerraformRun(run.id, cx.userId, { listSecretFiles: secretFileLister(cx.git) });
         if (!approved) throw conflict("This run is not waiting for approval");
         return (await runViews(cx, [approved], await workspacesById(cx)))[0]!;
       }),
@@ -1063,18 +1065,22 @@ export const TerraformHandlers = HttpApiBuilder.group(GitApi, "terraform", (hand
           throw unprocessable(`An apply runs on the head of ${branch}, the workspace's branch`);
         }
         const approver = payload.operation === "apply" && (await mayApprove(cx));
-        const id = await recordRun(workspace, {
-          kind: payload.operation,
-          trigger: "manual",
-          commitSha: commitOid,
-          // An apply is of the workspace's branch, whatever name its head was asked for by.
-          branch: payload.operation === "apply" || OID.test(ref) ? branch : ref,
-          pullNumber: null,
-          startedByUserId: cx.userId,
-          // Whoever may approve an apply has, by asking for it.
-          status: payload.operation === "plan" || approver ? "queued" : "awaiting_approval",
-          approvedByUserId: approver ? cx.userId : null,
-        });
+        const id = await recordRun(
+          workspace,
+          {
+            kind: payload.operation,
+            trigger: "manual",
+            commitSha: commitOid,
+            // An apply is of the workspace's branch, whatever name its head was asked for by.
+            branch: payload.operation === "apply" || OID.test(ref) ? branch : ref,
+            pullNumber: null,
+            startedByUserId: cx.userId,
+            // Whoever may approve an apply has, by asking for it.
+            status: payload.operation === "plan" || approver ? "queued" : "awaiting_approval",
+            approvedByUserId: approver ? cx.userId : null,
+          },
+          cx.git,
+        );
         const run = id ? await getTerraformRun(repository.id, id) : null;
         if (!run) throw notFound("No such run");
         return (await runViews(cx, [run], await workspacesById(cx)))[0]!;

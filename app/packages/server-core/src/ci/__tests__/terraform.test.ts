@@ -10,6 +10,7 @@ const {
   TERRAFORM_JOB_TOKEN_SECRET,
   initialApplyStatus,
   terraformCiRun,
+  isTfvars,
   terraformCommitStatus,
   terraformDispatchRefusal,
   terraformForkRefusal,
@@ -97,6 +98,20 @@ describe("a Terraform run's CI run", () => {
     expect(text).toContain("TF_VAR_region: eu-central-1");
     // A plan never applies.
     expect(text).not.toContain(" apply ");
+  });
+
+  it("names its root's secret tfvars as secret files, by path only", () => {
+    const values = terraformCiRun({
+      ...plan({}),
+      secretFiles: ["infra/prod/prod.tfvars", "infra/prod/extra.auto.tfvars.json"],
+    });
+    const text = values.pipelineText!;
+    expect(text).toContain("secret-files:");
+    expect(text).toContain("infra/prod/prod.tfvars");
+    expect(terraformCiRun(plan({})).pipelineText).not.toContain("secret-files:");
+    expect(
+      ["a.tfvars", "b.tfvars.json", "c.tf", "tfvars", "d.tfvars.bak"].filter(isTfvars),
+    ).toEqual(["a.tfvars", "b.tfvars.json"]);
   });
 
   it("names secrets in the pipeline and never holds one", () => {

@@ -56,6 +56,10 @@ describe("routeOf", () => {
       kind: "upload-file",
     });
     expect(routeOf("/-/uploads")).toEqual({ kind: "not-found" });
+    expect(routeOf("/-/ci/secret-files")).toEqual({ kind: "ci-secret-files", action: "read" });
+    expect(routeOf("/-/ci/secret-files/list")).toEqual({ kind: "ci-secret-files", action: "list" });
+    expect(routeOf("/-/ci/secret-files/x")).toEqual({ kind: "not-found" });
+    expect(routeOf("/-/ci")).toEqual({ kind: "not-found" });
     expect(routeOf("/-/anything")).toEqual({ kind: "not-found" });
   });
 
@@ -153,6 +157,7 @@ describe("serve", () => {
       "/acme/infra/raw/main/README.md",
       "/acme/infra/archive/main.zip",
       "/acme/infra/terraform/prod/state",
+      "/-/ci/secret-files",
     ]) {
       const response = await serve(request(path), withAssets, ctx, routes);
       expect(response.status, path).toBe(503);

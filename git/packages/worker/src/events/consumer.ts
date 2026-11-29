@@ -329,6 +329,7 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
     branch,
     oid: update.newOid,
     userId: cx.userId,
+    reader: cx.reader,
   });
 };
 

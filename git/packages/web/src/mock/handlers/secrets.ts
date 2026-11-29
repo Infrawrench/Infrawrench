@@ -4,12 +4,16 @@ import { accessTo, currentUser, findRepository, gitOf, requireUser } from "../db
 import { buildHunks, diffLines } from "../diff";
 import { resolveRef } from "../git";
 import {
+  addCiLend,
   addReader,
   administratorsOf,
   canReadSecrets,
+  ciLendsOf,
   committedText,
+  MAX_CI_LENDS,
   purge,
   readersOf,
+  removeCiLend,
   removeReader,
   requireAdministrator,
   requireSecretReader,
@@ -97,6 +101,25 @@ export default defineMockHandlers({
       requireUser();
       requireAdministrator(repo);
       removeReader(repo, params.username);
+      return ok;
+    },
+    ciLends: ({ params }) => {
+      const repo = findRepository(params.owner, params.repo);
+      requireUser();
+      requireAdministrator(repo);
+      return { lends: [...ciLendsOf(repo)], limit: MAX_CI_LENDS };
+    },
+    addCiLend: ({ params, payload }) => {
+      const repo = findRepository(params.owner, params.repo);
+      requireUser();
+      requireAdministrator(repo);
+      return addCiLend(repo, payload.pattern);
+    },
+    removeCiLend: ({ params }) => {
+      const repo = findRepository(params.owner, params.repo);
+      requireUser();
+      requireAdministrator(repo);
+      removeCiLend(repo, params.id);
       return ok;
     },
     purge: ({ params, payload }) => {

@@ -7,6 +7,9 @@
  */
 import { cleanSecretFile, importSecretKey } from "@infrawrench/client-core/git-secret-files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ciSecretFiles, listCiSecretFiles } from "../src/ci/secret-files";
+import type { JobTokenClaims } from "../src/auth/job-token";
+import type { RepositoryWithOwner } from "../src/db/repositories";
 import { tarArchive } from "../src/repo/do/archive";
 import { ReaderState, localRepoReader } from "../src/repo/queries";
 import type { RepoReader } from "../src/repo/reader";
@@ -161,6 +164,67 @@ describe.skipIf(!hasGit)("secret files on every surface that serves a file", () 
     expect(plan).toBeDefined();
     expect(reads).toBe(0);
     store.get = get;
+  });
+
+  it("lists CI's secret files without the canary, and lends them only with the opt-in and the commit's token", async () => {
+    const claims = (secretFilesCommit: string | null): JobTokenClaims => ({
+      repositoryId: "repo-1",
+      write: false,
+      runId: "run-1",
+      expiresAt: 0,
+      workspaceId: null,
+      ref: null,
+      agentRef: null,
+      secretFilesCommit,
+    });
+    const recorded: unknown[] = [];
+    const deps = (lending: boolean) => ({
+      verify: async (_token: string, expect: { secretFiles?: string }) =>
+        expect.secretFiles === undefined
+          ? claims(null)
+          : expect.secretFiles === head
+            ? claims(head)
+            : null,
+      repository: async () => ({ repository: { id: "repo-1" } }) as unknown as RepositoryWithOwner,
+      lendOn: async () => (lending ? { pattern: "feature" } : null),
+      reader: () => reader,
+      record: (events: readonly unknown[]) => recorded.push(...events),
+    });
+    const post = (path: string, body: unknown) =>
+      new Request(`https://git.example.test${path}`, {
+        method: "POST",
+        headers: { authorization: "Bearer iwj_test.token", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const listed = await listCiSecretFiles(
+      post("/-/ci/secret-files/list", { commit: head, directory: "config" }),
+      deps(true),
+    );
+    const list = (await listed.json()) as { files: unknown[] };
+    look("ci secret files list", list);
+    expect(list.files).toEqual([{ path: "config/prod.yaml", mode: "structured" }]);
+
+    const body = { commit: head, branch: "feature", paths: ["config/prod.yaml", "id_rsa"] };
+    const off = await ciSecretFiles(post("/-/ci/secret-files", body), deps(false));
+    expect(off.status).toBe(403);
+    look("ci secret files, lending off", await off.text());
+    const otherCommit = await ciSecretFiles(
+      post("/-/ci/secret-files", { ...body, commit: base }),
+      deps(true),
+    );
+    expect(otherCommit.status).toBe(401);
+    look("ci secret files, another commit", await otherCommit.text());
+    expect(recorded).toEqual([]);
+
+    const lent = await ciSecretFiles(post("/-/ci/secret-files", body), deps(true));
+    const files = ((await lent.json()) as { files: Array<{ path: string; content: string }> })
+      .files;
+    const text = (path: string) =>
+      Buffer.from(files.find((f) => f.path === path)!.content, "base64").toString("utf8");
+    expect(text("config/prod.yaml")).toContain(`${CANARY}-2`);
+    expect(text("id_rsa")).toBe(`${CANARY}-key-2\n`);
+    expect(recorded).toHaveLength(2);
+    look("ci secret files' record", recorded);
   });
 
   it("looked at every surface it means to", () => {

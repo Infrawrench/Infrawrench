@@ -348,6 +348,12 @@ pub struct Job {
     /// `{ path, environment, vars }`. The job's own `env:` wins.
     #[serde(default)]
     pub env_file: Option<EnvFileRef>,
+    /// Secret files of the repository (`filter=iwsecret`) the job gets in
+    /// its clone in place of their committed pointers, decrypted by the app
+    /// at the run's commit: literal paths relative to the repository's
+    /// root.
+    #[serde(default)]
+    pub secret_files: Option<Vec<String>>,
     /// Arguments for a tool (`builtin:` / `repo:`), as a list or one string
     /// split like a shell would split it (no expansion).
     #[serde(default)]

@@ -508,6 +508,21 @@
           "description": "A `.infraenv` file of the repository whose variables the job gets, resolved by the app when it sends the run from the file at the run's commit: literals as written, `resource()` references only when that resource and output are granted to CI for this repository and branch, and `secret()` from the repository's CI secrets (not the organisation's secrets). The job's own `env:` wins. Masked like secrets. Never for a pull request from a fork.",
           "oneOf": [{ "$ref": "#/$defs/envFilePath" }, { "$ref": "#/$defs/envFile" }]
         },
+        "secret-files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "not": {
+              "pattern": "^/|/$|[*?\\[\\]{}]|\\$\\{\\{|(^|/)\\.{1,2}(/|$)|//|(^|/)\\.git(/|$)"
+            }
+          },
+          "description": "Secret files of the repository (`filter=iwsecret` on git.infrawrench.com) the job gets in its clone in place of their committed pointers, decrypted by the app at the run's commit and written with mode 0600: literal paths relative to the repository's root, no globs. Only when the repository's administrators turned on \"Lend secret files to CI\" for the branch. Every value is masked. Never for a pull request from a fork; a job with it is never task-cached, and cannot be a cloud job."
+        },
         "args": {
           "description": "Arguments for a tool: a list, or one line split like a shell splits words (no expansion).",
           "oneOf": [

@@ -106,6 +106,11 @@ export interface CiJobAccess {
   githubToken?: Record<string, string>;
   /** `env-file:`: the `.infraenv` the job's variables come from (`ci/env-file.ts`). */
   envFile?: CiEnvFileUse;
+  /**
+   * `secret-files:`: the repository's secret files (`filter=iwsecret`) the
+   * job reads, by path from the repository's root (`ci/secret-files.ts`).
+   */
+  secretFiles?: string[];
   cloud?: Record<string, string>;
 }
 

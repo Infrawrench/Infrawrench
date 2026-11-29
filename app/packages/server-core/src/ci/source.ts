@@ -233,6 +233,12 @@ export async function mintGitJobToken(
      * every other ref). What an agent session working on a pull request holds.
      */
     ref?: string;
+    /**
+     * Reads this commit's secret files (its full id) and nothing else: only
+     * the forge's internal CI route takes it (`ci/secret-files.ts`). What a
+     * run's dispatch mints for its jobs' `secret-files:`. Always read-only.
+     */
+    secretFiles?: string;
   } = {},
 ): Promise<string> {
   const key = process.env["GIT_JOB_TOKEN_KEY"] ?? "";
@@ -248,6 +254,7 @@ export async function mintGitJobToken(
       ...(opts.commit !== undefined ? { commit: opts.commit } : {}),
       ...(opts.workspace !== undefined ? { workspace: opts.workspace } : {}),
       ...(opts.ref !== undefined ? { ref: opts.ref } : {}),
+      ...(opts.secretFiles !== undefined ? { secretFiles: opts.secretFiles } : {}),
     },
     now,
   );

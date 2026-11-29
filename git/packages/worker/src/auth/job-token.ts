@@ -41,6 +41,12 @@ export interface JobTokenClaims {
    * it (`api/agent-token.ts`), and nothing over Git authenticates it.
    */
   readonly agentRef: string | null;
+  /**
+   * The commit whose secret files the token reads, or null. Such a token is
+   * the app's, minted at a CI run's dispatch for its jobs' `secret-files:`,
+   * and only the internal CI route takes it (`ci/secret-files.ts`).
+   */
+  readonly secretFilesCommit: string | null;
 }
 
 export interface MintJobTokenOptions {
@@ -56,6 +62,8 @@ export interface MintJobTokenOptions {
   readonly ref?: string;
   /** Makes it an agent's token for one branch's markers (its full ref name). */
   readonly agent?: string;
+  /** Makes it a token for one commit's secret files (its full id). Read only. */
+  readonly secretFiles?: string;
 }
 
 export interface VerifyJobTokenOptions {
@@ -83,6 +91,12 @@ export interface VerifyJobTokenOptions {
    * archive, no raw file, no Terraform state.
    */
   readonly agent?: boolean;
+  /**
+   * The commit whose secret files the caller serves: the internal CI route,
+   * and only it. Everything else leaves this out, and a secret files token
+   * is then refused; with it, every other kind of token is.
+   */
+  readonly secretFiles?: string;
 }
 
 /** Mint a token. The app mints the ones runs use; this exists for tests and forge-side jobs. */
@@ -102,6 +116,7 @@ export const mintJobToken = async (key: string, options: MintJobTokenOptions): P
       ...(options.workspaceId !== undefined ? { workspace: options.workspaceId } : {}),
       ...(options.ref !== undefined ? { ref: options.ref } : {}),
       ...(options.agent !== undefined ? { agent: options.agent } : {}),
+      ...(options.secretFiles !== undefined ? { secretFiles: options.secretFiles } : {}),
     },
     now * 1000,
   );
@@ -128,6 +143,7 @@ export const verifyJobToken = async (
       ...(expect.workspace ? { workspace: ANY_GIT_JOB_TOKEN_WORKSPACE } : {}),
       ...(expect.ref ? { ref: ANY_GIT_JOB_TOKEN_REF } : {}),
       ...(expect.agent ? { agent: ANY_GIT_JOB_TOKEN_AGENT } : {}),
+      ...(expect.secretFiles !== undefined ? { secretFiles: expect.secretFiles } : {}),
     },
     now * 1000,
   );
@@ -144,5 +160,6 @@ export const verifyJobToken = async (
     workspaceId: claims.workspace ?? null,
     ref: claims.ref ?? null,
     agentRef: claims.agent ?? null,
+    secretFilesCommit: claims.secretFiles ?? null,
   };
 };

@@ -61,6 +61,7 @@ import { getOrgAccountClient } from "../org-accounts.js";
 import { getClientForResource } from "../peer-clients.js";
 import { ciPeerClient, tunnelRefusal, type CiPeerClient } from "./peers.js";
 import type { LentEnvFile } from "./env-file.js";
+import type { LentSecretFile } from "./secret-files.js";
 import type { GithubTokenEntry } from "./github-token.js";
 
 /** A value as the run request carries it: secret as a whole, or shown and secret parts. */
@@ -91,6 +92,8 @@ export interface Lent {
   "github-token"?: Record<string, GithubTokenEntry>;
   /** By `envFileKey` (`env-file.ts`). */
   "env-files"?: Record<string, LentEnvFile>;
+  /** By path from the repository's root (`secret-files.ts`). */
+  "secret-files"?: Record<string, LentSecretFile>;
 }
 
 /** What a run is, as lending checks it. */
@@ -127,9 +130,10 @@ export interface LendRecord {
   /**
    * `peer`: a resource lent as a connection of its peer plugin. `env-file`:
    * the variables of a `.infraenv`, by name (its resources are `resource`
-   * records of their own).
+   * records of their own). `secret-files`: a repository's secret files, by
+   * path, under the branch pattern that lends them.
    */
-  kind: "connection" | "ssh-key" | "resource" | "peer" | "env-file";
+  kind: "connection" | "ssh-key" | "resource" | "peer" | "env-file" | "secret-files";
   name: string;
   entityId: string;
   /** Who allowed it. */
@@ -189,7 +193,7 @@ export function needsLending(access: readonly CiJobAccess[] | null): boolean {
     names.sshKeys.size > 0 ||
     names.resources.size > 0 ||
     names.envFrom.size > 0 ||
-    access.some((j) => j.envFile !== undefined)
+    access.some((j) => j.envFile !== undefined || (j.secretFiles?.length ?? 0) > 0)
   );
 }
 
@@ -998,20 +1002,19 @@ function entrySize(entry: unknown): number {
  */
 export function fitLent(lent: Lent, baseBytes: number): Lent {
   const out: Lent = JSON.parse(JSON.stringify(lent)) as Lent;
+  type AnyEntry = LentEntry | LentResource | GithubTokenEntry | LentEnvFile | LentSecretFile;
   const maps = [
     out.connections,
     out["ssh-keys"],
     out.resources,
     out["github-token"],
     out["env-files"],
-  ].filter(
-    (m): m is Record<string, LentEntry | LentResource | GithubTokenEntry | LentEnvFile> =>
-      m !== undefined,
-  );
+    out["secret-files"],
+  ].filter((m) => m !== undefined) as Array<Record<string, AnyEntry>>;
   // `,"lent":` and a little room for the rest of the JSON punctuation.
   while (baseBytes + entrySize(out) + 16 > MAX_RUN_BODY_BYTES) {
     let largest: {
-      map: Record<string, LentEntry | LentResource | GithubTokenEntry | LentEnvFile>;
+      map: Record<string, AnyEntry>;
       name: string;
       size: number;
     } | null = null;
@@ -1048,7 +1051,9 @@ export async function auditLends(run: LendingRun, records: readonly LendRecord[]
               ? "ssh_key"
               : r.kind === "env-file"
                 ? "ci_env_file"
-                : "ci_resource_grant",
+                : r.kind === "secret-files"
+                  ? "git_repository"
+                  : "ci_resource_grant",
         entityId: r.entityId,
         metadata: {
           runId: run.id,

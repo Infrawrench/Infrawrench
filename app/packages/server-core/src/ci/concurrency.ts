@@ -260,6 +260,12 @@ export function accessFrom(answer: ResolvedPipelines): CiJobAccess[] {
       }
       const envFile = envFileFrom(job["env-file"]);
       if (envFile) entry.envFile = envFile;
+      if (Array.isArray(job["secret-files"])) {
+        const paths = (job["secret-files"] as unknown[]).filter(
+          (p): p is string => isString(p) && p.length > 0,
+        );
+        if (paths.length > 0) entry.secretFiles = [...new Set(paths)];
+      }
       if (typeof job["cloud"] === "object" && job["cloud"] !== null) {
         const cloud: Record<string, string> = {};
         for (const [k, v] of Object.entries(job["cloud"] as Record<string, unknown>)) {

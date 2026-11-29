@@ -15,5 +15,6 @@ pub mod runner;
 pub mod saves;
 pub mod schedule;
 pub mod sealed;
+pub mod secret_values;
 pub mod server;
 pub mod turbo;

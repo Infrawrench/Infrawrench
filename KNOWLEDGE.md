@@ -6460,7 +6460,7 @@ The map; `git/README.md` ("Secret files") has the design and `git/packages/worke
 - **CLI**: `infrawrench git secret` (`desktop/electron/cli/commands/git-secret.ts`, logic in `electron/cli/git-secret/`), the long-running Git filter with `delay` batching, textconv, merge driver and pre-push upload; plain Node, so it is in the standalone CLI too. An Electron cold start is about 0.9 s against 0.17 s for the standalone build; textconv and the merge driver start once per file, so a small Node bin like `@infrawrench/infraenv` is the proposal, not built.
 - **UI**: `git/packages/web` (`features/code/SecretFile.tsx`, `features/repo-settings/SecretFilesPage.tsx`, `lib/reveal.ts`, `lib/secret-tokens.ts`); revealed text lives in component state only.
 - **Agents**: an app agent session's branch token reads while its starter does (`git_agent_links`); trace entries and findings masked against the head's values (`review/secret-values.ts`); review briefs list the secret paths.
-- **Not built**: CI and Terraform lending, `git/SECRET-FILES-CI.md`.
+- **CI and Terraform**: a job's `secret-files:` (runner `iwci-spec`, `lent.rs`, written into the clone by `schedule.rs`, masked with `secret_values.rs`); the app's `server-core/src/ci/secret-files.ts` (fork refused before anything is read, opt-in `git_secret_ci_lends` matched with server-core `git/secret-ci-lends.ts`, `ci.lend` audit) and `terraform.ts` (the root's secret `*.tfvars`); the forge's `worker/src/ci/secret-files.ts` (`POST /-/ci/secret-files` with an `sf` job token, `/list` with a plain one). `git/SECRET-FILES-CI.md` is the plan and says where the build departs from it.
 
 ### Agents and MCP (`worker/src/mcp/`)
 

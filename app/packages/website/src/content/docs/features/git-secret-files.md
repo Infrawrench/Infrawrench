@@ -107,9 +107,32 @@ An agent must never put a secret file's value into anything it writes to the for
 
 The forge's own review agents read only the pointers and skeletons, and are told which files are secret.
 
-## CI
+## CI and Terraform runs
 
-Infrawrench CI does not lend secret files to jobs yet: a job's checkout holds the pointers, as a non-reader's does.
+A job's checkout holds the pointers, as a non-reader's does, unless the job names the files it needs and the repository lends them to CI:
+
+```yaml
+jobs:
+  deploy:
+    using: env:bash-node@24
+    secret-files: [config/prod.yaml, deploy/id_ed25519]
+    run: ./deploy.sh
+```
+
+`secret-files:` takes up to 32 paths from the repository's root, written out in full: no globs and no `${{ }}`. Before the job's first step each file is written into its checkout at its path, as a reader's checkout has it, readable by the job alone. A job that names no secret file gets none, so the rest of a pipeline is unaffected.
+
+The pipeline decides nothing, because anyone who can push can edit it. Two things do:
+
+- **The repository lends secret files to CI.** An administrator adds branch patterns under **Settings > Secret files > Lend secret files to CI** (`main`, `release/*`, `deploy/**`; `*` stops at `/` and `**` does not). With no pattern it is off, and a job that names a secret file on a branch no pattern covers fails before it starts, naming the file and the setting. Nothing is read.
+- **The run is trusted.** A branch proposed from a fork never gets secret files, whatever the patterns say: its jobs that name one fail before they start.
+
+<insert [The Lend secret files to CI section of a repository's Settings > Secret files, with the main and release/* patterns listed and the Add pattern field] here>
+
+Every value of a lent file is masked with `***` wherever the job's text goes: its log, its output, its errors, its `$IWCI_OUTPUT` and its text downloads. A file is never part of what a job commits back, its artifacts or a cache, and a job that names one is never task-cached. Each run that is lent files is recorded in the repository's record of reveals and in the organisation's audit log, by path and commit.
+
+A **Terraform run** gets the `*.tfvars` (and `*.tfvars.json`) directly in its workspace's root that are secret files, under the same rules: the pipeline the forge generates names them, never anyone who can push. Terraform prints a variable's value in a plan unless the variable is `sensitive`; the values are masked in the run's log either way.
+
+Removing a pattern takes effect from the next run. A run already sent has its files: rotate the secret.
 
 ## What is checked on push
 

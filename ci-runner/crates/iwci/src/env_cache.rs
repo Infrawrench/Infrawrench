@@ -173,11 +173,17 @@ pub fn save(
     store: &dyn Caches,
     active: &Active,
     fs: &JobFs,
+    lent: &std::collections::HashSet<PathBuf>,
     lines: &mut Vec<String>,
     saves: &mut crate::saves::Saves,
 ) {
     let name = &active.decl.name;
-    let entries = fs.entries_under(&[&active.decl.path]);
+    // Never a lent file or a secret file, wherever the cache is.
+    let entries: Vec<Entry> = fs
+        .entries_under(&[&active.decl.path])
+        .into_iter()
+        .filter(|e| !lent.contains(path_of(e)))
+        .collect();
     let now: BTreeMap<PathBuf, Kind> = entries.iter().map(kind).collect();
     if now == active.restored {
         lines.push(format!("env cache `{name}`: unchanged"));

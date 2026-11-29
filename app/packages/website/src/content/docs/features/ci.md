@@ -908,9 +908,30 @@ More about how the variables reach a job:
 - **Audited.** Each run that is given a file is recorded in the [audit log](../team-and-billing/audit-log.md) with the variable names and where each came from, never the values, along with a record per granted resource naming who granted it.
 - A job with `env-file:` cannot use `task-cache:`.
 
+### Secret files
+
+On git.infrawrench.com, a job can be given the repository's [secret files](./git-secret-files.md) by naming them:
+
+```yaml
+jobs:
+  deploy:
+    using: env:bash-node@24
+    secret-files: [config/prod.yaml, deploy/id_ed25519]
+    run: ./deploy.sh
+```
+
+Up to 32 paths from the repository's root, written out in full. Each is written into the job's checkout at its path before the first step, readable by the job alone, in place of the pointer the commit holds.
+
+- **Only where the repository lends them.** An administrator lists the branches under **Settings > Secret files > Lend secret files to CI** on git.infrawrench.com. On any other branch the job fails before it starts, naming the file and the setting.
+- **Never for a fork.** A branch proposed from a fork gets no secret file, and a job of it that names one fails.
+- **Masked.** Every value is masked in every log and output, and a file is never part of what a job commits, its artifacts, its downloads or a cache.
+- **All or nothing per file.** A file whose contents were purged, or that is larger than 64 KiB, fails the job with that reason.
+- **Audited.** Each run that is given secret files is recorded, with the paths and the commit, never the contents.
+- A job with `secret-files:` cannot use `task-cache:` or `cloud:`.
+
 ### When a job is refused
 
-A job that names something it may not have fails before it starts, saying why: "connection `staging` is not lent to CI for acme/web on feature/x", "resource `gke-prod` is not lent to CI for acme/web on feature/x", "prod-db is not granted to CI", which variable of an [environment file](#environment-files) is not granted, or, for a cloud job, which connection to opt in. It never runs with an empty value.
+A job that names something it may not have fails before it starts, saying why: "connection `staging` is not lent to CI for acme/web on feature/x", "resource `gke-prod` is not lent to CI for acme/web on feature/x", "prod-db is not granted to CI", which variable of an [environment file](#environment-files) is not granted, which [secret file](#secret-files) is not lent on the branch, or, for a cloud job, which connection to opt in. It never runs with an empty value.
 
 ## Caches
 

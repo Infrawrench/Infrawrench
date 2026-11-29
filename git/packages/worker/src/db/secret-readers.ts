@@ -64,7 +64,7 @@ export const removeSecretReader = async (
   return rows.length > 0;
 };
 
-export type SecretEventAction = "reveal" | "diff" | "resolve" | "key" | "purge";
+export type SecretEventAction = "reveal" | "diff" | "resolve" | "key" | "purge" | "ci";
 
 export interface SecretEvent {
   readonly repositoryId: string;

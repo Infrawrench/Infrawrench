@@ -55,6 +55,10 @@ Each workspace has:
 
 Linking an account is what lends it: a workspace's runs get short-lived credentials for the accounts linked here, and only those. That includes the plan of every branch of the repository, which runs that branch's Terraform code, so link accounts with the people who can push to the repository in mind. Linking takes admin access to the repository and `accounts:read` in the organization, and every lend is in the [audit log](../team-and-billing/audit-log.md).
 
+### Secret variable files
+
+A `*.tfvars` or `*.tfvars.json` directly in the workspace's directory that is a [secret file](./git-secret-files.md) is given to its runs in full, in place of its pointer, so Terraform reads it as it would on a reader's machine. It is given only on the branches the repository lends secret files to CI on (**Settings > Secret files > Lend secret files to CI**); on any other branch the run fails before it starts, naming the file and the setting. Its values are masked in the run's log, including where a plan prints a variable that is not `sensitive`.
+
 ## State
 
 Every workspace has an HTTP state backend at:

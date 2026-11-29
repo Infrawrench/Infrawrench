@@ -131,14 +131,37 @@ const record = async (workspace: Workspace, run: NewRun): Promise<string | null>
     return id;
   });
 
-/** Records a run and does what its first status asks. Null for a redelivery. */
-export const recordRun = async (workspace: Workspace, run: NewRun): Promise<string | null> => {
+/**
+ * The secret files directly in a directory at a commit, from the repository's
+ * own reader: what the generated pipeline names (`secret-files:`) for a
+ * root's secret `*.tfvars`. The Worker never asks its own public address.
+ */
+export const secretFileLister =
+  (reader: RepoReader) =>
+  async (sha: string, directory: string): Promise<string[]> => {
+    const { files } = await reader.secretFiles({ ref: sha });
+    const prefix = directory === "" ? "" : `${directory}/`;
+    return files
+      .map((file) => file.path)
+      .filter((path) => path.startsWith(prefix) && !path.slice(prefix.length).includes("/"));
+  };
+
+/**
+ * Records a run and does what its first status asks. Null for a redelivery.
+ * `reader` is the repository's, which lists the root's secret files.
+ */
+export const recordRun = async (
+  workspace: Workspace,
+  run: NewRun,
+  reader: RepoReader,
+): Promise<string | null> => {
   const id = await record(workspace, run);
   if (id === null) return null;
   try {
     const ci = await terraformCi();
-    if (run.status === "queued") await ci.startTerraformRun(id);
-    else if (run.status === "skipped") await ci.announceSkippedTerraformRun(id);
+    if (run.status === "queued") {
+      await ci.startTerraformRun(id, { listSecretFiles: secretFileLister(reader) });
+    } else if (run.status === "skipped") await ci.announceSkippedTerraformRun(id);
     else await ci.announceTerraformRun(id);
   } catch (error) {
     // Recorded: a queued run that did not start is started by the app's pass.
@@ -245,8 +268,8 @@ export const queuePullRequestPlans = async (input: {
   readonly userId: string | null;
   /** The head is in another repository, or in none. */
   readonly fromFork: boolean;
-  /** The base repository's reader, to see what the pull request changes. */
-  readonly reader?: RepoReader | undefined;
+  /** The base repository's reader, to see what the pull request changes and list its secret files. */
+  readonly reader: RepoReader;
   /** The head's repository, when it is not the base (a fork). */
   readonly headRepositoryId?: string | undefined;
 }): Promise<number> => {
@@ -274,16 +297,20 @@ export const queuePullRequestPlans = async (input: {
   let queued = 0;
   for (const workspace of workspaces) {
     if (touched !== null && !touched.has(workspace.rootPath)) continue;
-    const added = await recordRun(workspace, {
-      kind: "plan",
-      trigger: "pull-request",
-      commitSha: input.headOid,
-      branch: input.headRef,
-      pullNumber: input.pullNumber,
-      startedByUserId: input.userId,
-      status: reason === null ? "queued" : "skipped",
-      reason: reason ?? undefined,
-    });
+    const added = await recordRun(
+      workspace,
+      {
+        kind: "plan",
+        trigger: "pull-request",
+        commitSha: input.headOid,
+        branch: input.headRef,
+        pullNumber: input.pullNumber,
+        startedByUserId: input.userId,
+        status: reason === null ? "queued" : "skipped",
+        reason: reason ?? undefined,
+      },
+      input.reader,
+    );
     if (added !== null) queued++;
   }
   return queued;
@@ -297,21 +324,27 @@ export const queueMergeApplies = async (input: {
   readonly branch: string;
   readonly oid: string;
   readonly userId: string | null;
+  /** The repository's reader, to list a root's secret files. */
+  readonly reader: RepoReader;
 }): Promise<number> => {
   if (input.organizationId === null) return 0;
   const { initialApplyStatus } = await terraformCi();
   let queued = 0;
   for (const workspace of await workspacesOf(input.repositoryId)) {
     if ((workspace.branch ?? input.defaultBranch) !== input.branch) continue;
-    const added = await recordRun(workspace, {
-      kind: "apply",
-      trigger: "push",
-      commitSha: input.oid,
-      branch: input.branch,
-      pullNumber: null,
-      startedByUserId: input.userId,
-      status: initialApplyStatus(workspace),
-    });
+    const added = await recordRun(
+      workspace,
+      {
+        kind: "apply",
+        trigger: "push",
+        commitSha: input.oid,
+        branch: input.branch,
+        pullNumber: null,
+        startedByUserId: input.userId,
+        status: initialApplyStatus(workspace),
+      },
+      input.reader,
+    );
     if (added !== null) queued++;
   }
   return queued;

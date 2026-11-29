@@ -357,6 +357,42 @@ fn env_file_path_problem(path: &str) -> Option<&'static str> {
     }
 }
 
+/// The most paths one job's `secret-files:` may list.
+pub const MAX_SECRET_FILES: usize = 32;
+/// The longest a `secret-files:` path may be, in bytes.
+pub const MAX_SECRET_FILE_PATH: usize = 512;
+
+/// Why `path` is not a secret file's path: a literal path of a file
+/// relative to the repository's root, as Git names it. The runner checks a
+/// run request's `lent.secret-files` keys with the same rule.
+pub fn secret_file_path_problem(path: &str) -> Option<&'static str> {
+    if path.is_empty() || path.len() > MAX_SECRET_FILE_PATH {
+        Some("a path has 1 to 512 bytes")
+    } else if path.chars().any(char::is_control) {
+        Some("a path has no control characters")
+    } else if path.contains("${{") {
+        Some(
+            "the path is literal, so the app can read the file before the run starts; `${{ }}` is not allowed here",
+        )
+    } else if path.contains(['*', '?', '[', ']', '{', '}']) {
+        Some("names one file, so it takes no glob (`*`, `?`, `[ ]` or `{ }`)")
+    } else if path.ends_with('/') {
+        Some("names a file, not a directory, so it has no trailing `/`")
+    } else if path.starts_with('/')
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        Some(
+            "a path is relative to the repository's root, such as `config/prod.yaml`, without `.` or `..`",
+        )
+    } else if path.split('/').any(|seg| seg == ".git") {
+        Some("a path in `.git` is not a file of the repository")
+    } else {
+        None
+    }
+}
+
 /// A `.infraenv` environment's name: `[env.<name>]`.
 fn is_env_file_environment(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -1652,6 +1688,11 @@ impl Validator<'_> {
                 // anything the key can hold.
                 self.error(&at, "a job with `env-file:` cannot be task-cached");
             }
+            if job.secret_files.is_some() {
+                // Its files are read fresh for every run, from outside
+                // anything the key can hold, and their contents are secret.
+                self.error(&at, "a job with `secret-files:` cannot be task-cached");
+            }
         }
         let mut tools: Vec<ToolRef> = Vec::new();
         if !job.tools.is_empty() && tool.as_ref().is_some_and(|t| !t.is_env()) {
@@ -1988,6 +2029,12 @@ impl Validator<'_> {
         if matches!(job.changes, Some(raw::Changes::Commit(_))) {
             refuse("changes", not_yet("commits its changes"));
         }
+        if job.secret_files.is_some() {
+            refuse(
+                "secret-files",
+                "writes secret files into the runner's clone; a cloud job's machine gets the commit as an archive, with their pointers".into(),
+            );
+        }
     }
 
     /// `connections:`, `ssh-keys:`, `env-from:` and the resources the
@@ -2087,6 +2134,32 @@ impl Validator<'_> {
         }
         if let Some(file) = &job.env_file {
             access.env_file = self.env_file(&format!("{path}.env-file"), &file.entry());
+        }
+        if let Some(files) = &job.secret_files {
+            let at = format!("{path}.secret-files");
+            if files.is_empty() {
+                self.error(
+                    &at,
+                    "names no file; list the secret files the job reads, such as `[config/prod.yaml]`",
+                );
+            } else if files.len() > MAX_SECRET_FILES {
+                self.error(
+                    &at,
+                    format!(
+                        "lists {} files; the limit is {MAX_SECRET_FILES}",
+                        files.len()
+                    ),
+                );
+            }
+            for file in files {
+                if let Some(problem) = secret_file_path_problem(file) {
+                    self.error(&at, format!("`{file}`: {problem}"));
+                } else if access.secret_files.contains(file) {
+                    self.error(&at, format!("lists `{file}` twice"));
+                } else {
+                    access.secret_files.push(file.clone());
+                }
+            }
         }
         let services = match &job.services {
             Some(raw::Services::Map(m)) => m.values().map(|s| &s.env).collect(),

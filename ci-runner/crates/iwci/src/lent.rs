@@ -1,7 +1,8 @@
 //! What the app lends a run's jobs (`RunRequest::lent`): the credentials
 //! of Infrawrench connections (a kubeconfig, an SSH host entry), SSH keys,
 //! infrastructure resources' outputs, GitHub tokens for the run's own
-//! repository, and the variables of the repository's `.infraenv` files.
+//! repository, the variables of the repository's `.infraenv` files, and
+//! the plaintext of its secret files (`filter=iwsecret`).
 //!
 //! The runner holds no stored credential of its own. Before a run the app
 //! asks which names its jobs use (`POST /v1/concurrency`, each job's
@@ -17,15 +18,19 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use base64::Engine as _;
 use iwci_spec::JobAccess;
 use serde::Deserialize;
 
+use crate::secret_values::{SecretFileMode, values_of};
+
 /// The most entries each of a request's `connections`, `ssh-keys`,
-/// `resources` and `github-token` may have.
+/// `resources`, `github-token`, `env-files` and `secret-files` may have.
 pub const MAX_ENTRIES: usize = 64;
 /// The most files one connection or key may write.
 pub const MAX_FILES: usize = 16;
-/// The largest one value (a file's content, a variable, an output) may be.
+/// The largest one value (a file's content, a variable, an output, a
+/// secret file once decoded) may be.
 pub const MAX_VALUE_BYTES: usize = 64 << 10;
 /// The longest reason a refusal may give.
 pub const MAX_REASON: usize = 1024;
@@ -33,7 +38,7 @@ pub const MAX_REASON: usize = 1024;
 pub const DEFAULT_MODE: u32 = 0o600;
 
 /// Why a job of an untrusted run that names anything lent fails.
-pub const UNTRUSTED: &str = "connections, SSH keys, resources, GitHub tokens and environment files are never lent to an untrusted run (a pull request from a fork)";
+pub const UNTRUSTED: &str = "connections, SSH keys, resources, GitHub tokens, environment files and secret files are never lent to an untrusted run (a pull request from a fork)";
 
 /// The longest key `lent.env-files` may have ([`iwci_spec::EnvFileUse::key`]).
 pub const MAX_ENV_FILE_KEY: usize = 8 << 10;
@@ -63,6 +68,10 @@ pub struct Lent {
     /// says, resolved by the app from the file at the run's commit.
     #[serde(default)]
     pub env_files: BTreeMap<String, LentEnvFile>,
+    /// Each secret file jobs name in `secret-files:`, by its path relative
+    /// to the repository's root, decrypted by the app at the run's commit.
+    #[serde(default)]
+    pub secret_files: BTreeMap<String, LentSecretFile>,
 }
 
 /// Names only, so logging a request cannot print a value.
@@ -77,6 +86,10 @@ impl std::fmt::Debug for Lent {
                 &self.github_token.keys().collect::<Vec<_>>(),
             )
             .field("env_files", &self.env_files.keys().collect::<Vec<_>>())
+            .field(
+                "secret_files",
+                &self.secret_files.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -143,6 +156,31 @@ pub struct LentEnvFile {
     pub secrets: BTreeMap<String, String>,
     #[serde(default)]
     pub refused: Option<String>,
+}
+
+/// A secret file's plaintext as the app read it for the run, or why the
+/// job may not have it: `{ "content", "mode" }` or `{ "refused" }`.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LentSecretFile {
+    /// The file's bytes in standard base64, with padding.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// How the forge stored it, which decides what of it is masked.
+    #[serde(default)]
+    pub mode: Option<SecretFileMode>,
+    #[serde(default)]
+    pub refused: Option<String>,
+}
+
+impl LentSecretFile {
+    /// The file's bytes, when it was lent and its content decodes.
+    fn bytes(&self) -> Option<Vec<u8>> {
+        self.refused.is_none().then_some(())?;
+        base64::engine::general_purpose::STANDARD
+            .decode(self.content.as_ref()?)
+            .ok()
+    }
 }
 
 /// A value: a string, which is secret as a whole, or a list of parts that
@@ -258,6 +296,7 @@ impl Lent {
             && self.resources.is_empty()
             && self.github_token.is_empty()
             && self.env_files.is_empty()
+            && self.secret_files.is_empty()
     }
 
     /// Checks a request's material: names, sizes, variables and paths.
@@ -355,6 +394,29 @@ impl Lent {
                 }
             }
         }
+        if self.secret_files.len() > MAX_ENTRIES {
+            return Err(format!("over {MAX_ENTRIES} secret files"));
+        }
+        for (path, file) in &self.secret_files {
+            if let Some(problem) = iwci_spec::secret_file_path_problem(path) {
+                return Err(format!("secret file `{path}`: {problem}"));
+            }
+            let what = format!("secret file `{path}`");
+            match (&file.refused, &file.content, &file.mode) {
+                (Some(reason), None, None) => reason_ok(&what, reason)?,
+                (Some(_), _, _) => return Err(format!("{what}: is refused and lent at once")),
+                (None, Some(_), Some(_)) => match file.bytes() {
+                    None => return Err(format!("{what}: `content` is not standard base64")),
+                    Some(bytes) if bytes.len() > MAX_VALUE_BYTES => {
+                        return Err(format!("{what}: is over {} KiB", MAX_VALUE_BYTES >> 10));
+                    }
+                    Some(_) => {}
+                },
+                (None, _, _) => {
+                    return Err(format!("{what}: has `content` and `mode`, or `refused`"));
+                }
+            }
+        }
         for (name, resource) in &self.resources {
             let what = format!("resource `{name}`");
             if !name_ok(name) {
@@ -405,6 +467,13 @@ impl Lent {
                 out.extend(v.secrets().into_iter().cloned());
             }
         }
+        // A secret file's values as the forge masks them: the whole file
+        // when it is secret as a whole, each line, and each value.
+        for f in self.secret_files.values() {
+            if let (Some(mode), Some(bytes)) = (f.mode, f.bytes()) {
+                out.extend(values_of(mode, &String::from_utf8_lossy(&bytes)));
+            }
+        }
         out
     }
 
@@ -441,6 +510,10 @@ pub struct ForJob {
     /// What its report should say: lent material that stops working before
     /// the job's timeout.
     pub notes: Vec<String>,
+    /// Each secret file the job names, by its path relative to the
+    /// repository's root, and its plaintext: written into the job's clone,
+    /// unlike `files`, which never go there.
+    pub secret_files: Vec<(String, Vec<u8>)>,
 }
 
 /// Whole minutes, rounded up, for a reason a person reads.
@@ -452,9 +525,10 @@ fn minutes(secs: u64) -> String {
 }
 
 /// What `access` names, from `lent`, or the reason the job fails: a name
-/// the request did not supply or refused, material that has expired (`now`
-/// is seconds since the Unix epoch), an environment file's secret the run
-/// does not have in `secrets`, or any name at all in an untrusted run.
+/// or a secret file the request did not supply or refused, material that
+/// has expired (`now` is seconds since the Unix epoch), an environment
+/// file's secret the run does not have in `secrets`, or any name at all in
+/// an untrusted run.
 /// Material that expires before `timeout` is up is given, with a note.
 pub fn for_job(
     lent: &Lent,
@@ -571,6 +645,20 @@ pub fn for_job(
             out.env.retain(|(e, _)| *e != k);
             out.env.push((k, v));
         }
+    }
+    for path in &access.secret_files {
+        let file = lent
+            .secret_files
+            .get(path)
+            .ok_or_else(|| format!("secret file `{path}` was not lent to this run"))?;
+        if let Some(reason) = &file.refused {
+            return Err(reason.clone());
+        }
+        // `check` made sure it decodes.
+        let content = file
+            .bytes()
+            .ok_or_else(|| format!("secret file `{path}` was not lent to this run"))?;
+        out.secret_files.push((path.clone(), content));
     }
     // Every output the job reads, checked now, so a refusal fails the job
     // before anything starts rather than when its value is filled in.
@@ -973,6 +1061,181 @@ mod tests {
             super::for_job(&lent, &job, false, &secrets, NOW, TEN_MINUTES).unwrap_err(),
             UNTRUSTED
         );
+    }
+
+    /// As the app lends secret files: a structured YAML file, a private
+    /// key secret as a whole, and one the repository does not lend to CI.
+    fn secret_files_lent() -> Lent {
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        lent(&format!(
+            r#"{{"secret-files": {{
+                "config/prod.yaml": {{ "content": "{}", "mode": "structured" }},
+                "deploy/id_ed25519": {{ "content": "{}", "mode": "file" }},
+                "config/other.yaml": {{ "refused": "secret files are not lent to CI for acme/web on feature/x" }}
+            }}}}"#,
+            b64("database:\n  password: \"pw-canary-1234\"\n  port: 5432\n"),
+            b64(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n-----END OPENSSH PRIVATE KEY-----\n"
+            ),
+        ))
+    }
+
+    fn secret_files_access(paths: &[&str]) -> JobAccess {
+        JobAccess {
+            secret_files: paths.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_secret_file_is_given_by_its_path_and_its_values_are_masked() {
+        let lent = secret_files_lent();
+        let got = for_job(
+            &lent,
+            &secret_files_access(&["deploy/id_ed25519", "config/prod.yaml"]),
+            true,
+            NOW,
+            TEN_MINUTES,
+        )
+        .unwrap();
+        // In the order the job names them, as bytes, never as lent files
+        // outside the clone or variables.
+        assert_eq!(
+            got.secret_files
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>(),
+            ["deploy/id_ed25519", "config/prod.yaml"]
+        );
+        assert!(got.secret_files[1].1.starts_with(b"database:\n"));
+        assert!(got.files.is_empty() && got.env.is_empty());
+
+        let masked = lent.secret_values();
+        assert!(masked.contains(&"pw-canary-1234".to_string()));
+        assert!(masked.contains(&"\"pw-canary-1234\"".to_string()));
+        assert!(masked.contains(&"b3BlbnNzaC1rZXktdjEAAAAABG5vbmU".to_string()));
+        // The key's whole file, since it is secret as a whole; not a
+        // structured file's short values.
+        assert!(
+            masked
+                .iter()
+                .any(|v| v.contains('\n') && v.contains("OPENSSH"))
+        );
+        assert!(!masked.contains(&"5432".to_string()));
+        let shown = format!("{lent:?}");
+        assert!(shown.contains("config/prod.yaml") && !shown.contains("pw-canary"));
+        assert!(!shown.contains("cHctY2FuYXJ5"));
+
+        // Refused, not lent, or an untrusted run: the job fails.
+        assert_eq!(
+            for_job(
+                &lent,
+                &secret_files_access(&["config/prod.yaml", "config/other.yaml"]),
+                true,
+                NOW,
+                TEN_MINUTES
+            )
+            .unwrap_err(),
+            "secret files are not lent to CI for acme/web on feature/x"
+        );
+        assert_eq!(
+            for_job(
+                &lent,
+                &secret_files_access(&["config/missing.yaml"]),
+                true,
+                NOW,
+                TEN_MINUTES
+            )
+            .unwrap_err(),
+            "secret file `config/missing.yaml` was not lent to this run"
+        );
+        assert_eq!(
+            for_job(
+                &lent,
+                &secret_files_access(&["config/prod.yaml"]),
+                false,
+                NOW,
+                TEN_MINUTES
+            )
+            .unwrap_err(),
+            UNTRUSTED
+        );
+        assert!(UNTRUSTED.contains("secret files"));
+        assert!(!lent.is_empty());
+    }
+
+    #[test]
+    fn a_secret_file_request_is_checked_before_the_run_starts() {
+        let big = base64::engine::general_purpose::STANDARD.encode(vec![b'x'; MAX_VALUE_BYTES + 1]);
+        let just = base64::engine::general_purpose::STANDARD.encode(vec![b'x'; MAX_VALUE_BYTES]);
+        let many: serde_json::Map<String, serde_json::Value> = (0..=MAX_ENTRIES)
+            .map(|i| (format!("f{i}"), serde_json::json!({ "refused": "no" })))
+            .collect();
+        for (json, needle) in [
+            (
+                serde_json::json!({ "/etc/passwd": { "content": "eA==", "mode": "file" } }),
+                "relative to the repository's root",
+            ),
+            (
+                serde_json::json!({ "a/../b": { "content": "eA==", "mode": "file" } }),
+                "without `.` or `..`",
+            ),
+            (
+                serde_json::json!({ "config/*.yaml": { "content": "eA==", "mode": "file" } }),
+                "takes no glob",
+            ),
+            (
+                serde_json::json!({ ".git/config": { "content": "eA==", "mode": "file" } }),
+                "not a file of the repository",
+            ),
+            (
+                serde_json::json!({ "a": { "refused": "no", "content": "eA==", "mode": "file" } }),
+                "refused and lent at once",
+            ),
+            (
+                serde_json::json!({ "a": { "refused": " " } }),
+                "reason has 1 to",
+            ),
+            (
+                serde_json::json!({ "a": { "content": "not base64!", "mode": "file" } }),
+                "not standard base64",
+            ),
+            (
+                serde_json::json!({ "a": { "content": "eA", "mode": "file" } }),
+                "not standard base64",
+            ),
+            (
+                serde_json::json!({ "a": { "content": big, "mode": "file" } }),
+                "is over 64 KiB",
+            ),
+            (
+                serde_json::json!({ "a": { "content": "eA==" } }),
+                "has `content` and `mode`, or `refused`",
+            ),
+            (
+                serde_json::json!({ "a": {} }),
+                "has `content` and `mode`, or `refused`",
+            ),
+            (serde_json::Value::Object(many), "over 64 secret files"),
+        ] {
+            let lent: Lent =
+                serde_json::from_value(serde_json::json!({ "secret-files": json })).unwrap();
+            let err = lent.check().unwrap_err();
+            assert!(err.contains(needle), "{json}: {err}");
+        }
+        let lent: Lent = serde_json::from_value(serde_json::json!({
+            "secret-files": { "a": { "content": just, "mode": "structured" } }
+        }))
+        .unwrap();
+        lent.check().unwrap();
+        for bad in [
+            serde_json::json!({ "a": { "content": "eA==", "mode": "binary" } }),
+            serde_json::json!({ "a": { "content": "eA==", "mode": "file", "path": "/x" } }),
+        ] {
+            assert!(
+                serde_json::from_value::<Lent>(serde_json::json!({ "secret-files": bad })).is_err()
+            );
+        }
     }
 
     #[test]

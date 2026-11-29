@@ -44,6 +44,7 @@ const database = lazy(() => import("./db/client"));
 const terraform = lazy(() => import("./terraform/mount"));
 const mcp = lazy(() => import("./mcp/mount"));
 const og = lazy(() => import("./og/mount"));
+const ci = lazy(() => import("./ci/mount"));
 
 /** How long after a page's shell the API starts loading on its isolate (`routes.page`). */
 const WARM_AFTER_SHELL_MS = 20;
@@ -89,6 +90,10 @@ const routes: Routes = {
     (await terraform()).stateFetch(request, env, ctx, route),
   terraformPlan: async (request, env, ctx, route) =>
     (await terraform()).planFetch(request, env, ctx, route),
+
+  // A CI run's secret files, read by the app at the run's dispatch (`ci/secret-files.ts`).
+  ciSecretFiles: async (request, env, ctx, route) =>
+    (await ci()).ciSecretFilesFetch(request, env, ctx, route),
 
   // The MCP server agents connect to. Its tools call the API above, in this process (`mcp/mount.ts`).
   mcp: async (request, env, ctx) => {

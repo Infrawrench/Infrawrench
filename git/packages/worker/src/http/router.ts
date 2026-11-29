@@ -18,6 +18,7 @@
  * | `/-/avatar/:namespaceId/:name`               | `avatar`          |
  * | `/-/uploads/:repositoryId/:name`             | `upload-file`     |
  * | `/-/og/:version[/...]`                       | `og-image`        |
+ * | `/-/ci/secret-files[/list]`                  | `ci-secret-files` |
  * | `/mcp`                                       | `mcp`             |
  * | `/oauth/authorize`, `/token`, `/register`, `/revoke` | `oauth`   |
  * | `/.well-known/...`                           | `well-known`      |
@@ -33,6 +34,7 @@
 import {
   AUTH_PATHS,
   AVATAR_PATH,
+  CI_SECRET_FILES_PATH,
   IMAGE_PROXY_PATH,
   MCP_PATH,
   OAUTH_PATHS,
@@ -73,6 +75,7 @@ export type Route =
   | ({ readonly kind: "upload" } & RepoPath)
   | { readonly kind: "upload-file" }
   | { readonly kind: "og-image" }
+  | { readonly kind: "ci-secret-files"; readonly action: "read" | "list" }
   | { readonly kind: "mcp" }
   | { readonly kind: "oauth"; readonly action: "authorize" | "token" | "register" | "revoke" }
   | { readonly kind: "well-known" }
@@ -97,6 +100,10 @@ export const routeOf = (pathname: string): Route => {
     if (pathname.startsWith(`${AVATAR_PATH}/`)) return { kind: "avatar" };
     if (pathname.startsWith(`${UPLOAD_FILE_PATH}/`)) return { kind: "upload-file" };
     if (pathname.startsWith(`${OG_IMAGE_PATH}/`)) return { kind: "og-image" };
+    if (pathname === CI_SECRET_FILES_PATH) return { kind: "ci-secret-files", action: "read" };
+    if (pathname === `${CI_SECRET_FILES_PATH}/list`) {
+      return { kind: "ci-secret-files", action: "list" };
+    }
     return { kind: "not-found" };
   }
   if (first === "auth") {
@@ -206,6 +213,8 @@ export interface Routes {
   readonly uploadFile?: Handler<Extract<Route, { kind: "upload-file" }>>;
   /** `/-/og/<version>/...`: a page's link preview image (`og/mount.ts`). */
   readonly ogImage?: Handler<Extract<Route, { kind: "og-image" }>>;
+  /** `/-/ci/secret-files[/list]`: a CI run's secret files, for the app (`ci/mount.ts`). */
+  readonly ciSecretFiles?: Handler<Extract<Route, { kind: "ci-secret-files" }>>;
   /**
    * A page of the UI: its shell as the asset layer answered it, given back
    * with the page's link preview tags (`og/mount.ts`). Only a `GET` the shell
@@ -303,6 +312,10 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
       return routes.ogImage
         ? routes.ogImage(request, env, ctx, route)
         : Promise.resolve(text("Not Found\n", 404));
+    case "ci-secret-files":
+      return routes.ciSecretFiles
+        ? routes.ciSecretFiles(request, env, ctx, route)
+        : Promise.resolve(notReady("Secret files for CI"));
     case "mcp":
       return routes.mcp
         ? routes.mcp(request, env, ctx, route)

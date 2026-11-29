@@ -43,9 +43,12 @@ const GATEWAY_ONLY = fileURLToPath(
  * megabytes at once is a reach worth looking at before it ships. It reached
  * 6 999 039 bytes of the 7 000 000 it was first held to with push mirrors
  * and issue import; the pack serving of #1447 added 16 kB of the forge's own
- * code and the bound moved with it.
+ * code and the bound moved with it. It reached 7 509 483 with secret files in
+ * CI (about 30 kB: the internal CI route, its settings and server-core's
+ * lending rules, which the Terraform path reaches) on top of handing failed
+ * CI to agents (12 kB), and moved to 7 600 000.
  */
-const MAX_BUNDLE_BYTES = 7_500_000;
+const MAX_BUNDLE_BYTES = 7_600_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [

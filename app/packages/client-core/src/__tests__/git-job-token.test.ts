@@ -314,6 +314,69 @@ describe("git job tokens", () => {
     }
   });
 
+  it("keeps a secret files token to its commit's secret files, and refuses it everywhere else", async () => {
+    const commit = "d".repeat(40);
+    const token = await signGitJobToken(KEY, claims({ secretFiles: commit }), NOW);
+    expect(await verifyGitJobToken(KEY, token, { secretFiles: commit }, NOW)).toEqual({
+      ok: true,
+      claims: claims({ secretFiles: commit }),
+    });
+    // Another commit's files.
+    expect(await verifyGitJobToken(KEY, token, { secretFiles: "e".repeat(40) }, NOW)).toEqual({
+      ok: false,
+      reason: "access",
+    });
+    // Smart HTTP (plain, or confining a branch), raw files, an archive, a
+    // workspace's state and an agent's markers all refuse it.
+    const others: Parameters<typeof verifyGitJobToken>[2][] = [
+      {},
+      { access: "read" as const },
+      { ref: ANY_GIT_JOB_TOKEN_REF },
+      { commit },
+      { workspace: ANY_GIT_JOB_TOKEN_WORKSPACE },
+      { agent: ANY_GIT_JOB_TOKEN_AGENT },
+    ];
+    for (const expect_ of others) {
+      expect(await verifyGitJobToken(KEY, token, expect_, NOW)).toEqual({
+        ok: false,
+        reason: "access",
+      });
+    }
+    // The route that serves secret files takes no other kind of token.
+    const plain = await signGitJobToken(KEY, claims(), NOW);
+    expect(await verifyGitJobToken(KEY, plain, { secretFiles: commit }, NOW)).toEqual({
+      ok: false,
+      reason: "access",
+    });
+    const archive = await signGitJobToken(KEY, claims({ commit }), NOW);
+    expect(await verifyGitJobToken(KEY, archive, { secretFiles: commit }, NOW)).toEqual({
+      ok: false,
+      reason: "access",
+    });
+  });
+
+  it("does not sign a secret files token that writes, is bound to anything else, or names no commit", async () => {
+    const commit = "d".repeat(40);
+    await expect(
+      signGitJobToken(KEY, claims({ secretFiles: commit, access: "write" }), NOW),
+    ).rejects.toThrow();
+    await expect(
+      signGitJobToken(KEY, claims({ secretFiles: commit, commit }), NOW),
+    ).rejects.toThrow();
+    await expect(
+      signGitJobToken(KEY, claims({ secretFiles: commit, workspace: "ws-1" }), NOW),
+    ).rejects.toThrow();
+    await expect(
+      signGitJobToken(KEY, claims({ secretFiles: commit, ref: "refs/heads/main" }), NOW),
+    ).rejects.toThrow();
+    await expect(
+      signGitJobToken(KEY, claims({ secretFiles: commit, agent: "refs/heads/main" }), NOW),
+    ).rejects.toThrow();
+    for (const bad of ["main", "D".repeat(40), "d".repeat(39)]) {
+      await expect(signGitJobToken(KEY, claims({ secretFiles: bad }), NOW), bad).rejects.toThrow();
+    }
+  });
+
   it("takes only plain branch names as a token's ref", () => {
     for (const good of ["refs/heads/main", "refs/heads/work/fix-1", "refs/heads/a.b_c-d"]) {
       expect(isGitJobTokenRef(good), good).toBe(true);

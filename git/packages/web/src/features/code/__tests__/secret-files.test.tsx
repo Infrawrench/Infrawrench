@@ -2,7 +2,8 @@
  * Secret files against the dev mock, through the real router: the lock in a
  * listing, a skeleton's masked values, a reveal that stays in the page, a
  * whole file's page, the blame a non-reader gets, a commit's diff, a file's
- * history with its purge, Settings > Secret files and the merge box of a
+ * history with its purge, Settings > Secret files (its readers and the
+ * branch patterns CI is lent them on) and the merge box of a
  * branch that conflicts on them (`mock/secrets-seed.ts`).
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -234,6 +235,66 @@ describe("Settings > Secret files", () => {
       screen.getByRole("link", { name: /Secret files in the docs/ }).getAttribute("href"),
     ).toBe("https://infrawrench.com/docs/features/git-secret-files");
     expect(screen.getByRole("link", { name: "Secret files" })).toBeTruthy();
+  });
+});
+
+describe("Settings > Secret files, lending to CI", () => {
+  const patterns = () =>
+    screen.findByRole("table", { name: "Branch patterns CI is lent the secret files on" }, wait);
+
+  it("lists the branch patterns CI is lent the secret files on", async () => {
+    open(`${REPO}/settings/secrets`);
+    const table = await patterns();
+    expect(within(table).getByText("main")).toBeTruthy();
+    expect(within(table).getByRole("button", { name: "Remove main" })).toBeTruthy();
+    expect(screen.getByText("1 of 50")).toBeTruthy();
+  });
+
+  it("adds a pattern, then removes it once asked", async () => {
+    open(`${REPO}/settings/secrets`);
+    await patterns();
+    fireEvent.change(screen.getByLabelText("Branch pattern"), {
+      target: { value: " release/* " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add pattern" }));
+    expect(await within(await patterns()).findByText("release/*", {}, wait)).toBeTruthy();
+    const added = calls.find((call) => call.endpoint === "addCiLend")!;
+    expect(added.request.payload).toEqual({ pattern: "release/*" });
+    expect((screen.getByLabelText("Branch pattern") as HTMLInputElement).value).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove release/*" }));
+    const dialog = await screen.findByRole("dialog", {}, wait);
+    expect(dialog.textContent).toContain("release/*");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(
+      () => expect(screen.queryByRole("button", { name: "Remove release/*" })).toBeNull(),
+      wait,
+    );
+    expect(within(await patterns()).getByText("main")).toBeTruthy();
+    expect(calls.some((call) => call.endpoint === "removeCiLend")).toBe(true);
+  });
+
+  it("shows why the server refuses a pattern", async () => {
+    open(`${REPO}/settings/secrets`);
+    await patterns();
+    const input = screen.getByLabelText("Branch pattern");
+    fireEvent.change(input, { target: { value: "refs/heads/main" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add pattern" }));
+    expect(
+      await screen.findByText(
+        "Write the branch's name (`main`), not its ref (`refs/heads/main`).",
+        {},
+        wait,
+      ),
+    ).toBeTruthy();
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+
+    fireEvent.change(input, { target: { value: "main" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add pattern" }));
+    expect(
+      await screen.findByText("Secret files are already lent to CI on main", {}, wait),
+    ).toBeTruthy();
+    expect(within(await patterns()).getAllByRole("row")).toHaveLength(2);
   });
 });
 

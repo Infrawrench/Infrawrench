@@ -65,6 +65,19 @@ describe("the workspace pipeline", () => {
     expect(job.run.text).not.toContain('"$tf" apply');
   });
 
+  it("names its root's secret tfvars as secret files, and nothing when there are none", () => {
+    const job = jobOf(
+      workspacePipeline({ ...input, secretFiles: ["envs/prod/prod.tfvars"] }),
+      "plan",
+    ) as Job & { "secret-files"?: string[] };
+    expect(job["secret-files"]).toEqual(["envs/prod/prod.tfvars"]);
+    // The pipeline text names the path, never what it holds.
+    expect(workspacePipelineYaml({ ...input, secretFiles: ["envs/prod/prod.tfvars"] })).toContain(
+      "secret-files:",
+    );
+    expect(Object.keys(jobOf(workspacePipeline(input), "plan"))).not.toContain("secret-files");
+  });
+
   it("applies on the default branch, one at a time, the plan it just posted", () => {
     const pipeline = workspacePipeline({
       ...input,
@@ -207,6 +220,9 @@ jobs:
     bad({ release: { ...input.release, sha256: { amd64: "xyz" } } }, /64 lowercase hex/);
     bad({ defaultBranch: "main; echo" }, /default branch/);
     bad({ connections: ["${{ secrets.X }}"] }, /connection name/);
+    bad({ secretFiles: ["../outside.tfvars"] }, /secret file/);
+    bad({ secretFiles: ["/etc/prod.tfvars"] }, /secret file/);
+    bad({ secretFiles: Array.from({ length: 33 }, (_, i) => `v${i}.tfvars`) }, /32 secret files/);
     bad({ variables: { "bad-name": "x" } }, /variable name/);
     bad({ variables: { token: "${{ secrets.OTHER }}" } }, /holds an expression/);
     bad({ secretVariables: { password: "not a name" } }, /secret name/);
