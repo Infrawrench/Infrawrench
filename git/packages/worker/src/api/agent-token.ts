@@ -30,8 +30,10 @@ import type { RepoCx } from "./context";
 
 /** Every endpoint an agent's token calls, by group. */
 export const AGENT_ENDPOINTS: Readonly<Record<string, ReadonlySet<string>>> = {
-  // Its own branch's page, which every MCP tool reads first to find the page.
-  branches: new Set(["get"]),
+  // Its own branch's page, which every MCP tool reads first to find the page,
+  // and asking that its draft be marked ready once its checks pass. That is
+  // the most it does to the page: it never marks it ready, merges or closes.
+  branches: new Set(["get", "setReadyWhenChecksPass"]),
   traces: new Set(["record", "list"]),
   instructions: new Set(["list", "markDelivered", "markAnswered"]),
   findings: new Set(["list", "report"]),

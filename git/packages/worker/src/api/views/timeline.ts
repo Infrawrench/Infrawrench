@@ -188,6 +188,7 @@ export const timelinePage = async (
       case "reopened":
       case "unlocked":
       case "ready_for_review":
+        return { type: row.type, ...base, whenChecksPassed: payload.whenChecksPassed === true };
       case "converted_to_draft":
         return { type: row.type, ...base };
       case "locked":

@@ -726,6 +726,13 @@ export const gitPullRequests = pgTable(
     /** False once the head branch is deleted; `headOid` keeps the last commit to restore it at. */
     headRefExists: boolean("head_ref_exists").notNull().default(true),
     draft: boolean("draft").notNull().default(false),
+    /**
+     * A draft that is marked ready for review by itself once every check on
+     * its head has passed (`git/ready-when-checks-pass.ts`). Asked for by its
+     * agent or a person; cleared when it fires and whenever someone marks
+     * the page a draft or ready by hand.
+     */
+    readyWhenChecksPass: boolean("ready_when_checks_pass").notNull().default(false),
     /** Whether head merges into base, from a trial merge; `unknown` after either side moves. */
     mergeableState: text("mergeable_state").$type<GitMergeableState>().notNull().default("unknown"),
     /** The `headOid` and `baseOid` the state above was computed for, so a stale answer is recognisable. */
@@ -1051,6 +1058,8 @@ export interface GitTimelineEventPayload {
   terraformAdd?: number;
   terraformChange?: number;
   terraformDestroy?: number;
+  /** `ready_for_review` that fired by itself once the head's checks passed. */
+  whenChecksPassed?: boolean;
 }
 
 /** Something that happened to a thread other than a comment or a review. */

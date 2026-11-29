@@ -214,12 +214,15 @@ export const apiAcceptsRefTokens = (pathname: string): boolean =>
  * because every MCP tool that works on a branch reads it first to find the
  * page (`AGENT_ENDPOINTS`' `branches.get`, held to the token's own branch by
  * `ownPageOnly`); without it the token is refused there as no credential at
- * all, and the tool says the credential was not accepted.
+ * all, and the tool says the credential was not accepted. The last path is
+ * the one change an agent makes to its page: asking that its draft be marked
+ * ready once its checks pass.
  */
 const AGENT_TOKEN_API_PATHS = [
   ...REF_TOKEN_API_PATHS,
   new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}$`),
   new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}/findings$`),
+  new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}/ready-when-checks-pass$`),
 ];
 
 /** Whether the API takes an agent's marker token on this path (`agentTokens`). */

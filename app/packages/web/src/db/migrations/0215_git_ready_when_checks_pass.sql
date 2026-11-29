@@ -1,0 +1,1 @@
+ALTER TABLE "git_pull_requests" ADD COLUMN "ready_when_checks_pass" boolean DEFAULT false NOT NULL;

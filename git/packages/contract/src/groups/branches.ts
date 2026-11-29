@@ -156,6 +156,23 @@ export class BranchesGroup extends HttpApiGroup.make("branches")
       .annotate(RequiresUser, true)
       .annotate(HandlerGate, "The author, or `write`.")
       .annotate(OpenApi.Summary, "Mark a branch as a draft, or as ready for review")
+      .annotate(
+        OpenApi.Description,
+        "Either way it clears `readyWhenChecksPass`: whoever sets the state by hand has decided.",
+      )
+      .annotate(SuccessDescription, "The branch page"),
+    HttpApiEndpoint.put("setReadyWhenChecksPass", "/branches/:branch/ready-when-checks-pass", {
+      params: BranchParams,
+      payload: Schema.Struct({ enabled: Schema.Boolean }),
+      success: BranchPage,
+      error: UnprocessableEntity,
+    })
+      .annotate(RequiredAccess, "write")
+      .annotate(OpenApi.Summary, "Mark a draft ready for review once its checks pass")
+      .annotate(
+        OpenApi.Description,
+        "With `enabled`, a draft is marked ready for review by itself the moment every status on its head has succeeded and every context the base branch requires has reported success; already passed, it is marked now. A page that is not a draft is left as it is. Takes `write`, which the branch's own agent token has (for its own branch only). 422 when the page is not open.",
+      )
       .annotate(SuccessDescription, "The branch page"),
     HttpApiEndpoint.get("files", "/branches/:branch/files", {
       params: BranchParams,

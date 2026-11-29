@@ -25,6 +25,7 @@ import {
   gitRepositories,
   gitReviews,
 } from "@infrawrench/server-core/db/schema";
+import { markReadyWhereChecksPass } from "@infrawrench/server-core/git/ready-when-checks-pass";
 import { principalActor } from "../../auth/principal";
 import { db } from "../../db/client";
 import { pageSize } from "../../db/cursor";
@@ -487,6 +488,10 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           throw forbidden("Only its author or someone with write access can change this");
         }
         if (thread.state !== "open") throw unprocessable("This branch page is not open");
+        // Set by hand either way, the state is decided: nothing flips it later.
+        if (pull.readyWhenChecksPass) {
+          await updatePullRequest(pull.issueId, { readyWhenChecksPass: false });
+        }
         if (pull.draft !== payload.draft) {
           await updatePullRequest(pull.issueId, { draft: payload.draft });
           await addTimelineEvent(db, {
@@ -496,6 +501,23 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
             type: payload.draft ? "converted_to_draft" : "ready_for_review",
           });
         }
+        return detail(cx, found);
+      }),
+    )
+    .handle(
+      "setReadyWhenChecksPass",
+      repoOp(async (cx, { params, payload }) => {
+        // Takes `write`; `pageOr404` holds an agent's token to its own branch's page.
+        const found = await pageOr404(cx, params.branch);
+        const { thread, pull } = found;
+        if (thread.state !== "open") throw unprocessable("This branch page is not open");
+        // A page that is already ready for review has nothing to wait for.
+        const enabled = payload.enabled && pull.draft;
+        if (pull.readyWhenChecksPass !== enabled) {
+          await updatePullRequest(pull.issueId, { readyWhenChecksPass: enabled });
+        }
+        // Checks that have already passed mark it now.
+        if (enabled) await markReadyWhereChecksPass(cx.repo.repository.id, pull.headOid);
         return detail(cx, found);
       }),
     )

@@ -109,6 +109,7 @@ export const pageSummaries = async (
       key: keys.get(pull.issueId)!,
       state: pull.mergedAt ? "merged" : thread.state,
       draft: pull.draft,
+      readyWhenChecksPass: pull.draft && pull.readyWhenChecksPass,
       baseRef: pull.baseRef,
       headRef: pull.headRef,
       headRepository: head ? toRepositoryRef(head) : null,

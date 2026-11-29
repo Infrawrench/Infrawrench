@@ -45,7 +45,13 @@ function describe(
   item: EventItem,
   repo: RepoRef,
   kind: "issues" | "branches",
-): { icon: IconName; tone?: string; text: ReactNode } | null {
+): {
+  icon: IconName;
+  tone?: string;
+  text: ReactNode;
+  /** The text is a whole sentence: nobody did it, so no actor is named. */
+  bare?: boolean;
+} | null {
   const sameActor = (user: { id: string } | null) =>
     user !== null && item.actor !== null && user.id === item.actor.id;
   switch (item.type) {
@@ -219,7 +225,14 @@ function describe(
         ),
       };
     case "ready_for_review":
-      return { icon: "eye", text: "marked this as ready for review" };
+      return item.whenChecksPassed
+        ? {
+            icon: "eye",
+            tone: "text-success",
+            text: "Marked ready for review once its checks passed",
+            bare: true,
+          }
+        : { icon: "eye", text: "marked this as ready for review" };
     case "converted_to_draft":
       return { icon: "circleDashed", text: "marked this as a draft" };
     case "review_dismissed":
@@ -269,7 +282,10 @@ function EventRow({ item, kind }: { item: EventItem; kind: "issues" | "branches"
   if (described === null) return null;
   return (
     <TimelineRow icon={described.icon} {...(described.tone ? { tone: described.tone } : {})}>
-      {item.actor !== null ? <UserLink user={item.actor} /> : <span>Someone</span>} {described.text}{" "}
+      {described.bare ? null : (
+        <>{item.actor !== null ? <UserLink user={item.actor} /> : <span>Someone</span>} </>
+      )}
+      {described.text}
       <RelativeTime iso={item.createdAt} />
     </TimelineRow>
   );

@@ -246,6 +246,10 @@ export const BranchPageSummary = Schema.Struct({
   }),
   state: PageState,
   draft: Schema.Boolean,
+  readyWhenChecksPass: Schema.Boolean.annotate({
+    description:
+      "A draft that is marked ready for review by itself once every check on its head has passed (`branches.setReadyWhenChecksPass`). False once it fires, and on a page that is not a draft.",
+  }),
   baseRef: Schema.String.annotate({ description: "The branch it merges into." }),
   headRef: Schema.String.annotate({ description: "The branch it merges from." }),
   headRepository: Schema.NullOr(RepositoryRef).annotate({
@@ -717,7 +721,12 @@ export const TimelineItem = Schema.Union([
   event("head_branch_deleted", { ref: Schema.String }),
   event("head_branch_restored", { ref: Schema.String }),
   event("base_changed", { from: Schema.String, to: Schema.String }),
-  event("ready_for_review", {}),
+  event("ready_for_review", {
+    whenChecksPassed: Schema.Boolean.annotate({
+      description:
+        "Marked ready by itself once the head's checks passed, as its agent or a person asked; `actor` is then null.",
+    }),
+  }),
   event("converted_to_draft", {}),
   event("review_dismissed", { reviewId: Schema.String, reason: Schema.NullOr(Schema.String) }),
   event("terraform_run", {

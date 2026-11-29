@@ -185,7 +185,12 @@ export const setMergeable = async (
 
 export const updatePullRequest = async (
   issueId: string,
-  patch: { readonly draft?: boolean; readonly baseRef?: string; readonly baseOid?: string },
+  patch: {
+    readonly draft?: boolean;
+    readonly readyWhenChecksPass?: boolean;
+    readonly baseRef?: string;
+    readonly baseOid?: string;
+  },
 ): Promise<void> => {
   await db
     .update(gitPullRequests)

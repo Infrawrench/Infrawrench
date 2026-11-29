@@ -45,6 +45,8 @@ export type StoredReviewThread = Mutable<Omit<ReviewThread, "comments">> & {
 
 export interface PageRecord {
   draft: boolean;
+  /** Marked ready by itself once the head's checks pass. */
+  readyWhenChecksPass?: boolean;
   baseRef: string;
   headRef: string;
   /** `owner/name` of the fork the head is in. Absent for a branch of the repository itself. */
@@ -806,7 +808,7 @@ function seedInfra(repo: RepositoryRecord, store: RepoThreads): void {
           commits: [summaryOf("73f6bc3")],
         },
         ev("converted_to_draft", "priya", 24 * 2.1, {}),
-        ev("ready_for_review", "priya", 22, {}),
+        ev("ready_for_review", "priya", 22, { whenChecksPassed: false }),
       ],
       page: {
         draft: false,
@@ -1400,6 +1402,7 @@ export function toBranchPageSummary(
     key: pageKeyOf(repo, thread),
     state: page.merged ? "merged" : thread.state,
     draft: page.draft,
+    readyWhenChecksPass: page.draft && page.readyWhenChecksPass === true,
     baseRef: page.baseRef,
     headRef: page.headRef,
     headRepository: headRepositoryRef(repo, page),

@@ -315,6 +315,7 @@ const getBranch: ToolDefinition = {
         "body",
         "state",
         "draft",
+        "readyWhenChecksPass",
         "baseRef",
         "headRef",
         "headOid",
@@ -677,6 +678,51 @@ const markInstructionAnswered: ToolDefinition = {
   },
 };
 
+const markReadyWhenChecksPass: ToolDefinition = {
+  name: "mark_ready_when_checks_pass",
+  title: "Leave draft once the checks pass",
+  description:
+    "Asks that the branch's page, a draft, be marked ready for review by itself as soon as its tests are green: every check reported on its head has succeeded, and every check the base branch requires has reported success. Call it when your work is done, after your last push, instead of coming back to mark it ready. If the checks have already passed, it is marked ready now; a check that fails keeps it a draft and the request waits for your next push. A person who marks the page a draft or ready by hand cancels it, and `enabled: false` withdraws it. It never merges anything. `page.readyWhenChecksPass` in the answer says whether it is still waiting; `page.draft` false means it is already ready for review.",
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      branch: BRANCH,
+      enabled: {
+        type: "boolean",
+        description: "False withdraws the request. True when omitted.",
+      },
+    },
+    ["repository", "branch"],
+  ),
+  outputSchema: output({ url: { type: "string" }, page: ANY_OBJECT }, ["url", "page"]),
+  readOnly: false,
+  idempotent: true,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const found = await pageOf(input, repo, cx);
+    const page = record(
+      expectOk(
+        await cx.api("PUT", `${found.path}/ready-when-checks-pass`, {
+          body: { enabled: input["enabled"] !== false },
+        }),
+        "Asking for the page to be marked ready once its checks pass",
+      ),
+    );
+    return {
+      url: pageUrl(cx.origin, repo, found.key),
+      page: pick(page, [
+        "key",
+        "title",
+        "state",
+        "draft",
+        "readyWhenChecksPass",
+        "headOid",
+        "status",
+      ]),
+    };
+  },
+};
+
 const listFindings: ToolDefinition = {
   name: "list_findings",
   title: "What review agents found",
@@ -946,6 +992,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   listInstructions,
   markInstructionDelivered,
   markInstructionAnswered,
+  markReadyWhenChecksPass,
   listFindings,
   reportFinding,
   startWork,

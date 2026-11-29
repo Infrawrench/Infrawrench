@@ -19,6 +19,7 @@
  * fails the message.
  */
 import type { MessageBatch } from "@cloudflare/workers-types/index";
+import { markReadyWhereChecksPassQuietly } from "@infrawrench/server-core/git/ready-when-checks-pass";
 import { and, eq, sql } from "drizzle-orm";
 import type { Commit } from "@infrawrench/git-contract";
 import { gitTimelineEvents } from "@infrawrench/server-core/db/schema";
@@ -289,6 +290,12 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
   const opened =
     heads.length === 0 ? await openBranchPage(cx, update, branch, copied, commits) : null;
   for (const found of heads) await syncHead(cx, found, update, commits);
+  // A head moved onto a commit whose checks have already passed (pushed
+  // before on another branch) marks ready the drafts that asked to be. The
+  // statuses are the base repository's, which a fork's page is in.
+  for (const repositoryId of new Set(heads.map(({ pull }) => pull.repositoryId))) {
+    await markReadyWhereChecksPassQuietly(repositoryId, update.newOid);
+  }
   // The review agents read the new version, where the repository has them on.
   for (const found of opened ? [opened] : heads) {
     await queueReviewForVersion(cx, found, update.newOid);

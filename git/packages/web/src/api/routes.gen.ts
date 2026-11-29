@@ -86,6 +86,7 @@ export const API_ROUTES = {
     close: ["POST", "/api/repos/:owner/:repo/branches/:branch/close"],
     reopen: ["POST", "/api/repos/:owner/:repo/branches/:branch/reopen"],
     setDraft: ["PUT", "/api/repos/:owner/:repo/branches/:branch/draft"],
+    setReadyWhenChecksPass: ["PUT", "/api/repos/:owner/:repo/branches/:branch/ready-when-checks-pass"],
     files: ["GET", "/api/repos/:owner/:repo/branches/:branch/files"],
     commits: ["GET", "/api/repos/:owner/:repo/branches/:branch/commits"],
     mergeability: ["GET", "/api/repos/:owner/:repo/branches/:branch/mergeability"],

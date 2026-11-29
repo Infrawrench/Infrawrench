@@ -443,18 +443,24 @@ export default defineMockHandlers({
     },
     setDraft: ({ params, payload }) => {
       const { repo, thread, page } = pageOf(params.owner, params.repo, params.branch);
+      page.readyWhenChecksPass = false;
       if (page.draft !== payload.draft) {
         page.draft = payload.draft;
         thread.items.push(
-          event(
-            payload.draft ? "converted_to_draft" : "ready_for_review",
-            requireUser(),
-            now(),
-            {},
-          ),
+          payload.draft
+            ? event("converted_to_draft", requireUser(), now(), {})
+            : event("ready_for_review", requireUser(), now(), { whenChecksPassed: false }),
         );
         touch(thread);
       }
+      return toBranchPage(repo, thread);
+    },
+    setReadyWhenChecksPass: ({ params, payload }) => {
+      const { repo, thread, page } = pageOf(params.owner, params.repo, params.branch);
+      requireUser();
+      // The mock's checks never finish on their own: the request just waits.
+      page.readyWhenChecksPass = payload.enabled && page.draft;
+      touch(thread);
       return toBranchPage(repo, thread);
     },
     files: ({ params, query }) => {

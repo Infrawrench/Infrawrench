@@ -79,16 +79,17 @@ A connection never does more than its user can, and never administers a reposito
 
 ## The tools
 
-| Tool                         | Use                                                                                  |
-| ---------------------------- | ------------------------------------------------------------------------------------ |
-| `whoami`                     | Whose credential this is, whether it can write, and the branch of a branch token.    |
-| `list_my_branches`           | Open branches that involve the user and have something new.                          |
-| `get_branch`                 | A branch's page, state, versions, and how many instructions and findings are open.   |
-| `get_version_diff`           | A version's diff: the whole change, that version alone, or since an earlier version. |
-| `record_trace`               | Record the ask, steps, decisions, evidence and doubts of the work on a branch.       |
-| `list_instructions`          | What reviewers sent to the agent that writes the branch.                             |
-| `mark_instruction_delivered` | Say an instruction has reached you.                                                  |
-| `mark_instruction_answered`  | Say which version answers an instruction. Left out, it is the next push.             |
-| `list_findings`              | What reviewers and CI jobs found on a branch.                                        |
-| `report_finding`             | Report a reviewer's findings on a version.                                           |
-| `start_work`                 | Create a branch and its page, as a draft, from an ask, before any code exists.       |
+| Tool                          | Use                                                                                  |
+| ----------------------------- | ------------------------------------------------------------------------------------ |
+| `whoami`                      | Whose credential this is, whether it can write, and the branch of a branch token.    |
+| `list_my_branches`            | Open branches that involve the user and have something new.                          |
+| `get_branch`                  | A branch's page, state, versions, and how many instructions and findings are open.   |
+| `get_version_diff`            | A version's diff: the whole change, that version alone, or since an earlier version. |
+| `record_trace`                | Record the ask, steps, decisions, evidence and doubts of the work on a branch.       |
+| `list_instructions`           | What reviewers sent to the agent that writes the branch.                             |
+| `mark_instruction_delivered`  | Say an instruction has reached you.                                                  |
+| `mark_instruction_answered`   | Say which version answers an instruction. Left out, it is the next push.             |
+| `mark_ready_when_checks_pass` | Ask that the branch's draft page be marked ready for review once its checks pass.    |
+| `list_findings`               | What reviewers and CI jobs found on a branch.                                        |
+| `report_finding`              | Report a reviewer's findings on a version.                                           |
+| `start_work`                  | Create a branch and its page, as a draft, from an ask, before any code exists.       |

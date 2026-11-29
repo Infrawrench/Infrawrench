@@ -193,6 +193,7 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "list_instructions",
       "mark_instruction_delivered",
       "mark_instruction_answered",
+      "mark_ready_when_checks_pass",
       "list_findings",
       "report_finding",
       "start_work",
@@ -719,6 +720,31 @@ describe("the tools", () => {
       `PUT ${PAGE_PATH}/instructions/i1/answered`,
     ]);
     expect(bodies).toEqual([{ via: "mcp" }, {}, { version: 4 }]);
+  });
+
+  it("mark_ready_when_checks_pass asks for the branch's page, and withdraws", async () => {
+    const bodies: unknown[] = [];
+    const asked = async (request: Request) => {
+      const body = (await request.json()) as { enabled: boolean };
+      bodies.push(body);
+      return { key: "feature", title: "Feature", draft: true, readyWhenChecksPass: body.enabled };
+    };
+    const { call, sent } = await setup({
+      [`GET ${PAGE_PATH}`]: PAGE,
+      [`PUT ${PAGE_PATH}/ready-when-checks-pass`]: asked,
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    const result = await call("mark_ready_when_checks_pass", base);
+    expect(result.structuredContent).toMatchObject({
+      page: { key: "feature", draft: true, readyWhenChecksPass: true },
+    });
+    expect((result.structuredContent as any).url).toContain("/branches/feature");
+    await call("mark_ready_when_checks_pass", { ...base, enabled: false });
+    expect(sent().filter((line) => line !== `GET ${PAGE_PATH}`)).toEqual([
+      `PUT ${PAGE_PATH}/ready-when-checks-pass`,
+      `PUT ${PAGE_PATH}/ready-when-checks-pass`,
+    ]);
+    expect(bodies).toEqual([{ enabled: true }, { enabled: false }]);
   });
 
   it("list_findings and report_finding speak the findings API", async () => {

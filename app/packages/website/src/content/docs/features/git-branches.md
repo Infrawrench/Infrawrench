@@ -59,6 +59,8 @@ If GitHub's rate limit is reached, the import waits until the limit resets and c
 
 Every branch of a repository other than its default branch has a page, where it is read, reviewed and merged. The first push of a branch opens its page as a draft against the default branch, titled after the commit when there is one, or after the branch's name. Edit its title and description and click **Ready for review** when it is. A page you close is not opened again by the next push.
 
+To hand a draft over only once its tests are green, click **Ready when checks pass** instead, or have the agent working on the branch ask for it (the `mark_ready_when_checks_pass` tool, [Agents and MCP](./git-agents-and-mcp.md)). The page then leaves draft by itself the moment every check reported on its newest commit has passed and every check the base branch requires has reported success, with "Marked ready for review once its checks passed" on its timeline. If they have already passed, it is marked at once. A failing check keeps it a draft and the request waits for the next push. **Keep as draft** withdraws the request, and so does marking the page a draft or ready by hand.
+
 The **Branches** tab lists the pages of the repository, open, merged and closed, one line each: where its review stands, its title, its branch, its labels, the people on it and when it last moved. The search box and the filters work as they do for issues. The same tab is where the repository's branches themselves are managed.
 
 <insert [A repository's Branches tab on git.infrawrench.com: the top bar reading "acme / infra" with a lock and Branches current, the open, merged and closed filter, two one-line rows of open branches with their state icons, and one row marked "from fork"] here>

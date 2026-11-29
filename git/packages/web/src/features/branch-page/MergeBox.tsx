@@ -236,6 +236,11 @@ export function MergeBox({
     mutationFn: () => api.branches.setDraft({ params, payload: { draft: false } }),
     onSuccess: refreshBranchPage,
   });
+  const readyWhenGreen = useMutation({
+    mutationFn: (enabled: boolean) =>
+      api.branches.setReadyWhenChecksPass({ params, payload: { enabled } }),
+    onSuccess: refreshBranchPage,
+  });
   const removeBranch = useMutation({
     mutationFn: () =>
       api.contents.deleteBranch({
@@ -300,16 +305,32 @@ export function MergeBox({
     <section aria-label="Merge" className="rounded-md border border-border bg-surface-raised">
       {page.draft ? (
         <Row
-          row={{ tone: "neutral", title: "This branch is a draft", detail: null }}
+          row={{
+            tone: "neutral",
+            title: "This branch is a draft",
+            detail: page.readyWhenChecksPass
+              ? "It is marked ready for review once its checks pass"
+              : null,
+          }}
           actions={
             page.viewer.canEdit ? (
-              <Button busy={ready.isPending} onClick={() => ready.mutate()}>
-                Ready for review
-              </Button>
+              <>
+                {repository.viewer.canPush ? (
+                  <Button
+                    busy={readyWhenGreen.isPending}
+                    onClick={() => readyWhenGreen.mutate(!page.readyWhenChecksPass)}
+                  >
+                    {page.readyWhenChecksPass ? "Keep as draft" : "Ready when checks pass"}
+                  </Button>
+                ) : null}
+                <Button busy={ready.isPending} onClick={() => ready.mutate()}>
+                  Ready for review
+                </Button>
+              </>
             ) : undefined
           }
         >
-          <InlineError error={ready.error} />
+          <InlineError error={ready.error ?? readyWhenGreen.error} />
         </Row>
       ) : null}
       {model.reviews !== null ? <Row row={model.reviews} /> : null}

@@ -15,7 +15,8 @@ The forge's MCP server is `https://git.infrawrench.com/mcp`, usually added under
 3. **Record before you push.** Entries wait on the branch and are attached to the version the next push makes. Then `git push`.
 4. **After a push**, call `get_branch` for the branch's state, `list_instructions` for what reviewers sent back and `list_findings` for what reviewers and CI found.
 5. **Answer instructions.** For each one you take on: `mark_instruction_delivered`, do the work, record it, `mark_instruction_answered`, then push. If you decide not to do what was asked, record why (a `decision` or a `doubt`) and still mark it answered.
-6. **Fix what must be fixed.** An open `must_fix` finding holds the branch's merge until it is fixed, dismissed by a person, or overridden by an administrator. You cannot dismiss or override one: fix it and push, or record a `doubt` saying why you think it is wrong.
+6. **Hand it over when it is done.** The branch's page is a draft until it is marked ready for review. After your last push, call `mark_ready_when_checks_pass`: the page leaves draft by itself the moment every check on its head has passed (and every check the base branch requires has reported), or now if they already have. A failing check keeps it a draft and the request waits for your fix. `enabled: false` withdraws it, and a person who marks the page by hand cancels it. It never merges.
+7. **Fix what must be fixed.** An open `must_fix` finding holds the branch's merge until it is fixed, dismissed by a person, or overridden by an administrator. You cannot dismiss or override one: fix it and push, or record a `doubt` saying why you think it is wrong.
 
 ## When you review a branch
 

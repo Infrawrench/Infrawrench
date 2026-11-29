@@ -600,6 +600,7 @@ describe("what a T3 Code thread is told", () => {
       "`list_instructions`",
       "`mark_instruction_delivered`",
       "`mark_instruction_answered`",
+      "`mark_ready_when_checks_pass`",
       "`report_finding`",
       "`must_fix`",
       "`should_fix`",

@@ -25,6 +25,7 @@ import type { CiEvent } from "@infrawrench/client-core";
 import { orgAppUrl } from "../app-url.js";
 import { db } from "../db/client.js";
 import { ciRuns, gitCommitStatuses } from "../db/schema.js";
+import { markReadyWhereChecksPassQuietly } from "../git/ready-when-checks-pass.js";
 import { checkName, type CheckUpdate } from "./checks.js";
 import {
   jobCheckFingerprint,
@@ -66,6 +67,8 @@ export type GitStatusWriter = (status: GitCommitStatus) => Promise<void>;
  * The writer: an upsert on `git_commit_statuses`' unique index (repository,
  * commit, context). The row keeps its id and `createdAt`; `ciRunId` follows
  * the newest report, so a rerun's status names the rerun.
+ * A success can be the last check a draft waited on, so it then marks ready
+ * the drafts that asked to be (`git/ready-when-checks-pass.ts`).
  */
 export const writeGitCommitStatus: GitStatusWriter = async (status) => {
   const { repositoryId, sha, context, state, description, targetUrl } = status;
@@ -86,6 +89,8 @@ export const writeGitCommitStatus: GitStatusWriter = async (status) => {
       target: [gitCommitStatuses.repositoryId, gitCommitStatuses.sha, gitCommitStatuses.context],
       set: { state, description, targetUrl, ciRunId, updatedAt: new Date() },
     });
+  // A draft that asked to be marked ready once its checks pass may be now.
+  if (state === "success") await markReadyWhereChecksPassQuietly(repositoryId, sha);
 };
 
 let writer: GitStatusWriter = writeGitCommitStatus;
