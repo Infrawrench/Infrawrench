@@ -112,6 +112,12 @@ const routes: Routes = {
     return serveAvatar(request, env.OBJECTS);
   },
 
+  // Images and videos attached to text, and the files themselves (`uploads/route.ts`).
+  upload: async (request, env, ctx, route) =>
+    (await import("./uploads/mount")).uploadFetch(request, env, ctx, route),
+  uploadFile: async (request, env, ctx) =>
+    (await import("./uploads/mount")).uploadFileFetch(request, env, ctx),
+
   // Link previews, as a signed-out visitor sees the page: the tags in a page's
   // shell, and the image they name (`og/mount.ts`).
   page: async (request, env, ctx, shell) => (await og()).pageFetch(request, env, ctx, shell),

@@ -10,6 +10,7 @@ import { Markdown } from "../../components/Markdown";
 import { MarkdownEditor } from "../../components/MarkdownEditor";
 import { Avatar, RelativeTime, UserLink } from "../../components/people";
 import { InlineError } from "../../components/states";
+import type { RepoRef } from "../../lib/paths";
 
 export function Ask({
   author,
@@ -18,6 +19,7 @@ export function Ask({
   edited,
   canEdit,
   onSave,
+  attachTo,
 }: {
   author: UserRef | null;
   createdAt: string;
@@ -25,6 +27,8 @@ export function Ask({
   edited: boolean;
   canEdit: boolean;
   onSave: (body: string) => Promise<unknown>;
+  /** The repository images and videos are attached to while editing. */
+  attachTo?: RepoRef;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(body);
@@ -71,6 +75,7 @@ export function Ask({
             label="Ask"
             value={draft}
             onChange={setDraft}
+            {...(attachTo ? { attachTo } : {})}
             autoFocus
             onSubmit={save}
             actions={

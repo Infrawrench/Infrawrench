@@ -12,7 +12,7 @@ import { TOOLS, type ToolContext } from "./tools";
 export const MCP_SERVER_NAME = "infrawrench-git";
 export const MCP_SERVER_TITLE = "git.infrawrench.com";
 /** Bumped when a tool is added, removed or changes what it takes. */
-export const MCP_SERVER_VERSION = "1.1.0";
+export const MCP_SERVER_VERSION = "1.2.0";
 
 /**
  * The agent skill for the forge and Infrawrench CI together, as one file an
@@ -32,6 +32,8 @@ export const MCP_INSTRUCTIONS = [
   "If you review code here: read the change with get_branch and get_version_diff, then report_finding.",
   "",
   "If you are given a task and no branch exists yet: start_work makes the branch and its page from the ask.",
+  "",
+  "To show a screenshot or a recording in anything you write here (a trace entry, a finding, an ask): upload_media answers the Markdown to put in it.",
   "",
   `A check that runs in Infrawrench CI needs none of these tools to report: a job prints note commands (\`::must-fix file=src/a.ts,line=3::message\`, \`::doubt ...::...\`) and they appear on the branch's page under the job's name.`,
   "",
@@ -77,6 +79,7 @@ export const buildMcpServer = (cx: ServerContext): McpServer => {
         try {
           const result = await tool.run(input, {
             api: cx.api,
+            upload: cx.upload,
             principal: cx.principal,
             origin: cx.origin,
             clientName: clientName(),

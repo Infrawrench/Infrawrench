@@ -162,6 +162,39 @@ describe("Markdown images", () => {
     const root = html("![a](img/a.png)", { resolveImage: () => "/acme/infra/raw/main/img/a.png" });
     expect(root.querySelector("img")!.getAttribute("src")).toBe("/acme/infra/raw/main/img/a.png");
   });
+
+  const UPLOAD = "/-/uploads/3f2c1a9e-0000-4000-8000-000000000001/" + "ab".repeat(16);
+
+  test("an uploaded image loads from this site, whatever resolves the page's own images", () => {
+    const root = html(`![shot](${UPLOAD}.png)`, { resolveImage: () => "/elsewhere.png" });
+    const image = root.querySelector("img")!;
+    expect(image.getAttribute("src")).toBe(`${UPLOAD}.png`);
+    expect(image.getAttribute("alt")).toBe("shot");
+  });
+
+  test("an upload written with this site's address loads from this site, not through the proxy", () => {
+    const root = html(`![shot](https://git.infrawrench.com${UPLOAD}.png)`);
+    expect(root.querySelector("img")!.getAttribute("src")).toBe(`${UPLOAD}.png`);
+    // The same path on another site is that site's image.
+    const other = html(`![shot](https://example.com${UPLOAD}.png)`);
+    expect(other.querySelector("img")!.getAttribute("src")).toMatch(/^\/-\/image\?url=/);
+  });
+
+  test.each(["mp4", "webm", "mov"])("an uploaded %s video is a player", (extension) => {
+    const root = html(`![Recording of the bug](${UPLOAD}.${extension})`);
+    expect(root.querySelector("img")).toBeNull();
+    const video = root.querySelector("video")!;
+    expect(video.getAttribute("src")).toBe(`${UPLOAD}.${extension}`);
+    expect(video.hasAttribute("controls")).toBe(true);
+    expect(video.getAttribute("preload")).toBe("metadata");
+    expect(video.getAttribute("aria-label")).toBe("Recording of the bug");
+    expect(video.hasAttribute("autoplay")).toBe(false);
+  });
+
+  test("a video from anywhere else is not played", () => {
+    const root = html("![v](https://example.com/clip.mp4) ![w](/acme/infra/raw/main/clip.mp4)");
+    expect(root.querySelector("video")).toBeNull();
+  });
 });
 
 describe("Markdown limits", () => {

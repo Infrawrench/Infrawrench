@@ -9,6 +9,7 @@ import { MarkdownEditor } from "../../components/MarkdownEditor";
 import { Menu, type MenuItem } from "../../components/Menu";
 import { Avatar, RelativeTime, UserLink } from "../../components/people";
 import { InlineError } from "../../components/states";
+import type { RepoRef } from "../../lib/paths";
 import { ImportedAuthor, importedAuthorName } from "./ImportedFrom";
 
 const ACCESS_LABEL: Record<string, string> = {
@@ -41,6 +42,8 @@ export interface CommentCardProps {
   readonly compact?: boolean;
   /** The DOM id, for a link to this comment. */
   readonly id?: string;
+  /** The repository images and videos are attached to while editing. */
+  readonly attachTo?: RepoRef;
 }
 
 /** A comment: who, when, the Markdown, and editing it in place. */
@@ -60,6 +63,7 @@ export function CommentCard({
   badges,
   compact = false,
   id,
+  attachTo,
 }: CommentCardProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(body);
@@ -151,6 +155,7 @@ export function CommentCard({
         label="Edit comment"
         value={draft}
         onChange={setDraft}
+        {...(attachTo ? { attachTo } : {})}
         autoFocus
         onSubmit={save}
         actions={

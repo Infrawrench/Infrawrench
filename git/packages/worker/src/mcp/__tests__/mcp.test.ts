@@ -197,6 +197,7 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "list_findings",
       "report_finding",
       "start_work",
+      "upload_media",
     ]);
     for (const tool of tools) {
       expect(tool.name).toMatch(/^[a-z][a-z_]*$/);
@@ -285,6 +286,82 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
     expect(await attempt("get_branch", { repository: "acme/infra", surprise: 1 })).toBe(true);
     expect(await attempt("no_such_tool", {})).toBe(true);
     expect(site.apiCalls).toEqual([]);
+  });
+});
+
+describe("upload_media", () => {
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+
+  it("posts the bytes to the upload route with the caller's credential and answers the Markdown", async () => {
+    const seen: Request[] = [];
+    const { site, token } = await siteWithToken({
+      uploads: async (request) => {
+        seen.push(request.clone());
+        return Response.json(
+          {
+            url: "/-/uploads/r/x.png",
+            absoluteUrl: `${ORIGIN}/-/uploads/r/x.png`,
+            markdown: "![shot](/-/uploads/r/x.png)",
+            kind: "image",
+            type: "image/png",
+            size: PNG.byteLength,
+          },
+          { status: 201 },
+        );
+      },
+    });
+    const client = await connect(site, `Bearer ${token}`, "modern");
+    const result = await client.callTool({
+      name: "upload_media",
+      arguments: { repository: "acme/infra", content_base64: base64(PNG), name: "shot.png" },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      markdown: "![shot](/-/uploads/r/x.png)",
+      url: "/-/uploads/r/x.png",
+      kind: "image",
+    });
+    expect(seen).toHaveLength(1);
+    const call = seen[0]!;
+    expect(call.method).toBe("POST");
+    expect(call.url).toBe(`${ORIGIN}/acme/infra/uploads?name=shot.png`);
+    expect(call.headers.get("authorization")).toBe(`Bearer ${token}`);
+    expect(call.headers.get("cookie")).toBeNull();
+    expect(call.headers.get("content-length")).toBe(String(PNG.byteLength));
+    expect(new Uint8Array(await call.arrayBuffer())).toEqual(PNG);
+    // Nothing went through the JSON API.
+    expect(site.apiCalls).toEqual([]);
+  });
+
+  it("says why the forge refused the file", async () => {
+    const { site, token } = await siteWithToken({
+      uploads: async () => Response.json({ error: "Attach a PNG ... image" }, { status: 415 }),
+    });
+    const client = await connect(site, `Bearer ${token}`, "modern");
+    const result = await client.callTool({
+      name: "upload_media",
+      arguments: { repository: "acme/infra", content_base64: base64(PNG) },
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toBe("Uploading: Attach a PNG ... image.");
+  });
+
+  it("refuses what is not base64 before the forge is asked", async () => {
+    let asked = false;
+    const { site, token } = await siteWithToken({
+      uploads: async () => {
+        asked = true;
+        return new Response(null, { status: 500 });
+      },
+    });
+    const client = await connect(site, `Bearer ${token}`, "modern");
+    const result = await client.callTool({
+      name: "upload_media",
+      arguments: { repository: "acme/infra", content_base64: "not base64!" },
+    });
+    expect(result.isError).toBe(true);
+    expect(asked).toBe(false);
   });
 });
 

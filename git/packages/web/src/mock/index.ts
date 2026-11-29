@@ -14,6 +14,8 @@ import { findRepository, gitOf } from "./db";
 import type { MockHandlers } from "./define";
 import { blobAt, rawDataUrl, resolveRef } from "./git";
 import { mockAvatar } from "./profile-data";
+import { mockUpload, storeMockUpload } from "./uploads-data";
+import { setUploadTransport } from "../lib/uploads";
 
 type AnyHandler = (request: WireRequest) => unknown;
 
@@ -45,7 +47,8 @@ export function installMock(): void {
       return null;
     }
   });
-  setOwnImageResolver(mockAvatar);
+  setOwnImageResolver((path) => mockAvatar(path) ?? mockUpload(path));
+  setUploadTransport(storeMockUpload);
   setTransport(async ({ group, endpoint, request }) => {
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     const handler = handlers.get(`${group}.${endpoint}`);

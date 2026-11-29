@@ -368,6 +368,7 @@ export function Timeline({
             <CommentCard
               key={item.id}
               id={`comment-${comment.id}`}
+              attachTo={repo}
               author={comment.author}
               imported={comment.imported}
               createdAt={comment.createdAt}

@@ -52,7 +52,21 @@ describe("routeOf", () => {
       kind: "avatar",
     });
     expect(routeOf("/-/avatar")).toEqual({ kind: "not-found" });
+    expect(routeOf("/-/uploads/3f2c1a9e-0000-4000-8000-000000000001/x.png")).toEqual({
+      kind: "upload-file",
+    });
+    expect(routeOf("/-/uploads")).toEqual({ kind: "not-found" });
     expect(routeOf("/-/anything")).toEqual({ kind: "not-found" });
+  });
+
+  it("routes an upload to its repository, and nothing under it", () => {
+    expect(routeOf("/acme/infra/uploads")).toEqual({
+      kind: "upload",
+      owner: "acme",
+      repo: "infra",
+      rest: [],
+    });
+    expect(routeOf("/acme/infra/uploads/x")).toEqual({ kind: "assets" });
   });
 
   it("leaves the UI's own pages to the UI", () => {

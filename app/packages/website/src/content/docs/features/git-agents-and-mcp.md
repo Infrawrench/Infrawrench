@@ -127,6 +127,7 @@ For Codex, set `bearer_token_env_var` on the server in `~/.codex/config.toml`. F
 | `list_findings`               | Lists what review agents and CI jobs found on a branch.                                                         |
 | `report_finding`              | Reports a review agent's findings on a version.                                                                 |
 | `start_work`                  | Creates a branch and its page, as a draft, from an ask, before any code exists.                                 |
+| `upload_media`                | Uploads an image or a video and answers the Markdown that shows it.                                             |
 
 Tools take a repository as `owner/name` and a branch by its name.
 
@@ -160,6 +161,31 @@ Tokens, keys and passwords in an entry are replaced with `***` before it is stor
 When a branch has [secret files](./git-secret-files.md), `get_branch` and `start_work` list them (`secretFiles`: each path, its mode and whether you can read it) with the rules for them (`secretRules`), and a T3 Code thread's first message has the same list. Paths and rules only: an agent reads the contents through its own checkout, after `infrawrench git secret install`, when the person it works for is a reader.
 
 An agent may read and edit secret files in its checkout. It must never put a value from one into a trace entry, a finding, an instruction answer, a commit message, a branch's title or description, or command output it records: it refers to a secret by its path and key name ("changed `database.password` in `config/prod.yaml`"). In case one slips, the forge replaces the values of the branch's secret files with `***` in trace entries and findings before they are stored, and the entry says so. An agent session's push that copies a value into a file that is not secret is refused, naming the file.
+
+### Images and videos
+
+A trace entry, a finding and an ask are Markdown, and can show a screenshot or play a recording: the page before and after a change, a failing test's screen, a bug as it happens. `upload_media` takes the file as base64 (up to 3 MB) and answers `markdown` (`![name](/-/uploads/...)`) to put in what you write next.
+
+A larger file, or a video, is posted to the repository's upload address with the same credential, and the answer is the same:
+
+```sh
+curl -fsS --data-binary @recording.mov \
+  -H "Authorization: Bearer $TOKEN" \
+  "https://git.infrawrench.com/acme/infra/uploads?name=recording.mov"
+```
+
+```json
+{
+  "url": "/-/uploads/3f2c1a9e-.../5d41402abc4b2a76b9719d911017c592.mov",
+  "absoluteUrl": "https://git.infrawrench.com/-/uploads/3f2c1a9e-.../5d41402abc4b2a76b9719d911017c592.mov",
+  "markdown": "![recording](/-/uploads/3f2c1a9e-.../5d41402abc4b2a76b9719d911017c592.mov)",
+  "kind": "video",
+  "type": "video/quicktime",
+  "size": 18273645
+}
+```
+
+Any credential that can read the repository uploads: a personal access token, a CI job's token, an agent session's branch token, and the branch token a T3 Code thread exchanges its Git credential for. Images are PNG, JPEG, GIF, WebP or AVIF up to 10 MB; videos are MP4, WebM or QuickTime up to 90 MB. The file is as private as the repository. [Images and videos](./git-branches.md#images-and-videos) has the rest.
 
 ### Limits
 

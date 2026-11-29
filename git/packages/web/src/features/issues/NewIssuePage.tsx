@@ -98,6 +98,7 @@ export function NewIssuePage() {
             onChange={setBody}
             rows={12}
             onSubmit={() => title.trim() !== "" && create.mutate()}
+            attachTo={repo}
             actions={
               <>
                 <InlineError error={create.error} />

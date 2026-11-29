@@ -22,6 +22,10 @@ The forge's MCP server is `https://git.infrawrench.com/mcp`, usually added under
 
 Read the change with `get_branch` and `get_version_diff`, then call `report_finding`: a `severity` (`must_fix` only for what must not merge, `should_fix`, `note`), a short `title`, a `body`, the `path` and lines, and `evidence`. Set `complete: true` when the list is everything you find on that version, so your earlier findings that are not in it are marked fixed. Report under a `reviewer` name of your own (`claude-review`).
 
+## Images and videos
+
+A trace entry, a finding and an ask are Markdown, and can show a screenshot or a short recording (a UI before and after a change, a failing test's screen). Call `upload_media` with the file as base64 (3 MB at most) and put the `markdown` it answers in what you write next. For a larger file or a video, post the bytes to the repository's upload address with the same token: `curl -fsS --data-binary @shot.png -H "Authorization: Bearer <token>" "https://git.infrawrench.com/<owner>/<name>/uploads?name=shot.png"` answers the same JSON. Images: PNG, JPEG, GIF, WebP, AVIF up to 10 MB; videos: MP4, WebM, QuickTime up to 90 MB. Never upload a screenshot that shows a secret.
+
 ## Infrawrench CI
 
 A repository's pipelines are the YAML files in `.infrawrench/ci/`. They run on every push and on each branch page's new version, and their results are on the branch's **Checks** tab. A pipeline has `name:`, `on:` (`push`, `pull-request`, `schedule`, `manual`) and `jobs:`; a job is one script (`run:`) in an environment (`using: env:bash-node@24`) or on a Linux machine (`platform: linux`). Do not guess the rest: the guide is https://infrawrench.com/docs/features/ci and every key is in `ci-runner/README.md` of the Infrawrench repository.

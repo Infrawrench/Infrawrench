@@ -16,6 +16,8 @@
  * | `/:owner/:repo/terraform/:workspace/state`   | Terraform's HTTP state backend (`/lock`, `/unlock`). |
  * | `/-/image?url=`                              | An image from another site, fetched by the Worker. |
  * | `/-/avatar/:namespaceId/:name`                | An organisation's uploaded picture.              |
+ * | `POST /:owner/:repo/uploads`                  | Upload an image or a video to attach to text.    |
+ * | `/-/uploads/:repositoryId/:name`             | An uploaded image or video, for its repository's readers. |
  * | `/-/og/:version[/page path]`                 | A page's link preview image (Open Graph), 1200x630 PNG. |
  * | `/mcp`                                       | The MCP server (Streamable HTTP): what an agent's client is given. |
  * | `/oauth/authorize`, `/token`, `/register`, `/revoke` | The authorization server an MCP client signs in through. |
@@ -176,6 +178,45 @@ export const parseAvatarPath = (
 ): { readonly namespaceId: string; readonly name: string } | null => {
   const match = AVATAR_ROUTE.exec(pathname);
   return match ? { namespaceId: match[1]!, name: match[2]! } : null;
+};
+
+/**
+ * Where an image or a video is uploaded to be attached to text in a
+ * repository: `POST /<owner>/<repo>/uploads?name=<file name>` with the file
+ * as the body (`uploads.ts`). Outside the JSON API so the body is the file's
+ * bytes, streamed to storage, rather than base64 in JSON.
+ */
+export const UPLOADS_SEGMENT = "uploads";
+
+export const uploadPath = (owner: string, repo: string): string =>
+  `/${segment(owner)}/${segment(repo)}/${UPLOADS_SEGMENT}`;
+
+/**
+ * An uploaded file: `/-/uploads/<repository id>/<name>`, where `name` is 32
+ * random hex digits and the extension of what it is (`uploads.ts`
+ * `UPLOAD_TYPES`). By the repository's id, so renaming or moving the
+ * repository leaves every link that was written to it working. Served only
+ * to someone who can read the repository: to anyone else it is not there.
+ * A namespace cannot be called `-`, so the path is never a repository's.
+ */
+export const UPLOAD_FILE_PATH = "/-/uploads";
+
+const UPLOAD_FILE_ROUTE =
+  /^\/-\/uploads\/([A-Za-z0-9_-]{1,64})\/([0-9a-f]{32}\.(png|jpg|gif|webp|avif|mp4|webm|mov))$/;
+
+export const uploadFilePath = (repositoryId: string, name: string): string =>
+  `${UPLOAD_FILE_PATH}/${segment(repositoryId)}/${segment(name)}`;
+
+/** The repository and the file an upload's path names, or null for any other path. */
+export const parseUploadFilePath = (
+  pathname: string,
+): {
+  readonly repositoryId: string;
+  readonly name: string;
+  readonly extension: string;
+} | null => {
+  const match = UPLOAD_FILE_ROUTE.exec(pathname);
+  return match ? { repositoryId: match[1]!, name: match[2]!, extension: match[3]! } : null;
 };
 
 /**

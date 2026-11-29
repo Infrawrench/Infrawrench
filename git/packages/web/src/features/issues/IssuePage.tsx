@@ -112,6 +112,7 @@ function IssueView({ issue }: { issue: Issue }) {
             edited={issue.bodyEditedAt !== null}
             access="author"
             canEdit={issue.viewer.canEdit}
+            attachTo={repo}
             onSave={(body) => update.mutateAsync({ body })}
           />
           <Timeline number={number} kind="issues" />

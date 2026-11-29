@@ -30,6 +30,10 @@ export default defineConfig({
       "^/-/image(\\?|$)": WORKER,
       // An organisation's uploaded picture (contract `urls.ts` `avatarPath`, worker `images/avatar.ts`).
       "^/-/avatar/": WORKER,
+      // Images and videos attached to text, and uploading them (contract `urls.ts` `uploadFilePath`,
+      // `uploadPath`, worker `uploads/route.ts`). The upload is `/<owner>/<repo>/uploads?name=...`.
+      "^/-/uploads/": WORKER,
+      "^/[^/]+/[^/]+/uploads(\\?|$)": WORKER,
       // Link preview images (contract `urls.ts` `ogImagePath`, worker `og/mount.ts`).
       "^/-/og/": WORKER,
       // Terraform writes and unlocks with a query (`state?ID=<lock>`), and Vite matches the URL with it.

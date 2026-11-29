@@ -68,6 +68,50 @@ export const inProcessApi =
     };
   };
 
+/**
+ * Uploads a file to a repository through the forge's upload route
+ * (`uploads/route.ts`), in this process, with the caller's credential: what
+ * `curl --data-binary @file` to `/<owner>/<repo>/uploads` does. `path` is the
+ * route's path (contract `uploadPath`).
+ */
+export type UploadCall = (
+  path: string,
+  bytes: Uint8Array<ArrayBuffer>,
+  name: string | null,
+) => Promise<ApiAnswer>;
+
+export const inProcessUpload =
+  (handle: ApiHandle, origin: string, authorization: string): UploadCall =>
+  async (path, bytes, name) => {
+    const url = new URL(path, origin);
+    if (name !== null) url.searchParams.set("name", name);
+    const response = await handle(
+      new Request(url, {
+        method: "POST",
+        headers: {
+          authorization,
+          accept: "application/json",
+          "content-type": "application/octet-stream",
+          "content-length": String(bytes.byteLength),
+        },
+        body: bytes,
+      }),
+    );
+    const text = await response.text();
+    let body: unknown = null;
+    try {
+      body = text === "" ? null : JSON.parse(text);
+    } catch {
+      body = null;
+    }
+    const retryAfter = Number(response.headers.get("retry-after"));
+    return {
+      status: response.status,
+      body,
+      retryAfter: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null,
+    };
+  };
+
 /** A tool's refusal: the message is for the agent, and says what to do next when there is something. */
 export class ToolFailure extends Error {
   override readonly name = "ToolFailure";

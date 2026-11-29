@@ -73,6 +73,8 @@ export const memoryGrantStore = (): GrantStore & { readonly rows: Map<string, St
 export interface SiteOptions {
   /** The JSON API the tools call. */
   readonly api?: ApiHandle;
+  /** The upload route `upload_media` posts to. */
+  readonly uploads?: ApiHandle;
   /** What a Client ID Metadata Document's address answers. */
   readonly documents?: DocumentFetch;
   /** Other credentials `/mcp` accepts, by their `Authorization` header. */
@@ -171,6 +173,7 @@ export const makeSite = (options: SiteOptions = {}): Site => {
             authenticate: bearer,
             admit: async () => null,
             api,
+            ...(options.uploads ? { uploads: options.uploads } : {}),
           });
         case "oauth":
           switch (route.action) {

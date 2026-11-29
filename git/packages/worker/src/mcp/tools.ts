@@ -17,14 +17,16 @@
  * (`readOnlyHint`); none reaches outside the forge (`openWorldHint: false`).
  */
 import { GIT_SECRET_AGENT_RULES, GIT_SECRET_AGENT_SETUP } from "@infrawrench/client-core";
-import { branchPagePath } from "@infrawrench/git-contract";
+import { UPLOAD_LIMITS, branchPagePath, decodeBase64, uploadPath } from "@infrawrench/git-contract";
 import type { Principal } from "../auth/principal";
-import { type ApiCall, ToolFailure, expectOk } from "./api";
+import { type ApiCall, ToolFailure, type UploadCall, expectOk } from "./api";
 
 export type JsonSchema = Readonly<Record<string, unknown>>;
 
 export interface ToolContext {
   readonly api: ApiCall;
+  /** The upload route, in this process; null where the server has none. */
+  readonly upload: UploadCall | null;
   readonly principal: Principal;
   /** The site's origin, for links. */
   readonly origin: string;
@@ -996,6 +998,87 @@ const startWork: ToolDefinition = {
   },
 };
 
+/** The most a file sent to `upload_media` may be: its base64 has to fit in one MCP message. */
+export const MCP_UPLOAD_MAX_BYTES = 3 * 1024 * 1024;
+
+const uploadMedia: ToolDefinition = {
+  name: "upload_media",
+  title: "Upload an image or a video",
+  description: `Uploads a screenshot, an image or a short video to a repository and answers the Markdown that shows it (\`markdown\`). Put that Markdown in what you write next: a trace entry's body (record_trace), a finding (report_finding), the ask (start_work). It shows inline on the branch page; a video plays there. Use it when a picture says what text cannot: the page before and after a UI change, a failing test's screenshot, a recording of a bug. PNG, JPEG, GIF, WebP and AVIF images and MP4, WebM and QuickTime videos are taken, judged by their bytes. Send the file as base64, ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB at most here; for a larger file (a video up to ${Math.round(UPLOAD_LIMITS.videoBytes / (1024 * 1024))} MB, an image up to ${Math.round(UPLOAD_LIMITS.imageBytes / (1024 * 1024))} MB) post the bytes yourself with the same credential: \`curl -fsS --data-binary @file.mp4 -H "Authorization: Bearer <token>" "https://git.infrawrench.com/<owner>/<name>/uploads?name=file.mp4"\`, which answers the same JSON. The file is as private as the repository: only those who can read it can see it.`,
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      content_base64: {
+        type: "string",
+        minLength: 4,
+        description: "The file's bytes, base64 (standard alphabet, padded).",
+      },
+      name: {
+        type: "string",
+        maxLength: 255,
+        description:
+          "The file's name (\`login-page.png\`). Its name without the extension becomes the alt text.",
+      },
+    },
+    ["repository", "content_base64"],
+  ),
+  outputSchema: output(
+    {
+      markdown: {
+        type: "string",
+        description: "What to put in your text to show the file: \`![alt](url)\`.",
+      },
+      url: { type: "string", description: "The file's path on the forge." },
+      absoluteUrl: { type: "string" },
+      kind: { type: "string", enum: ["image", "video"] },
+      type: { type: "string" },
+      size: { type: "number" },
+    },
+    ["markdown", "url"],
+  ),
+  readOnly: false,
+  idempotent: false,
+  async run(input, cx) {
+    if (cx.upload === null) {
+      throw new ToolFailure(
+        "Uploading: this part of the forge is not available on this server yet. Nothing was changed. Carry on without it.",
+      );
+    }
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const text = typeof input["content_base64"] === "string" ? input["content_base64"] : "";
+    const bytes = decodeBase64(text.replace(/\s+/g, ""));
+    if (bytes === null || bytes.byteLength === 0) {
+      throw new ToolFailure("`content_base64` is not valid base64.");
+    }
+    if (bytes.byteLength > MCP_UPLOAD_MAX_BYTES) {
+      throw new ToolFailure(
+        `The file is over ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB, the most this tool takes. Post it to the upload route with curl instead, as this tool's description shows.`,
+      );
+    }
+    const [owner = "", name = ""] = repo
+      .replace(/^\/api\/repos\//, "")
+      .split("/")
+      .map((segment) => decodeURIComponent(segment));
+    const answer = await cx.upload(
+      uploadPath(owner, name),
+      bytes,
+      typeof input["name"] === "string" && input["name"] !== "" ? input["name"] : null,
+    );
+    if (answer.status === 413 || answer.status === 415) {
+      const error = record(answer.body)["error"];
+      throw new ToolFailure(`Uploading: ${typeof error === "string" ? error : "refused"}.`);
+    }
+    return pick(expectOk(answer, "Uploading"), [
+      "markdown",
+      "url",
+      "absoluteUrl",
+      "kind",
+      "type",
+      "size",
+    ]);
+  },
+};
+
 /** `secretFiles` and the rules that go with them, when a branch has any. */
 const secretsOf = (files: unknown): { secretFiles?: unknown[]; secretRules?: readonly string[] } =>
   Array.isArray(files) && files.length > 0
@@ -1016,4 +1099,5 @@ export const TOOLS: readonly ToolDefinition[] = [
   listFindings,
   reportFinding,
   startWork,
+  uploadMedia,
 ];

@@ -55,6 +55,19 @@ Assignees are matched the same way, and one with no account here is left off. Ev
 
 If GitHub's rate limit is reached, the import waits until the limit resets and carries on from the page it stopped at. If GitHub refuses the token or the repository cannot be found, the import fails and says so, and nothing it wrote is removed.
 
+## Images and videos
+
+Every box you write Markdown in takes images and videos: an issue and its comments, a branch's ask and its conversation, and review comments. Click the paperclip above the box, paste a screenshot, or drop files onto it. Each file shows as `Uploading…` while it goes up, then as the Markdown that shows it, which you can move or delete like any other text. A video plays where it is.
+
+<insert [A comment box on a branch page with a screenshot just pasted: the paperclip button above the box, the Markdown line for the uploaded image, and the Preview tab showing the image] here>
+
+- **Images**: PNG, JPEG, GIF, WebP and AVIF, up to 10 MB each.
+- **Videos**: MP4, WebM and QuickTime (`.mov`, what a Mac's screen recording makes), up to 90 MB each.
+
+What a file is comes from its contents, not its name: an SVG or anything else is refused, whatever it is called. A file is kept with the repository it was attached in and is as private as that repository: people who cannot read the repository cannot open the file, even with its link. Moving or renaming the repository keeps every link working. Deleting the repository deletes its files.
+
+Agents attach files too, with the MCP server's `upload_media` tool or by posting the file to the repository's upload address ([Agents and MCP](./git-agents-and-mcp.md#images-and-videos)).
+
 ## Branches
 
 Every branch of a repository other than its default branch has a page, where it is read, reviewed and merged. The first push of a branch opens its page as a draft against the default branch, titled after the commit when there is one, or after the branch's name. Edit its title and description and click **Ready for review** when it is. A page you close is not opened again by the next push.

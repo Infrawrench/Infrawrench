@@ -8,6 +8,7 @@ import remarkGfm from "remark-gfm";
 import { languageOfFence, useHighlight } from "../lib/highlight";
 import { limitTables } from "../lib/markdown-limits";
 import { imageSrc, safeImageUrl, safeLinkUrl } from "../lib/safe-url";
+import { isUploadedVideo, uploadedFilePath } from "../lib/uploads";
 import { AppLink } from "./AppLink";
 import { CodeLine, linesOf } from "./CodeView";
 
@@ -87,6 +88,35 @@ export default function MarkdownBody({
       const url = typeof src === "string" ? src : "";
       // A refused source shows its alt text, as a broken image would.
       if (url === "") return alt ? <span>{alt}</span> : null;
+      // A file uploaded to a repository is on this site whatever page shows it
+      // (a README's relative images are not), and a video plays.
+      const uploaded = uploadedFilePath(url);
+      if (uploaded !== null) {
+        const own = imageSrc(uploaded);
+        if (own === null) return alt ? <span>{alt}</span> : null;
+        if (isUploadedVideo(url)) {
+          return (
+            <video
+              src={own}
+              controls
+              preload="metadata"
+              playsInline
+              aria-label={alt || "Video"}
+              className="max-h-[32rem] max-w-full rounded border border-border"
+            />
+          );
+        }
+        return (
+          <img
+            {...rest}
+            src={own}
+            alt={alt ?? ""}
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+          />
+        );
+      }
       // An image from another site comes through the Worker, so its host
       // never learns who is reading (`imageSrc`).
       const target = isRelative(url) ? (resolveImage?.(url) ?? url) : imageSrc(url);

@@ -28,7 +28,8 @@ import { withDb } from "../db/client";
 import { getNamespaceForUser } from "../db/namespaces";
 import { type Env, siteOrigin } from "../env";
 import { admissionFor } from "../http/admission";
-import type { Ctx } from "../http/router";
+import { type Ctx, routeOf } from "../http/router";
+import { uploadFromScope } from "../uploads/mount";
 import { handleMcp } from "./http";
 import { handleAuthorize } from "./oauth/authorize";
 import { resolveClient } from "./oauth/clients";
@@ -62,6 +63,14 @@ export const serveMcp = (
       scope
         ? runInRequestScope(scope, () => api.handle(inner, env, ctx))
         : api.handle(inner, env, ctx),
+    // `upload_media` posts to the upload route as `curl` would (`uploads/route.ts`).
+    uploads: (inner) => {
+      const route = routeOf(new URL(inner.url).pathname);
+      if (route.kind !== "upload") return Promise.resolve(new Response(null, { status: 404 }));
+      return scope
+        ? runInRequestScope(scope, () => uploadFromScope(inner, env, route))
+        : uploadFromScope(inner, env, route);
+    },
   });
 };
 

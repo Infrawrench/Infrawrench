@@ -53,6 +53,7 @@ export function StartWorkPage() {
   const [environmentId, setEnvironmentId] = useState<string | null>(null);
   const [threadId, setThreadId] = useState(NEW_THREAD);
   const [projectId, setProjectId] = useState("");
+  const [uploading, setUploading] = useState(false);
 
   const environments = useQuery({ ...optional(queries.t3.list()), enabled: signedIn });
   // T3 Code first; a server without it leaves the one choice.
@@ -156,7 +157,9 @@ export function StartWorkPage() {
     );
   }
 
-  const ready = choice === "t3" && environment !== null && ask.trim() !== "" && model.ready;
+  // An ask with a file still uploading would start with its placeholder in it.
+  const ready =
+    choice === "t3" && environment !== null && ask.trim() !== "" && model.ready && !uploading;
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (ready) start.mutate();
@@ -282,6 +285,8 @@ export function StartWorkPage() {
               rows={7}
               autoFocus
               onSubmit={() => ready && start.mutate()}
+              attachTo={repo}
+              onUploadingChange={setUploading}
             />
             <div className="grid gap-3 sm:grid-cols-[auto_minmax(0,1fr)]">
               <div className="space-y-1">

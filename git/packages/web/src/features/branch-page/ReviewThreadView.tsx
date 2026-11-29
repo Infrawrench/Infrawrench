@@ -118,6 +118,7 @@ export function ReviewCommentForm({
         rows={3}
         autoFocus={autoFocus}
         onSubmit={() => !empty && send.mutate(reviewing)}
+        attachTo={repo}
         actions={
           <>
             <InlineError error={send.error} />
@@ -239,6 +240,7 @@ export function ReviewThreadView({
               <li key={comment.id}>
                 <CommentCard
                   compact
+                  attachTo={repo}
                   author={comment.author}
                   createdAt={comment.createdAt}
                   body={comment.body}

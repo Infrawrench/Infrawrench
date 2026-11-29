@@ -205,6 +205,7 @@ export function BranchPage({
           edited={page.bodyEditedAt !== null}
           canEdit={page.viewer.canEdit}
           onSave={(body) => update.mutateAsync({ body })}
+          attachTo={repo}
         />
 
         {list.versions.length === 0 ? (

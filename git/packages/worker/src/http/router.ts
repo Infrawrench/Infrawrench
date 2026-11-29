@@ -13,8 +13,10 @@
  * | `/:owner/:repo/archive/...`                  | `archive`         |
  * | `/:owner/:repo/terraform/:workspace/state..` | `terraform-state` |
  * | `/:owner/:repo/terraform/:workspace/runs/:id/plan` | `terraform-plan` |
+ * | `/:owner/:repo/uploads`                      | `upload`          |
  * | `/-/image`                                   | `image-proxy`     |
  * | `/-/avatar/:namespaceId/:name`               | `avatar`          |
+ * | `/-/uploads/:repositoryId/:name`             | `upload-file`     |
  * | `/-/og/:version[/...]`                       | `og-image`        |
  * | `/mcp`                                       | `mcp`             |
  * | `/oauth/authorize`, `/token`, `/register`, `/revoke` | `oauth`   |
@@ -35,6 +37,8 @@ import {
   MCP_PATH,
   OAUTH_PATHS,
   OG_IMAGE_PATH,
+  UPLOADS_SEGMENT,
+  UPLOAD_FILE_PATH,
 } from "@infrawrench/git-contract";
 import type { Env } from "../env";
 import { requestIdOf, withSecurityHeaders } from "./security-headers";
@@ -66,6 +70,8 @@ export type Route =
     } & RepoPath)
   | { readonly kind: "image-proxy" }
   | { readonly kind: "avatar" }
+  | ({ readonly kind: "upload" } & RepoPath)
+  | { readonly kind: "upload-file" }
   | { readonly kind: "og-image" }
   | { readonly kind: "mcp" }
   | { readonly kind: "oauth"; readonly action: "authorize" | "token" | "register" | "revoke" }
@@ -89,6 +95,7 @@ export const routeOf = (pathname: string): Route => {
   if (first === "-") {
     if (pathname === IMAGE_PROXY_PATH) return { kind: "image-proxy" };
     if (pathname.startsWith(`${AVATAR_PATH}/`)) return { kind: "avatar" };
+    if (pathname.startsWith(`${UPLOAD_FILE_PATH}/`)) return { kind: "upload-file" };
     if (pathname.startsWith(`${OG_IMAGE_PATH}/`)) return { kind: "og-image" };
     return { kind: "not-found" };
   }
@@ -127,6 +134,10 @@ export const routeOf = (pathname: string): Route => {
   const repo = decode(second);
   if (third === "raw") return { kind: "raw", owner, repo, rest: segments.slice(3) };
   if (third === "archive") return { kind: "archive", owner, repo, rest: segments.slice(3) };
+  // Uploading an image or a video to attach to text (`uploads/route.ts`).
+  if (third === UPLOADS_SEGMENT && segments.length === 3) {
+    return { kind: "upload", owner, repo, rest: [] };
+  }
   if (third === "terraform" && segments[4] === "state") {
     return {
       kind: "terraform-state",
@@ -189,6 +200,10 @@ export interface Routes {
   readonly imageProxy?: Handler<Extract<Route, { kind: "image-proxy" }>>;
   /** `/-/avatar/<namespace id>/<name>`: an organisation's uploaded picture (`images/avatar.ts`). */
   readonly avatar?: Handler<Extract<Route, { kind: "avatar" }>>;
+  /** `POST /<owner>/<repo>/uploads`: an image or a video to attach to text (`uploads/route.ts`). */
+  readonly upload?: Handler<Extract<Route, { kind: "upload" }>>;
+  /** `/-/uploads/<repository id>/<name>`: an uploaded file, for its repository's readers (`uploads/route.ts`). */
+  readonly uploadFile?: Handler<Extract<Route, { kind: "upload-file" }>>;
   /** `/-/og/<version>/...`: a page's link preview image (`og/mount.ts`). */
   readonly ogImage?: Handler<Extract<Route, { kind: "og-image" }>>;
   /**
@@ -275,6 +290,14 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
     case "avatar":
       return routes.avatar
         ? routes.avatar(request, env, ctx, route)
+        : Promise.resolve(text("Not Found\n", 404));
+    case "upload":
+      return routes.upload
+        ? routes.upload(request, env, ctx, route)
+        : Promise.resolve(notReady("Attaching files"));
+    case "upload-file":
+      return routes.uploadFile
+        ? routes.uploadFile(request, env, ctx, route)
         : Promise.resolve(text("Not Found\n", 404));
     case "og-image":
       return routes.ogImage

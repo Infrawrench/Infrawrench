@@ -14,6 +14,7 @@ export * from "./names";
 export * from "./limits";
 export * from "./urls";
 export * from "./profile";
+export * from "./uploads";
 export * from "./t3-connect";
 export * from "./trailers";
 export * from "./bots";

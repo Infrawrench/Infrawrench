@@ -32,7 +32,7 @@ import {
 import type { Authenticated } from "../auth/authenticate";
 import type { Principal } from "../auth/principal";
 import { describeError } from "../http/log";
-import { type ApiHandle, inProcessApi } from "./api";
+import { type ApiHandle, inProcessApi, inProcessUpload } from "./api";
 import { bearerChallenge } from "./oauth/metadata";
 import { CORS_HEADERS, preflight, readBounded } from "./oauth/protocol";
 import { type ServerContext, buildMcpServer } from "./server";
@@ -49,6 +49,8 @@ export interface McpDeps {
   readonly admit: (principal: Principal) => Promise<Response | null>;
   /** The forge's JSON API, in this process. */
   readonly api: ApiHandle;
+  /** The upload route (`uploads/route.ts`), in this process. Without it `upload_media` says it is not available. */
+  readonly uploads?: ApiHandle;
 }
 
 const withCors = (response: Response): Response => {
@@ -138,6 +140,7 @@ export const handleMcp = async (request: Request, deps: McpDeps): Promise<Respon
 
   const cx: ServerContext = {
     api: inProcessApi(deps.api, deps.origin, authorization),
+    upload: deps.uploads ? inProcessUpload(deps.uploads, deps.origin, authorization) : null,
     principal: auth.principal,
     origin: deps.origin,
     fallbackClientName: clientNameOf(request.headers.get("user-agent")),
