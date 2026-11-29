@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { BranchPageView } from "../../../features/branch-page/BranchPageView";
 import { parseBranchSearch } from "../../../features/review/branch";
+import { warmBranchPage } from "../../../features/review/warm";
 
 function BranchPageRoute() {
   const { _splat } = Route.useParams();
@@ -13,4 +14,8 @@ function BranchPageRoute() {
 export const Route = createFileRoute("/$owner/$repo/branches/$")({
   component: BranchPageRoute,
   validateSearch: parseBranchSearch,
+  loaderDeps: ({ search }) => search,
+  // Not awaited: the page shows its skeleton and fills in as each answer lands.
+  loader: ({ params, deps }) =>
+    warmBranchPage({ owner: params.owner, repo: params.repo }, params._splat ?? "", deps),
 });

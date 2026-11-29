@@ -9,7 +9,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
 import type { BranchPage } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
-import { invalidate, queries } from "../../api/queries";
+import { invalidate } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
 import { CopyButton, QuietTabs, type LinkTab } from "../../components/controls";
 import { Icon } from "../../components/icons";
@@ -23,6 +23,7 @@ import { RepoBarCrumb, useRepoRef } from "../../layout/RepoLayout";
 import { paths, type BranchPageTab } from "../../lib/paths";
 import { ThreadHeader } from "../issues/ThreadHeader";
 import { BranchNeeds, useBranchState } from "../review/BranchNeeds";
+import { branchPageQuery } from "../review/requests";
 import { deriveMergeBox } from "./merge-box";
 
 const PageContext = createContext<BranchPage | null>(null);
@@ -181,9 +182,8 @@ export function BranchLayout({
 }) {
   const repo = useRepoRef();
   const go = useGo();
-  const request = { params: { ...repo, branch: branchKey } };
   const page = useQuery({
-    ...queries.branches.get(request),
+    ...branchPageQuery(repo, branchKey),
     // While a trial merge or a check runs, the merge box asks again.
     refetchInterval: (query) =>
       query.state.data !== undefined &&

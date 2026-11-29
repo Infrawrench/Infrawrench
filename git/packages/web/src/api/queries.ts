@@ -7,7 +7,7 @@
  * `invalidate("repositories", "get")` one endpoint.
  */
 import { useCallback, useMemo } from "react";
-import { QueryClient, useInfiniteQuery } from "@tanstack/react-query";
+import { QueryClient, infiniteQueryOptions, useInfiniteQuery } from "@tanstack/react-query";
 import { ApiError, api } from "./client";
 import type { ApiClient, EndpointName, GroupName, WireRequest } from "./types";
 
@@ -78,6 +78,22 @@ export interface Pages<T> {
 }
 
 /**
+ * The infinite query {@link usePages} reads for `key`, so a loader can start
+ * its first page (`queryClient.prefetchInfiniteQuery`) into the same entry.
+ */
+export function pagesQuery<P extends PageOf<unknown>>(
+  key: ReadonlyArray<unknown>,
+  fetchPage: (cursor: string | undefined) => Promise<P>,
+) {
+  return infiniteQueryOptions({
+    queryKey: [...key, "pages"],
+    queryFn: ({ pageParam }) => fetchPage(pageParam),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last: P) => last.nextCursor ?? undefined,
+  });
+}
+
+/**
  * A cursor-paged list (`{ items, nextCursor }`), one page at a time:
  *
  *     const commits = usePages(["contents", "listCommits", request], (cursor) =>
@@ -92,10 +108,7 @@ export function usePages<P extends PageOf<unknown>>(
   options: { readonly enabled?: boolean } = {},
 ): Pages<P["items"][number]> & { readonly pages: ReadonlyArray<P> } {
   const result = useInfiniteQuery({
-    queryKey: [...key, "pages"],
-    queryFn: ({ pageParam }) => fetchPage(pageParam),
-    initialPageParam: undefined as string | undefined,
-    getNextPageParam: (last) => last.nextCursor ?? undefined,
+    ...pagesQuery(key, fetchPage),
     enabled: options.enabled ?? true,
   });
   const pages = result.data?.pages;

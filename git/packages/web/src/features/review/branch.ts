@@ -62,6 +62,25 @@ export function defaultSelection(list: Pick<BranchVersionList, "latest" | "viewe
   };
 }
 
+/**
+ * The version and the comparison an address shows (`?v=` and `?diff=`, each
+ * defaulting as {@link defaultSelection} says), and whether that comparison
+ * has nothing to show because the reader has already reviewed past it.
+ */
+export function pickVersion(
+  list: BranchVersionList,
+  v: number | undefined,
+  diff: DiffMode | undefined,
+): { selected: BranchVersionList["versions"][number] | null; mode: DiffMode; nothingNew: boolean } {
+  const start = defaultSelection(list);
+  const selected = list.versions.find((item) => item.number === (v ?? start.version)) ?? null;
+  const mode: DiffMode = diff ?? (v === undefined ? start.mode : "whole");
+  const reviewed = list.viewerReviewed;
+  const nothingNew =
+    mode === "since" && selected !== null && reviewed !== null && reviewed >= selected.number;
+  return { selected, mode, nothingNew };
+}
+
 export type Tone = "success" | "warning" | "danger" | "neutral" | "notice";
 
 /** One line on what the branch needs now. */

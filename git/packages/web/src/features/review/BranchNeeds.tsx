@@ -3,10 +3,10 @@
  * and asked again every few seconds while an agent or a review is at work.
  */
 import { useQuery } from "@tanstack/react-query";
-import { queries } from "../../api/queries";
 import { Icon, Spinner, type IconName } from "../../components/icons";
 import { useRepoRef } from "../../layout/RepoLayout";
 import { isLive, needsNow, type Tone } from "./branch";
+import { branchStateQuery } from "./requests";
 
 /** How often the page asks again while an agent or a review is at work. */
 export const LIVE_MS = 4000;
@@ -29,7 +29,7 @@ const TONE_ICON: Record<Tone, IconName> = {
 export function useBranchState(branchKey: string) {
   const repo = useRepoRef();
   return useQuery({
-    ...queries.versions.branchState({ params: { ...repo, branch: branchKey } }),
+    ...branchStateQuery(repo, branchKey),
     refetchInterval: (query) => (isLive(query.state.data) ? LIVE_MS : false),
   });
 }

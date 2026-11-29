@@ -9,7 +9,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { BranchPageState } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
-import { invalidate, queries } from "../../api/queries";
+import { invalidate } from "../../api/queries";
 import { useGo } from "../../components/AppLink";
 import { Button } from "../../components/Button";
 import { Segmented } from "../../components/controls";
@@ -29,11 +29,19 @@ import { countThreads } from "../branch-page/review-threads";
 import { AgentPanel } from "./Agent";
 import { EMPTY_VIEW } from "./diff/focus";
 import { Ask } from "./Ask";
-import { DIFF_MODES, defaultSelection, isLive, showsFindings, type DiffMode } from "./branch";
+import { DIFF_MODES, isLive, pickVersion, showsFindings, type DiffMode } from "./branch";
 import { LIVE_MS, useBranchState } from "./BranchNeeds";
 import { FindingsPanel } from "./Findings";
 import { InstructionsPanel, InstructionsProvider } from "./Instructions";
-import { isUnavailable, optional } from "./optional";
+import { isUnavailable } from "./optional";
+import {
+  findingsQuery,
+  instructionsQuery,
+  reviewsQuery,
+  threadsQuery,
+  tracesQuery,
+  versionListQuery,
+} from "./requests";
 import { TraceBlock } from "./Trace";
 import { DiffBar, VersionDiff } from "./VersionDiff";
 import { VersionRail } from "./VersionRail";
@@ -67,15 +75,16 @@ export function BranchPage({
 
   const state = useBranchState(key);
   const live = isLive(state.data);
-  const versions = useQuery(queries.versions.list({ params }));
+  // Asked for already by the route's loader (`warm.ts`), beside the page itself.
+  const versions = useQuery(versionListQuery(repo, key));
   const traces = useQuery({
-    ...optional(queries.traces.list({ params: repo, query: { branch: page.headRef, limit: 100 } })),
+    ...tracesQuery(repo, page.headRef),
     refetchInterval: live ? LIVE_MS : false,
   });
-  const findings = useQuery(optional(queries.findings.list({ params })));
-  const instructions = useQuery(optional(queries.instructions.list({ params })));
-  const reviews = useQuery(queries.branches.listReviews({ params }));
-  const threads = useQuery(queries.branches.listThreads({ params }));
+  const findings = useQuery(findingsQuery(repo, key));
+  const instructions = useQuery(instructionsQuery(repo, key));
+  const reviews = useQuery(reviewsQuery(repo, key));
+  const threads = useQuery(threadsQuery(repo, key));
   const allThreads = useMemo(() => threads.data?.threads ?? [], [threads.data]);
   // Which files are open, and how far: kept while the page is, across versions and views.
   const [diffView, setDiffView] = useState(EMPTY_VIEW);
@@ -126,9 +135,7 @@ export function BranchPage({
   if (versions.error) return <ErrorState error={versions.error} />;
   if (versions.data === undefined) return <Loading shape="code" />;
   const list = versions.data;
-  const start = defaultSelection(list);
-  const selected = list.versions.find((item) => item.number === (v ?? start.version)) ?? null;
-  const mode: DiffMode = diff ?? (v === undefined ? start.mode : "whole");
+  const { selected, mode, nothingNew } = pickVersion(list, v, diff);
   const pick = (next: { v?: number; diff?: DiffMode }) =>
     go(
       paths.branchPage(repo, key, {
@@ -139,11 +146,6 @@ export function BranchPage({
       { replace: true },
     );
   const lastReviewed = list.viewerReviewed;
-  const nothingNew =
-    mode === "since" &&
-    selected !== null &&
-    lastReviewed !== null &&
-    lastReviewed >= selected.number;
   const canSend = repository.viewer.canPush && page.state === "open";
   // Off means the forge's own agents do not run, not that nothing was found.
   const agentsEnabled = state.data?.settings.reviewAgentsEnabled !== false;

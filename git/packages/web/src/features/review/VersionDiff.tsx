@@ -39,7 +39,6 @@ import { Checkbox } from "../../components/forms";
 import { Icon } from "../../components/icons";
 import { EmptyState, ErrorState, Loading, LoadMore } from "../../components/states";
 import { useRepoRef } from "../../layout/RepoLayout";
-import { cursorQuery } from "../../lib/cursor";
 import { shortOid } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { useDiffLayout } from "../code/DiffSection";
@@ -79,6 +78,7 @@ import type { DiffMark, DiffMarkKey, FileNoteCount, PickedLines } from "./diff/R
 import { FindingCard } from "./Findings";
 import { ReviewNotes, diffNoteId, type NotePlace } from "./Notes";
 import { TraceBlock } from "./Trace";
+import { versionDiffPages } from "./requests";
 
 const ReviewDiff = lazy(() => import("./diff/ReviewDiff"));
 const FileTreePane = lazy(() => import("./diff/FileTreePane"));
@@ -225,26 +225,18 @@ export function VersionDiff({
 }) {
   const repo = useRepoRef();
   const page = useBranchPage();
-  const params = useMemo(
-    () => ({ ...repo, branch: page.key, version: String(version.number) }),
-    [repo, page.key, version.number],
-  );
-  const from = diffFrom(mode);
   const [layout, setLayout] = useDiffLayout();
   const [hideWhitespace, setHideWhitespace] = useState(false);
   const [composer, setComposer] = useState<LineAnchor | null>(null);
   const whitespace = hideWhitespace ? ("ignore" as const) : ("show" as const);
 
-  const diff = usePages(
-    ["versions", "diff", params, from, whitespace, version.tipOid],
-    async (cursor) => {
-      const answer = await api.versions.diff({
-        params,
-        query: { ...cursorQuery(cursor), limit: 30, whitespace, from },
-      });
-      return { ...answer, items: answer.files };
-    },
+  // The file a fold or a lone file reads on its own, outside the pages.
+  const params = useMemo(
+    () => ({ ...repo, branch: page.key, version: String(version.number) }),
+    [repo, page.key, version.number],
   );
+  const from = diffFrom(mode);
+  const diff = usePages(...versionDiffPages(repo, page.key, version, mode, whitespace));
   const first = diff.pages[0];
   const whole = first === undefined || first.kind === "whole";
   const since = first?.from ?? null;
