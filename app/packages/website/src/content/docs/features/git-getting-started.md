@@ -114,7 +114,7 @@ SSH has a host of its own, `ssh.git.infrawrench.com`. To check a key:
 ssh -T git@ssh.git.infrawrench.com
 ```
 
-The first time, SSH asks you to accept the server's host key. It then answers with your username and says that there is no shell access.
+The first time, SSH asks you to accept the server's host key. Its fingerprint is `SHA256:2Qaip542IpnBTMuc8X7ez7CSY3Uw5x8RzjIvH/1qy0Q` (Ed25519); if SSH shows anything else, do not connect. It then answers with your username and says that there is no shell access.
 
 <insert [Settings > SSH keys with one key listed: its title, SHA256 fingerprint, key type, when it was added and last used, and the Delete button] here>
 
