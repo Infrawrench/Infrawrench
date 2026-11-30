@@ -1,10 +1,12 @@
 /**
  * What the reader keeps between requests, for as long as the Durable Object
  * is awake: the commit graph, sizes, and the answers that cost a history
- * walk. All of it can be thrown away at any time. Two answers are also
- * written down (`reader_cache`, `do/schema.ts`), because working them out
- * walks the whole history and they are on a repository's front page: the
- * file table's "last commit" column, and how many commits a ref reaches.
+ * walk. All of it can be thrown away at any time. Three answers are also
+ * written down (`reader_cache`, `do/schema.ts`): the file table's "last
+ * commit" column and how many commits a ref reaches, because working them
+ * out walks the whole history and they are on a repository's front page, and
+ * a tree's secret files, because listing them walks every directory and
+ * recording a trace or a finding waits on it (`secretFiles`).
  */
 import type { ObjectId } from "@infrawrench/git-core";
 import type { CommitGraphSource, CommitNode, LastCommitsContinuation } from "@infrawrench/git-ops";
@@ -32,6 +34,12 @@ export class Lru<V> {
 
   delete(key: string): void {
     this.entries.delete(key);
+  }
+
+  /** Every key that starts with `prefix`, dropped. */
+  deletePrefix(prefix: string): void {
+    for (const key of [...this.entries.keys()])
+      if (key.startsWith(prefix)) this.entries.delete(key);
   }
 
   clear(): void {
@@ -80,8 +88,18 @@ export interface LastCommitsProgress {
   continuation?: LastCommitsContinuation;
 }
 
-/** Rows of `reader_cache` kept per repository; the oldest go first. */
+/** Rows of `reader_cache` kept per repository for history walks; the oldest go first. */
 const CACHE_ROWS = 128;
+
+/**
+ * Trees whose secret files are kept in `reader_cache`, apart from
+ * {@link CACHE_ROWS}: a page of directories browsed would otherwise push
+ * them out, and each is a walk of a whole tree to work out again.
+ */
+const SECRET_FILE_ROWS = 64;
+
+/** The `reader_cache` kind a tree's secret files are kept under. */
+const SECRET_FILES = "secret-files";
 
 const walkKey = (commit: ObjectId, path: string): string => `${commit}\0${path}`;
 
@@ -181,6 +199,29 @@ export class ReaderState {
     this.save(sql, "count", "", commit, count, now);
   }
 
+  /** How many times {@link forgetSecretFiles} has run: a walk begun before one is not written down. */
+  secretFilesGeneration = 0;
+
+  /** The secret files written down for a tree, when they are. */
+  secretFiles(sql: Sql, tree: ObjectId): unknown {
+    return this.load(sql, SECRET_FILES, "", tree);
+  }
+
+  saveSecretFiles(sql: Sql, tree: ObjectId, value: unknown, now: number): void {
+    this.save(sql, SECRET_FILES, "", tree, value, now);
+  }
+
+  /**
+   * Every tree's secret files forgotten, here and in the table: a purge
+   * changes what they say (`purged`), and which tree holds the purged file
+   * is not worth working out.
+   */
+  forgetSecretFiles(sql: Sql): void {
+    this.secretFilesGeneration++;
+    this.memo.deletePrefix(`${SECRET_FILES}:`);
+    sql.exec("DELETE FROM reader_cache WHERE kind = ?", SECRET_FILES);
+  }
+
   private load(sql: Sql, kind: string, key: string, commit: ObjectId): unknown {
     const [row] = sql
       .exec<{
@@ -212,14 +253,21 @@ export class ReaderState {
       JSON.stringify(value),
       now,
     );
-    const [count] = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM reader_cache").toArray();
-    const over = (count?.n ?? 0) - CACHE_ROWS;
+    // Secret files are counted on their own, and history walks without them.
+    const secret = kind === SECRET_FILES;
+    const [count] = sql
+      .exec<{
+        n: number;
+      }>(`SELECT COUNT(*) AS n FROM reader_cache WHERE kind ${secret ? "=" : "<>"} ?`, SECRET_FILES)
+      .toArray();
+    const over = (count?.n ?? 0) - (secret ? SECRET_FILE_ROWS : CACHE_ROWS);
     if (over <= 0) return;
     sql.exec(
-      "DELETE FROM reader_cache WHERE (kind, key, commit_oid) IN (SELECT kind, key, commit_oid FROM reader_cache ORDER BY at ASC LIMIT ?)",
+      `DELETE FROM reader_cache WHERE (kind, key, commit_oid) IN (SELECT kind, key, commit_oid FROM reader_cache WHERE kind ${secret ? "=" : "<>"} ? ORDER BY at ASC LIMIT ?)`,
+      SECRET_FILES,
       over,
     );
-    this.finished.clear();
+    if (!secret) this.finished.clear();
   }
 
   /** Everything, after the repository is destroyed. */

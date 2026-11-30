@@ -197,12 +197,19 @@ export interface BranchSecretFile {
   readonly purged: boolean;
 }
 
+export interface SecretFilesAnswer {
+  readonly files: readonly BranchSecretFile[];
+  readonly truncated: boolean;
+}
+
 /**
  * The secret files at a ref: what an agent working on the branch is told,
  * whose values traces and findings are masked with, and what CI and
  * Terraform runs may be lent. A tree with no `.gitattributes` that mentions
  * `iwsecret` has none and is answered after one walk of its directories; the
- * answer is kept by tree.
+ * answer is kept by tree, in memory and in `reader_cache`, so a Durable
+ * Object that has just woken (after every deploy) does not walk a tree again
+ * that it listed before. A purge forgets every kept answer (`purgeSecrets`).
  *
  * Only marked paths are listed (`SecretMarks.ofMarked`). A pointer at a path
  * nothing marks is still a secret file wherever a single file is served
@@ -212,62 +219,76 @@ export interface BranchSecretFile {
 export async function secretFiles(
   cx: ReaderContext,
   input: { readonly ref: RefInput },
-): Promise<{ readonly files: readonly BranchSecretFile[]; readonly truncated: boolean }> {
+): Promise<SecretFilesAnswer> {
   const session = await openSession(cx);
   const commitOid = (await resolve(session, input.ref)).commitOid;
   const root = (await session.cache.node(commitOid)).tree;
   return cx.state.remember(`secret-files:${root}`, async () => {
-    const files: Array<{ path: string; oid: string; mode: string }> = [];
-    const attributes: string[] = [];
-    const pending: Array<{ oid: string; prefix: string }> = [{ oid: root, prefix: "" }];
-    let directories = 0;
-    let truncated = false;
-    // A tree a push did not just warm is a read from the bucket, and this
-    // walks every directory: one at a time, a monorepo's took minutes after
-    // its Durable Object woke, and starting work waited on it. A few at once.
-    while (pending.length > 0) {
-      const room = Math.min(
-        SECRET_FILES_LIMITS.maxDirectories - directories,
-        SECRET_FILES_WALK_AT_ONCE,
-      );
-      if (room <= 0 || files.length >= SECRET_FILES_LIMITS.maxFiles) {
-        truncated = true;
-        break;
-      }
-      const batch = pending.splice(-room);
-      directories += batch.length;
-      const listed = await Promise.all(batch.map((dir) => session.cache.tree(dir.oid)));
-      batch.forEach((dir, index) => {
-        for (const entry of listed[index]!) {
-          const path = dir.prefix + entry.name;
-          if (entry.mode === "040000") pending.push({ oid: entry.oid, prefix: `${path}/` });
-          else if (entry.mode === "100644" || entry.mode === "100755") {
-            files.push({ path, oid: entry.oid, mode: entry.mode });
-            if (entry.name === ".gitattributes") attributes.push(entry.oid);
-          }
-        }
-      });
+    const sql = cx.repo.database;
+    const kept = cx.state.secretFiles(sql, root) as SecretFilesAnswer | undefined;
+    if (kept !== undefined) return kept;
+    const generation = cx.state.secretFilesGeneration;
+    const answer = await walkSecretFiles(session, root);
+    // Not written down when a purge came while it walked: it may be out of date.
+    if (cx.state.secretFilesGeneration === generation) {
+      cx.state.saveSecretFiles(sql, root, answer, cx.now());
     }
-    let marked = false;
-    for (const oid of attributes) {
-      if (new TextDecoder().decode(await session.cache.blob(oid)).includes("iwsecret")) {
-        marked = true;
-        break;
-      }
-    }
-    if (!marked) return { files: [], truncated };
-    const marks = new SecretMarks(session);
-    const out: BranchSecretFile[] = [];
-    for (const file of files.sort((a, b) => (a.path < b.path ? -1 : 1))) {
-      if (out.length >= SECRET_FILES_LIMITS.maxListed) {
-        truncated = true;
-        break;
-      }
-      const secret = await marks.ofMarked(root, file.path, file);
-      if (secret) out.push({ path: file.path, mode: secret.mode, purged: secret.purged });
-    }
-    return { files: out, truncated };
+    return answer;
   });
+}
+
+/** The walk {@link secretFiles} keeps the answer of. */
+async function walkSecretFiles(session: Session, root: string): Promise<SecretFilesAnswer> {
+  const files: Array<{ path: string; oid: string; mode: string }> = [];
+  const attributes: string[] = [];
+  const pending: Array<{ oid: string; prefix: string }> = [{ oid: root, prefix: "" }];
+  let directories = 0;
+  let truncated = false;
+  // A tree a push did not just warm is a read from the bucket, and this
+  // walks every directory: one at a time, a monorepo's took minutes after
+  // its Durable Object woke, and starting work waited on it. A few at once.
+  while (pending.length > 0) {
+    const room = Math.min(
+      SECRET_FILES_LIMITS.maxDirectories - directories,
+      SECRET_FILES_WALK_AT_ONCE,
+    );
+    if (room <= 0 || files.length >= SECRET_FILES_LIMITS.maxFiles) {
+      truncated = true;
+      break;
+    }
+    const batch = pending.splice(-room);
+    directories += batch.length;
+    const listed = await Promise.all(batch.map((dir) => session.cache.tree(dir.oid)));
+    batch.forEach((dir, index) => {
+      for (const entry of listed[index]!) {
+        const path = dir.prefix + entry.name;
+        if (entry.mode === "040000") pending.push({ oid: entry.oid, prefix: `${path}/` });
+        else if (entry.mode === "100644" || entry.mode === "100755") {
+          files.push({ path, oid: entry.oid, mode: entry.mode });
+          if (entry.name === ".gitattributes") attributes.push(entry.oid);
+        }
+      }
+    });
+  }
+  let marked = false;
+  for (const oid of attributes) {
+    if (new TextDecoder().decode(await session.cache.blob(oid)).includes("iwsecret")) {
+      marked = true;
+      break;
+    }
+  }
+  if (!marked) return { files: [], truncated };
+  const marks = new SecretMarks(session);
+  const out: BranchSecretFile[] = [];
+  for (const file of files.sort((a, b) => (a.path < b.path ? -1 : 1))) {
+    if (out.length >= SECRET_FILES_LIMITS.maxListed) {
+      truncated = true;
+      break;
+    }
+    const secret = await marks.ofMarked(root, file.path, file);
+    if (secret) out.push({ path: file.path, mode: secret.mode, purged: secret.purged });
+  }
+  return { files: out, truncated };
 }
 
 export async function secretKey(cx: ReaderContext): Promise<Uint8Array> {
@@ -332,5 +353,8 @@ export async function purgeSecrets(
 ): Promise<{ readonly purged: readonly string[]; readonly mode: SecretMode | null }> {
   const [version] = await versionsOf(cx, { commit: input.commit, paths: [input.path] }, false);
   if (!version || version.mode === null) return { purged: [], mode: null };
-  return { purged: await cx.repo.secrets.purge(version.ids), mode: version.mode };
+  const purged = await cx.repo.secrets.purge(version.ids);
+  // Listings say which files are purged: every kept one may now be wrong.
+  cx.state.forgetSecretFiles(cx.repo.database);
+  return { purged, mode: version.mode };
 }

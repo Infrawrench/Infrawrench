@@ -130,6 +130,7 @@ export const ERROR_CODES = [
   "ask_missing",
   "issue_not_found",
   "issue_closed",
+  "secret_files_pending",
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

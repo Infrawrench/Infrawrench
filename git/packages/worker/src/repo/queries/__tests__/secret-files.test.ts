@@ -2,8 +2,9 @@
  * `secretFiles`, the walk of every directory that lists a commit's secret
  * files. Starting work and the branch page's state waited on it, and on a
  * monorepo whose Durable Object had just woken it read one tree at a time
- * from the bucket for minutes. It now reads several at once, and callers
- * that ask while it runs share the one walk.
+ * from the bucket for minutes. It now reads several at once, callers that
+ * ask while it runs share the one walk, and its answer is written down by
+ * tree, so an object that wakes again does not walk a tree it listed.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -14,6 +15,9 @@ import {
   serializeTree,
 } from "@infrawrench/git-core";
 import { formatSecretPointer } from "@infrawrench/client-core/git-secret-files";
+import { nodeStorage } from "../../../../test/support/node-platform";
+import type { Sql } from "../../do/platform";
+import { migrate } from "../../do/schema";
 import { secretFiles } from "../secrets";
 import { DEFAULT_READER_LIMITS, type ReaderContext } from "../session";
 import { ReaderState } from "../state";
@@ -62,7 +66,19 @@ class SlowReader implements ObjectReader {
   }
 }
 
-function contextFor(reader: ObjectReader, commit: ObjectId): ReaderContext {
+/** A Durable Object's SQLite, migrated. */
+function database(): Sql {
+  const storage = nodeStorage();
+  migrate(storage);
+  return storage.sql;
+}
+
+function contextFor(
+  reader: ObjectReader,
+  commit: ObjectId,
+  sql: Sql = database(),
+  state = new ReaderState(),
+): ReaderContext {
   return {
     repo: {
       isReady: () => true,
@@ -70,8 +86,9 @@ function contextFor(reader: ObjectReader, commit: ObjectId): ReaderContext {
       listRefs: () => [{ name: "refs/heads/main", oid: commit }],
       head: () => "refs/heads/main",
       secrets: { states: () => new Map() },
+      database: sql,
     },
-    state: new ReaderState(),
+    state,
     locator: { id: "repo", owner: "acme", name: "site" },
     limits: DEFAULT_READER_LIMITS,
     now: () => Date.now(),
@@ -139,6 +156,52 @@ describe("secretFiles", () => {
     expect(second).toBe(first);
     expect(third).toBe(first);
     expect(reader.trees).toBe(walked);
+  });
+});
+
+describe("secretFiles across a wake", () => {
+  it("answers a tree it listed before from the table, without walking it again", async () => {
+    const store = new MemoryObjectStore();
+    const commit = monorepo(store, "infra/prod/terraform.tfstate filter=iwsecret\n");
+    const sql = database();
+    const before = new SlowReader(store);
+    const first = await secretFiles(contextFor(before, commit, sql), { ref: "main" });
+
+    // A new object over the same storage: nothing in memory.
+    const after = new SlowReader(store);
+    const again = await secretFiles(contextFor(after, commit, sql, new ReaderState()), {
+      ref: "main",
+    });
+
+    expect(again).toEqual(first);
+    // The commit is read to find its root tree, and no tree at all.
+    expect(after.trees).toBe(0);
+  });
+
+  it("walks again once a purge forgot what was kept", async () => {
+    const store = new MemoryObjectStore();
+    const commit = monorepo(store, "infra/prod/terraform.tfstate filter=iwsecret\n");
+    const sql = database();
+    const state = new ReaderState();
+    await secretFiles(contextFor(new SlowReader(store), commit, sql, state), { ref: "main" });
+
+    state.forgetSecretFiles(sql);
+    const reader = new SlowReader(store);
+    const again = await secretFiles(contextFor(reader, commit, sql, state), { ref: "main" });
+
+    expect(again.files).toEqual([
+      { path: "infra/prod/terraform.tfstate", mode: "file", purged: false },
+    ]);
+    expect(reader.trees).toBeGreaterThan(40);
+  });
+
+  it("keeps listings apart from the history walks' rows", async () => {
+    const sql = database();
+    const state = new ReaderState();
+    state.saveSecretFiles(sql, "a".repeat(40), { files: [], truncated: false }, 1);
+    for (let i = 0; i < 200; i++) state.saveCount(sql, i.toString(16).padStart(40, "0"), i, i + 2);
+
+    expect(state.secretFiles(sql, "a".repeat(40))).toEqual({ files: [], truncated: false });
   });
 });
 

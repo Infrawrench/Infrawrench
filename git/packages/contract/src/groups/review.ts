@@ -26,7 +26,7 @@ import {
   SuccessDescription,
 } from "../http/annotations";
 import { Authentication, RepositoryAccess } from "../http/auth";
-import { BadRequest, Conflict, UnprocessableEntity } from "../http/errors";
+import { BadRequest, Conflict, ServiceUnavailable, UnprocessableEntity } from "../http/errors";
 import { BranchParams, Ok, Page, PageQuery, RepoParams } from "../schemas/common";
 import { DiffQuery } from "../schemas/git";
 import {
@@ -149,13 +149,13 @@ export class TracesGroup extends HttpApiGroup.make("traces")
       params: RepoParams,
       payload: TraceRecord,
       success: Schema.Struct({ entries: Schema.Array(TraceEntry) }),
-      error: [BadRequest, UnprocessableEntity],
+      error: [BadRequest, UnprocessableEntity, ServiceUnavailable],
     })
       .annotate(RequiredAccess, "read")
       .annotate(OpenApi.Summary, "Record what an agent did")
       .annotate(
         OpenApi.Description,
-        "Entries wait on the branch and belong to the version its next push makes. Secrets in bodies and evidence are masked before anything is stored. Takes a person with `write` access (a session, or a personal token with `repo:write`) or a CI job's token for this repository; anyone else gets a 403.",
+        "Entries wait on the branch and belong to the version its next push makes. Secrets in bodies and evidence are masked before anything is stored. Takes a person with `write` access (a session, or a personal token with `repo:write`) or a CI job's token for this repository; anyone else gets a 403. 503 `secret_files_pending` when the branch's secret files, which entries are also masked with, could not be listed in time: nothing was stored, so send the same entries again shortly.",
       )
       .annotate(SuccessDescription, "The entries as stored"),
     HttpApiEndpoint.get("list", "/", {
@@ -204,13 +204,13 @@ export class FindingsGroup extends HttpApiGroup.make("findings")
       params: BranchParams,
       payload: FindingReport,
       success: Schema.Struct({ findings: Schema.Array(ReviewFinding) }),
-      error: [BadRequest, UnprocessableEntity],
+      error: [BadRequest, UnprocessableEntity, ServiceUnavailable],
     })
       .annotate(RequiredAccess, "write")
       .annotate(OpenApi.Summary, "Report a reviewer's findings on a version")
       .annotate(
         OpenApi.Description,
-        "For a review agent that runs outside the forge. A finding with the fingerprint of one already known updates it, and one that was dismissed stays dismissed.",
+        "For a review agent that runs outside the forge. A finding with the fingerprint of one already known updates it, and one that was dismissed stays dismissed. 503 `secret_files_pending` when the branch's secret files, which findings are masked with, could not be listed in time: nothing was stored, so report again shortly.",
       )
       .annotate(SuccessDescription, "The findings as stored"),
     HttpApiEndpoint.put("dismiss", "/:branch/findings/:findingId/dismiss", {

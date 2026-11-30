@@ -7,7 +7,16 @@
  * looks like a credential). A masked entry says so, so a reviewer knows.
  *
  * The values are read in this request only and never stored or logged.
+ *
+ * Listing a commit's secret files walks every directory of it, which on a
+ * monorepo whose Durable Object has just woken took minutes the first time,
+ * and an agent's `record_trace` waited on it with no answer at all. So the
+ * values are waited for at most {@link SECRET_VALUES_WAIT_MS}: past that the
+ * write is refused with {@link SecretValuesPending} (nothing is kept, so
+ * sending it again stores it once), never stored unmasked. The walk carries
+ * on in the object, which keeps its answer, so the next try finds it.
  */
+import { ServiceUnavailable } from "@infrawrench/git-contract";
 import { MASK } from "./masking";
 import type { RepoReader } from "../repo/reader";
 
@@ -47,8 +56,63 @@ export function valuesOf(mode: "file" | "structured", plaintext: string): string
   return [...out];
 }
 
-/** The values of every secret file at a ref, longest first. Empty when it has none. */
-export async function secretValuesAt(reader: RepoReader, ref: string): Promise<string[]> {
+/** How long a write waits for the values it is masked with. */
+export const SECRET_VALUES_WAIT_MS = 15_000;
+
+/** The secret files were still being listed when the wait ran out. */
+export class SecretValuesPending extends Error {
+  constructor() {
+    super("The secret files were still being listed");
+    this.name = "SecretValuesPending";
+  }
+}
+
+/**
+ * The values a write about `ref` is masked with, for an API handler: a 503
+ * `secret_files_pending` when they are not known in time, and none when they
+ * cannot be read at all (a branch nobody has pushed has no secret files).
+ */
+export async function valuesToMaskWith(reader: RepoReader, ref: string): Promise<string[]> {
+  try {
+    return await secretValuesAt(reader, ref);
+  } catch (error) {
+    if (error instanceof SecretValuesPending) {
+      throw new ServiceUnavailable({
+        error:
+          "The forge is still listing this branch's secret files, which everything recorded is masked with. Nothing was kept: send the same request again in a minute.",
+        code: "secret_files_pending",
+      });
+    }
+    return [];
+  }
+}
+
+/**
+ * The values of every secret file at a ref, longest first. Empty when it has
+ * none. Throws {@link SecretValuesPending} when they are not known within
+ * `waitMs`; a caller that treats a failure as "no values" must not treat
+ * this one so.
+ */
+export async function secretValuesAt(
+  reader: RepoReader,
+  ref: string,
+  waitMs = SECRET_VALUES_WAIT_MS,
+): Promise<string[]> {
+  const reading = readSecretValues(reader, ref);
+  // Whatever comes of it once nobody waits is the object's to keep.
+  reading.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new SecretValuesPending()), waitMs);
+  });
+  try {
+    return await Promise.race([reading, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readSecretValues(reader: RepoReader, ref: string): Promise<string[]> {
   const { files } = await reader.secretFiles({ ref }).catch(() => ({ files: [] }));
   if (files.length === 0) return [];
   const revealed = await reader.revealSecrets({

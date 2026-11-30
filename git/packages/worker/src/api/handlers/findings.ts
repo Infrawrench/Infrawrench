@@ -21,7 +21,7 @@
  * that passes marks that name's other findings fixed.
  */
 import { maskSecrets } from "../../review/masking";
-import { maskPayload, secretValuesAt } from "../../review/secret-values";
+import { maskPayload, valuesToMaskWith } from "../../review/secret-values";
 import { HttpApiBuilder } from "effect/http-api";
 import { CI_REVIEWER_PREFIX } from "@infrawrench/client-core";
 import { GitApi, conflict, forbidden, notFound, unprocessable } from "@infrawrench/git-contract";
@@ -145,7 +145,7 @@ export const FindingsHandlers = HttpApiBuilder.group(GitApi, "findings", (handle
           }
         }
         // What looks like a credential, and any value of the branch's secret files, is masked.
-        const secretValues = await secretValuesAt(cx.git, pull.headOid).catch(() => []);
+        const secretValues = await valuesToMaskWith(cx.git, pull.headOid);
         const findings = maskPayload(payload.findings.map(maskFinding), secretValues).value;
         const written = await recordFindings(
           {

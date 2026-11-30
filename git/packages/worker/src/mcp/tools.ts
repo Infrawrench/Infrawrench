@@ -472,6 +472,8 @@ const recordTrace: ToolDefinition = {
     "How it works: entries wait on the branch and are attached to the version the branch's next push makes, so record first and push after. Entries recorded after a push belong to the next one. The branch does not have to exist yet. Send several entries in one call, in the order they happened.",
     "",
     "Secrets (tokens, keys, passwords) are masked before anything is stored, but do not rely on it: leave them out. Needs write access to the repository.",
+    "",
+    "If it fails with `secret_files_pending`, the forge was still listing the branch's secret files, which entries are masked with: nothing was kept, so call it again with the same entries in a minute.",
   ].join("\n"),
   inputSchema: object(
     {

@@ -45,7 +45,7 @@ import {
   versionsOfBranch,
 } from "../../db/traces";
 import { TRACE_LIMITS, prepareAgent, prepareTraceEntries } from "../../review/trace";
-import { maskPayload, secretValuesAt } from "../../review/secret-values";
+import { maskPayload, valuesToMaskWith } from "../../review/secret-values";
 import { ownBranchOnly } from "../agent-token";
 import { type RepoCx, repoOp } from "../context";
 import { iso, peopleById } from "../views/repositories";
@@ -197,7 +197,7 @@ export const TracesHandlers = HttpApiBuilder.group(GitApi, "traces", (handlers) 
           );
         }
         // A value from a secret file at the branch's head never reaches a row, even if the agent slips.
-        const secretValues = await secretValuesAt(cx.git, `refs/heads/${branch}`).catch(() => []);
+        const secretValues = await valuesToMaskWith(cx.git, `refs/heads/${branch}`);
         const prepared = prepareTraceEntries(maskPayload(payload.entries, secretValues).value);
         if (!Array.isArray(prepared)) {
           throw unprocessable(

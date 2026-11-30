@@ -42,7 +42,9 @@ const MIGRATIONS: readonly string[] = [
   // has just woken does not walk it again: the file table's "last commit"
   // column per directory (`last`, keyed by path) and the number of commits a
   // ref reaches (`count`). A row per directory and commit looked at, a few
-  // dozen at most: the reader prunes the oldest (`queries/state.ts`).
+  // dozen at most: the reader prunes the oldest (`queries/state.ts`). Also a
+  // tree's secret files (`secret-files`, keyed by the root tree in
+  // `commit_oid`), a walk of every directory, pruned on their own.
   `CREATE TABLE reader_cache (
      kind TEXT NOT NULL,
      key TEXT NOT NULL,
