@@ -303,6 +303,33 @@ describe.skipIf(!hasGit)("infrawrench git secret, run by git", () => {
     expect(existsSync(join(linked, hooksDir))).toBe(false);
   });
 
+  it("writes the pre-push hook where an absolute core.hooksPath points", async () => {
+    // #1528: a linked worktree of a repository whose config names an absolute
+    // core.hooksPath (the main checkout's own hooks directory, say).
+    const main = await checkout("hookspath-main", "writer-token");
+    await ok(main, "writer-token", "commit", "-q", "--allow-empty", "-m", "first");
+    const shared = join(dir, "hookspath-shared");
+    await ok(main, "writer-token", "config", "core.hooksPath", shared);
+    const linked = join(dir, "hookspath-linked");
+    await ok(main, "writer-token", "worktree", "add", "-q", "-b", "side", linked);
+    const hooksDir = (await ok(linked, "writer-token", "rev-parse", "--git-path", "hooks")).trim();
+    expect(hooksDir).toBe(shared);
+
+    const run = await exec(
+      "sh",
+      ["-c", `${cli} git secret install --command ${JSON.stringify(cli)} --json`],
+      linked,
+      "writer-token",
+    );
+    expect(run.status, run.stderr).toBe(0);
+    const hook = JSON.parse(run.stdout).hook as { path: string; change: string };
+    expect(hook.path).toBe(join(shared, "pre-push"));
+    expect(readFileSync(join(shared, "pre-push"), "utf8")).toContain("git secret");
+    // Nothing of the absolute path is recreated under the worktree.
+    expect(existsSync(join(linked, shared))).toBe(false);
+    expect(await ok(linked, "writer-token", "status", "--porcelain")).toBe("");
+  });
+
   it("marks a gitignored, untracked path without failing", async () => {
     const work = await checkout("ignored", "writer-token");
     mkdirSync(join(work, "infra"));
