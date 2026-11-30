@@ -163,14 +163,31 @@ const add = Command.make(
     const present = existing.split(/\r?\n/).some((each) => each.trim() === line);
     if (!present)
       appendFileSync(file, `${existing === "" || existing.endsWith("\n") ? "" : "\n"}${line}\n`);
-    // Clean what is already tracked there, so the index holds pointers.
-    const renormalized = yield* Effect.promise(() =>
-      runGit(["add", "--renormalize", "--", `:(glob)${pattern}`, ".gitattributes"], { cwd: root }),
+    // Stage .gitattributes, then clean what is already tracked there so the
+    // index holds pointers. `--renormalize` only touches tracked files and
+    // Git refuses a pathspec that matches nothing, which is the usual case
+    // for a path that is untracked (often gitignored too) and for a new
+    // .gitattributes, so each step runs only on what it can match.
+    const staged = yield* Effect.promise(() =>
+      runGit(["add", "--", ".gitattributes"], { cwd: root }),
     );
-    if (renormalized.code !== 0) {
+    if (staged.code !== 0) {
       return yield* new CliFailure({
-        message: `git add --renormalize failed: ${renormalized.stderr.trim()}`,
+        message: `git add .gitattributes failed: ${staged.stderr.trim()}`,
       });
+    }
+    const tracked = yield* Effect.promise(() =>
+      runGit(["ls-files", "-z", "--", `:(glob)${pattern}`], { cwd: root }),
+    );
+    if (tracked.code === 0 && tracked.stdout.length > 0) {
+      const renormalized = yield* Effect.promise(() =>
+        runGit(["add", "--renormalize", "--", `:(glob)${pattern}`], { cwd: root }),
+      );
+      if (renormalized.code !== 0) {
+        return yield* new CliFailure({
+          message: `git add --renormalize failed: ${renormalized.stderr.trim()}`,
+        });
+      }
     }
     yield* Print.line(
       `${c.green("✓")} ${present ? "Already marked" : "Marked"} ${safe(pattern)} as secret in .gitattributes.`,

@@ -279,4 +279,39 @@ describe.skipIf(!hasGit)("infrawrench git secret, run by git", () => {
     );
     expect(merged.stderr + merged.stdout).not.toContain(CANARY);
   });
+
+  it("marks a gitignored, untracked path without failing", async () => {
+    const work = await checkout("ignored", "writer-token");
+    mkdirSync(join(work, "infra"));
+    writeFileSync(join(work, "infra", ".gitignore"), "*.tfstate\n");
+    writeFileSync(join(work, "infra", "terraform.tfstate"), `{"secret":"${CANARY}"}\n`);
+    const run = await exec(
+      "sh",
+      ["-c", `${cli} git secret add infra/terraform.tfstate`],
+      work,
+      "writer-token",
+    );
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stderr).not.toContain("renormalize");
+    expect(run.stdout).toContain("Marked infra/terraform.tfstate as secret");
+    expect(readFileSync(join(work, ".gitattributes"), "utf8")).toContain(
+      "infra/terraform.tfstate filter=iwsecret",
+    );
+    // .gitattributes is staged; the ignored file is not.
+    expect(await ok(work, "writer-token", "ls-files")).toBe(".gitattributes\n");
+
+    // A path that is tracked is still cleaned in the index.
+    writeFileSync(join(work, "deploy.key"), `${CANARY}-deploy\n`);
+    await ok(work, "writer-token", "add", "deploy.key");
+    const tracked = await exec(
+      "sh",
+      ["-c", `${cli} git secret add deploy.key`],
+      work,
+      "writer-token",
+    );
+    expect(tracked.status, tracked.stderr).toBe(0);
+    expect(await ok(work, "writer-token", "show", ":deploy.key")).toMatch(
+      /^infrawrench-secret 1\n/,
+    );
+  });
 });

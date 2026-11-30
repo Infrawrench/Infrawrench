@@ -43,7 +43,7 @@ infrawrench git secret add config/prod.yaml
 infrawrench git secret add 'deploy/*.key'
 ```
 
-That adds a line like this to `.gitattributes`, and cleans what is already tracked there:
+That adds a line like this to `.gitattributes`, stages it, and cleans what is already tracked there. A path with nothing tracked yet, a gitignored Terraform state for instance, is marked the same way:
 
 ```
 config/prod.yaml filter=iwsecret diff=iwsecret merge=iwsecret
