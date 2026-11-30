@@ -16,7 +16,7 @@ import {
   writeFileSync,
   chmodSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Effect, Option } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { CliExit, CliFailure } from "../effect/errors";
@@ -72,18 +72,23 @@ const install = Command.make(
     for (const [key, value] of hooks.gitSecretConfig(cli)) {
       yield* Effect.promise(() => configSet(root, key, value));
     }
-    // The pre-push block, beside whatever else the hook does.
-    const hooksDir = (yield* Effect.promise(() =>
-      runGit(["rev-parse", "--git-path", "hooks"], { cwd: root }),
-    )).stdout
-      .toString("utf8")
-      .trim();
-    const hookPath = join(root, hooksDir, hooks.GIT_SECRET_HOOK);
+    // The pre-push block, beside whatever else the hook does. Git answers
+    // relative to `root`, or absolute in a linked worktree or with an
+    // absolute core.hooksPath, so resolve rather than join.
+    const hooksDir = resolve(
+      root,
+      (yield* Effect.promise(() =>
+        runGit(["rev-parse", "--git-path", "hooks"], { cwd: root }),
+      )).stdout
+        .toString("utf8")
+        .trim(),
+    );
+    const hookPath = join(hooksDir, hooks.GIT_SECRET_HOOK);
     const before = existsSync(hookPath) ? readFileSync(hookPath, "utf8") : null;
     const next = hooks.withGitSecretHook(before, hooks.gitSecretHookBlock(cli));
     if (next.change !== "unchanged") {
       const { mkdirSync } = yield* Effect.promise(() => import("node:fs"));
-      mkdirSync(join(root, hooksDir), { recursive: true });
+      mkdirSync(hooksDir, { recursive: true });
       writeFileSync(hookPath, next.text);
       chmodSync(hookPath, 0o755);
     }

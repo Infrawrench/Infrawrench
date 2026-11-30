@@ -6,10 +6,10 @@
  * checked against the repository's key). Nothing leaves 127.0.0.1.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   cleanSecretFile,
@@ -278,6 +278,29 @@ describe.skipIf(!hasGit)("infrawrench git secret, run by git", () => {
       "a secret file conflicts; someone who can read it has to resolve it locally",
     );
     expect(merged.stderr + merged.stdout).not.toContain(CANARY);
+  });
+
+  it("writes the pre-push hook where Git runs it when the hooks path is absolute", async () => {
+    // In a linked worktree `git rev-parse --git-path hooks` is absolute.
+    const main = await checkout("hooks-main", "writer-token");
+    await ok(main, "writer-token", "commit", "-q", "--allow-empty", "-m", "first");
+    const linked = join(dir, "hooks-linked");
+    await ok(main, "writer-token", "worktree", "add", "-q", "-b", "side", linked);
+    const hooksDir = (await ok(linked, "writer-token", "rev-parse", "--git-path", "hooks")).trim();
+    expect(isAbsolute(hooksDir)).toBe(true);
+    rmSync(join(hooksDir, "pre-push"), { force: true });
+
+    const run = await exec(
+      "sh",
+      ["-c", `${cli} git secret install --command ${JSON.stringify(cli)} --json`],
+      linked,
+      "writer-token",
+    );
+    expect(run.status, run.stderr).toBe(0);
+    const hook = JSON.parse(run.stdout).hook as { path: string; change: string };
+    expect(hook.path).toBe(join(hooksDir, "pre-push"));
+    expect(readFileSync(join(main, ".git", "hooks", "pre-push"), "utf8")).toContain("git secret");
+    expect(existsSync(join(linked, hooksDir))).toBe(false);
   });
 
   it("marks a gitignored, untracked path without failing", async () => {
