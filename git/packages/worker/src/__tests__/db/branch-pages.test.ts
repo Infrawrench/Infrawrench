@@ -8,6 +8,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { GitPushEvent } from "../../env";
+import { createPullRequest, pagesForCommit } from "../../db/pulls";
 import { handlePush } from "../../events/consumer";
 import { type Person, type World, configured, makeWorld, pagePath } from "./world";
 
@@ -214,5 +215,35 @@ describe.skipIf(!configured)("branch page keys, against a real Postgres", () => 
       status: 200,
       body: { key: "read-first", author: null, draft: true },
     });
+  });
+
+  it("names a commit's pages by what they hold, not by where a new branch starts", async () => {
+    const base = world.storage.nextOid();
+    const ahead = world.storage.nextOid();
+    const page = (headRef: string, headOid: string, commitsCount: number) =>
+      createPullRequest({
+        repositoryId: id,
+        title: headRef,
+        body: "",
+        authorUserId: alice.id,
+        baseRef: "main",
+        headRepositoryId: id,
+        headRef,
+        headOid,
+        baseOid: base,
+        mergeBaseOid: base,
+        draft: true,
+        commitsCount,
+        additions: 0,
+        deletions: 0,
+        changedFiles: 0,
+      });
+    // A page whose branch was just made from the base's commit, and one with work of its own.
+    await page("fresh-from-main", base, 0);
+    const working = await page("has-work", ahead, 1);
+    expect(await pagesForCommit(id, base)).toEqual([]);
+    expect((await pagesForCommit(id, ahead)).map((found) => found.issueId)).toEqual([
+      working.pull.issueId,
+    ]);
   });
 });

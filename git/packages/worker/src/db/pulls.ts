@@ -4,7 +4,7 @@
  * thread itself (title, state, comments, timeline) is `db/threads.ts`; what
  * names a page (its key) is `db/branch-pages.ts`.
  */
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   type GitDiffSide,
   type GitMergeMethod,
@@ -678,7 +678,11 @@ export const currentPagesForBranches = async (
   return current;
 };
 
-/** Pages a commit is the head or the merge of, in a repository. */
+/**
+ * Pages a commit is the head or the merge of, in a repository. A page whose
+ * branch has nothing ahead of its base is not counted for its head: a new
+ * branch starts at the base's commit, which is not part of the page.
+ */
 export const pagesForCommit = (
   repositoryId: string,
   oid: string,
@@ -690,7 +694,10 @@ export const pagesForCommit = (
     .where(
       and(
         eq(gitPullRequests.repositoryId, repositoryId),
-        or(eq(gitPullRequests.mergeCommitOid, oid), eq(gitPullRequests.headOid, oid)),
+        or(
+          eq(gitPullRequests.mergeCommitOid, oid),
+          and(eq(gitPullRequests.headOid, oid), gt(gitPullRequests.commitsCount, 0)),
+        ),
       ),
     )
     .orderBy(asc(gitIssues.number))
