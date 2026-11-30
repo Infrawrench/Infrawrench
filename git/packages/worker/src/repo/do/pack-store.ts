@@ -6,12 +6,14 @@ import {
   GitError,
   type GitObject,
   type ObjectId,
+  type PackEntryHeader,
   PackIndex,
   RangeBlockCache,
   type ReadRange,
   acquireInflater,
   applyDelta,
   decodeEntryHeader,
+  inflateSync,
   isDeltaType,
   memoryRangeReader,
   readDeltaHeader,
@@ -208,6 +210,30 @@ export interface Located {
   readonly offset: number;
 }
 
+/**
+ * Entries a caller has already read whole (header and zlib stream), by pack
+ * and offset: `readAt` takes them from here before asking the bucket.
+ */
+export type HeldEntries = (pack: PackHandle, offset: number) => Uint8Array | undefined;
+
+/**
+ * The entry `bytes` hold whole, which starts at `at` in its pack, inflated
+ * at once: a rebuild follows thousands of these, and the asynchronous
+ * reader's turns of the event loop cost more than the inflating.
+ */
+function inflateHeld(bytes: Uint8Array, at: number): PackEntryHeader & { data: Uint8Array } {
+  const header = decodeEntryHeader(bytes, 0, at);
+  if (!header) throw new GitError("bad-pack", `entry at ${at} is cut short`);
+  if (header.size > MAX_OBJECT_BYTES) {
+    throw new GitError("limit", `entry at ${at} is ${header.size} bytes, over the limit`);
+  }
+  const { data, consumed } = inflateSync(bytes, { offset: header.headerLength, size: header.size });
+  if (consumed !== bytes.length - header.headerLength) {
+    throw new GitError("bad-pack", `entry at ${at} does not fill its ${bytes.length} bytes`);
+  }
+  return { ...header, data };
+}
+
 export class PackStore {
   private readonly handles = new Map<string, PackHandle>();
   private liveList: PackHandle[] | null = null;
@@ -360,6 +386,7 @@ export class PackStore {
     offset: number,
     /** Deltas already followed on the way here: a chain through `ref-delta`s counts them all. */
     depth = 0,
+    held?: HeldEntries,
   ): Promise<GitObject> {
     const chain: Array<{ offset: number; delta: Uint8Array }> = [];
     let at = offset;
@@ -372,10 +399,13 @@ export class PackStore {
       }
       if (depth + chain.length > 4096) throw new GitError("limit", "delta chain is too long");
       const length = pack.lengthAt(at);
-      const entry = await readPackEntryAt(pack.read, at, {
-        ...(length !== undefined ? { length } : {}),
-        maxSize: MAX_OBJECT_BYTES,
-      });
+      const own = length !== undefined ? held?.(pack, at) : undefined;
+      const entry = own
+        ? inflateHeld(own, at)
+        : await readPackEntryAt(pack.read, at, {
+            ...(length !== undefined ? { length } : {}),
+            maxSize: MAX_OBJECT_BYTES,
+          });
       if (!isDeltaType(entry.type)) {
         base = { type: entry.type, data: entry.data };
         this.cache.set(`${pack.id}:${at}`, base);
@@ -389,7 +419,7 @@ export class PackStore {
         if (!located) {
           throw new GitError("missing-object", `delta base ${entry.baseOid} is missing`);
         }
-        base = await this.readAt(packs, located.pack, located.offset, depth + chain.length);
+        base = await this.readAt(packs, located.pack, located.offset, depth + chain.length, held);
       }
     }
     let object = base;

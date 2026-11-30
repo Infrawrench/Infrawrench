@@ -13,7 +13,9 @@
  * Opt-in: `GIT_WORKER_BENCH=1 pnpm --filter @infrawrench/git-worker test
  * test/pack-bench.test.ts`. `GIT_WORKER_BENCH_PROFILES` picks the bucket
  * profiles (`instant,issue` by default; `near` and `far` are the others),
- * `GIT_WORKER_BENCH_OUT` a file the report is appended to. A fetch is served
+ * `GIT_WORKER_BENCH_OUT` a file the report is appended to, `GIT_WORKER_BENCH_CASES`
+ * the cases whose names contain one of its comma-separated parts, and
+ * `GIT_WORKER_BENCH_PUSHES` how many pushes make the pushed repository. A fetch is served
  * by a repository object that has just woken unless its line says `warm`,
  * which is the same fetch again from the same object.
  */
@@ -75,18 +77,37 @@ interface Result {
 afterAll(cleanupTempDirs);
 
 async function store(packFile: string, head: string): Promise<Stored> {
+  return storePushes([{ packFile, oldOid: ZERO_OID, newOid: head }]);
+}
+
+interface Push {
+  readonly packFile: string;
+  readonly oldOid: string;
+  readonly newOid: string;
+}
+
+/**
+ * A repository made by pushes, one after another, with the alarm's
+ * maintenance run after each the way production runs it: a thin pack a
+ * push, and a repack once they pile up.
+ */
+async function storePushes(pushes: readonly Push[]): Promise<Stored> {
   const bucket = new SlowBucket();
   const storage = nodeStorage();
   const repository = new Repository({ bucket, storage, events: null });
   repository.open("repo-1");
-  const pack = Readable.toWeb(createReadStream(packFile, { highWaterMark: 65536 }));
-  const staged = await repository.ingest(pack as unknown as ReadableStream<Uint8Array>);
-  const [result] = await repository.updateRefs(
-    [{ name: "refs/heads/main", oldOid: ZERO_OID, newOid: head }],
-    { atomic: false, pack: staged },
-  );
-  expect(result?.error).toBeNull();
+  for (const push of pushes) {
+    const pack = Readable.toWeb(createReadStream(push.packFile, { highWaterMark: 65536 }));
+    const staged = await repository.ingest(pack as unknown as ReadableStream<Uint8Array>);
+    const [result] = await repository.updateRefs(
+      [{ name: "refs/heads/main", oldOid: push.oldOid, newOid: push.newOid }],
+      { atomic: false, pack: staged },
+    );
+    expect(result?.error).toBeNull();
+    await repository.maintain();
+  }
   const stats = repository.stats();
+  const head = pushes[pushes.length - 1]!.newOid;
   return { bucket, storage, head, objects: stats.objects, packBytes: stats.liveBytes };
 }
 
@@ -188,15 +209,63 @@ describe.skipIf(!enabled)("serving a fetch when every bucket read has a price", 
     );
     expect(packed.status).toBe(0);
 
-    const history = await store(historyPack, head);
-    const single = await store(snapshotPack, snapshot);
+    // Each repository is stored the first time a case asks for it.
+    const lazy = (make: () => Promise<Stored>): (() => Promise<Stored>) => {
+      let made: Promise<Stored> | null = null;
+      return () => (made ??= make());
+    };
+    const history = lazy(() => store(historyPack, head));
+    const single = lazy(() => store(snapshotPack, snapshot));
+
+    // The history as production held it at first: pushed once up to a point,
+    // then a thin pack for each commit since, with the alarm's repacks.
+    const pushCount = Number(process.env.GIT_WORKER_BENCH_PUSHES ?? "150");
+    const pushed = lazy(async () => {
+      const line = (
+        await gitOut(["rev-list", "--first-parent", "-n", String(pushCount + 1), head], {
+          cwd: mirror,
+        })
+      )
+        .split("\n")
+        .reverse();
+      const pushDir = tempDir("pushes");
+      const pushes: Push[] = line.map((oid, i) => {
+        const packFile = join(pushDir, `${i}.pack`);
+        const revs = i === 0 ? oid : `${oid}\n^${line[i - 1]}`;
+        // What `git push` asks for of a server that reads `ofs-delta`.
+        const flags = i === 0 ? "--delta-base-offset" : "--thin --delta-base-offset";
+        const made = spawnSync(
+          "sh",
+          [
+            "-c",
+            `printf '${revs}\n' | git pack-objects --revs ${flags} --stdout -q > "${packFile}"`,
+          ],
+          { cwd: mirror },
+        );
+        expect(made.status).toBe(0);
+        return { packFile, oldOid: i === 0 ? ZERO_OID : line[i - 1]!, newOid: oid };
+      });
+      return storePushes(pushes);
+    });
+
+    // A pack from elsewhere, such as a copy of a production repository's, with
+    // the commit to fetch: `GIT_WORKER_BENCH_PACK` and `GIT_WORKER_BENCH_WANT`.
+    const givenPack = process.env.GIT_WORKER_BENCH_PACK;
+    const givenWant = process.env.GIT_WORKER_BENCH_WANT;
+    const given = lazy(() => store(givenPack!, givenWant!));
 
     const names = (process.env.GIT_WORKER_BENCH_PROFILES ?? "instant,issue")
       .split(",")
       .filter((name) => name in PROFILES);
     const lines: string[] = [];
-    const describeRepo = (name: string, stored: Stored): string =>
-      `${name}: ${stored.objects} objects, ${(stored.packBytes / MIB).toFixed(1)} MiB of pack and index`;
+    const described = new Set<string>();
+    const describeRepo = (name: string, stored: Stored): void => {
+      if (described.has(name)) return;
+      described.add(name);
+      lines.push(
+        `${name}: ${stored.objects} objects, ${(stored.packBytes / MIB).toFixed(1)} MiB of pack and index`,
+      );
+    };
     const row = (name: string, profile: string, result: Result): string =>
       `  ${name.padEnd(36)} ${profile.padEnd(8)} ` +
       `walk ${result.walkSeconds.toFixed(2).padStart(7)} s ${String(result.walkGets).padStart(6)} reads   ` +
@@ -205,19 +274,46 @@ describe.skipIf(!enabled)("serving a fetch when every bucket read has a price", 
       `read ${(result.readBytes / MIB).toFixed(1)} MiB, ${result.inFlightPeak} at once (${result.source})`;
 
     const previous = await gitOut(["rev-parse", "HEAD~1"], { cwd: mirror });
-    const next = [`want ${history.head}`, `have ${previous}`, `shallow ${previous}`, "deepen 1"];
-    const cases: Array<[string, Stored, string[], boolean]> = [
-      ["one commit, shallow (CI, first)", single, [`want ${single.head}`, "deepen 1"], false],
-      ["one commit, clone", single, [`want ${single.head}`], false],
-      ["history, shallow (CI, first)", history, [`want ${history.head}`, "deepen 1"], false],
-      ["history, shallow, next commit (CI)", history, next, false],
-      ["history, shallow, next commit, warm", history, next, true],
-      ["history, clone by walking", history, [`want ${history.head}`], false],
-      ["history, last 50 commits", history, [`want ${history.head}`, `have ${old}`], false],
+    const next = [`want ${head}`, `have ${previous}`, `shallow ${previous}`, "deepen 1"];
+    const cases: Array<[string, string, () => Promise<Stored>, string[], boolean]> = [
+      [
+        "one commit, shallow (CI, first)",
+        "one commit",
+        single,
+        [`want ${snapshot}`, "deepen 1"],
+        false,
+      ],
+      ["one commit, clone", "one commit", single, [`want ${snapshot}`], false],
+      ["history, shallow (CI, first)", "history", history, [`want ${head}`, "deepen 1"], false],
+      [
+        "pushed, shallow (CI, first)",
+        `pushed (${pushCount} pushes)`,
+        pushed,
+        [`want ${head}`, "deepen 1"],
+        false,
+      ],
+      ["history, shallow, next commit (CI)", "history", history, next, false],
+      ["history, shallow, next commit, warm", "history", history, next, true],
+      ["history, clone by walking", "history", history, [`want ${head}`], false],
+      ["history, last 50 commits", "history", history, [`want ${head}`, `have ${old}`], false],
     ];
-    lines.push(describeRepo("one commit", single), describeRepo("history", history));
-    for (const [name, stored, args, warm] of cases) {
-      for (const profile of names) {
+    if (givenPack && givenWant) {
+      cases.push([
+        "given pack, shallow (CI, first)",
+        "given pack",
+        given,
+        [`want ${givenWant}`, "deepen 1"],
+        false,
+      ]);
+    }
+    const only = process.env.GIT_WORKER_BENCH_CASES;
+    for (const [name, repoName, get, args, warm] of cases) {
+      if (only && !only.split(",").some((part) => name.includes(part))) continue;
+      const stored = await get();
+      describeRepo(repoName, stored);
+      for (const profile of names.flatMap((each) =>
+        Array.from({ length: Number(process.env.GIT_WORKER_BENCH_REPEAT ?? "1") }, () => each),
+      )) {
         const repository = wake(stored);
         // The fetch a runner made of the commit before, from the same object.
         if (warm) await fetchPack(stored, INSTANT, [`want ${previous}`, "deepen 1"], repository);

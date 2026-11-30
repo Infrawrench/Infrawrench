@@ -12,21 +12,25 @@
  * laid out in file order and read as runs (`ReadPlan`): neighbours share one
  * range request, several requests are in flight at once, and nothing that
  * is not going out is read except the small gaps between neighbours.
+ *
+ * The deltas that must be rebuilt wait until everything else has gone:
+ * their chains are read together by one pass down each pack
+ * (`ChainSweep`), and the objects go out whole at the end of the pack. A
+ * delta resting on one of them names it by id (`ref-delta`), which git
+ * resolves wherever in the pack its base is.
  */
 import {
   GitError,
   type ObjectId,
   Sha1,
-  acquireInflater,
   decodeEntryHeader,
   deflate,
   encodeEntryHeader,
   encodePackHeader,
   isDeltaType,
-  readDeltaHeader,
-  releaseInflater,
 } from "@infrawrench/git-core";
 import type { OidSet } from "@infrawrench/git-protocol";
+import { ChainSweep } from "./chain-sweep";
 import type { PackHandle, PackStore } from "./pack-store";
 
 /** Entries up to this size are read with their neighbours; larger ones are streamed. */
@@ -44,16 +48,11 @@ export const READ_AHEAD = 8;
 export const READ_AHEAD_BYTES = 12 * 1024 * 1024;
 /** Pieces of one entry too large to hold that are read ahead of the one going out. */
 const BIG_ENTRY_AHEAD = 2;
-/**
- * Entries looked at ahead of the one being written. Looking is free once
- * an entry's run has been read; it is how a delta that must be rebuilt is
- * found early enough for the reads of its base to overlap with others'.
- */
+/** Entries looked at ahead of the one being written: looking is free once an entry's run has been read. */
 const PREPARE_AHEAD = 128;
-/** An object up to this size is rebuilt ahead of the writer; a larger one waits its turn. */
-const REBUILD_OBJECT_BYTES = 512 * 1024;
-/** Objects being rebuilt ahead, or rebuilt and not yet written, hold at most this. */
-const REBUILD_AHEAD_BYTES = 4 * 1024 * 1024;
+/** Rebuilt objects being compressed at once, and the bytes they may hold. */
+const DEFLATE_AHEAD = 16;
+const DEFLATE_AHEAD_BYTES = 8 * 1024 * 1024;
 
 /** What to send: `count` objects, each stored at a pack and an offset. */
 export interface Selection {
@@ -187,17 +186,11 @@ type Prepared =
       /** For an entry that is streamed: where its body starts and how long it is. */
       readonly stream: { readonly offset: number; readonly length: number } | null;
     }
-  | Whole
-  /** A delta to rebuild whose object is too large to hold ahead of time. */
-  | { readonly kind: "rebuild" };
-
-interface Whole {
-  readonly kind: "whole";
-  readonly header: Uint8Array;
-  readonly body: Uint8Array;
-  /** What it counts for against the rebuild budget until it is written. */
-  readonly held: number;
-}
+  /**
+   * A delta against something the client will not have: rebuilt and sent
+   * whole after the rest. Its stored entry, unless it is too large to hold.
+   */
+  | { readonly kind: "defer"; readonly entry: Uint8Array | null };
 
 const quiet = <T>(promise: Promise<T>): Promise<T> => {
   // Awaited later, in order. Until then a failure must not count as unhandled.
@@ -284,18 +277,10 @@ async function* generate(
   /** Entries prepared ahead of the writer, the next one first. */
   const prepared: Array<Promise<Prepared>> = [];
   let nextToPrepare = 0;
-  /** Bytes of the objects being rebuilt ahead of the writer, or rebuilt and waiting for it. */
-  let rebuilding = 0;
-
-  const rebuild = async (pack: PackHandle, offset: number): Promise<Whole> => {
-    const object = await store.readAt(packs, pack, offset);
-    return {
-      kind: "whole",
-      header: encodeEntryHeader(object.type, object.data.length),
-      body: await deflate(object.data),
-      held: 0,
-    };
-  };
+  /** Entries sent whole at the end, by their place in `order`, and which places those are. */
+  const deferred: number[] = [];
+  const isDeferred = new Uint8Array(n);
+  const sweep = new ChainSweep(store, packs);
 
   const prepare = async (place: number): Promise<Prepared> => {
     const segment = segments.find((each) => place >= each.from && place < each.until);
@@ -336,20 +321,9 @@ async function* generate(
     } else if (selection.has(header.baseOid!) || options.thinBases?.has(header.baseOid!)) {
       return copy(true, -1, null);
     }
-    // A delta against something the client will not have: the object itself goes out.
-    const size = segment.big ? null : deltaResultSize(head.subarray(header.headerLength));
-    // Ahead of the writer only while what is being rebuilt fits a budget: the size is the
-    // object's, which a delta of a few bytes can make megabytes.
-    if (size === null || size > REBUILD_OBJECT_BYTES || rebuilding + size > REBUILD_AHEAD_BYTES) {
-      return { kind: "rebuild" };
-    }
-    rebuilding += size;
-    try {
-      return { ...(await rebuild(pack, offset)), held: size };
-    } catch (error) {
-      rebuilding -= size;
-      throw error;
-    }
+    // A delta against something the client will not have: the object itself goes out, later.
+    // A copy, so the run it was read with can go.
+    return { kind: "defer", entry: segment.big ? null : head.slice() };
   };
 
   /** Starts as many reads, and prepares as many entries, as the limits allow. */
@@ -408,79 +382,94 @@ async function* generate(
       segmentBytes -= done.end - done.start;
     }
     fill();
-    let entry = await prepared.shift()!;
-    written[place] = position;
-    if (entry.kind === "rebuild") {
+    const entry = await prepared.shift()!;
+    if (entry.kind === "defer") {
       const index = order[place]!;
-      entry = await rebuild(packs[packOf[index]!]!, offsets[index]!);
+      sweep.add(packs[packOf[index]!]!, offsets[index]!, entry.entry);
+      deferred.push(place);
+      isDeferred[place] = 1;
+      continue;
     }
-    if (entry.kind === "whole") {
-      rebuilding -= entry.held;
-      emit(entry.header);
-      emit(entry.body);
+    written[place] = position;
+    if (entry.header !== null) emit(entry.header);
+    // A base sent whole at the end is named by id: an offset cannot point forward.
+    else if (entry.basePlace >= 0 && options.ofsDelta && isDeferred[entry.basePlace] === 0) {
+      emit(
+        encodeEntryHeader("ofs-delta", entry.size, {
+          distance: position - written[entry.basePlace]!,
+        }),
+      );
     } else {
-      if (entry.header !== null) emit(entry.header);
-      else if (entry.basePlace >= 0 && options.ofsDelta) {
-        emit(
-          encodeEntryHeader("ofs-delta", entry.size, {
-            distance: position - written[entry.basePlace]!,
-          }),
-        );
-      } else {
-        const oid = entry.basePlace >= 0 ? selection.oid(order[entry.basePlace]!) : entry.baseOid!;
-        emit(encodeEntryHeader("ref-delta", entry.size, { oid }));
-      }
-      if (entry.stream === null) emit(entry.body);
-      else {
-        // Too large to hold: read a piece at a time, the next ones already on their way.
-        const pack = packs[packOf[order[place]!]!]!;
-        const end = entry.stream.offset + entry.stream.length;
-        const pieces: Array<Promise<Uint8Array>> = [];
-        let next = entry.stream.offset;
-        const more = (): void => {
-          while (next < end && pieces.length < BIG_ENTRY_AHEAD) {
-            const take = Math.min(SEGMENT_BYTES, end - next);
-            pieces.push(quiet(pack.fetchRange(next, take)));
-            next += take;
-          }
-        };
-        for (more(); pieces.length > 0; more()) {
-          const bytes = await pieces.shift()!;
-          if (bytes.length === 0) throw new GitError("bad-pack", `pack ${pack.id} is cut short`);
-          emit(bytes);
-          if (ready.length > 0) yield* ready.splice(0);
+      const oid = entry.basePlace >= 0 ? selection.oid(order[entry.basePlace]!) : entry.baseOid!;
+      emit(encodeEntryHeader("ref-delta", entry.size, { oid }));
+    }
+    if (entry.stream === null) emit(entry.body);
+    else {
+      // Too large to hold: read a piece at a time, the next ones already on their way.
+      const pack = packs[packOf[order[place]!]!]!;
+      const end = entry.stream.offset + entry.stream.length;
+      const pieces: Array<Promise<Uint8Array>> = [];
+      let next = entry.stream.offset;
+      const more = (): void => {
+        while (next < end && pieces.length < BIG_ENTRY_AHEAD) {
+          const take = Math.min(SEGMENT_BYTES, end - next);
+          pieces.push(quiet(pack.fetchRange(next, take)));
+          next += take;
         }
+      };
+      for (more(); pieces.length > 0; more()) {
+        const bytes = await pieces.shift()!;
+        if (bytes.length === 0) throw new GitError("bad-pack", `pack ${pack.id} is cut short`);
+        emit(bytes);
+        if (ready.length > 0) yield* ready.splice(0);
       }
     }
     if (ready.length > 0) yield* ready.splice(0);
+  }
+
+  if (deferred.length > 0) {
+    await sweep.run();
+    // Rebuilt one after another from what the sweep holds; compressed several at once.
+    const compressing: Array<{ header: Uint8Array; body: Promise<Uint8Array>; size: number }> = [];
+    let compressingBytes = 0;
+    const writeOldest = async (): Promise<void> => {
+      const done = compressing.shift()!;
+      compressingBytes -= done.size;
+      emit(done.header);
+      emit(await done.body);
+    };
+    for (const place of deferred) {
+      const index = order[place]!;
+      const object = await store.readAt(
+        packs,
+        packs[packOf[index]!]!,
+        offsets[index]!,
+        0,
+        sweep.entries,
+      );
+      compressing.push({
+        header: encodeEntryHeader(object.type, object.data.length),
+        body: quiet(deflate(object.data)),
+        size: object.data.length,
+      });
+      compressingBytes += object.data.length;
+      while (
+        compressing.length >= DEFLATE_AHEAD ||
+        (compressing.length > 1 && compressingBytes > DEFLATE_AHEAD_BYTES)
+      ) {
+        await writeOldest();
+      }
+      if (ready.length > 0) yield* ready.splice(0);
+    }
+    while (compressing.length > 0) {
+      await writeOldest();
+      if (ready.length > 0) yield* ready.splice(0);
+    }
   }
   const trailer = hash.digest();
   if (filled > 0) ready.push(chunk.subarray(0, filled));
   ready.push(trailer);
   yield* ready;
-}
-
-/**
- * How large the object a delta makes is: the second number at the start of
- * its instructions, which the first bytes of its zlib stream give. Null when
- * they do not (the stream's own tables took all of what was looked at).
- */
-function deltaResultSize(zlib: Uint8Array): number | null {
-  const start = new Uint8Array(20);
-  let filled = 0;
-  const inflater = acquireInflater();
-  try {
-    inflater.push(zlib.subarray(0, 4096), (piece) => {
-      const take = Math.min(piece.length, start.length - filled);
-      start.set(piece.subarray(0, take), filled);
-      filled += take;
-    });
-    return readDeltaHeader(start.subarray(0, filled)).resultSize;
-  } catch {
-    return null;
-  } finally {
-    releaseInflater(inflater);
-  }
 }
 
 /**
