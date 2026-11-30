@@ -1,7 +1,8 @@
 /**
  * The jobs queue (`infrawrench-git-jobs`): work that talks to another host
- * and can take minutes. A push mirror's run (`mirror/job.ts`) and a step of
- * an issue import (`import/job.ts`).
+ * and can take minutes. A push mirror's run (`mirror/job.ts`), a step of
+ * an issue import (`import/job.ts`) and a T3 Code thread's launch
+ * (`t3/launch-job.ts`).
  *
  * **A queue of its own** for the reason the review queue is one: a mirror's
  * first run pushes a whole history, and in the push queue's consumer it
@@ -30,12 +31,19 @@ export const runJob = async (env: Env, message: GitJobMessage): Promise<JobOutco
   if (message.type === "mirror") {
     return (await import("../mirror/job")).runMirrorJob(env, message.mirrorId);
   }
+  if (message.type === "t3-launch") {
+    return (await import("../t3/launch-job")).runT3LaunchJob(env, message.pullRequestId);
+  }
   return (await import("../import/job")).runIssueImportJob(env, message.importId);
 };
 
 /** What a message is about, for a log line: a kind and a row id, nothing a person wrote. */
 const nameOf = (message: GitJobMessage): string =>
-  message.type === "mirror" ? `mirror ${message.mirrorId}` : `issue import ${message.importId}`;
+  message.type === "mirror"
+    ? `mirror ${message.mirrorId}`
+    : message.type === "t3-launch"
+      ? `T3 Code launch for ${message.pullRequestId}`
+      : `issue import ${message.importId}`;
 
 /**
  * Send a job. False where the queue is not bound (tests, a Worker deployed

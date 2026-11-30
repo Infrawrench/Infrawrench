@@ -91,8 +91,16 @@ Without full access, add the repository as a project in T3 Code yourself first. 
 - If the environment has no project for the repository, the forge has T3 Code clone it to `~/infrawrench-git/<owner>/<repository>` and register it.
 - A thread is launched on a new worktree for the branch, with the model and reasoning level you chose. Its first message is the ask, the branch to push to, and how to record its work for the reviewers. The branch page's **Agent** panel names the model the thread runs.
 - The thread pushes with the Git credentials already on that machine. git.infrawrench.com sends no credentials to T3 Code. Make sure the machine can push to the repository, with an [SSH key or an access token](./git-getting-started.md).
+- The branch's page opens at once. Until the thread exists, the **Agent** panel says **Starting the thread**, and the page updates by itself when it has started. Starting can take a minute or two while T3 Code makes the worktree.
+- If the environment cannot list its threads, **Thread** says why and the work starts on a new thread. If your environments cannot be listed, the page says so with **Retry**.
 - If T3 Code refuses the launch, the branch and its page are kept. The **Agent** panel says **The thread did not start** with T3 Code's own reason, instead of a state such as **Idle**, which is only shown for a thread that exists. Fix what the reason names, pick a model and click **Try again**: the same ask is sent again, and if the first attempt did make a thread after all, that thread is found rather than a second one started. Only the person who connected the environment sees **Try again**, since the environment is theirs.
 - A thread started without a model chosen (through the API, or by trying again on a branch from before the model picker) runs the project's default model. If the project has none, git.infrawrench.com picks one: a Claude model when the environment offers one, otherwise the first model of the first provider. The **Agent** panel then shows the model with **picked automatically**.
+
+### Connect T3 Code to an existing branch
+
+A branch page with no agent has **Connect T3 Code** in its **Agent** panel for anyone who can push to the repository. Pick the environment, then a **New thread** or a thread that is already running, and for a new thread the model. A new thread starts with the page's description as its ask, on a worktree for the branch, exactly as if the work had been started in T3 Code. A running thread is named as the agent and gets reviewers' instructions from then on. To switch agents, click **Disconnect** first.
+
+<insert [The Agent panel on a branch page with no agent: "No agent connected", Connect T3 Code opened with the Environment, Thread, Model and Reasoning pickers and a Connect button, and "Connect one over MCP" under it] here>
 
 <insert [The Agent panel on a branch page after a failed launch: the agent's name with "T3 Code" beside it, "The thread did not start" in red, T3 Code's reason under it, a Model picker, a Reasoning picker and a Try again button] here>
 

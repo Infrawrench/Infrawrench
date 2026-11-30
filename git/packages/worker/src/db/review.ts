@@ -535,6 +535,126 @@ export const noteAgentLinkRef = async (
     .where(eq(gitAgentLinks.pullRequestId, pullRequestId));
 };
 
+/**
+ * The refs that make a T3 Code thread's launch a job (`t3/launch-job.ts`):
+ * it is owed while `pending` is there, `claim` is the run that holds it and
+ * `claimedAt` when that run began. Kept in the link's refs, so the page and
+ * the job read one row and no migration is needed.
+ */
+export const LAUNCH_REFS = {
+  pending: "launchPending",
+  claim: "launchClaim",
+  claimedAt: "launchClaimedAt",
+  attempts: "launchAttempts",
+} as const;
+
+/** What the request leaves for the launch job, beside the launch's own refs. */
+export const LAUNCH_INPUT_REFS = {
+  /** The model the person chose, as JSON. */
+  model: "launchModel",
+  /** The branch's secret files, paths and modes only, as JSON (`WorkToStart.secretFiles`). */
+  secretFiles: "launchSecretFiles",
+} as const;
+
+/**
+ * Every ref a launch keeps while it is owed. None is a client's to send, and
+ * only `launchPending` is shown: the rest are the job's.
+ */
+export const LAUNCH_ONLY_REFS: readonly string[] = [
+  ...Object.values(LAUNCH_REFS),
+  ...Object.values(LAUNCH_INPUT_REFS),
+];
+
+/**
+ * Take a link's owed launch, when nobody holds it or the run that did has
+ * held it longer than `leaseMs` (it died). Counts the attempt. Null when
+ * there is nothing to take.
+ */
+export const claimAgentLaunch = async (
+  pullRequestId: string,
+  claim: string,
+  now: Date,
+  leaseMs: number,
+): Promise<AgentLinkRow | null> => {
+  const refs = gitAgentLinks.externalRefs;
+  const stale = new Date(now.getTime() - leaseMs).toISOString();
+  const [row] = await db
+    .update(gitAgentLinks)
+    .set({
+      externalRefs: sql`${refs} || jsonb_build_object(
+        ${LAUNCH_REFS.claim}::text, ${claim}::text,
+        ${LAUNCH_REFS.claimedAt}::text, ${now.toISOString()}::text,
+        ${LAUNCH_REFS.attempts}::text,
+        (coalesce((${refs} ->> ${LAUNCH_REFS.attempts}::text)::int, 0) + 1)::text
+      )`,
+    })
+    .where(
+      and(
+        eq(gitAgentLinks.pullRequestId, pullRequestId),
+        sql`${refs} ->> ${LAUNCH_REFS.pending}::text is not null`,
+        sql`(${refs} ->> ${LAUNCH_REFS.claimedAt}::text is null or ${refs} ->> ${LAUNCH_REFS.claimedAt}::text < ${stale})`,
+      ),
+    )
+    .returning();
+  return row ?? null;
+};
+
+/**
+ * End a launch the run `claim` holds: take away the launch's refs and the
+ * ones named in `drop`, and write `set`. False when the run no longer holds
+ * it (the agent was set again or disconnected meanwhile).
+ */
+export const finishAgentLaunch = async (
+  pullRequestId: string,
+  claim: string,
+  set: Record<string, string>,
+  drop: readonly string[],
+): Promise<boolean> => {
+  const refs = gitAgentLinks.externalRefs;
+  let next: SQL = sql`${refs}`;
+  for (const key of [...LAUNCH_ONLY_REFS, ...drop]) next = sql`(${next} - ${key}::text)`;
+  const rows = await db
+    .update(gitAgentLinks)
+    .set({
+      externalRefs: sql`(${next} || ${JSON.stringify(set)}::jsonb)`,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(gitAgentLinks.pullRequestId, pullRequestId),
+        sql`${refs} ->> ${LAUNCH_REFS.claim}::text = ${claim}`,
+      ),
+    )
+    .returning({ pullRequestId: gitAgentLinks.pullRequestId });
+  return rows.length > 0;
+};
+
+/**
+ * The links whose launch is owed and that no run is carrying: a message
+ * that was lost (owed for over `lostMs`, never taken) or a run that died
+ * holding it (taken over `leaseMs` ago).
+ */
+export const agentLaunchesDue = async (
+  now: Date,
+  options: { readonly lostMs: number; readonly leaseMs: number; readonly limit: number },
+): Promise<string[]> => {
+  const refs = gitAgentLinks.externalRefs;
+  const lost = new Date(now.getTime() - options.lostMs).toISOString();
+  const stale = new Date(now.getTime() - options.leaseMs).toISOString();
+  const rows = await db
+    .select({ pullRequestId: gitAgentLinks.pullRequestId })
+    .from(gitAgentLinks)
+    .where(
+      and(
+        sql`${refs} ->> ${LAUNCH_REFS.pending}::text is not null`,
+        sql`((${refs} ->> ${LAUNCH_REFS.claimedAt}::text is null and ${refs} ->> ${LAUNCH_REFS.pending}::text < ${lost})
+          or ${refs} ->> ${LAUNCH_REFS.claimedAt}::text < ${stale})`,
+      ),
+    )
+    .limit(options.limit);
+  return rows.map((row) => row.pullRequestId);
+};
+
 export const removeAgentLink = async (pullRequestId: string): Promise<void> => {
   await db.delete(gitAgentLinks).where(eq(gitAgentLinks.pullRequestId, pullRequestId));
 };

@@ -14,26 +14,21 @@
  * session from `/agents?git=&branch=`.
  */
 import { useState, type ReactNode } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 import type { AgentLinkSet } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
-import { invalidate, queries } from "../../api/queries";
-import { AppLink, useGo } from "../../components/AppLink";
-import { Field, Input, RadioCards, Select } from "../../components/forms";
+import { invalidate } from "../../api/queries";
+import { useGo } from "../../components/AppLink";
+import { Field, Input, RadioCards } from "../../components/forms";
 import { Icon } from "../../components/icons";
 import { RefPicker } from "../../components/RefPicker";
-import { Loading } from "../../components/states";
 import { useRepoRef, useRepository } from "../../layout/RepoLayout";
 import { paths } from "../../lib/paths";
-import { useSession } from "../../lib/session";
 import { McpSetup } from "./Agent";
 import { branchNameFor, titleFor } from "./branch";
-import { isUnavailable, optional } from "./optional";
-import { useT3ModelFields } from "./T3Model";
+import { useT3AgentFields } from "./T3Agent";
 
 type Choice = "t3" | "mcp";
-
-const NEW_THREAD = "";
 
 /** What the work is: an ask written here, or an open issue. */
 export type WorkSource =
@@ -63,47 +58,17 @@ export interface StartWork {
 export function useStartWork(source: WorkSource): StartWork {
   const repo = useRepoRef();
   const repository = useRepository();
-  const session = useSession();
   const go = useGo();
-  const signedIn = session.data?.user != null;
 
   const [title, setTitle] = useState(source.kind === "issue" ? source.title : "");
   const [base, setBase] = useState(repository.defaultBranch);
   const [branch, setBranch] = useState("");
   const [named, setNamed] = useState(false);
   const [picked, setPicked] = useState<Choice | null>(null);
-  const [environmentId, setEnvironmentId] = useState<string | null>(null);
-  const [threadId, setThreadId] = useState(NEW_THREAD);
-  const [projectId, setProjectId] = useState("");
 
-  const environments = useQuery({ ...optional(queries.t3.list()), enabled: signedIn });
   // T3 Code first; a server without it leaves the one choice.
-  const t3Offered = !isUnavailable(environments.error);
-  const choice: Choice = t3Offered ? (picked ?? "t3") : "mcp";
-  const connected = (environments.data?.environments ?? []).filter(
-    (item) => item.status === "connected",
-  );
-  const environment = connected.find((item) => item.id === environmentId) ?? connected[0] ?? null;
-  const threads = useQuery({
-    ...optional(queries.t3.listThreads({ params: { environmentId: environment?.id ?? "" } })),
-    enabled: choice === "t3" && environment !== null,
-  });
-  const thread = (threads.data?.threads ?? []).find((item) => item.id === threadId) ?? null;
-  const projects = [
-    ...new Map(
-      (threads.data?.threads ?? []).flatMap((item) =>
-        item.projectId === null ? [] : [[item.projectId, item.projectName ?? item.projectId]],
-      ),
-    ),
-  ] as Array<[string, string]>;
-
-  // A thread that already runs has its model: only a new one is given one.
-  const model = useT3ModelFields({
-    environmentId: environment?.id ?? null,
-    repo,
-    enabled:
-      choice === "t3" && environment !== null && threads.data !== undefined && thread === null,
-  });
+  const t3 = useT3AgentFields({ enabled: picked !== "mcp" });
+  const choice: Choice = t3.offered ? (picked ?? "t3") : "mcp";
 
   // Until the person titles the page, the title is the ask's first line or
   // the issue's, and until they name the branch, it follows the title.
@@ -111,22 +76,7 @@ export function useStartWork(source: WorkSource): StartWork {
   const fallback = source.kind === "ask" ? source.ask : source.title;
   const name = named ? branch : branchNameFor(titled === "" ? fallback : titled);
 
-  const agentOf = (): AgentLinkSet | undefined => {
-    if (choice === "t3" && environment !== null) {
-      const project = thread?.projectId ?? (projectId === "" ? projects[0]?.[0] : projectId);
-      return {
-        kind: "t3",
-        displayName: thread?.title ?? `T3 Code on ${environment.label}`,
-        t3EnvironmentId: environment.id,
-        externalRefs: {
-          ...(thread === null ? {} : { threadId: thread.id }),
-          ...(project === undefined ? {} : { projectId: project }),
-        },
-        ...(thread === null && model.choice !== undefined ? { t3Model: model.choice } : {}),
-      };
-    }
-    return undefined;
-  };
+  const agentOf = (): AgentLinkSet | undefined => (choice === "t3" ? t3.agent() : undefined);
 
   const mutation = useMutation({
     mutationFn: () => {
@@ -152,7 +102,7 @@ export function useStartWork(source: WorkSource): StartWork {
     },
   });
 
-  const ready = choice === "t3" && environment !== null && model.ready;
+  const ready = choice === "t3" && t3.ready;
   const refExists = mutation.error !== null && isRefExists(mutation.error);
 
   const agentPicker = (
@@ -162,7 +112,7 @@ export function useStartWork(source: WorkSource): StartWork {
       value={choice}
       onChange={setPicked}
       options={[
-        ...(t3Offered
+        ...(t3.offered
           ? [{ value: "t3" as const, label: "T3 Code", icon: <Icon name="code" size={13} /> }]
           : []),
         { value: "mcp", label: "Another agent", icon: <Icon name="terminal" size={13} /> },
@@ -185,78 +135,7 @@ export function useStartWork(source: WorkSource): StartWork {
     </div>
   );
 
-  const agentFields =
-    environments.data === undefined ? (
-      <Loading shape="rows" count={2} />
-    ) : environment === null ? (
-      <p className="flex flex-wrap items-center gap-x-2 text-xs text-on-surface-muted">
-        No T3 Code environment connected
-        <AppLink
-          href={paths.settings("t3")}
-          className="font-medium text-on-surface hover:underline"
-        >
-          Connect one
-        </AppLink>
-      </p>
-    ) : (
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Environment">
-          {(control) => (
-            <Select
-              {...control}
-              value={environment.id}
-              onChange={(event) => {
-                setEnvironmentId(event.target.value);
-                setThreadId(NEW_THREAD);
-                setProjectId("");
-              }}
-            >
-              {connected.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.label}
-                </option>
-              ))}
-            </Select>
-          )}
-        </Field>
-        {threads.data !== undefined ? (
-          <Field label="Thread">
-            {(control) => (
-              <Select
-                {...control}
-                value={threadId}
-                onChange={(event) => setThreadId(event.target.value)}
-              >
-                <option value={NEW_THREAD}>New thread</option>
-                {threads.data.threads.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.projectName === null ? item.title : `${item.projectName}: ${item.title}`}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </Field>
-        ) : null}
-        {threads.data !== undefined && thread === null && projects.length > 0 ? (
-          <Field label="Project">
-            {(control) => (
-              <Select
-                {...control}
-                value={projectId === "" ? projects[0]![0] : projectId}
-                onChange={(event) => setProjectId(event.target.value)}
-              >
-                {projects.map(([id, label]) => (
-                  <option key={id} value={id}>
-                    {label}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </Field>
-        ) : null}
-        {model.fields}
-      </div>
-    );
+  const agentFields = t3.fields;
 
   const titleField = (
     <Field label="Title">

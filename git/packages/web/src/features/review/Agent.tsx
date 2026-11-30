@@ -2,12 +2,17 @@
  * The agent that writes a branch: who it is, what it is doing, and where its
  * session or thread can be opened. Without one, how any agent connects.
  *
+ * A T3 Code thread the forge is still starting (`launchPending`, launched
+ * from the worker's jobs queue) says so, and the page asks again until it
+ * has started. A page with no agent can be given a T3 Code thread here.
+ *
  * A T3 Code thread the forge could not start is shown as that, in T3 Code's
  * own sentence (`externalRefs.launchError`), with Try again for the person
  * whose environment it is: the same ask, with a model chosen. "Idle" is only
  * ever a thread that exists. An instruction that did not reach the thread
  * (`sendError`) is said too; it stays queued and is sent again.
  */
+import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   SITE_ORIGIN,
@@ -28,7 +33,9 @@ import { useRepoRef } from "../../layout/RepoLayout";
 import { plural } from "../../lib/format";
 import { webUrl } from "../../lib/safe-url";
 import { useSession } from "../../lib/session";
+import { isLaunching } from "./branch";
 import { optional } from "./optional";
+import { useT3AgentFields } from "./T3Agent";
 import { levelLabel, useT3ModelFields } from "./T3Model";
 
 export const AGENT_KIND_LABEL: Record<AgentKind, string> = {
@@ -182,13 +189,14 @@ export function AgentPanel({
   const refs = agent?.externalRefs ?? {};
   const isT3 = agent?.kind === "t3";
   const hasThread = !isT3 || refs["threadId"] !== undefined;
+  const launching = isLaunching(agent);
   const launchError = isT3 && !hasThread ? (refs["launchError"] ?? null) : null;
   // Only the person whose environment it is can ask it again.
   const ownEnvironment =
     (environments.data?.environments ?? []).find(
       (item) => item.id === agent?.t3EnvironmentId && item.status === "connected",
     ) ?? null;
-  const canRetry = canEdit && isT3 && !hasThread && ownEnvironment !== null;
+  const canRetry = canEdit && isT3 && !hasThread && !launching && ownEnvironment !== null;
   const model = useT3ModelFields({
     environmentId: ownEnvironment?.id ?? null,
     repo,
@@ -207,6 +215,7 @@ export function AgentPanel({
       {agent === null ? (
         <div className="space-y-2">
           <p className="text-xs text-on-surface-muted">No agent connected</p>
+          {canEdit && session.data?.user != null ? <ConnectT3 branchKey={branchKey} /> : null}
           {canEdit ? (
             <details className="text-xs">
               <summary className="cursor-pointer text-on-surface-secondary hover:text-on-surface">
@@ -227,7 +236,12 @@ export function AgentPanel({
             </span>
             <span className="shrink-0 text-on-surface-muted">{AGENT_KIND_LABEL[agent.kind]}</span>
           </p>
-          {!hasThread ? (
+          {launching ? (
+            <p role="status" className="flex items-center gap-1.5 text-on-surface-secondary">
+              <Spinner size={12} className="text-notice" />
+              Starting the thread
+            </p>
+          ) : !hasThread ? (
             <div className="space-y-1.5">
               <p role="status" className="flex items-center gap-1.5 font-medium text-danger">
                 <Icon name="alertCircle" size={12} />
@@ -320,5 +334,60 @@ export function AgentPanel({
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * Name a T3 Code thread as the agent of a page that has none: a new thread,
+ * started with the page's ask, or one that already runs. Closed until asked
+ * for, so the page does not call the person's machine on every visit.
+ */
+function ConnectT3({ branchKey }: { branchKey: string }) {
+  const repo = useRepoRef();
+  const [open, setOpen] = useState(false);
+  const t3 = useT3AgentFields({ enabled: open });
+  const connect = useMutation({
+    mutationFn: () => {
+      const agent = t3.agent();
+      if (agent === undefined) throw new Error("Choose a T3 Code environment");
+      return api.agents.set({ params: { ...repo, branch: branchKey }, payload: agent });
+    },
+    onSuccess: () => {
+      void invalidate("agents");
+      void invalidate("versions", "branchState");
+    },
+  });
+  if (!t3.offered) return null;
+  return (
+    <details
+      className="text-xs"
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer text-on-surface-secondary hover:text-on-surface">
+        Connect T3 Code
+      </summary>
+      {open ? (
+        <form
+          className="space-y-2 pt-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (t3.ready) connect.mutate();
+          }}
+        >
+          {t3.fields}
+          <Button
+            type="submit"
+            size="sm"
+            variant="primary"
+            busy={connect.isPending}
+            disabled={!t3.ready}
+          >
+            Connect
+          </Button>
+          <InlineError error={connect.error} />
+        </form>
+      ) : null}
+    </details>
   );
 }

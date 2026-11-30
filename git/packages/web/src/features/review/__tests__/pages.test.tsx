@@ -695,6 +695,157 @@ describe("start work", () => {
   });
 });
 
+describe("start work when T3 Code is slow or refuses", () => {
+  /** The mock, with these endpoints refused the way the forge passes an environment's refusal on. */
+  const refusing = (refused: Record<string, string>) =>
+    setTransport((call: ApiCall) => {
+      const reason = refused[`${call.group}.${call.endpoint}`];
+      return reason === undefined
+        ? mock(call)
+        : Promise.reject(new ApiError(422, reason, "unprocessable"));
+    });
+
+  it("says why when the environments cannot be listed, instead of loading for good", async () => {
+    refusing({ "t3.list": "The database did not answer" });
+    open("/acme/infra/start");
+    expect(
+      await screen.findByText(/T3 Code environments could not be listed/, {}, wait),
+    ).toBeTruthy();
+    expect(screen.getByText(/The database did not answer/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Start work" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    // Asked again once it answers.
+    serve();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByLabelText("Environment", {}, wait)).toBeTruthy();
+  });
+
+  it("starts on a new thread when the environment cannot list its threads", async () => {
+    refusing({ "t3.listThreads": "The environment did not answer" });
+    const router = open("/acme/infra/start");
+    const ask = await screen.findByPlaceholderText("What should change", {}, wait);
+    fireEvent.change(ask, { target: { value: "Pin the provider versions" } });
+    expect(
+      await screen.findByText(/This environment did not list its threads/, {}, wait),
+    ).toBeTruthy();
+    const thread = screen.getByLabelText("Thread") as HTMLSelectElement;
+    expect(thread.disabled).toBe(true);
+    expect(thread.selectedOptions[0]?.textContent).toBe("New thread");
+    // The model still comes, and nothing else holds Start back.
+    await modelField(screen, "Claude Opus 5.5");
+    const start = screen.getByRole("button", { name: "Start work" }) as HTMLButtonElement;
+    expect(start.disabled).toBe(false);
+    fireEvent.click(start);
+    await waitFor(
+      () => expect(pathOf(router)).toBe("/acme/infra/branches/work/pin-the-provider-versions"),
+      wait,
+    );
+    const { agent } = await api.agents.get({
+      params: { owner: "acme", repo: "infra", branch: "work/pin-the-provider-versions" },
+    });
+    expect(agent).toMatchObject({ kind: "t3", t3EnvironmentId: "t3env_studio" });
+  });
+
+  it("says a thread is starting while the forge launches it, and asks again until it has", async () => {
+    serve();
+    const made = await api.agents.startWork({
+      params: { owner: "acme", repo: "infra" },
+      payload: {
+        ask: "Raise the NAT gateway's idle timeout",
+        base: "main",
+        agent: { kind: "t3", displayName: "T3 Code on Studio", t3EnvironmentId: "t3env_studio" },
+      },
+    });
+    let launched = false;
+    // The launch is a job on the worker: until it runs, the link says it is owed.
+    setTransport(async (call: ApiCall) => {
+      const answer = (await mock(call)) as {
+        agent?: { externalRefs: Record<string, string> } | null;
+      };
+      if (call.group === "versions" && call.endpoint === "branchState" && answer.agent) {
+        if (!launched) {
+          delete answer.agent.externalRefs["threadId"];
+          answer.agent.externalRefs["launchPending"] = new Date().toISOString();
+        }
+      }
+      return answer;
+    });
+    open(`/acme/infra/branches/${made.page.key}`);
+    const starting = await screen.findByText("Starting the thread", {}, wait);
+    const panel = starting.closest("section") as HTMLElement;
+    expect(within(panel).queryByText("Idle")).toBeNull();
+    expect(within(panel).queryByText("The thread did not start")).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Try again" })).toBeNull();
+    launched = true;
+    // The page asks again on its own while the thread starts.
+    await waitFor(() => expect(within(panel).queryByText("Starting the thread")).toBeNull(), {
+      timeout: 10_000,
+    });
+    expect(within(panel).getByText("Open thread")).toBeTruthy();
+  });
+});
+
+describe("connecting an agent to a page that has none", () => {
+  it("starts a T3 Code thread with the page's ask, from the branch page", async () => {
+    serve();
+    const made = await api.agents.startWork({
+      params: { owner: "acme", repo: "infra" },
+      payload: { ask: "Drop the unused security groups", base: "main" },
+    });
+    expect(made.agent).toBeNull();
+    open(`/acme/infra/branches/${made.page.key}`);
+    const none = await screen.findByText("No agent connected", {}, wait);
+    const panel = none.closest("section") as HTMLElement;
+    // Nothing is asked of the environment until the person opens it.
+    expect(within(panel).queryByLabelText("Environment")).toBeNull();
+    const summary = within(panel).getByText("Connect T3 Code");
+    const details = summary.closest("details") as HTMLDetailsElement;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    expect(await within(panel).findByLabelText("Environment", {}, wait)).toBeTruthy();
+    await modelField(within(panel), "Claude Opus 5.5");
+    fireEvent.click(within(panel).getByRole("button", { name: "Connect" }));
+    expect(await within(panel).findByText("Idle", {}, wait)).toBeTruthy();
+    expect(within(panel).queryByText("No agent connected")).toBeNull();
+    const { agent } = await api.agents.get({
+      params: { owner: "acme", repo: "infra", branch: made.page.key },
+    });
+    expect(agent).toMatchObject({
+      kind: "t3",
+      displayName: "T3 Code on Studio",
+      t3EnvironmentId: "t3env_studio",
+    });
+    expect(agent?.externalRefs["threadId"]).toBeTruthy();
+  });
+
+  it("names a thread that already runs, and offers nothing to one who cannot change it", async () => {
+    serve();
+    const made = await api.agents.startWork({
+      params: { owner: "acme", repo: "infra" },
+      payload: { ask: "Tidy the route tables", base: "main" },
+    });
+    open(`/acme/infra/branches/${made.page.key}`);
+    const panel = (await screen.findByText("No agent connected", {}, wait)).closest(
+      "section",
+    ) as HTMLElement;
+    const details = within(panel).getByText("Connect T3 Code").closest("details")!;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    const thread = (await within(panel).findByLabelText("Thread", {}, wait)) as HTMLSelectElement;
+    await waitFor(() => expect(thread.disabled).toBe(false), wait);
+    fireEvent.change(thread, { target: { value: "t3thread_peering" } });
+    expect(within(panel).queryByLabelText("Model")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Connect" }));
+    await waitFor(async () => {
+      const { agent } = await api.agents.get({
+        params: { owner: "acme", repo: "infra", branch: made.page.key },
+      });
+      expect(agent?.externalRefs["threadId"]).toBe("t3thread_peering");
+    }, wait);
+  });
+});
+
 describe("start work on an issue", () => {
   it("opens Start work's fields without an ask, the title the issue's, and the issue as the page's body", async () => {
     serve();

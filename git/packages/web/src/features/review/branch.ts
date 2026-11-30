@@ -5,6 +5,7 @@
  * and finding goes.
  */
 import type {
+  AgentLink,
   BranchPageState,
   BranchVersionList,
   DiffFile,
@@ -136,6 +137,7 @@ export const showsFindings = (shown: {
 export const isLive = (state: BranchPageState | undefined): boolean =>
   state !== undefined &&
   (state.state === "agent_working" ||
+    isLaunching(state.agent) ||
     state.openInstructions > 0 ||
     state.reviewRun === "queued" ||
     state.reviewRun === "running");
@@ -436,3 +438,13 @@ export const traceCiSource = (entry: Pick<TraceEntry, "agent" | "evidence">): Ci
   if (entry.agent === null || entry.agent.kind !== CI_AGENT_KIND) return null;
   return { job: entry.agent.name, href: entry.evidence?.url ?? null };
 };
+
+/**
+ * A T3 Code thread the forge is still starting (`launchPending`): the worker
+ * launches it from its jobs queue, which can take a minute or two.
+ */
+export const isLaunching = (agent: AgentLink | null): boolean =>
+  agent !== null &&
+  agent.kind === "t3" &&
+  agent.externalRefs["launchPending"] !== undefined &&
+  agent.externalRefs["threadId"] === undefined;

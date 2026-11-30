@@ -69,13 +69,16 @@ export interface GitReviewMessage {
 /**
  * What waits on `infrawrench-git-jobs`: work that talks to another host and
  * can take minutes, one message an invocation (`jobs/consumer.ts`). A push
- * mirror's run (`mirror/job.ts`) and a step of an issue import
- * (`import/job.ts`). A message names a row and nothing else: the row says
- * what there is to do, so a message delivered twice does the work once.
+ * mirror's run (`mirror/job.ts`), a step of an issue import
+ * (`import/job.ts`) and a T3 Code thread's launch (`t3/launch-job.ts`, the
+ * branch page's agent link by its pull request). A message names a row and
+ * nothing else: the row says what there is to do, so a message delivered
+ * twice does the work once.
  */
 export type GitJobMessage =
   | { readonly type: "mirror"; readonly mirrorId: string }
-  | { readonly type: "issue-import"; readonly importId: string };
+  | { readonly type: "issue-import"; readonly importId: string }
+  | { readonly type: "t3-launch"; readonly pullRequestId: string };
 
 /** A Rate Limiting binding, as much of it as is used. */
 export interface RateLimit {

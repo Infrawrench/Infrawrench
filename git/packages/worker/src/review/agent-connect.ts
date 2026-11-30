@@ -15,10 +15,12 @@
  *   repository is found or cloned first, before anything is made on the
  *   forge, and the thread is launched once the branch's page exists, with
  *   the model the person chose (`t3Model`) or, with none, the project's
- *   default or one picked here (`t3/work.ts` `launchThread`). The link says
- *   which model the thread got. A launch that fails leaves the link with
- *   `launchError`; setting the agent again tries again, and finds the same
- *   thread if it was made after all.
+ *   default or one picked here (`t3/work.ts` `launchThread`). The launch is
+ *   a job (`t3/launch-job.ts`): the link is written first, saying the thread
+ *   is starting (`launchPending`), so the page names the agent however long
+ *   the launch takes. The link then says which model the thread got. A
+ *   launch that fails leaves the link with `launchError`; setting the agent
+ *   again tries again, and finds the same thread if it was made after all.
  * - **`mcp`**: any agent that reaches the forge itself. Nothing to start.
  */
 import type { AgentLinkSet } from "@infrawrench/git-contract";
@@ -26,11 +28,13 @@ import { unprocessable } from "@infrawrench/git-contract";
 import type { RepoCx } from "../api/context";
 import { pageKey } from "../db/branch-pages";
 import type { PullRequestWithThread } from "../db/pulls";
-import { type AgentLinkRow, getAgentLink, setAgentLink } from "../db/review";
+import { type AgentLinkRow, LAUNCH_ONLY_REFS, getAgentLink, setAgentLink } from "../db/review";
 import { appOrigin } from "../env";
-import { type EnvironmentRow, errorSentence, getEnvironment, t3Deps } from "../t3/environments";
+import { enqueueJob } from "../jobs/consumer";
+import { type EnvironmentRow, getEnvironment, t3Deps } from "../t3/environments";
 import { T3Error } from "../t3/http";
-import { FORGE_REFS, T3_REFS, projectFor, startThread } from "../t3/work";
+import { owedLaunchRefs, runT3LaunchJob } from "../t3/launch-job";
+import { FORGE_REFS, T3_REFS, projectFor } from "../t3/work";
 import { agentSecretFiles } from "../api/handlers/secrets";
 
 /** What was settled before the branch and its page were made. */
@@ -112,7 +116,7 @@ export const connectAgent = async (
   const ready = prepared ?? (await prepareAgent(cx, agent));
   const refs: Record<string, string> = { ...(agent.externalRefs ?? {}) };
   // Never what a client sent: these are the forge's to say.
-  for (const key of FORGE_REFS) delete refs[key];
+  for (const key of [...FORGE_REFS, ...LAUNCH_ONLY_REFS]) delete refs[key];
 
   if (agent.kind === "infrawrench") {
     const organizationId = cx.repo.owner.organizationId;
@@ -131,45 +135,19 @@ export const connectAgent = async (
     }
   }
 
-  if (startsThread(agent, ready.environment) && ready.projectId !== null) {
-    try {
-      const started = await startThread(
-        t3Deps(cx.env, cx.request),
-        ready.environment!,
-        ready.projectId,
-        {
-          repository: { owner: cx.repo.owner.slug, name: cx.repo.repository.name },
-          pullRequestId: found.pull.issueId,
-          key: await pageKey(found.pull),
-          title: found.thread.title,
-          ask: found.thread.body ?? "",
-          branch: found.pull.headRef,
-          baseRef: found.pull.baseRef,
-          model: agent.t3Model,
-          secretFiles: await agentSecretFiles(cx, found.pull.headOid),
-        },
-      );
-      refs[T3_REFS.thread] = started.threadId;
-      refs[T3_REFS.project] = started.projectId;
-      if (started.link !== null) refs[T3_REFS.link] = started.link;
-      if (started.model !== null) {
-        refs[T3_REFS.modelProvider] = started.model.providerId;
-        refs[T3_REFS.model] = started.model.modelId;
-        refs[T3_REFS.modelName] = started.model.name;
-        if (started.model.reasoningLevel !== null) {
-          refs[T3_REFS.reasoning] = started.model.reasoningLevel;
-        }
-        if (started.model.picked) refs[T3_REFS.modelPickedBy] = "forge";
-      }
-    } catch (error) {
-      // The page stands. The link says why there is no thread, and
-      // setting the agent again tries again.
-      refs[T3_REFS.project] = ready.projectId;
-      refs[T3_REFS.launchError] = errorSentence(error);
-    }
+  const launching = startsThread(agent, ready.environment) && ready.projectId !== null;
+  if (launching) {
+    // The thread is started by a job (`t3/launch-job.ts`), not in this
+    // request: a launch can take minutes. The link says it is starting
+    // until the job says what came of it.
+    refs[T3_REFS.project] = ready.projectId!;
+    Object.assign(
+      refs,
+      owedLaunchRefs(new Date(), agent.t3Model, await agentSecretFiles(cx, found.pull.headOid)),
+    );
   }
 
-  return setAgentLink({
+  const link = await setAgentLink({
     pullRequestId: found.pull.issueId,
     repositoryId: found.pull.repositoryId,
     kind: agent.kind,
@@ -178,4 +156,10 @@ export const connectAgent = async (
     t3EnvironmentId: ready.environment?.id ?? null,
     connectedByUserId: cx.userId,
   });
+  if (!launching) return link;
+  const message = { type: "t3-launch" as const, pullRequestId: found.pull.issueId };
+  if (await enqueueJob(cx.env, message)) return link;
+  // No queue bound (tests, a Worker deployed before it): start it here.
+  await runT3LaunchJob(cx.env, found.pull.issueId);
+  return (await getAgentLink(found.pull.issueId)) ?? link;
 };

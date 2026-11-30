@@ -9,9 +9,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { gitInstructions, gitT3Environments } from "@infrawrench/server-core/db/schema";
 import type { Authenticated } from "../../auth/authenticate";
 import { db } from "../../db/client";
+import { claimAgentLaunch } from "../../db/review";
+import type { GitJobMessage } from "../../env";
 import { sweepInstructions } from "../../review/instructions";
 import { handleT3Callback } from "../../t3/callback";
 import { LOCALHOST_REFUSAL } from "../../t3/http";
+import { LAUNCH_LEASE_MS, runT3LaunchJob, t3LaunchesDue } from "../../t3/launch-job";
 import { type FakeT3, fakeT3 } from "../helpers/fake-t3";
 import { type Person, type World, configured, makeWorld, pagePath } from "./world";
 
@@ -733,6 +736,160 @@ describe.skipIf(!configured)("T3 Code, against a real Postgres", () => {
       });
       quiet.mockRestore();
       expect(sent.body.status).toBe("queued");
+    });
+
+    describe("with the jobs queue bound", () => {
+      let sent: GitJobMessage[];
+      beforeEach(() => {
+        sent = [];
+        (world.env as { JOBS?: unknown }).JOBS = {
+          send: async (message: GitJobMessage) => void sent.push(message),
+        };
+      });
+      afterEach(() => {
+        delete (world.env as { JOBS?: unknown }).JOBS;
+      });
+
+      it("names the agent at once, and starts the thread from the queue", async () => {
+        const started = await start(alice, {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: environmentId,
+          t3Model: { providerId: "claudeAgent", model: "claude-opus-5-5" },
+        });
+        expect(started.status).toBe(200);
+        // The request answered before any thread: the page already names T3 Code.
+        expect(t3.calls.map((call) => call.tool)).not.toContain("t3_thread_launch");
+        expect(sent).toEqual([{ type: "t3-launch", pullRequestId: started.body.page.id }]);
+        const pull = pagePath(repo, started.body.page.key);
+        const pending = (await world.call("GET", `${pull}/branch-state`, { as: alice })).body.agent;
+        expect(pending).toMatchObject({ kind: "t3", t3EnvironmentId: environmentId });
+        expect(pending.externalRefs.threadId).toBeUndefined();
+        expect(pending.externalRefs.launchPending).toEqual(expect.any(String));
+        // What the job keeps for itself is not shown.
+        expect(Object.keys(pending.externalRefs).sort()).toEqual(["launchPending", "projectId"]);
+
+        // An instruction sent meanwhile waits for the thread.
+        const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+        const waiting = await world.call("POST", `${pull}/instructions`, {
+          as: alice,
+          body: { source: "text", body: "Keep it small." },
+        });
+        quiet.mockRestore();
+        expect(waiting.body.status).toBe("queued");
+
+        await runT3LaunchJob(world.env, started.body.page.id);
+        const thread = t3.threads[0]!;
+        expect(thread.launch["modelSelection"]).toMatchObject({
+          instanceId: "claudeAgent",
+          model: "claude-opus-5-5",
+        });
+        const agent = (await world.call("GET", `${pull}/agent`, { as: alice })).body.agent;
+        expect(agent.externalRefs).toMatchObject({
+          threadId: thread.threadId,
+          modelId: "claude-opus-5-5",
+        });
+        expect(agent.externalRefs.launchPending).toBeUndefined();
+        // And the instruction reached it once it was there.
+        expect(thread.messages.at(-1)).toContain("Keep it small.");
+
+        // A message delivered twice launches once.
+        const launches = t3.calls.filter((call) => call.tool === "t3_thread_launch").length;
+        await runT3LaunchJob(world.env, started.body.page.id);
+        expect(t3.calls.filter((call) => call.tool === "t3_thread_launch")).toHaveLength(launches);
+      });
+
+      it("sends a launch again when its message was lost or its run died", async () => {
+        const started = await start(alice, {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: environmentId,
+        });
+        const id = started.body.page.id;
+        // Just owed: its message is still on the way.
+        expect(await t3LaunchesDue()).not.toContain(id);
+        // A minute later nobody has taken it: the message was lost.
+        const later = new Date(Date.now() + 2 * 60 * 1000);
+        expect(await t3LaunchesDue(later)).toContain(id);
+        // Taken by a run: not owed while that run holds it.
+        expect(await claimAgentLaunch(id, "a-run", later, LAUNCH_LEASE_MS)).not.toBeNull();
+        expect(await t3LaunchesDue(later)).not.toContain(id);
+        expect(await claimAgentLaunch(id, "another-run", later, LAUNCH_LEASE_MS)).toBeNull();
+        // The run died: once its lease ran out the sweep sends it again, and a run finishes it.
+        const after = new Date(later.getTime() + LAUNCH_LEASE_MS + 1000);
+        expect(await t3LaunchesDue(after)).toContain(id);
+        await runT3LaunchJob(world.env, id, { now: () => after });
+        expect(t3.threads).toHaveLength(1);
+        expect(await t3LaunchesDue(new Date(after.getTime() + 60 * 60 * 1000))).not.toContain(id);
+      });
+
+      it("gives a launch up, with a reason, after runs kept dying", async () => {
+        const started = await start(alice, {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: environmentId,
+        });
+        const id = started.body.page.id;
+        let at = Date.now();
+        for (const run of ["one", "two", "three"]) {
+          at += LAUNCH_LEASE_MS + 1000;
+          expect(await claimAgentLaunch(id, run, new Date(at), LAUNCH_LEASE_MS)).not.toBeNull();
+        }
+        await runT3LaunchJob(world.env, id, { now: () => new Date(at + LAUNCH_LEASE_MS + 1000) });
+        expect(t3.threads).toHaveLength(0);
+        const agent = (
+          await world.call("GET", `${pagePath(repo, started.body.page.key)}/agent`, { as: alice })
+        ).body.agent;
+        expect(agent.externalRefs.launchError).toContain("did not answer in time");
+        expect(agent.externalRefs.launchPending).toBeUndefined();
+      });
+
+      it("writes nothing over an agent that was disconnected while its thread started", async () => {
+        const started = await start(alice, {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: environmentId,
+        });
+        const pull = pagePath(repo, started.body.page.key);
+        await world.call("DELETE", `${pull}/agent`, { as: alice });
+        await runT3LaunchJob(world.env, started.body.page.id);
+        expect(t3.threads).toHaveLength(0);
+        expect((await world.call("GET", `${pull}/agent`, { as: alice })).body.agent).toBeNull();
+      });
+    });
+
+    it("starts a thread for a page that had no agent, with the page's ask", async () => {
+      const started = await world.call("POST", `${repo}/work`, { as: alice, body: { ask } });
+      expect(started.body.agent).toBeNull();
+      const pull = pagePath(repo, started.body.page.key);
+      const set = await world.call("PUT", `${pull}/agent`, {
+        as: alice,
+        body: {
+          kind: "t3",
+          displayName: "T3 Code on Laptop",
+          t3EnvironmentId: environmentId,
+          // A client cannot say a launch is owed, or hand the job its inputs.
+          externalRefs: { launchPending: "2000-01-01T00:00:00.000Z", launchClaim: "x" },
+        },
+      });
+      expect(set.status).toBe(200);
+      const thread = t3.threads[0]!;
+      expect(set.body.agent).toMatchObject({
+        displayName: "T3 Code on Laptop",
+        externalRefs: { threadId: thread.threadId },
+      });
+      expect(set.body.agent.externalRefs.launchPending).toBeUndefined();
+      expect(String(thread.launch["message"])).toContain("Per key, 100 a minute.");
+      expect(thread.launch["workspaceStrategy"]).toMatchObject({
+        branch: started.body.branch,
+        baseRef: "origin/main",
+      });
+      // Somebody who cannot push to the repository cannot name its agent.
+      const refused = await world.call("PUT", `${pull}/agent`, {
+        as: bob,
+        body: { kind: "t3", displayName: "T3 Code", t3EnvironmentId: environmentId },
+      });
+      expect(refused.status).not.toBe(200);
     });
   });
 

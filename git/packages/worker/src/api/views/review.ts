@@ -12,6 +12,8 @@ import type { PullRequestWithThread } from "../../db/pulls";
 import {
   type AgentLinkRow,
   type VersionRow,
+  LAUNCH_ONLY_REFS,
+  LAUNCH_REFS,
   findingsCount,
   getAgentLink,
   getReviewSettings,
@@ -79,7 +81,12 @@ export const agentLinkView = async (row: AgentLinkRow): Promise<AgentLink> => {
   return {
     kind: row.kind,
     displayName: row.displayName,
-    externalRefs: row.externalRefs,
+    // A launch's working refs are the job's; `launchPending` alone says one is owed.
+    externalRefs: Object.fromEntries(
+      Object.entries(row.externalRefs).filter(
+        ([key]) => key === LAUNCH_REFS.pending || !LAUNCH_ONLY_REFS.includes(key),
+      ),
+    ),
     t3EnvironmentId: row.t3EnvironmentId,
     connectedBy: person(row.connectedByUserId),
     createdAt: iso(row.createdAt),
