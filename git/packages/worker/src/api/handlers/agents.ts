@@ -14,7 +14,7 @@
  * `threadStatus`), and only there: the branch page's state stays a read of
  * Postgres.
  */
-import { agentSecretFiles } from "./secrets";
+import { agentSecretFiles, secretFilesFields } from "./secrets";
 import { HttpApiBuilder } from "effect/http-api";
 import {
   GitApi,
@@ -137,6 +137,10 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
         const baseName = payload.base ?? repository.defaultBranch;
         const base = await cx.git.getBranch(baseName);
         if (!base) throw unprocessable(`There is no branch named ${baseName}`, "ref_not_found");
+        // Listed while the rest is done: the branch starts at the base's commit.
+        const listing = agentSecretFiles(cx, base.commit.oid);
+        // Not waited for when what follows refuses.
+        listing.catch(() => undefined);
         const issue =
           payload.issue === undefined ? null : await getThread(repository.id, payload.issue);
         if (payload.issue !== undefined && (issue === null || issue.isPullRequest)) {
@@ -214,7 +218,7 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
           page: await pageDetail(cx, created),
           branch,
           agent: agent ? await agentLinkView(agent) : null,
-          secretFiles: await agentSecretFiles(cx, base.commit.oid),
+          ...(await secretFilesFields(listing)),
         };
       }),
     ),

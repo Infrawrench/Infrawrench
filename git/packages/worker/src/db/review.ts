@@ -552,7 +552,16 @@ export const LAUNCH_REFS = {
 export const LAUNCH_INPUT_REFS = {
   /** The model the person chose, as JSON. */
   model: "launchModel",
-  /** The branch's secret files, paths and modes only, as JSON (`WorkToStart.secretFiles`). */
+  /**
+   * `"true"` when the person who started the work reads the repository's
+   * secret files. The job lists the files itself (`t3/launch-job.ts`): a
+   * walk of every directory is not something the request waits for.
+   */
+  secretReads: "launchSecretReads",
+  /**
+   * The branch's secret files as JSON (`WorkToStart.secretFiles`), as a
+   * request made before the job listed them left them. Read, never written.
+   */
   secretFiles: "launchSecretFiles",
 } as const;
 

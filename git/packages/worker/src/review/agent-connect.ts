@@ -35,7 +35,7 @@ import { type EnvironmentRow, getEnvironment, t3Deps } from "../t3/environments"
 import { T3Error } from "../t3/http";
 import { owedLaunchRefs, runT3LaunchJob } from "../t3/launch-job";
 import { FORGE_REFS, T3_REFS, projectFor } from "../t3/work";
-import { agentSecretFiles } from "../api/handlers/secrets";
+import { secretAccessOf } from "../api/handlers/secrets";
 
 /** What was settled before the branch and its page were made. */
 export interface PreparedAgent {
@@ -138,12 +138,13 @@ export const connectAgent = async (
   const launching = startsThread(agent, ready.environment) && ready.projectId !== null;
   if (launching) {
     // The thread is started by a job (`t3/launch-job.ts`), not in this
-    // request: a launch can take minutes. The link says it is starting
+    // request: a launch can take minutes, and so can listing the branch's
+    // secret files, which the job does too. The link says it is starting
     // until the job says what came of it.
     refs[T3_REFS.project] = ready.projectId!;
     Object.assign(
       refs,
-      owedLaunchRefs(new Date(), agent.t3Model, await agentSecretFiles(cx, found.pull.headOid)),
+      owedLaunchRefs(new Date(), agent.t3Model, (await secretAccessOf(cx)) === "read"),
     );
   }
 

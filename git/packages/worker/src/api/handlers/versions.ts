@@ -6,7 +6,7 @@
  * Postgres by the queue consumer (`events/versions.ts`); everything here
  * reads those rows, and asks the head repository's reader for the diffs.
  */
-import { agentSecretFiles } from "./secrets";
+import { agentSecretFiles, secretFilesFields } from "./secrets";
 import { HttpApiBuilder } from "effect/http-api";
 import { type Diff, GitApi, notFound, unprocessable } from "@infrawrench/git-contract";
 import { pageKeys } from "../../db/branch-pages";
@@ -202,9 +202,9 @@ export const VersionsHandlers = HttpApiBuilder.group(GitApi, "versions", (handle
       "branchState",
       repoOp(async (cx, { params }) => {
         const found = await pageOr404(cx, params.branch);
+        const listing = agentSecretFiles(cx, found.pull.headOid);
         const state = await branchPageState(cx, found);
-        const secretFiles = await agentSecretFiles(cx, found.pull.headOid);
-        return secretFiles.length > 0 ? { ...state, secretFiles } : state;
+        return { ...state, ...(await secretFilesFields(listing)) };
       }),
     ),
 );

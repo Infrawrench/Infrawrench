@@ -35,6 +35,7 @@ import {
 import type { Env } from "../env";
 import { describeError } from "../http/log";
 import type { JobOutcome } from "../jobs/consumer";
+import { repoReaderFor } from "../repo/select";
 import { errorSentence, getEnvironment, t3Deps } from "./environments";
 import { T3Error } from "./http";
 import { T3_REFS, startThread } from "./work";
@@ -55,18 +56,49 @@ const parse = <A>(text: string | undefined): A | undefined => {
   }
 };
 
-/** The refs a link carries while its thread is owed a launch. */
+/**
+ * The refs a link carries while its thread is owed a launch. `secretReads`
+ * is whether the person starting it reads the repository's secret files,
+ * decided in their request; the files themselves are listed by the job.
+ */
 export const owedLaunchRefs = (
   now: Date,
   model: T3ModelChoice | undefined,
-  secretFiles: readonly AgentSecretFile[],
+  secretReads: boolean,
 ): Record<string, string> => ({
   [LAUNCH_REFS.pending]: now.toISOString(),
   ...(model === undefined ? {} : { [LAUNCH_INPUT_REFS.model]: JSON.stringify(model) }),
-  ...(secretFiles.length === 0
-    ? {}
-    : { [LAUNCH_INPUT_REFS.secretFiles]: JSON.stringify(secretFiles) }),
+  ...(secretReads ? { [LAUNCH_INPUT_REFS.secretReads]: "true" } : {}),
 });
+
+/**
+ * The secret files at the branch's head, as the thread is told of them. A
+ * listing walks every directory of the commit, which can take a while on a
+ * repository's first read after its Durable Object woke: the job waits for
+ * it so the request that started the work does not. One that fails leaves
+ * the thread untold, as a branch with none would be.
+ */
+const secretFilesFor = async (
+  env: Env,
+  repo: NonNullable<Awaited<ReturnType<typeof getRepositoryById>>>,
+  ref: string,
+  refs: Readonly<Record<string, string>>,
+): Promise<AgentSecretFile[]> => {
+  const left = parse<AgentSecretFile[]>(refs[LAUNCH_INPUT_REFS.secretFiles]);
+  if (left !== undefined) return left;
+  const reads = refs[LAUNCH_INPUT_REFS.secretReads] === "true";
+  const reader = repoReaderFor(env, {
+    id: repo.repository.id,
+    owner: repo.owner.slug,
+    name: repo.repository.name,
+  });
+  const { files } = await reader.secretFiles({ ref }).catch(() => ({ files: [] }));
+  return files.map((file) => ({
+    path: file.path,
+    mode: file.mode,
+    readable: reads && !file.purged,
+  }));
+};
 
 /** The pull requests whose launch the sweep sends again. */
 export const t3LaunchesDue = (now = new Date()): Promise<string[]> =>
@@ -128,7 +160,7 @@ const launch = async (env: Env, link: AgentLinkRow): Promise<Record<string, stri
     branch: pull.pull.headRef,
     baseRef: pull.pull.baseRef,
     model: parse<T3ModelChoice>(refs[LAUNCH_INPUT_REFS.model]),
-    secretFiles: parse<AgentSecretFile[]>(refs[LAUNCH_INPUT_REFS.secretFiles]) ?? [],
+    secretFiles: await secretFilesFor(env, repo, pull.pull.headOid, refs),
   });
   const set: Record<string, string> = {
     [T3_REFS.thread]: started.threadId,

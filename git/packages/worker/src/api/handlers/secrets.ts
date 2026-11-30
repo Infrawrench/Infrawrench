@@ -134,6 +134,40 @@ export async function agentSecretFiles(cx: RepoCx, ref: string) {
   }));
 }
 
+/** How long an answer that lists secret files beside something else waits for them. */
+export const SECRET_FILES_WAIT_MS = 2500;
+
+/**
+ * The fields an answer gets from {@link agentSecretFiles}, waited on for at
+ * most {@link SECRET_FILES_WAIT_MS}. A listing walks every directory of the
+ * commit; on a repository's first read after its Durable Object woke that
+ * took minutes, and a page that waited for it showed nothing of what else
+ * it had (the agent, among the rest). Past the wait the answer says the
+ * listing is still under way; the walk carries on in the object, which
+ * keeps its answer, so asking again soon finds it.
+ */
+export async function secretFilesFields(
+  listing: Promise<Awaited<ReturnType<typeof agentSecretFiles>>>,
+  waitMs = SECRET_FILES_WAIT_MS,
+): Promise<{
+  secretFiles?: Awaited<ReturnType<typeof agentSecretFiles>>;
+  secretFilesPending?: true;
+}> {
+  // Whatever comes of it once nobody waits is the object's to keep.
+  listing.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), waitMs);
+  });
+  try {
+    const files = await Promise.race([listing, late]);
+    if (files === null) return { secretFilesPending: true };
+    return files.length > 0 ? { secretFiles: files } : {};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const SecretsHandlers = HttpApiBuilder.group(GitApi, "secrets", (handlers) =>
   handlers
     .handle(

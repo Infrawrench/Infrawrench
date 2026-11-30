@@ -301,6 +301,11 @@ const getBranch: ToolDefinition = {
         description: "The branch's secret files: `{ path, mode, readable }`.",
       },
       secretRules: { ...LIST, description: "What to do, and never do, with secret files' values." },
+      secretFilesPending: {
+        type: "boolean",
+        description:
+          "True when the forge was still listing the secret files: call get_branch again in a few seconds to see them.",
+      },
     },
     ["url", "key", "page", "state", "versions"],
   ),
@@ -336,7 +341,7 @@ const getBranch: ToolDefinition = {
       state: record(expectOk(state, "Reading the branch's state")),
       versions: Array.isArray(listed["versions"]) ? listed["versions"] : [],
       latestVersion: listed["latest"] ?? null,
-      ...secretsOf(record(expectOk(state, "Reading the branch's state"))["secretFiles"]),
+      ...secretsOf(record(expectOk(state, "Reading the branch's state"))),
     };
   },
 };
@@ -954,6 +959,11 @@ const startWork: ToolDefinition = {
       next: { type: "string" },
       secretFiles: LIST,
       secretRules: LIST,
+      secretFilesPending: {
+        type: "boolean",
+        description:
+          "True when the forge was still listing the secret files: call get_branch again in a few seconds to see them.",
+      },
     },
     ["branch", "key", "url"],
   ),
@@ -999,8 +1009,10 @@ const startWork: ToolDefinition = {
         `Run \`git fetch origin && git switch ${branch}\`, record the ask with record_trace, then work and push.` +
         (Array.isArray(started["secretFiles"]) && started["secretFiles"].length > 0
           ? ` ${GIT_SECRET_AGENT_SETUP}`
-          : ""),
-      ...secretsOf(started["secretFiles"]),
+          : started["secretFilesPending"] === true
+            ? " The forge was still listing the repository's secret files: call get_branch before you start to see whether it has any."
+            : ""),
+      ...secretsOf(started),
     };
   },
 };
@@ -1086,11 +1098,22 @@ const uploadMedia: ToolDefinition = {
   },
 };
 
-/** `secretFiles` and the rules that go with them, when a branch has any. */
-const secretsOf = (files: unknown): { secretFiles?: unknown[]; secretRules?: readonly string[] } =>
-  Array.isArray(files) && files.length > 0
-    ? { secretFiles: files, secretRules: GIT_SECRET_AGENT_RULES }
+/**
+ * `secretFiles` and the rules that go with them, when a branch has any, from
+ * an answer that lists them. While the forge is still listing them the rules
+ * come anyway, with `secretFilesPending`: there may be some.
+ */
+const secretsOf = (
+  answer: Record<string, unknown>,
+): { secretFiles?: unknown[]; secretRules?: readonly string[]; secretFilesPending?: true } => {
+  const files = answer["secretFiles"];
+  if (Array.isArray(files) && files.length > 0) {
+    return { secretFiles: files, secretRules: GIT_SECRET_AGENT_RULES };
+  }
+  return answer["secretFilesPending"] === true
+    ? { secretFilesPending: true, secretRules: GIT_SECRET_AGENT_RULES }
     : {};
+};
 
 /** Every tool, in the order `tools/list` gives them. */
 export const TOOLS: readonly ToolDefinition[] = [

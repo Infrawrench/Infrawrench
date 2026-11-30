@@ -188,6 +188,9 @@ const SECRET_FILES_LIMITS = {
   maxListed: 1_000,
 } as const;
 
+/** Trees `secretFiles` reads at once. */
+const SECRET_FILES_WALK_AT_ONCE = 16;
+
 export interface BranchSecretFile {
   readonly path: string;
   readonly mode: SecretMode;
@@ -215,31 +218,41 @@ export async function secretFiles(
   const root = (await session.cache.node(commitOid)).tree;
   return cx.state.remember(`secret-files:${root}`, async () => {
     const files: Array<{ path: string; oid: string; mode: string }> = [];
+    const attributes: string[] = [];
     const pending: Array<{ oid: string; prefix: string }> = [{ oid: root, prefix: "" }];
     let directories = 0;
     let truncated = false;
-    let marked = false;
+    // A tree a push did not just warm is a read from the bucket, and this
+    // walks every directory: one at a time, a monorepo's took minutes after
+    // its Durable Object woke, and starting work waited on it. A few at once.
     while (pending.length > 0) {
-      if (
-        directories >= SECRET_FILES_LIMITS.maxDirectories ||
-        files.length >= SECRET_FILES_LIMITS.maxFiles
-      ) {
+      const room = Math.min(
+        SECRET_FILES_LIMITS.maxDirectories - directories,
+        SECRET_FILES_WALK_AT_ONCE,
+      );
+      if (room <= 0 || files.length >= SECRET_FILES_LIMITS.maxFiles) {
         truncated = true;
         break;
       }
-      directories++;
-      const dir = pending.pop()!;
-      for (const entry of await session.cache.tree(dir.oid)) {
-        const path = dir.prefix + entry.name;
-        if (entry.mode === "040000") pending.push({ oid: entry.oid, prefix: `${path}/` });
-        else if (entry.mode === "100644" || entry.mode === "100755") {
-          files.push({ path, oid: entry.oid, mode: entry.mode });
-          if (entry.name === ".gitattributes" && !marked) {
-            marked = new TextDecoder()
-              .decode(await session.cache.blob(entry.oid))
-              .includes("iwsecret");
+      const batch = pending.splice(-room);
+      directories += batch.length;
+      const listed = await Promise.all(batch.map((dir) => session.cache.tree(dir.oid)));
+      batch.forEach((dir, index) => {
+        for (const entry of listed[index]!) {
+          const path = dir.prefix + entry.name;
+          if (entry.mode === "040000") pending.push({ oid: entry.oid, prefix: `${path}/` });
+          else if (entry.mode === "100644" || entry.mode === "100755") {
+            files.push({ path, oid: entry.oid, mode: entry.mode });
+            if (entry.name === ".gitattributes") attributes.push(entry.oid);
           }
         }
+      });
+    }
+    let marked = false;
+    for (const oid of attributes) {
+      if (new TextDecoder().decode(await session.cache.blob(oid)).includes("iwsecret")) {
+        marked = true;
+        break;
       }
     }
     if (!marked) return { files: [], truncated };

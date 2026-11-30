@@ -99,12 +99,20 @@ export class ReaderState {
   /** Per directory: the commits `reader_cache` has a finished answer for. */
   private readonly finished = new Lru<Set<ObjectId>>(128);
 
-  /** Calls `compute` unless the answer for `key` is still here. */
-  async remember<T>(key: string, compute: () => Promise<T>): Promise<T> {
+  /**
+   * Calls `compute` unless the answer for `key` is still here or on its way:
+   * callers that ask while it is computed wait for that one computation
+   * rather than each starting their own (a page polling while the same walk
+   * runs for a request). One that fails is forgotten, so the next asks again.
+   */
+  remember<T>(key: string, compute: () => Promise<T>): Promise<T> {
     const known = this.memo.get(key);
-    if (known !== undefined) return known as T;
-    const made = await compute();
+    if (known !== undefined) return known as Promise<T>;
+    const made = compute();
     this.memo.set(key, made);
+    made.catch(() => {
+      if (this.memo.get(key) === made) this.memo.delete(key);
+    });
     return made;
   }
 

@@ -691,6 +691,12 @@ export const BranchPageState = Schema.Struct({
         "The secret files at the branch's head. Their values must never appear in anything written to the forge (traces, findings, answers, commit messages, titles and descriptions).",
     }),
   ),
+  secretFilesPending: Schema.optionalKey(
+    Schema.Literal(true).annotate({
+      description:
+        "The forge was still listing the secret files when it answered, so `secretFiles` is absent though there may be some. Ask again in a few seconds.",
+    }),
+  ),
 }).annotate({ identifier: "BranchPageState" });
 export type BranchPageState = typeof BranchPageState.Type;
 

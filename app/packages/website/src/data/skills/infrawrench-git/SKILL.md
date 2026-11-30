@@ -41,7 +41,7 @@ A CI job can put notes on the branch's page by printing lines, with no token and
 
 ## Secret files
 
-A repository may have secret files (`filter=iwsecret` in `.gitattributes`): what is committed is a pointer, or a YAML or JSON skeleton whose values are `"iwsecret:1:..."` tokens. `get_branch` and `start_work` list a branch's secret files in `secretFiles` with `secretRules`. When there are any, run `infrawrench git secret install` after checking the repository out, so they are readable in your checkout (if the person you work for may read them) and uploaded when you push. A file that stays a pointer is one you cannot read: leave it as it is.
+A repository may have secret files (`filter=iwsecret` in `.gitattributes`): what is committed is a pointer, or a YAML or JSON skeleton whose values are `"iwsecret:1:..."` tokens. `get_branch` and `start_work` list a branch's secret files in `secretFiles` with `secretRules`; `secretFilesPending` means the forge was still listing them, so call `get_branch` again in a few seconds. When there are any, run `infrawrench git secret install` after checking the repository out, so they are readable in your checkout (if the person you work for may read them) and uploaded when you push. A file that stays a pointer is one you cannot read: leave it as it is.
 
 - You may read and edit these files in your checkout.
 - Never put a value from them into a trace entry (asks, steps, decisions, evidence, doubts), a finding, an instruction answer, a commit message, a branch's title or description, or command output you record. Refer to a secret by its path and key name: "changed `database.password` in `config/prod.yaml`".

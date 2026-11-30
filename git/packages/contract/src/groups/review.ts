@@ -402,6 +402,7 @@ export class AgentsGroup extends HttpApiGroup.make("agents")
         branch: Schema.String,
         agent: Schema.NullOr(AgentLink),
         secretFiles: Schema.optionalKey(Schema.Array(AgentSecretFile)),
+        secretFilesPending: Schema.optionalKey(Schema.Literal(true)),
       }),
       error: [BadRequest, Conflict, UnprocessableEntity],
     })
