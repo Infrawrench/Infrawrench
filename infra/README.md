@@ -294,28 +294,30 @@ put` and deleted from disk. Both are made only when absent and never
    It creates one application: `dns` `{ "type": "CNAME", "name": <SSH_HOST> }`,
    `protocol` `tcp/22`, `traffic_type` `worker`, `origin_worker_id` the
    Worker's 32-character tag (from `GET /accounts/$ACCOUNT_ID/workers/scripts`).
-   Worker origins are a public beta: a Pro or Business zone gets one such
-   application, on one TCP port, beside its plan's own SSH application, and
-   Proxy Protocol is not supported.
+   Worker origins are a public beta, on one TCP port, without Proxy
+   Protocol. A Pro or Business zone gets one such application; an Enterprise
+   zone gets them only with Spectrum Enterprise, which is an add-on to the
+   zone's plan. `infrawrench.com` is an Enterprise zone with it, and the
+   application (`eaa192f792a146c9b4108640ecc2d0e0`) was made on 2026-11-30.
 
-   **Whether `git.infrawrench.com` can carry both the Worker's custom domain
-   and this application is not documented.** The script tries the name in
-   `SSH_HOST` (`wrangler.jsonc`, `git.infrawrench.com`). If Cloudflare refuses
-   it, change that value to `ssh.git.infrawrench.com`, deploy, and run the
-   step again; clone URLs follow the same value, so nothing else changes. To
-   try a name without editing first, `--ssh-host ssh.git.infrawrench.com`
-   (the script then says the variable has to follow).
+   The name is `ssh.git.infrawrench.com`, not the site's: Cloudflare refuses
+   a Spectrum application on a name that already has a proxied record, and
+   the site's name is the Worker's custom domain. Clone URLs follow
+   `SSH_HOST`, so the two cannot disagree.
+
+   The script finds the tag by listing the account's Workers, so its token
+   needs Workers Scripts (read) as well; one that cannot see them gets "not
+   deployed yet".
 
 7. **Check SSH**: `ssh -T git@<SSH_HOST>` should print the host key's
    fingerprint from step 3 to accept, then the forge's greeting. Then clone
    and push over SSH, including a push of a few hundred megabytes: the
    Durable Object's full-duplex `fetch` is the one thing the local tests
    cannot confirm for production (`git/packages/worker/NOTES.md`, "Where
-   things run"). Also confirm, with `wrangler tail`, that the address the
-   Worker sees for a connection (`socket.opened.remoteAddress`) is the
-   client's: the limit on failed sign-ins is per address
-   (`transport/ssh/rate-limit.ts`), and without Proxy Protocol nothing else
-   carries it.
+   things run"). Cloudflare documents `socket.opened.remoteAddress` as the
+   client's address for a connection Spectrum delivers, which the limit on
+   failed sign-ins is keyed by (`transport/ssh/rate-limit.ts`); `wrangler
+tail` shows it if in doubt.
 
 ### Day-2
 

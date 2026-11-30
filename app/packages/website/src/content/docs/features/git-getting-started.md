@@ -1,6 +1,6 @@
 ---
 title: Get started on git.infrawrench.com
-description: Sign in to git.infrawrench.com, choose a username and the organization your own repositories run CI in, create an access token, create a repository, and clone and push it over HTTPS.
+description: Sign in to git.infrawrench.com, choose a username and the organization your own repositories run CI in, add an SSH key or create an access token, create a repository, and clone and push it over SSH or HTTPS.
 sidebar_order: 7
 ---
 
@@ -99,9 +99,24 @@ Public repositories are free and unlimited. Private repositories and private sto
 
 ## Credentials for Git
 
-Git reaches git.infrawrench.com over HTTPS, with an access token as the password. The password of your Infrawrench account is never used for Git.
+Git reaches git.infrawrench.com over SSH with an SSH key, or over HTTPS with an access token as the password. Add either, or both. The password of your Infrawrench account is never used for Git.
 
-> **SSH is coming soon.** Cloning and pushing over SSH, SSH keys and deploy keys are not available yet. Use HTTPS for now; this page will say when SSH is on.
+### Add an SSH key
+
+1. Open the account menu and go to **Settings > SSH keys**.
+2. Click **Add key**, paste your **public** key (the contents of `~/.ssh/id_ed25519.pub`, for example) and give it a title.
+
+Ed25519, ECDSA and RSA keys are accepted. A key identifies you everywhere you have access, so it can do whatever you can do. The list shows each key's fingerprint and when it was last used; **Delete** stops it working at once.
+
+SSH has a host of its own, `ssh.git.infrawrench.com`. To check a key:
+
+```
+ssh -T git@ssh.git.infrawrench.com
+```
+
+The first time, SSH asks you to accept the server's host key. It then answers with your username and says that there is no shell access.
+
+<insert [Settings > SSH keys with one key listed: its title, SHA256 fingerprint, key type, when it was added and last used, and the Delete button] here>
 
 ### Create an access token
 
@@ -148,15 +163,23 @@ A CI job or another automated client can also send the token as a header instead
 
 ## Clone and push
 
-The **Clone** button on a repository's page shows its address.
+The **Clone** button on a repository's page shows its addresses, over SSH and over HTTPS.
 
 ### Clone
+
+Over SSH:
+
+```
+git clone git@ssh.git.infrawrench.com:<owner>/<repository>.git
+```
+
+Over HTTPS:
 
 ```
 git clone https://git.infrawrench.com/<owner>/<repository>.git
 ```
 
-A public repository clones without credentials. A private one needs a token with `repo:read`.
+A public repository clones over HTTPS without credentials. A private one needs an SSH key, or a token with `repo:read`.
 
 ### Push an existing repository
 
@@ -165,13 +188,13 @@ git remote add origin https://git.infrawrench.com/<owner>/<repository>.git
 git push -u origin main
 ```
 
-If the repository already has a remote pointing elsewhere, `git remote set-url origin https://git.infrawrench.com/<owner>/<repository>.git` points it here instead.
+Over SSH the remote is `git@ssh.git.infrawrench.com:<owner>/<repository>.git`. If the repository already has a remote pointing elsewhere, `git remote set-url origin <address>` points it here instead.
 
 Branches and tags are what you can push. When a push is refused, Git prints the reason after `remote:` or beside the ref, for example a [protected branch](./git-branches.md#protected-branches) or a [storage limit](./git.md#usage-and-plan-limits).
 
 ### Push a long history
 
-One push over HTTPS carries at most 100 MB. To bring over a repository with a long history, push it in parts, oldest first, each part a commit further along the branch:
+One push over HTTPS carries at most 100 MB. A push over SSH can carry up to 4 GiB, so the simplest way to bring over a long history is to push it over SSH. Over HTTPS, to bring over a repository with a long history, push it in parts, oldest first, each part a commit further along the branch:
 
 ```
 git push origin <older-commit>:refs/heads/main
@@ -287,6 +310,7 @@ Administrators of a repository get a **Settings** tab:
 | **General**                | Name, description, topics, default branch, whether issues are on, merge methods, visibility, archive, transfer, delete. |
 | **Collaborators**          | People added to this repository alone, each with a role: **Read**, **Triage**, **Write** or **Admin**.                  |
 | **Branches**               | [Protected branches](./git-branches.md#protected-branches).                                                             |
+| **Deploy keys**            | SSH keys that reach this one repository, for a server or a deploy script. Each reads only, unless pushes are allowed.   |
 | **Mirrors**                | [Push mirrors](./git-mirrors.md): other Git hosts kept equal to this repository.                                        |
 | **Import**                 | [Import issues from GitHub](./git-branches.md#import-issues-from-github).                                               |
 | **Labels**, **Milestones** | What issues and branch pages can be filed under.                                                                        |

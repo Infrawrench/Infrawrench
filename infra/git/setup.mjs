@@ -356,15 +356,17 @@ const steps = {
 
   /**
    * Port 22 to the Worker's `connect()` handler. Worker origins are a public
-   * beta: one application per zone on Pro and Business, TCP on one port, no
-   * Proxy Protocol. The request carries only what such an application takes.
+   * beta: TCP on one port, no Proxy Protocol, one application per zone on Pro
+   * and Business, and on Enterprise only with Spectrum Enterprise. The request
+   * carries only what such an application takes (no `tls`, which Pro and
+   * Business refuse).
    */
   async spectrum() {
     const scripts = await list(`/accounts/${account}/workers/scripts`);
     const script = scripts.find((s) => s.id === config.worker);
     if (!options.dryRun && !script?.tag) {
       throw new Error(
-        `The Worker ${config.worker} is not deployed yet, and Spectrum needs its tag. Deploy it, then run: node infra/git/setup.mjs --only spectrum`,
+        `The Worker ${config.worker} is not deployed yet, or the token cannot list Workers (it needs Workers Scripts read), and Spectrum needs its tag. Deploy it, then run: node infra/git/setup.mjs --only spectrum`,
       );
     }
     const tag = script?.tag ?? "<the Worker's 32-character tag>";
@@ -391,7 +393,7 @@ const steps = {
     const other = apps.find((app) => app.traffic_type === "worker");
     if (other) {
       throw new Error(
-        `The zone already has a Worker-origin Spectrum application (${other.dns?.name} ${other.protocol}), and Pro and Business zones get one. Remove it or move this one to it.`,
+        `The zone already has a Worker-origin Spectrum application (${other.dns?.name} ${other.protocol}). Pro and Business zones get one: remove it or move this one to it.`,
       );
     }
     try {
@@ -399,7 +401,7 @@ const steps = {
     } catch (error) {
       if (config.sshHost === config.siteHost) {
         console.error(
-          `\n${config.sshHost} also carries the Worker's custom domain, and whether one name can have both is not documented. If that is what was refused, set "SSH_HOST": "ssh.${config.siteHost}" in git/packages/worker/wrangler.jsonc, deploy, and run this step again.`,
+          `\n${config.sshHost} also carries the Worker's custom domain, and Cloudflare refuses a Spectrum application on a name with a proxied record. Set "SSH_HOST": "ssh.${config.siteHost}" in git/packages/worker/wrangler.jsonc, deploy, and run this step again.`,
         );
       }
       throw error;
