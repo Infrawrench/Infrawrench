@@ -46,6 +46,8 @@ Terminals work with NVDA, JAWS, VoiceOver and Orca, on desktop and web. Support 
 - **Connection changes are spoken**: `Connecting to deploy@web-1:22…`, `Connected`, `Connection closed`, `Connection error`, plus host key prompts.
 - **Recordings stay browsable.** The [session recording](./session-recording.md) player is read-only and stays in browse mode, so you can arrow through the output as ordinary text.
 
+If a pod shell will not open or a port forward keeps dropping, see [how to troubleshoot Kubernetes exec and port forwarding](/blog/kubernetes-kubectl-exec-port-forward-errors).
+
 ## Forward your SSH agent
 
 Agent forwarding lets the remote host use the key you logged in with. So `git clone git@github.com:...`, or `ssh user@another-host` from the remote, works with your local key, without copying private keys onto the server.

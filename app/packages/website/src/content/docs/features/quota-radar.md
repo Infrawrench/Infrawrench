@@ -66,6 +66,8 @@ The weekly digest includes a **Quotas** line with the same count.
 
 **Hetzner Cloud isn't supported.** Hetzner enforces per-project limits on servers, primary IPs, volumes and networks, but doesn't publish them in its API, so Hetzner accounts have no rows and are listed as unsupported. The same goes for Cloudflare, Vercel, Fly.io and Scaleway.
 
+If Kubernetes rejects a workload because its namespace is over quota, see [how to diagnose an exceeded Kubernetes quota](/blog/kubernetes-exceeded-quota).
+
 ## Capacity runway
 
 Provider quotas aren't the only limits that cause outages. A volume fills, a database reaches its storage cap, a monthly allowance of sends runs out a week before it resets. The **Capacity runway** section below the quotas lists every resource usage Infrawrench tracks against the limit that will stop it, **soonest to run out first**.
