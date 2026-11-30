@@ -147,7 +147,7 @@ export function CommitReviewSection({ repo, review }: { repo: RepoRef; review: M
           <div className="border-b border-border px-3 py-2 text-xs">
             <p className="mb-0.5 font-medium text-on-surface-muted">Ask</p>
             <div className="max-h-32 overflow-y-auto text-on-surface-secondary">
-              <Markdown source={review.ask} />
+              <Markdown source={review.ask} references={repo} />
             </div>
           </div>
         ) : null}

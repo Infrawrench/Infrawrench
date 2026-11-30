@@ -47,6 +47,7 @@ import { type ReaderMergeability, RepoReaderError } from "../../repo/reader";
 import type { RepoCx } from "../context";
 import { bypasses, mayPush } from "../protection";
 import { headRepositoryOf } from "../repos";
+import { closedIssues } from "./references";
 import { iso, isoOrNull, peopleById, toRepositoryRef } from "./repositories";
 import { mayChangeOwn, threadBody, threadFieldsFor, threadViewer } from "./threads";
 
@@ -354,14 +355,17 @@ export const mergeabilityDetail = async (
 
 export const pageDetail = async (cx: RepoCx, found: PullRequestWithThread): Promise<BranchPage> => {
   const { thread, pull } = found;
-  const [[summary], { person }, { mergeability }, head, pending, extra] = await Promise.all([
-    pageSummaries(cx, [found]),
-    threadFieldsFor([thread]),
-    mergeabilityDetail(cx, found, { trialWaitMs: PAGE_TRIAL_WAIT_MS }),
-    headRepositoryOf(cx, pull.headRepositoryId),
-    cx.userId ? getPendingReview(pull.issueId, cx.userId) : Promise.resolve(null),
-    peopleById([pull.mergedByUserId]),
-  ]);
+  const [[summary], { person }, { mergeability }, head, pending, extra, closes] = await Promise.all(
+    [
+      pageSummaries(cx, [found]),
+      threadFieldsFor([thread]),
+      mergeabilityDetail(cx, found, { trialWaitMs: PAGE_TRIAL_WAIT_MS }),
+      headRepositoryOf(cx, pull.headRepositoryId),
+      cx.userId ? getPendingReview(pull.issueId, cx.userId) : Promise.resolve(null),
+      peopleById([pull.mergedByUserId]),
+      closedIssues(cx, thread),
+    ],
+  );
   const viewer = threadViewer(cx, thread);
   const canReview = viewer.canComment || (cx.userId !== null && cx.username !== null);
   return {
@@ -380,6 +384,7 @@ export const pageDetail = async (cx: RepoCx, found: PullRequestWithThread): Prom
     mergeCommitOid: pull.mergeCommitOid,
     mergeMethod: pull.mergeMethod,
     mergeability,
+    closes,
     viewer: {
       ...viewer,
       canReview,

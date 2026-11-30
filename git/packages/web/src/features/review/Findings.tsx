@@ -195,7 +195,7 @@ export function FindingCard({
       </div>
       {open ? (
         <div className="space-y-2 px-3 pb-2.5 pl-10">
-          {finding.body.trim() !== "" ? <Markdown source={finding.body} /> : null}
+          {finding.body.trim() !== "" ? <Markdown source={finding.body} references={repo} /> : null}
           {code}
           {finding.evidence.map((item, index) => (
             <div key={index} className="overflow-hidden rounded border border-border bg-surface">
@@ -209,7 +209,7 @@ export function FindingCard({
               </div>
               {item.kind === "reference" ? (
                 <div className="px-2 py-1.5 text-on-surface-secondary">
-                  <Markdown source={item.text} />
+                  <Markdown source={item.text} references={repo} />
                 </div>
               ) : (
                 <pre className="max-h-44 overflow-auto px-2 py-1.5 font-mono text-[11px] leading-4 text-on-surface-secondary">

@@ -74,6 +74,7 @@ import {
   applyText,
   applyTriage,
   canTriage,
+  closeIssuesClosedBy,
   hasTriageEdit,
   isAuthor,
   labelIdsFor,
@@ -639,6 +640,10 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           // Merged: the branch's versions are kept thirty days from now.
           if (pull.headRepositoryId !== null) {
             await markBranchForPruning(pull.headRepositoryId, pull.headRef, new Date());
+          }
+          // The issues its description closes close now, whatever the merge's message says.
+          if (pull.baseRef === repository.defaultBranch) {
+            await closeIssuesClosedBy(thread, { userId: cx.userId, commitOid: outcome.commitOid });
           }
         }
 

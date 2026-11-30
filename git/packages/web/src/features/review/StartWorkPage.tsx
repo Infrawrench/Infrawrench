@@ -79,6 +79,7 @@ export function StartWorkPage() {
               autoFocus
               onSubmit={() => ready && work.start()}
               attachTo={repo}
+              references={repo}
               onUploadingChange={setUploading}
             />
             {work.branchFields}

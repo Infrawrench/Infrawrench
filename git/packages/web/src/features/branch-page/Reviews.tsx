@@ -81,6 +81,7 @@ function DismissButton({ review }: { review: Review }) {
 
 /** A review in the conversation: its verdict, its words, and the threads it started. */
 export function ReviewEntry({ item }: { item: Extract<TimelineItem, { type: "review" }> }) {
+  const repo = useRepoRef();
   const { review, threads } = item;
   const look = REVIEW[review.state];
   // A bare comment on a line is a review of one thread and no words: show the thread alone.
@@ -110,7 +111,7 @@ export function ReviewEntry({ item }: { item: Extract<TimelineItem, { type: "rev
       )}
       {review.body.trim() !== "" ? (
         <div className="rounded-md border border-border bg-surface-raised px-3 py-2.5 sm:ml-10">
-          <Markdown source={review.body} />
+          <Markdown source={review.body} references={repo} />
         </div>
       ) : null}
       {threads.map((thread) => (

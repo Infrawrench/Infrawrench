@@ -50,6 +50,7 @@ import {
   type StoredReview,
   type StoredReviewThread,
   type ThreadRecord,
+  closedIssuesOf,
 } from "../threads-data";
 import { applyThreadChange } from "../threads-write";
 
@@ -542,6 +543,18 @@ export default defineMockHandlers({
       thread.items.push(
         event("merged", user, at, { commitOid, method: payload.method, baseRef: page.baseRef }),
       );
+      // The issues its description closes close with it, as the API does.
+      if (page.baseRef === repo.defaultBranch) {
+        for (const issue of closedIssuesOf(repo, thread)) {
+          if (issue.state !== "open") continue;
+          issue.state = "closed";
+          issue.stateReason = "completed";
+          issue.closedAt = at;
+          issue.closedBy = user;
+          issue.items.push(event("closed", user, at, { stateReason: "completed", commitOid }));
+          touch(issue);
+        }
+      }
       const branchDeleted =
         (payload.deleteBranch ?? repo.merge.deleteBranchOnMerge) &&
         page.headRef !== repo.defaultBranch;

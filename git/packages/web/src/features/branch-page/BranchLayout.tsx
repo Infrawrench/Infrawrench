@@ -17,6 +17,7 @@ import { Page } from "../../components/Panel";
 import { Avatar, RelativeTime, UserLink } from "../../components/people";
 import { ErrorState, Loading } from "../../components/states";
 import { ThreadStateBadge, pageKind } from "../../components/StatusIcons";
+import { ThreadRefChip } from "../../components/ThreadRef";
 import { usePageTitle } from "../../lib/title";
 import { CommitChecks } from "../../components/CommitChecks";
 import { RepoBarCrumb, useRepoRef } from "../../layout/RepoLayout";
@@ -152,6 +153,19 @@ function BranchMeta({ data }: { data: BranchPage }) {
         <span className="inline-flex items-center gap-1">
           <Icon name="lock" size={11} /> Locked
         </span>
+      ) : null}
+      {data.closes.length > 0 ? (
+        <>
+          <span aria-hidden="true" className="text-on-surface-faint">
+            ·
+          </span>
+          <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+            {merged ? "closed" : "closes"}
+            {data.closes.map((issue) => (
+              <ThreadRefChip key={issue.number} repo={repo} reference={issue} />
+            ))}
+          </span>
+        </>
       ) : null}
     </div>
   );

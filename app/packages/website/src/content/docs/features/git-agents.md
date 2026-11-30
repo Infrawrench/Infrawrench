@@ -33,7 +33,7 @@ Start work does not start an [agent session](./agents.md#work-on-a-branch-from-g
 
 An open issue has a **Start work** button beside its title for anyone who can push to the repository. It opens the fields of the Start work page in a dialog, without the ask: the agent and, for **T3 Code**, the environment, thread, project and model, then the title, the branch to start from and the branch's name. **Title** starts as the issue's title and you can change it. **Branch** follows the title until you change it.
 
-The issue is the ask. The branch page's description is the issue's description followed by `Closes #<number>.`, so squash merging the page closes the issue, and the issue's timeline links to the new page. The button is not shown on a closed issue.
+The issue is the ask. The branch page's description is the issue's description followed by `Closes #<number>.`, so merging the page closes the issue ([Link a branch to an issue](./git-branches.md#link-a-branch-to-an-issue)). The issue's timeline links to the new page, and the issue shows the branch above its description, with **View branch** in place of **Start work** while the branch is open. The button is not shown on a closed issue.
 
 <insert [An open issue on git.infrawrench.com with the Start work dialog open over it: T3 Code selected under Agent, the Environment and Model pickers, the Title field holding the issue's title, Start from set to main, the Branch field holding the name made from the title, and the Start work button] here>
 

@@ -3,7 +3,13 @@
  * assignees, milestone, lock), each written with its timeline event.
  */
 import { and, eq, sql } from "drizzle-orm";
-import { accessAtLeast, forbidden, unprocessable } from "@infrawrench/git-contract";
+import {
+  accessAtLeast,
+  closingNumbers,
+  forbidden,
+  mentionedNumbers,
+  unprocessable,
+} from "@infrawrench/git-contract";
 import {
   type GitIssueStateReason,
   gitIssues,
@@ -14,6 +20,7 @@ import {
   type IssueRow,
   addTimelineEvent,
   getMilestone,
+  getThread,
   labelsByName,
   listLabels,
   milestonesById,
@@ -24,6 +31,7 @@ import {
   updateThread,
 } from "../db/threads";
 import { userByUsername } from "../db/users";
+import { describeError } from "../http/log";
 import type { RepoCx } from "./context";
 
 export const isAuthor = (cx: RepoCx, thread: IssueRow): boolean =>
@@ -204,15 +212,35 @@ export const applyState = async (
     return true;
   });
 
-/** The `#12` a text mentions, as numbers, without repeats and capped. */
-export const mentionedNumbers = (text: string): number[] => {
-  const found = new Set<number>();
-  for (const match of text.matchAll(/(?:^|[^\w&/])#(\d{1,9})\b/g)) {
-    found.add(Number(match[1]));
-    if (found.size >= 20) break;
+/**
+ * Close the open issues a merged branch page's description closes
+ * (`Closes #12`), each with the commit that merged it: after the merge
+ * button, and after a push that landed the branch by hand. A squash merge's
+ * message is the description, so its push would close them too, but a merge
+ * commit's is the title only. The merge stands whatever happens here.
+ */
+export const closeIssuesClosedBy = async (
+  page: Pick<IssueRow, "repositoryId" | "body" | "number">,
+  by: { readonly userId: string | null; readonly commitOid: string },
+): Promise<void> => {
+  for (const number of closingNumbers(page.body)) {
+    if (number === page.number) continue;
+    try {
+      const issue = await getThread(page.repositoryId, number);
+      if (!issue || issue.isPullRequest || issue.state !== "open") continue;
+      await applyState(issue, "closed", {
+        userId: by.userId,
+        reason: "completed",
+        commitOid: by.commitOid,
+      });
+    } catch (error) {
+      console.error(`closing #${number} after a merge failed: ${describeError(error)}`);
+    }
   }
-  return [...found];
 };
+
+/** The `#12` a text mentions (the contract's rule, which the UI links by). */
+export { mentionedNumbers };
 
 /**
  * Note on each thread a text mentions that `source` mentioned it: a

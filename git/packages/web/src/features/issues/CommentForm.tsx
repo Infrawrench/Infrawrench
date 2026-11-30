@@ -78,6 +78,7 @@ export function CommentForm({
           onChange={setBody}
           onSubmit={() => void post()}
           attachTo={repo}
+          references={repo}
           actions={
             <>
               <InlineError error={comment.error} />

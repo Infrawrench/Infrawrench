@@ -119,6 +119,7 @@ export function TraceEntryView({
   /** What goes under its text: the lines it is about. */
   children?: ReactNode;
 }) {
+  const repo = useRepoRef();
   const look = KIND[entry.kind];
   const ci = traceCiSource(entry);
   return (
@@ -151,7 +152,7 @@ export function TraceEntryView({
               })
             : null}
         </p>
-        <Markdown source={entry.body} />
+        <Markdown source={entry.body} references={repo} />
         {/* A CI entry's evidence is its run and line, which its label already links to. */}
         {entry.evidence !== null && ci === null ? <Evidence evidence={entry.evidence} /> : null}
         {children}

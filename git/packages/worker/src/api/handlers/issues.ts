@@ -52,9 +52,10 @@ import {
   noteMentions,
   userIdsFor,
 } from "../thread-edits";
+import { issueDetail } from "../views/issues";
+import { referencesByNumber, REFERENCE_LOOKUP_LIMIT, searchReferences } from "../views/references";
 import {
   commentViews,
-  issueDetail,
   issueSummaries,
   labelView,
   mayChangeOwn,
@@ -180,6 +181,26 @@ export const IssuesHandlers = HttpApiBuilder.group(GitApi, "issues", (handlers) 
     .handle(
       "get",
       repoOp(async (cx, { params }) => issueDetail(cx, await issueOr404(cx, params.number))),
+    )
+    .handle(
+      "references",
+      repoOp(async (cx, { query }) => {
+        if (query.numbers !== undefined) {
+          const numbers = query.numbers
+            .split(",")
+            .map((part) => part.trim().replace(/^#/, ""))
+            .filter((part) => part !== "");
+          if (
+            numbers.length > REFERENCE_LOOKUP_LIMIT ||
+            numbers.some((n) => !/^\d{1,9}$/.test(n))
+          ) {
+            throw badRequest(`numbers takes up to ${REFERENCE_LOOKUP_LIMIT} thread numbers`);
+          }
+          return { items: await referencesByNumber(cx, numbers.map(Number)) };
+        }
+        if (query.q !== undefined) return { items: await searchReferences(cx, query.q) };
+        throw badRequest("Give numbers or q");
+      }),
     )
     .handle(
       "update",

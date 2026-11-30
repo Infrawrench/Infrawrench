@@ -4,7 +4,7 @@ import type { Issue } from "@infrawrench/git-contract";
 import { api, isNotFound } from "../../api/client";
 import { invalidate, queries } from "../../api/queries";
 import { useGo } from "../../components/AppLink";
-import { Button } from "../../components/Button";
+import { Button, ButtonLink } from "../../components/Button";
 import { Icon } from "../../components/icons";
 import { Menu } from "../../components/Menu";
 import { Page } from "../../components/Panel";
@@ -18,6 +18,7 @@ import { paths } from "../../lib/paths";
 import { CommentCard } from "./CommentCard";
 import { CommentForm } from "./CommentForm";
 import { ImportedAuthor, ImportedNote } from "./ImportedFrom";
+import { LinkedBranches, openLinkedBranch } from "./LinkedBranches";
 import { StartWorkDialog } from "./StartWorkDialog";
 import { ThreadHeader } from "./ThreadHeader";
 import { LockControl, TriageFields } from "./ThreadSidebar";
@@ -75,6 +76,8 @@ function IssueView({ issue }: { issue: Issue }) {
     },
   });
   const open = issue.state === "open";
+  // An open branch that closes it is where its work is: go there rather than start another.
+  const working = openLinkedBranch(issue.linkedBranches);
   // Work is started by someone who can push the branch it makes, on an issue still open.
   const canStart = open && repository.viewer.canPush && !repository.archived;
 
@@ -87,7 +90,12 @@ function IssueView({ issue }: { issue: Issue }) {
         canEdit={issue.viewer.canEdit}
         onRename={(title) => update.mutateAsync({ title })}
         actions={
-          canStart ? (
+          working !== null ? (
+            <ButtonLink size="sm" href={paths.branchPage(repo, working.key)}>
+              <Icon name="gitBranch" size={13} />
+              View branch
+            </ButtonLink>
+          ) : canStart ? (
             <Button size="sm" onClick={() => setStarting(true)}>
               <Icon name="gitBranch" size={13} />
               Start work
@@ -117,6 +125,7 @@ function IssueView({ issue }: { issue: Issue }) {
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-3">
+          <LinkedBranches branches={issue.linkedBranches} />
           <CommentCard
             author={issue.author}
             imported={issue.imported}

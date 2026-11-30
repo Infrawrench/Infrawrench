@@ -156,6 +156,7 @@ export function CommentCard({
         value={draft}
         onChange={setDraft}
         {...(attachTo ? { attachTo } : {})}
+        {...(attachTo ? { references: attachTo } : {})}
         autoFocus
         onSubmit={save}
         actions={
@@ -174,7 +175,7 @@ export function CommentCard({
       {body.trim() === "" ? (
         <p className="text-xs text-on-surface-muted">{emptyText}</p>
       ) : (
-        <Markdown source={body} />
+        <Markdown source={body} {...(attachTo ? { references: attachTo } : {})} />
       )}
     </div>
   );

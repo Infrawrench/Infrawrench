@@ -63,7 +63,7 @@ const BODY_LIMIT = 262_144;
 /**
  * The body of a page started from an issue: the person's ask, or the issue's
  * description when they gave none, and the line that closes the issue when
- * the page is squash merged (the merge's message is the page's body). The
+ * the page merges into the default branch (`closeIssuesClosedBy`). The
  * description is cut, never the line, when the two do not fit.
  */
 export const issueAsk = (issue: Pick<IssueRow, "number" | "body">, ask?: string): string => {

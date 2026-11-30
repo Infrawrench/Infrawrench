@@ -119,6 +119,7 @@ export function ReviewCommentForm({
         autoFocus={autoFocus}
         onSubmit={() => !empty && send.mutate(reviewing)}
         attachTo={repo}
+        references={repo}
         actions={
           <>
             <InlineError error={send.error} />

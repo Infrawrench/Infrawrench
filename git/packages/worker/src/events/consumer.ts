@@ -24,7 +24,7 @@
 import type { MessageBatch } from "@cloudflare/workers-types/index";
 import { markReadyWhereChecksPassQuietly } from "@infrawrench/server-core/git/ready-when-checks-pass";
 import { and, eq, sql } from "drizzle-orm";
-import type { Commit } from "@infrawrench/git-contract";
+import { type Commit, closingNumbers } from "@infrawrench/git-contract";
 import { gitTimelineEvents } from "@infrawrench/server-core/db/schema";
 import { applyState, mentionedNumbers } from "../api/thread-edits";
 import { locatorOf } from "../api/context";
@@ -70,15 +70,7 @@ const tryRead = async <T>(read: () => Promise<T>): Promise<T | null> => {
 };
 
 /** `Fixes #12`, `closes: #3`, `resolved #7`: the issue numbers a commit message closes. */
-export const closingNumbers = (message: string): number[] => {
-  const found = new Set<number>();
-  for (const match of message.matchAll(
-    /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d{1,9})\b/gi,
-  )) {
-    found.add(Number(match[1]));
-  }
-  return [...found];
-};
+export { closingNumbers };
 
 /** One push, and what every step of handling it reads. */
 export interface PushContext {

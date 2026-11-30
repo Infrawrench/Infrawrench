@@ -17,6 +17,7 @@ export * from "./profile";
 export * from "./uploads";
 export * from "./t3-connect";
 export * from "./trailers";
+export * from "./references";
 export * from "./bots";
 export * from "./languages";
 export * from "./repository-lists";

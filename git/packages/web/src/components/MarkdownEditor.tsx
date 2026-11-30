@@ -12,6 +12,7 @@ import type { RepoRef } from "../lib/paths";
 import { UPLOAD_ACCEPT, uploadToRepository } from "../lib/uploads";
 import { Icon } from "./icons";
 import { Markdown } from "./Markdown";
+import { ReferenceSuggest } from "./ReferenceSuggest";
 import { inputClass } from "./forms";
 
 export interface MarkdownEditorProps {
@@ -37,6 +38,11 @@ export interface MarkdownEditorProps {
   readonly attachTo?: RepoRef;
   /** Told when uploads start and when the last one ends, for a submit button outside `actions`. */
   readonly onUploadingChange?: (uploading: boolean) => void;
+  /**
+   * The repository whose issues and branches `#` offers as it is typed, and
+   * whose `#12`s the preview draws as their threads.
+   */
+  readonly references?: RepoRef;
 }
 
 /** What stands in the text for a file while it uploads. Unique within `text`. */
@@ -87,6 +93,7 @@ export function MarkdownEditor({
   resolveLink,
   attachTo,
   onUploadingChange,
+  references,
 }: MarkdownEditorProps) {
   const id = useId();
   const [tab, setTab] = useState<"write" | "preview">("write");
@@ -253,7 +260,7 @@ export function MarkdownEditor({
         role="tabpanel"
         aria-labelledby={`${id}-tab-write`}
         hidden={tab !== "write"}
-        className="p-2"
+        className="relative p-2"
       >
         <textarea
           ref={textarea}
@@ -279,6 +286,9 @@ export function MarkdownEditor({
             dragging ? "border-accent" : ""
           }`}
         />
+        {references !== undefined && tab === "write" && !disabled ? (
+          <ReferenceSuggest repo={references} box={textarea} value={value} onChange={onChange} />
+        ) : null}
         {uploadError !== null ? (
           <p role="alert" className="mt-1.5 text-xs text-danger">
             {uploadError}
@@ -295,7 +305,11 @@ export function MarkdownEditor({
         {tab !== "preview" ? null : value.trim() === "" ? (
           <p className="text-xs text-on-surface-muted">Nothing to preview</p>
         ) : (
-          <Markdown source={value} {...(resolveLink ? { resolveLink } : {})} />
+          <Markdown
+            source={value}
+            {...(resolveLink ? { resolveLink } : {})}
+            {...(references ? { references } : {})}
+          />
         )}
       </div>
       {actions !== undefined || busy ? (

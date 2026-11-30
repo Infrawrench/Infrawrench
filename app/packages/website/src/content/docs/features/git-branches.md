@@ -24,7 +24,23 @@ Document farewell
 Fixes #12
 ```
 
-`close`, `fix` and `resolve` work, with their `-s` and `-d` forms. The issue's timeline links to the commit. A squash merge puts the branch's description in its commit message, so `Closes #12` in a branch's description closes the issue when the branch is squashed.
+`close`, `fix` and `resolve` work, with their `-s` and `-d` forms. The issue's timeline links to the commit.
+
+### Link a branch to an issue
+
+`Closes #12` (or `Fixes #12`, `Resolves #12`) in a branch page's description links the branch to issue 12. Merging the branch into the default branch closes the issue, whichever merge method you pick.
+
+The issue shows each branch linked to it above its description, with the branch's state, its name, where it merges into and, while it is open, its checks. While one linked branch is open, the issue's **Start work** button becomes **View branch**. The branch page names the issues it closes beside its branch, in the line above its title.
+
+<insert [An issue on git.infrawrench.com with the Branch panel above its description: the open branch page "Peer with the shared services VPC", feature/vpc-peering → main, updated 2 days ago, a green check, and the View branch button beside the issue's title] here>
+
+### Mention an issue or a branch
+
+`#12` in an issue, a comment, a review or a branch page's description names issue or branch page 12 of the same repository. It is shown as the thing it names: its state and title, and for an issue its number. A branch page is shown by its title and links to its branch page. The issue or branch you name gets a line in its timeline saying where it was mentioned. `#12` inside code is left as text.
+
+Type `#` in any of those boxes to pick an issue or a branch without knowing its number: keep typing a number, words of a title or part of a branch's name, then use the arrow keys and **Enter** or **Tab** to pick one, or **Escape** to close the list. Picking a branch is how you mention a branch.
+
+<insert [The comment box of an issue on git.infrawrench.com with "This is being done on #peer" typed, and the list under the caret offering the branch "Peer with the shared services VPC" (feature/vpc-peering) and the issue "Document how the peering routes are laid out" #3] here>
 
 ### Import issues from GitHub
 

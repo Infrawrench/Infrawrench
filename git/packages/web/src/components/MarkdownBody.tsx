@@ -2,15 +2,23 @@
  * The Markdown renderer's implementation. Import `Markdown` from
  * `./Markdown`, which loads this file (and react-markdown with it) on demand.
  */
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import type { ThreadReference } from "@infrawrench/git-contract";
+import { mentionedNumbers } from "@infrawrench/git-contract";
 import { languageOfFence, useHighlight } from "../lib/highlight";
 import { limitTables } from "../lib/markdown-limits";
+import { paths, type RepoRef } from "../lib/paths";
 import { imageSrc, safeImageUrl, safeLinkUrl } from "../lib/safe-url";
+import { linkThreadReferences, threadNumberOf } from "../lib/thread-references";
 import { isUploadedVideo, uploadedFilePath } from "../lib/uploads";
 import { AppLink } from "./AppLink";
 import { CodeLine, linesOf } from "./CodeView";
+import { ThreadRefLink, useThreadReferences } from "./ThreadRef";
+
+/** The most `#12`s of one text drawn as their thread; the rest stay plain links. */
+const REFERENCES_DRAWN = 50;
 
 export interface MarkdownProps {
   readonly source: string;
@@ -21,6 +29,13 @@ export interface MarkdownProps {
   readonly resolveLink?: (href: string) => string | null;
   /** Where a relative image's bytes are. */
   readonly resolveImage?: (src: string) => string | null;
+  /**
+   * The repository whose threads a `#12` names: given, each one links to its
+   * issue or branch page and is drawn with its state and title. Text written
+   * about a repository's work (an issue, a comment, an ask) passes it; a
+   * file's Markdown does not.
+   */
+  readonly references?: RepoRef;
   readonly className?: string;
 }
 
@@ -63,14 +78,45 @@ const textOf = (node: ReactNode): string =>
           ? String(node)
           : "";
 
-export default function MarkdownBody({
+export default function MarkdownBody(props: MarkdownProps) {
+  return props.references === undefined ? (
+    <MarkdownTree {...props} known={undefined} />
+  ) : (
+    <ReferencedMarkdown {...props} references={props.references} />
+  );
+}
+
+/** Markdown whose `#12`s are drawn as their threads: asks for them all at once. */
+function ReferencedMarkdown(props: MarkdownProps & { references: RepoRef }) {
+  const numbers = useMemo(() => mentionedNumbers(props.source, REFERENCES_DRAWN), [props.source]);
+  const known = useThreadReferences(props.references, numbers);
+  return <MarkdownTree {...props} known={known} />;
+}
+
+function MarkdownTree({
   source,
   resolveLink,
   resolveImage,
+  references,
+  known,
   className = "",
-}: MarkdownProps) {
+}: MarkdownProps & { known: ReadonlyMap<number, ThreadReference> | undefined }) {
+  const remarkPlugins = useMemo(
+    () => [
+      remarkGfm,
+      limitTables(source),
+      ...(references === undefined
+        ? []
+        : [linkThreadReferences((number) => paths.issue(references, number))]),
+    ],
+    [source, references],
+  );
   const components: Components = {
-    a: ({ href, children, node: _node, ...rest }) => {
+    a: ({ href, children, node, ...rest }) => {
+      const thread = references === undefined ? null : threadNumberOf(node?.properties);
+      if (thread !== null && references !== undefined) {
+        return <ThreadRefLink repo={references} number={thread} known={known} />;
+      }
       if (href === undefined || href === "") return <span>{children}</span>;
       const target = isRelative(href) ? (resolveLink?.(href) ?? href) : href;
       const external = /^[a-z][a-z0-9+.-]*:/i.test(target);
@@ -153,7 +199,7 @@ export default function MarkdownBody({
   return (
     <div className={`markdown ${className}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, limitTables(source)]}
+        remarkPlugins={remarkPlugins}
         urlTransform={markdownUrl}
         components={components}
       >

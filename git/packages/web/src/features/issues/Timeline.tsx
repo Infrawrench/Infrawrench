@@ -285,8 +285,7 @@ function EventRow({ item, kind }: { item: EventItem; kind: "issues" | "branches"
       {described.bare ? null : (
         <>{item.actor !== null ? <UserLink user={item.actor} /> : <span>Someone</span>} </>
       )}
-      {described.text}
-      <RelativeTime iso={item.createdAt} />
+      {described.text} <RelativeTime iso={item.createdAt} />
     </TimelineRow>
   );
 }

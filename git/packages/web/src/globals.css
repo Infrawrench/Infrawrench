@@ -130,6 +130,12 @@ body {
   text-underline-offset: 2px;
 }
 
+/* A `#12` drawn as its thread (`ThreadRefChip`): a chip, not an underlined link. */
+.markdown a.thread-ref {
+  color: var(--color-on-surface);
+  text-decoration: none;
+}
+
 .markdown :is(ul, ol) {
   padding-left: 1.6em;
 }

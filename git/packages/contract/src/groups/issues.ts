@@ -28,6 +28,7 @@ import {
   MilestoneCreate,
   MilestoneUpdate,
   ThreadCounts,
+  ThreadReference,
   TimelineItem,
 } from "../schemas/threads";
 
@@ -137,6 +138,32 @@ export class IssuesGroup extends HttpApiGroup.make("issues")
       .annotate(RequiredAccess, "triage")
       .annotate(OpenApi.Summary, "Unlock a thread")
       .annotate(SuccessDescription, "Unlocked"),
+    HttpApiEndpoint.get("references", "/references", {
+      params: RepoParams,
+      query: {
+        numbers: Schema.optionalKey(
+          Schema.String.annotate({
+            description:
+              "Thread numbers separated by commas, at most 50: the `#12`s of a text, to draw them.",
+          }),
+        ),
+        q: Schema.optionalKey(
+          Schema.String.annotate({
+            description:
+              "Words of a title, a branch's name or a number: what someone typed after `#`. Open threads first.",
+          }),
+        ),
+      },
+      success: Schema.Struct({ items: Schema.Array(ThreadReference) }),
+      error: BadRequest,
+    })
+      .annotate(RequiredAccess, "read")
+      .annotate(OpenApi.Summary, "Threads a text can name")
+      .annotate(
+        OpenApi.Description,
+        "Issues and branch pages, by `numbers` or found by `q` (at most 8). A number that names nothing is left out. 400 without either.",
+      )
+      .annotate(SuccessDescription, "The threads"),
     HttpApiEndpoint.get("timeline", "/issues/:number/timeline", {
       params: NumberParams,
       query: PageQuery,

@@ -27,7 +27,12 @@ import type {
   ReviewDecision,
   TerraformRunStatus,
 } from "@infrawrench/git-contract";
-import { formatBranchKey, parseBranchKey } from "@infrawrench/git-contract";
+import {
+  closingNumbers,
+  formatBranchKey,
+  parseBranchKey,
+  type ThreadReference,
+} from "@infrawrench/git-contract";
 import { notFound, type Mutable } from "./define";
 import { accessTo, currentUser, gitOf, repositories, type RepositoryRecord } from "./db";
 import {
@@ -1159,8 +1164,51 @@ export function toIssue(repo: RepositoryRecord, thread: ThreadRecord): Issue {
     bodyEditedAt: thread.bodyEditedAt,
     closedBy: thread.closedBy,
     lockReason: thread.lockReason,
+    linkedBranches: linkedBranchesOf(repo, thread).map((page) => toBranchPageSummary(repo, page)),
     viewer: threadViewer(repo, thread),
   };
+}
+
+/** A thread as a `#12` names it, as the API's `issues.references` answers. */
+export function toThreadReference(repo: RepositoryRecord, thread: ThreadRecord): ThreadReference {
+  return thread.page === null
+    ? {
+        number: thread.number,
+        title: thread.title,
+        branch: null,
+        state: thread.state,
+        stateReason: thread.stateReason,
+        draft: false,
+      }
+    : {
+        number: thread.number,
+        title: thread.title,
+        branch: pageKeyOf(repo, thread),
+        state: thread.page.merged ? "merged" : thread.state,
+        stateReason: null,
+        draft: thread.page.draft,
+      };
+}
+
+/** The pages whose description closes an issue, newest first. */
+export function linkedBranchesOf(repo: RepositoryRecord, issue: ThreadRecord): ThreadRecord[] {
+  return threadsOf(repo)
+    .threads.filter(
+      (thread) =>
+        thread.page !== null &&
+        thread.number !== issue.number &&
+        closingNumbers(thread.body).includes(issue.number),
+    )
+    .sort((a, b) => b.number - a.number);
+}
+
+/** The open or closed issues a page's description closes, in the order it names them. */
+export function closedIssuesOf(repo: RepositoryRecord, page: ThreadRecord): ThreadRecord[] {
+  const threads = threadsOf(repo).threads;
+  return closingNumbers(page.body).flatMap((number) => {
+    const found = threads.find((thread) => thread.number === number && thread.page === null);
+    return found && found.number !== page.number ? [found] : [];
+  });
 }
 
 export function presentComment(repo: RepositoryRecord, thread: ThreadRecord, value: ThreadComment) {
@@ -1482,6 +1530,7 @@ export function toBranchPage(repo: RepositoryRecord, thread: ThreadRecord): Bran
     mergeCommitOid: page.merged?.commitOid ?? null,
     mergeMethod: page.merged?.method ?? null,
     mergeability: mergeabilityOf(repo, thread),
+    closes: closedIssuesOf(repo, thread).map((issue) => toThreadReference(repo, issue)),
     viewer: {
       ...threadViewer(repo, thread),
       canEdit: own || viewer.canWrite,

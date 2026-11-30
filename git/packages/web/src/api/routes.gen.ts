@@ -71,6 +71,7 @@ export const API_ROUTES = {
     update: ["PATCH", "/api/repos/:owner/:repo/issues/:number"],
     lock: ["PUT", "/api/repos/:owner/:repo/issues/:number/lock"],
     unlock: ["DELETE", "/api/repos/:owner/:repo/issues/:number/lock"],
+    references: ["GET", "/api/repos/:owner/:repo/references"],
     timeline: ["GET", "/api/repos/:owner/:repo/issues/:number/timeline"],
     listComments: ["GET", "/api/repos/:owner/:repo/issues/:number/comments"],
     createComment: ["POST", "/api/repos/:owner/:repo/issues/:number/comments"],

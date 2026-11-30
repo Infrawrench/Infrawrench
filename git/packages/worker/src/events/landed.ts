@@ -23,7 +23,7 @@
  * Both are safe to repeat: only open pages are looked at, and `markMerged`
  * and `applyState` each record a page's end once.
  */
-import { applyState } from "../api/thread-edits";
+import { applyState, closeIssuesClosedBy } from "../api/thread-edits";
 import { locatorOf } from "../api/context";
 import { mayProposeTo } from "../api/repos";
 import { db } from "../db/client";
@@ -87,6 +87,10 @@ const recordMerged = async (
   // Merged: the branch's versions are kept thirty days from now, as after the merge button.
   if (pull.headRepositoryId !== null) {
     await markBranchForPruning(pull.headRepositoryId, pull.headRef, new Date(cx.event.at));
+  }
+  // And the issues its description closes close, as after the merge button.
+  if (pull.baseRef === cx.repo.repository.defaultBranch) {
+    await closeIssuesClosedBy(thread, { userId: cx.userId, commitOid });
   }
   return true;
 };

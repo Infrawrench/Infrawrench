@@ -274,6 +274,27 @@ describe.skipIf(!configured)("the push consumer, against a real Postgres", () =>
     expect((await world.call("GET", `${repo}/issues?state=closed`)).body.items).toHaveLength(1);
   });
 
+  it("closes the issues a page's description closes when it lands by a push", async () => {
+    const issue = (
+      await world.call("POST", `${repo}/issues`, { as: alice, body: { title: "Landed by hand" } })
+    ).body;
+    const landing = await page("landing-by-hand");
+    const edited = await world.call("PATCH", pagePath(repo, landing.key), {
+      as: bob,
+      body: { body: `Closes #${issue.number}.` },
+    });
+    expect(edited.body.closes.map((item: { number: number }) => item.number)).toEqual([
+      issue.number,
+    ]);
+    world.storage.landings.set(landing.newOid, "contained");
+    const main = await push("main", { by: alice });
+    const closed = (await world.call("GET", `${repo}/issues/${issue.number}`, { as: alice })).body;
+    expect(closed).toMatchObject({ state: "closed", stateReason: "completed" });
+    const entries = (await timeline(issue.number)).filter((entry) => entry.type === "closed");
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.commitOid).toBe(main.newOid);
+  });
+
   it("keeps a workspace in a personal namespace, and runs nothing for it", async () => {
     const created = await world.call("POST", `${repo}/terraform/workspaces`, {
       as: alice,

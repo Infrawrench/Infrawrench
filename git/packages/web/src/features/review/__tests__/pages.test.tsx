@@ -123,6 +123,23 @@ describe("the inbox", () => {
   });
 });
 
+describe("the issues a branch page closes", () => {
+  it("are named beside its branch, and its ask draws each #12 as the issue", async () => {
+    serve();
+    open(PEERING);
+    await screen.findByRole("heading", { name: "Peer with the shared services VPC" }, wait);
+    const issue = "Document how the peering routes are laid out";
+    // Once in the line above the title, once where the ask says `Closes #3.`
+    await waitFor(
+      () => expect(screen.getAllByRole("link", { name: new RegExp(issue) })).toHaveLength(2),
+      wait,
+    );
+    for (const link of screen.getAllByRole("link", { name: new RegExp(issue) }))
+      expect(link.getAttribute("href")).toBe("/acme/infra/issues/3");
+    expect(screen.getByText("closes")).toBeTruthy();
+  });
+});
+
 describe("a branch page's address", () => {
   it("is the branch, slashes and all, one encoded segment to the API", async () => {
     serve();
@@ -888,6 +905,21 @@ describe("start work on an issue", () => {
       draft: true,
       body: "`zones.tf` takes any map. Weights that do not sum to 100 apply cleanly and send the remainder nowhere.\n\nCloses #11.",
     });
+  });
+
+  it("is not offered while a branch that closes the issue is open: the issue goes to it", async () => {
+    serve();
+    open("/acme/infra/issues/3");
+    const region = await screen.findByRole(
+      "region",
+      { name: "Branches that close this issue" },
+      wait,
+    );
+    const page = within(region).getByRole("link", { name: "Peer with the shared services VPC" });
+    expect(page.getAttribute("href")).toBe(PEERING);
+    expect(region.textContent).toContain("feature/vpc-peering");
+    expect(screen.getByRole("link", { name: "View branch" }).getAttribute("href")).toBe(PEERING);
+    expect(screen.queryByRole("button", { name: "Start work" })).toBeNull();
   });
 
   it("is not offered on a closed issue", async () => {

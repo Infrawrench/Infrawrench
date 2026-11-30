@@ -6,7 +6,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import {
   type ImportedFrom,
-  type Issue,
   type IssueSummary,
   type Label,
   type Milestone,
@@ -129,18 +128,6 @@ export const threadBody = (row: IssueRow, person: (id: string | null) => UserRef
   closedBy: person(row.closedByUserId),
   lockReason: row.lockReason,
 });
-
-export const issueDetail = async (cx: RepoCx, row: IssueRow): Promise<Issue> => {
-  const { fields, person } = await threadFieldsFor([row]);
-  return {
-    ...fields(row),
-    state: row.state,
-    stateReason: row.stateReason,
-    imported: importedFrom(row),
-    ...threadBody(row, person),
-    viewer: threadViewer(cx, row),
-  };
-};
 
 /** Which of these people are the repository's owner, a member of its organisation, or a collaborator. */
 const authorBadges = async (

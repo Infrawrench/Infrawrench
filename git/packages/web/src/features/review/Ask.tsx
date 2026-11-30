@@ -76,6 +76,7 @@ export function Ask({
             value={draft}
             onChange={setDraft}
             {...(attachTo ? { attachTo } : {})}
+            {...(attachTo ? { references: attachTo } : {})}
             autoFocus
             onSubmit={save}
             actions={
@@ -93,7 +94,7 @@ export function Ask({
         <p className="mt-3 text-sm text-on-surface-muted">No ask written</p>
       ) : (
         <div className="branch-ask mt-3">
-          <Markdown source={body} />
+          <Markdown source={body} {...(attachTo ? { references: attachTo } : {})} />
         </div>
       )}
     </section>

@@ -139,16 +139,6 @@ export const IssueSummary = Schema.Struct({
 }).annotate({ identifier: "IssueSummary" });
 export type IssueSummary = typeof IssueSummary.Type;
 
-export const Issue = Schema.Struct({
-  ...IssueSummary.fields,
-  body: Schema.String,
-  bodyEditedAt: Schema.NullOr(IsoDateTime),
-  closedBy: Schema.NullOr(UserRef),
-  lockReason: Schema.NullOr(Schema.String),
-  viewer: Schema.Struct(threadViewerFields),
-}).annotate({ identifier: "Issue" });
-export type Issue = typeof Issue.Type;
-
 export const IssueCreate = Schema.Struct({
   title: Title,
   body: Schema.optionalKey(Body),
@@ -269,6 +259,36 @@ export const BranchPageSummary = Schema.Struct({
 }).annotate({ identifier: "BranchPageSummary" });
 export type BranchPageSummary = typeof BranchPageSummary.Type;
 
+export const Issue = Schema.Struct({
+  ...IssueSummary.fields,
+  body: Schema.String,
+  bodyEditedAt: Schema.NullOr(IsoDateTime),
+  closedBy: Schema.NullOr(UserRef),
+  lockReason: Schema.NullOr(Schema.String),
+  linkedBranches: Schema.Array(BranchPageSummary).annotate({
+    description:
+      "The branch pages whose description closes this issue (`Closes #12`), newest first: merging one into the default branch closes it.",
+  }),
+  viewer: Schema.Struct(threadViewerFields),
+}).annotate({ identifier: "Issue" });
+export type Issue = typeof Issue.Type;
+
+/**
+ * A thread as a `#12` in a text names it: enough to draw the reference with
+ * its state and title. A branch's page is named by its key, never its number.
+ */
+export const ThreadReference = Schema.Struct({
+  number: Schema.Int,
+  title: Schema.String,
+  branch: Schema.NullOr(BranchKey).annotate({
+    description: "The page's key when the thread is a branch's page. Null for an issue.",
+  }),
+  state: PageState,
+  stateReason: Schema.NullOr(IssueStateReason),
+  draft: Schema.Boolean.annotate({ description: "A branch's page that is a draft." }),
+}).annotate({ identifier: "ThreadReference" });
+export type ThreadReference = typeof ThreadReference.Type;
+
 export const MERGE_BLOCKERS = [
   "merged",
   "closed",
@@ -382,6 +402,10 @@ export const BranchPage = Schema.Struct({
   mergeCommitOid: Schema.NullOr(Oid),
   mergeMethod: Schema.NullOr(MergeMethod),
   mergeability: Mergeability,
+  closes: Schema.Array(ThreadReference).annotate({
+    description:
+      "The issues its description closes (`Closes #12`), which merging it into the default branch closes.",
+  }),
   viewer: Schema.Struct({
     ...threadViewerFields,
     canReview: Schema.Boolean,
