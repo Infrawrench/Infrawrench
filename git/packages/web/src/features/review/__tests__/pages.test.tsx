@@ -2,7 +2,7 @@
  * The branch pages against the dev mock, through the real router: a page by
  * its key (slashes, a fork's, an earlier page of a name), the version rail,
  * dismissing a finding, the old numbered addresses, proposing a fork's
- * branch, starting work, the inbox, a server that does not serve traces,
+ * branch, starting work (from an ask and from an issue), the inbox, a server that does not serve traces,
  * findings and instructions yet, findings in a repository whose review
  * agents are off, and a merged branch whose versions are pruned.
  */
@@ -692,6 +692,58 @@ describe("start work", () => {
       title: "chore(net): retire the NAT gateway",
       body: "## Drain the old NAT gateway\n\nThen remove it.",
     });
+  });
+});
+
+describe("start work on an issue", () => {
+  it("opens Start work's fields without an ask, the title the issue's, and the issue as the page's body", async () => {
+    serve();
+    const router = open("/acme/infra/issues/11");
+    fireEvent.click(await screen.findByRole("button", { name: "Start work" }, wait));
+    const dialog = await screen.findByRole("dialog", {}, wait);
+    expect(within(dialog).getByText("Start work on #11")).toBeTruthy();
+    expect(
+      within(dialog)
+        .getAllByRole("radio")
+        .map((radio) => (radio as HTMLInputElement).value),
+    ).toEqual(["t3", "mcp"]);
+    expect(await within(dialog).findByLabelText("Environment", {}, wait)).toBeTruthy();
+    expect(within(dialog).queryByPlaceholderText("What should change")).toBeNull();
+
+    // Another agent is given the issue's number for its own start_work.
+    fireEvent.click(within(dialog).getByRole("radio", { name: /Another agent/ }));
+    expect(within(dialog).getByText("issue: 11")).toBeTruthy();
+    expect(within(dialog).queryByRole("button", { name: "Start work" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("radio", { name: /T3 Code/ }));
+
+    // The title starts as the issue's, can be changed, and names the branch.
+    const title = (await within(dialog).findByLabelText("Title", {}, wait)) as HTMLInputElement;
+    expect(title.value).toBe("Edge zone weights are not validated");
+    const branch = within(dialog).getByLabelText("Branch") as HTMLInputElement;
+    expect(branch.value).toBe("work/edge-zone-weights-are-not-validated");
+    fireEvent.change(title, { target: { value: "Validate the edge zone weights" } });
+    expect(branch.value).toBe("work/validate-the-edge-zone-weights");
+    await modelField(within(dialog), "Claude Opus 5.5");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start work" }));
+    await waitFor(
+      () => expect(pathOf(router)).toBe("/acme/infra/branches/work/validate-the-edge-zone-weights"),
+      wait,
+    );
+    const made = await api.branches.get({
+      params: { owner: "acme", repo: "infra", branch: "work/validate-the-edge-zone-weights" },
+    });
+    expect(made).toMatchObject({
+      title: "Validate the edge zone weights",
+      draft: true,
+      body: "`zones.tf` takes any map. Weights that do not sum to 100 apply cleanly and send the remainder nowhere.\n\nCloses #11.",
+    });
+  });
+
+  it("is not offered on a closed issue", async () => {
+    serve();
+    open("/acme/infra/issues/10");
+    expect(await screen.findByText("A budget alarm per environment", {}, wait)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start work" })).toBeNull();
   });
 });
 

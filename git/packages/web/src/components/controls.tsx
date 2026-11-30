@@ -247,10 +247,12 @@ export interface DialogProps {
   readonly children: ReactNode;
   /** The buttons along the bottom, the confirming one last. */
   readonly footer?: ReactNode;
+  /** Room for a form with fields side by side. */
+  readonly wide?: boolean;
 }
 
 /** A modal on the native `<dialog>`: focus is trapped and Escape closes it. */
-export function Dialog({ open, onClose, title, children, footer }: DialogProps) {
+export function Dialog({ open, onClose, title, children, footer, wide = false }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
@@ -265,7 +267,7 @@ export function Dialog({ open, onClose, title, children, footer }: DialogProps) 
       onClick={(event) => {
         if (event.target === ref.current) onClose();
       }}
-      className="m-auto w-full max-w-md rounded-lg border border-border bg-surface-raised p-0 text-on-surface shadow-[var(--shadow-tile-hover)] backdrop:bg-black/40"
+      className={`m-auto w-full ${wide ? "max-w-xl" : "max-w-md"} rounded-lg border border-border bg-surface-raised p-0 text-on-surface shadow-[var(--shadow-tile-hover)] backdrop:bg-black/40`}
     >
       {open ? (
         <div>

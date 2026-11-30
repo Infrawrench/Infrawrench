@@ -957,9 +957,25 @@ export default defineMockHandlers({
       const baseRef = payload.base ?? repo.defaultBranch;
       const base = fx.branches[baseRef];
       if (base === undefined) throw unprocessable("No such branch", "ref_not_found");
-      const ask = payload.ask.trim();
-      if (ask === "") throw badRequest("Say what is being asked for");
-      const title = (payload.title ?? ask.split("\n")[0]!).trim().slice(0, 256);
+      // An issue is the ask: its description, then the line that closes it on a squash merge.
+      const issue =
+        payload.issue === undefined
+          ? undefined
+          : threadsOf(repo).threads.find((each) => each.number === payload.issue);
+      if (payload.issue !== undefined && (issue === undefined || issue.page !== null)) {
+        throw unprocessable(`There is no issue #${payload.issue}`, "issue_not_found");
+      }
+      if (issue !== undefined && issue.state !== "open") {
+        throw unprocessable(`Issue #${issue.number} is closed`, "issue_closed");
+      }
+      const described = (payload.ask ?? issue?.body ?? "").trim();
+      const ask =
+        issue === undefined
+          ? described
+          : [described, `Closes #${issue.number}.`].filter((part) => part !== "").join("\n\n");
+      if (ask === "")
+        throw badRequest("Say what is being asked for, or name an issue", "ask_missing");
+      const title = (payload.title ?? issue?.title ?? ask.split("\n")[0]!).trim().slice(0, 256);
       const branch = payload.branch?.trim() || `work/${slug(title) || "branch"}`;
       if (fx.branches[branch] !== undefined) {
         throw conflict(`A branch named ${branch} already exists`, "ref_exists");

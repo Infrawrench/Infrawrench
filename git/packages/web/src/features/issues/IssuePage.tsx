@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { Issue } from "@infrawrench/git-contract";
 import { api, isNotFound } from "../../api/client";
@@ -12,12 +12,13 @@ import { RelativeTime, UserLink } from "../../components/people";
 import { ErrorState, InlineError, Loading } from "../../components/states";
 import { issueKind } from "../../components/StatusIcons";
 import { usePageTitle } from "../../lib/title";
-import { useRepoRef } from "../../layout/RepoLayout";
+import { useRepoRef, useRepository } from "../../layout/RepoLayout";
 import { plural } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { CommentCard } from "./CommentCard";
 import { CommentForm } from "./CommentForm";
 import { ImportedAuthor, ImportedNote } from "./ImportedFrom";
+import { StartWorkDialog } from "./StartWorkDialog";
 import { ThreadHeader } from "./ThreadHeader";
 import { LockControl, TriageFields } from "./ThreadSidebar";
 import { Timeline } from "./Timeline";
@@ -61,7 +62,9 @@ export function IssuePage({ number }: { number: number }) {
 
 function IssueView({ issue }: { issue: Issue }) {
   const repo = useRepoRef();
+  const repository = useRepository();
   const { number } = issue;
+  const [starting, setStarting] = useState(false);
   const update = useMutation({
     mutationFn: (payload: IssuePatch) =>
       api.issues.update({ params: { ...repo, number }, payload }),
@@ -72,6 +75,8 @@ function IssueView({ issue }: { issue: Issue }) {
     },
   });
   const open = issue.state === "open";
+  // Work is started by someone who can push the branch it makes, on an issue still open.
+  const canStart = open && repository.viewer.canPush && !repository.archived;
 
   return (
     <Page width="reading">
@@ -81,6 +86,14 @@ function IssueView({ issue }: { issue: Issue }) {
         kind={issueKind(issue.state, issue.stateReason)}
         canEdit={issue.viewer.canEdit}
         onRename={(title) => update.mutateAsync({ title })}
+        actions={
+          canStart ? (
+            <Button size="sm" onClick={() => setStarting(true)}>
+              <Icon name="gitBranch" size={13} />
+              Start work
+            </Button>
+          ) : null
+        }
       >
         <span>
           {issue.author !== null ? (
@@ -203,6 +216,9 @@ function IssueView({ issue }: { issue: Issue }) {
           {issue.viewer.canTriage ? <LockControl number={number} locked={issue.locked} /> : null}
         </aside>
       </div>
+      {starting && canStart ? (
+        <StartWorkDialog issue={issue} onClose={() => setStarting(false)} />
+      ) : null}
     </Page>
   );
 }

@@ -127,6 +127,9 @@ export const ERROR_CODES = [
   "must_fix_findings",
   "version_pruned",
   "not_implemented",
+  "ask_missing",
+  "issue_not_found",
+  "issue_closed",
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

@@ -10,7 +10,7 @@ The forge's MCP server is `https://git.infrawrench.com/mcp`, usually added under
 
 ## When you write code on a branch
 
-1. **Start.** Given a task with no branch yet, call `start_work` with the ask: it makes the branch and its page, as a draft. Then `git fetch origin && git switch <branch>`. If a branch already exists, check it out and call `get_branch` to see where it stands.
+1. **Start.** Given a task with no branch yet, call `start_work` with the ask: it makes the branch and its page, as a draft. When the task is one of the repository's open issues, pass its number as `issue` instead: the page takes the issue's title and description and closes the issue when it is squash merged. Then `git fetch origin && git switch <branch>`. If a branch already exists, check it out and call `get_branch` to see where it stands.
 2. **Record as you work**, with `record_trace`, not only at the end. `references/trace.md` has the kinds and their fields. In short: one `ask`, a `step` for each piece of work, a `decision` when you chose between alternatives, `evidence` whenever you ran a check (the command, its exit code, the lines of output that show the result, failures too), and a `doubt` for anything you are unsure of, skipped or could not verify. Reviewers read doubts first.
 3. **Record before you push.** Entries wait on the branch and are attached to the version the next push makes. Then `git push`.
 4. **After a push**, call `get_branch` for the branch's state, `list_instructions` for what reviewers sent back and `list_findings` for what reviewers and CI found.

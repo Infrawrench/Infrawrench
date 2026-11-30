@@ -897,7 +897,7 @@ const startWork: ToolDefinition = {
   name: "start_work",
   title: "Start work from an ask",
   description:
-    "Creates a new branch and its page (a draft whose description is the ask) before any code exists, so the person who asked can watch the work from the first push. Call it when you are given a task in a repository and no branch exists for it yet. Then fetch, check the branch out (`git fetch origin && git switch <branch>`), record the ask with record_trace, work, and push. If the branch already exists, skip this: the page is opened at its first push. Needs a person's credential with write access; a CI job cannot start work. When the repository has secret files, the answer lists them in `secretFiles` with `secretRules`: set up the checkout's filter as `next` says, and never put a value from them into anything you write to the forge.",
+    "Creates a new branch and its page (a draft whose description is the ask) before any code exists, so the person who asked can watch the work from the first push. Call it when you are given a task in a repository and no branch exists for it yet. When the task is one of the repository's open issues, pass its number as `issue`: the page takes the issue's title and description and ends with `Closes #<issue>.`, so merging it closes the issue. Then fetch, check the branch out (`git fetch origin && git switch <branch>`), record the ask with record_trace, work, and push. If the branch already exists, skip this: the page is opened at its first push. Needs a person's credential with write access; a CI job cannot start work. When the repository has secret files, the answer lists them in `secretFiles` with `secretRules`: set up the checkout's filter as `next` says, and never put a value from them into anything you write to the forge.",
   inputSchema: object(
     {
       repository: REPOSITORY,
@@ -905,13 +905,19 @@ const startWork: ToolDefinition = {
         type: "string",
         minLength: 1,
         description:
-          "What is being asked for, in the person's words. Markdown. It becomes the page's description.",
+          "What is being asked for, in the person's words. Markdown. It becomes the page's description. Required unless `issue` is given; with one, it replaces the issue's description.",
+      },
+      issue: {
+        type: "integer",
+        minimum: 1,
+        description:
+          "The number of an open issue in this repository that the work is for. The page's title and description come from it unless `title` and `ask` are given.",
       },
       title: {
         type: "string",
         minLength: 1,
         maxLength: 256,
-        description: "The ask's first line when omitted.",
+        description: "The issue's title, or the ask's first line, when omitted.",
       },
       branch: {
         type: "string",
@@ -934,7 +940,7 @@ const startWork: ToolDefinition = {
         description: "Your own id for this session or thread.",
       },
     },
-    ["repository", "ask"],
+    ["repository"],
   ),
   outputSchema: output(
     {
@@ -963,7 +969,8 @@ const startWork: ToolDefinition = {
       expectOk(
         await cx.api("POST", `${repo}/work`, {
           body: {
-            ask: input["ask"],
+            ...(typeof input["ask"] === "string" ? { ask: input["ask"] } : {}),
+            ...(typeof input["issue"] === "number" ? { issue: input["issue"] } : {}),
             ...(typeof input["title"] === "string" ? { title: input["title"] } : {}),
             ...(typeof input["branch"] === "string" ? { branch: input["branch"] } : {}),
             ...(typeof input["base"] === "string" ? { base: input["base"] } : {}),

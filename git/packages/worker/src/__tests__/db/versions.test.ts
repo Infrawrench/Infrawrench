@@ -801,6 +801,65 @@ describe.skipIf(!configured)("versions of a branch, against a real Postgres", ()
     expect((await world.call("GET", agent)).body).toEqual({ agent: null });
   });
 
+  it("starts work from an issue: its title, its description and the line that closes it", async () => {
+    const body = "The API has no rate limits.\n\nAdd them per token.";
+    const issue = (
+      await world.call("POST", `${repo}/issues`, {
+        as: alice,
+        body: { title: "Rate limit the API", body },
+      })
+    ).body;
+    const started = await world.call("POST", `${repo}/work`, {
+      as: bob,
+      body: { issue: issue.number },
+    });
+    expect(started.status).toBe(200);
+    expect(started.body).toMatchObject({
+      branch: "work/rate-limit-the-api",
+      page: {
+        title: "Rate limit the API",
+        body: `${body}\n\nCloses #${issue.number}.`,
+        draft: true,
+      },
+    });
+    // The issue names the page that works on it.
+    const mention = (
+      await world.call("GET", `${repo}/issues/${issue.number}/timeline`, { as: bob })
+    ).body.items.find((item: Record<string, any>) => item["type"] === "cross_referenced");
+    expect(mention.source).toMatchObject({ number: started.body.page.number });
+
+    // A title and an ask of the person's own replace the issue's.
+    const own = await world.call("POST", `${repo}/work`, {
+      as: bob,
+      body: { issue: issue.number, title: "Only the reads", ask: "Limit reads first." },
+    });
+    expect(own.body).toMatchObject({
+      branch: "work/only-the-reads",
+      page: { title: "Only the reads", body: `Limit reads first.\n\nCloses #${issue.number}.` },
+    });
+
+    // Neither an ask nor an issue, a number that is a page, and a closed issue are refused,
+    // and none of them leaves a branch behind.
+    const branches = world.storage.repository(id).branches.size;
+    expect(await world.call("POST", `${repo}/work`, { as: bob, body: {} })).toMatchObject({
+      status: 400,
+      body: { code: "ask_missing" },
+    });
+    for (const number of [started.body.page.number, 9999]) {
+      expect(
+        await world.call("POST", `${repo}/work`, { as: bob, body: { issue: number } }),
+      ).toMatchObject({ status: 422, body: { code: "issue_not_found" } });
+    }
+    await world.call("PATCH", `${repo}/issues/${issue.number}`, {
+      as: alice,
+      body: { state: "closed" },
+    });
+    expect(
+      await world.call("POST", `${repo}/work`, { as: bob, body: { issue: issue.number } }),
+    ).toMatchObject({ status: 422, body: { code: "issue_closed" } });
+    expect(world.storage.repository(id).branches.size).toBe(branches);
+  });
+
   it("has no review mode any more, and keeps its gates first", async () => {
     // One way to read a branch: the mode a person once chose is gone from the API.
     expect((await world.call("GET", "/api/review/mode", { as: bob })).status).toBe(404);

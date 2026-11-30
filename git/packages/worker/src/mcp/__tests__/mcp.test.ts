@@ -916,6 +916,13 @@ describe("the tools", () => {
       page: { key: "work/add-rate-limits", title: "Add rate limits" },
     });
     expect((result.structuredContent as any).next).toContain("git switch work/add-rate-limits");
+
+    // An issue is passed on as the number it is, with no ask of the agent's own.
+    await call("start_work", { repository: "acme/infra", issue: 7 });
+    expect(asked).toEqual({
+      issue: 7,
+      agent: { kind: "mcp", displayName: "test-agent" },
+    });
   });
 
   it("says so when a part of the forge is not built on this server", async () => {

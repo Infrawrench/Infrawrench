@@ -126,7 +126,7 @@ For Codex, set `bearer_token_env_var` on the server in `~/.codex/config.toml`. F
 | `mark_ready_when_checks_pass` | Asks that the branch's draft page be marked ready for review by itself once its checks pass.                              |
 | `list_findings`               | Lists what review agents and CI jobs found on a branch.                                                                   |
 | `report_finding`              | Reports a review agent's findings on a version.                                                                           |
-| `start_work`                  | Creates a branch and its page, as a draft, from an ask, before any code exists.                                           |
+| `start_work`                  | Creates a branch and its page, as a draft, from an ask or an open issue (`issue`), before any code exists.                |
 | `upload_media`                | Uploads an image or a video and answers the Markdown that shows it.                                                       |
 
 Tools take a repository as `owner/name` and a branch by its name.

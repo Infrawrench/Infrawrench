@@ -1,6 +1,6 @@
 ---
 title: Agents on git.infrawrench.com
-description: Start work from an ask in a T3 Code thread or with any agent over MCP, send reviewer instructions to the agent that wrote a branch, and connect a T3 Code environment.
+description: Start work from an ask or an issue in a T3 Code thread or with any agent over MCP, send reviewer instructions to the agent that wrote a branch, and connect a T3 Code environment.
 sidebar_order: 9
 ---
 
@@ -28,6 +28,16 @@ With **Another agent**, the page shows how to install the forge's [MCP server](.
 <insert [Start work on git.infrawrench.com with Another agent selected under Agent: the Claude Code command, the two Codex commands and the Cursor mcp.json block, each with a copy button, the line about start_work, and no ask box or Start work button] here>
 
 Start work does not start an [agent session](./agents.md#work-on-a-branch-from-gitinfrawrenchcom) in the Infrawrench app.
+
+## Start work on an issue
+
+An open issue has a **Start work** button beside its title for anyone who can push to the repository. It opens the fields of the Start work page in a dialog, without the ask: the agent and, for **T3 Code**, the environment, thread, project and model, then the title, the branch to start from and the branch's name. **Title** starts as the issue's title and you can change it. **Branch** follows the title until you change it.
+
+The issue is the ask. The branch page's description is the issue's description followed by `Closes #<number>.`, so squash merging the page closes the issue, and the issue's timeline links to the new page. The button is not shown on a closed issue.
+
+<insert [An open issue on git.infrawrench.com with the Start work dialog open over it: T3 Code selected under Agent, the Environment and Model pickers, the Title field holding the issue's title, Start from set to main, the Branch field holding the name made from the title, and the Start work button] here>
+
+With **Another agent**, the dialog shows how to install the MCP server, and the agent starts the work itself with `start_work`, given the issue's number as `issue`.
 
 ## Send an instruction
 

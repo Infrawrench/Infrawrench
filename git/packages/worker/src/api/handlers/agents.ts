@@ -28,6 +28,7 @@ import {
 import { principalActor } from "../../auth/principal";
 import { listProtectedBranches, protectionFor } from "../../db/policy";
 import { createPullRequest } from "../../db/pulls";
+import { type IssueRow, getThread } from "../../db/threads";
 import {
   type ReviewSettingsValue,
   getAgentLink,
@@ -54,6 +55,22 @@ const titleFrom = (ask: string): string => {
       .map((each) => each.replace(/^#+\s*/, "").trim())
       .find((each) => each !== "") ?? "Work";
   return line.length > 256 ? `${line.slice(0, 255)}…` : line;
+};
+
+/** The most a page's body holds (the contract's `StartWork.ask`). */
+const BODY_LIMIT = 262_144;
+
+/**
+ * The body of a page started from an issue: the person's ask, or the issue's
+ * description when they gave none, and the line that closes the issue when
+ * the page is squash merged (the merge's message is the page's body). The
+ * description is cut, never the line, when the two do not fit.
+ */
+export const issueAsk = (issue: Pick<IssueRow, "number" | "body">, ask?: string): string => {
+  const closing = `Closes #${issue.number}.`;
+  const description = (ask ?? issue.body ?? "").trim();
+  if (description === "") return closing;
+  return `${description.slice(0, BODY_LIMIT - closing.length - 2).trimEnd()}\n\n${closing}`;
 };
 
 /** A branch name from a title: `work/add-rate-limits`. */
@@ -120,7 +137,19 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
         const baseName = payload.base ?? repository.defaultBranch;
         const base = await cx.git.getBranch(baseName);
         if (!base) throw unprocessable(`There is no branch named ${baseName}`, "ref_not_found");
-        const title = payload.title ?? titleFrom(payload.ask);
+        const issue =
+          payload.issue === undefined ? null : await getThread(repository.id, payload.issue);
+        if (payload.issue !== undefined && (issue === null || issue.isPullRequest)) {
+          throw unprocessable(`There is no issue #${payload.issue}`, "issue_not_found");
+        }
+        if (issue !== null && issue.state !== "open") {
+          throw unprocessable(`Issue #${issue.number} is closed`, "issue_closed");
+        }
+        const ask = issue === null ? payload.ask : issueAsk(issue, payload.ask);
+        if (ask === undefined) {
+          throw badRequest("Say what is being asked for, or name an issue", "ask_missing");
+        }
+        const title = payload.title ?? issue?.title ?? titleFrom(ask);
         if (payload.branch !== undefined && !isValidRefName(payload.branch)) {
           throw badRequest("That is not a valid branch name", "name_invalid");
         }
@@ -155,7 +184,7 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
         const created = await createPullRequest({
           repositoryId: repository.id,
           title,
-          body: payload.ask,
+          body: ask,
           authorUserId: cx.userId,
           labelIds: [],
           assigneeUserIds: [],
@@ -177,7 +206,7 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
           headRepositoryId: repository.id,
           oid: base.commit.oid,
         });
-        await noteMentions(created.thread, `${title}\n${payload.ask}`, cx.userId);
+        await noteMentions(created.thread, `${title}\n${ask}`, cx.userId);
         const agent = payload.agent
           ? await connectAgent(cx, created, payload.agent, prepared)
           : null;

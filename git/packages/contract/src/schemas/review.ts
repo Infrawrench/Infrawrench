@@ -726,12 +726,21 @@ export type ReviewInbox = typeof ReviewInbox.Type;
 // ---------------------------------------------------------------------------
 
 export const StartWork = Schema.Struct({
-  ask: NonEmptyMarkdown.annotate({
-    description: "What is being asked for. It becomes the branch page's body.",
-  }),
+  ask: Schema.optionalKey(
+    NonEmptyMarkdown.annotate({
+      description:
+        "What is being asked for. It becomes the branch page's body. Required unless `issue` is given.",
+    }),
+  ),
+  issue: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+      description:
+        "An open issue of this repository to work on. The page's body is the ask, or the issue's description when there is no ask, followed by `Closes #<issue>.`, so a squash merge closes the issue; the title is the issue's when omitted. 422 `issue_not_found` for a number that is not an issue here, `issue_closed` for a closed one.",
+    }),
+  ),
   title: Schema.optionalKey(
     Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)).annotate({
-      description: "The ask's first line when omitted.",
+      description: "The issue's title, or the ask's first line, when omitted.",
     }),
   ),
   base: Schema.optionalKey(

@@ -410,7 +410,7 @@ export class AgentsGroup extends HttpApiGroup.make("agents")
       .annotate(OpenApi.Summary, "Start work from an ask")
       .annotate(
         OpenApi.Description,
-        "Creates the branch at the base's commit and opens a draft branch page whose body is the ask. 409 `ref_exists` when the branch name is taken; 422 `ref_not_found` for a base that is not a branch.",
+        "Creates the branch at the base's commit and opens a draft branch page whose body is the ask, or the issue's description when it starts from an issue. 400 `ask_missing` with neither an ask nor an issue; 409 `ref_exists` when the branch name is taken; 422 `ref_not_found` for a base that is not a branch, `issue_not_found` and `issue_closed` for an issue that cannot be worked on.",
       )
       .annotate(SuccessDescription, "The branch and its branch page"),
   )
