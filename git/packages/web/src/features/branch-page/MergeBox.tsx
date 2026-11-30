@@ -30,7 +30,7 @@ import {
   type MergeRow,
   type RowTone,
 } from "./merge-box";
-import { refreshBranchPage } from "./BranchLayout";
+import { refreshBranchPage, showBranchPage } from "./BranchLayout";
 import { tallySentence } from "../review/branch";
 import { SendToAgentButton } from "../review/Instructions";
 
@@ -236,12 +236,12 @@ export function MergeBox({
   });
   const ready = useMutation({
     mutationFn: () => api.branches.setDraft({ params, payload: { draft: false } }),
-    onSuccess: refreshBranchPage,
+    onSuccess: (next) => showBranchPage(repo, next),
   });
   const readyWhenGreen = useMutation({
     mutationFn: (enabled: boolean) =>
       api.branches.setReadyWhenChecksPass({ params, payload: { enabled } }),
-    onSuccess: refreshBranchPage,
+    onSuccess: (next) => showBranchPage(repo, next),
   });
   const removeBranch = useMutation({
     mutationFn: () =>

@@ -4,7 +4,8 @@ name: Deploy git.infrawrench.com
 # Worker (git/packages/worker), which serves it as static assets. Its tests
 # are Infrawrench CI's (.infrawrench/ci/git.yml); this only ships.
 #
-# The Worker reads the app's Postgres through the app's Hyperdrive, and its
+# The Worker reads the app's Postgres through a Hyperdrive of its own with
+# query caching off (`infrawrench-git-db`, git/packages/worker/NOTES.md), and its
 # tables come from the app's migrations, which web-deploy's `migrate` job
 # applies. Both workflows start from the same push, so this one waits until
 # the newest migration in the commit is in the database before it deploys:

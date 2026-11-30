@@ -279,16 +279,29 @@ const steps = {
     }
   },
 
-  /** The app's Hyperdrive, reused: the forge's tables are in the app's database. */
+  /**
+   * The forge's own Hyperdrive in front of the app's database, with query
+   * caching off: Hyperdrive never drops a cached read when a write lands, and
+   * every read the forge makes decides something (a page's state right after
+   * a change, access right after a revocation). It is not made here, since
+   * that takes the database's password (infra/README.md, "git.infrawrench.com").
+   */
   async hyperdrive() {
     const found = await find(`/accounts/${account}/hyperdrive/configs/${config.hyperdrive}`);
-    if (options.dryRun) return note(`expects Hyperdrive ${config.hyperdrive} (the app's) to exist`);
+    if (options.dryRun) {
+      return note(`expects Hyperdrive ${config.hyperdrive} to exist with caching disabled`);
+    }
     if (!found) {
       throw new Error(
-        `Hyperdrive ${config.hyperdrive} (wrangler.jsonc) does not exist in this account. It is the app's (infra/README.md, "Cloudflare edge"); nothing is created here.`,
+        `Hyperdrive ${config.hyperdrive} (wrangler.jsonc) does not exist in this account. Make it as infra/README.md ("git.infrawrench.com") says; nothing is created here.`,
       );
     }
-    note(`Hyperdrive ${found.name ?? config.hyperdrive} exists and is reused`);
+    if (found.caching?.disabled !== true) {
+      throw new Error(
+        `Hyperdrive ${found.name ?? config.hyperdrive} caches queries, so the forge would read from before its own writes. Turn it off: wrangler hyperdrive update ${config.hyperdrive} --caching-disabled`,
+      );
+    }
+    note(`Hyperdrive ${found.name ?? config.hyperdrive} exists, caching disabled`);
   },
 
   /**

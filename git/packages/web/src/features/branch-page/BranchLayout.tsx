@@ -9,7 +9,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
 import type { BranchPage } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
-import { invalidate } from "../../api/queries";
+import { invalidate, queryClient } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
 import { CopyButton, QuietTabs, type LinkTab } from "../../components/controls";
 import { Icon } from "../../components/icons";
@@ -21,7 +21,7 @@ import { ThreadRefChip } from "../../components/ThreadRef";
 import { usePageTitle } from "../../lib/title";
 import { CommitChecks } from "../../components/CommitChecks";
 import { RepoBarCrumb, useRepoRef } from "../../layout/RepoLayout";
-import { paths, type BranchPageTab } from "../../lib/paths";
+import { paths, type BranchPageTab, type RepoRef } from "../../lib/paths";
 import { ThreadHeader } from "../issues/ThreadHeader";
 import { BranchNeeds, useBranchState } from "../review/BranchNeeds";
 import { branchPageQuery } from "../review/requests";
@@ -41,6 +41,16 @@ export function refreshBranchPage(): void {
   void invalidate("branches");
   void invalidate("issues");
   void invalidate("repositories", "get");
+}
+
+/**
+ * Shows the page a change answered with at once, then refetches the rest.
+ * Without it the button stops spinning while the page still reads as it was
+ * before the change, until the refetch lands.
+ */
+export function showBranchPage(repo: RepoRef, page: BranchPage): void {
+  queryClient.setQueryData(branchPageQuery(repo, page.key).queryKey, page);
+  refreshBranchPage();
 }
 
 const quietChip =
@@ -233,7 +243,7 @@ export function BranchLayout({
         params: { ...repo, branch: page.data?.key ?? branchKey },
         payload: { title },
       }),
-    onSuccess: refreshBranchPage,
+    onSuccess: (next) => showBranchPage(repo, next),
   });
 
   if (page.data === undefined) {

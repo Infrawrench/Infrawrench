@@ -55,6 +55,21 @@ export class SecretMarks {
     };
   }
 
+  /**
+   * `of` for a marked path only. A walk of a whole tree asks this instead:
+   * `of` reads an unmarked file's size to see whether it can be a pointer,
+   * which is one storage read per file, about thirteen thousand for this
+   * monorepo, and that kept every caller of `secretFiles` waiting for minutes.
+   */
+  async ofMarked(
+    root: ObjectId,
+    path: string,
+    entry: { readonly oid: ObjectId; readonly mode: string },
+  ): Promise<SecretFileInfo | null> {
+    if (!(await this.paths.isMarked(root, path))) return null;
+    return this.of(root, path, entry);
+  }
+
   async entries(root: ObjectId, entries: readonly TreeEntry[]): Promise<TreeEntry[]> {
     const out: TreeEntry[] = [];
     for (const entry of entries) {

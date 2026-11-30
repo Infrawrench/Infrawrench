@@ -150,8 +150,14 @@ wrangler ...`) on the Infrawrench Production account.
    must cover Hyperdrive and the GitHub-hosted runners that run migrations,
    neither of which has a fixed address.
 2. **Hyperdrive**, pointed at Neon's _direct_ endpoint (not `-pooler`;
-   Hyperdrive is the pool):
-   `wrangler hyperdrive create infrawrench-db --connection-string="postgres://…"`.
+   Hyperdrive is the pool), with query caching off:
+   `wrangler hyperdrive create infrawrench-db --caching-disabled --connection-string="postgres://…"`.
+   Hyperdrive never drops a cached read when a write lands, so with caching
+   on (its default, a minute) a page refetched after a save, or after a live
+   update says something changed, shows the row from before. It was on
+   until 2026-11-30, and turning it off (`wrangler hyperdrive update <id>
+--caching-disabled`) is what fixed the app and the forge reading stale
+   state everywhere.
 3. **Queue**: `wrangler queues create infrawrench-poll`.
 4. Replace `HYPERDRIVE_ID` in **both** `edge/wrangler.jsonc` files with the
    id from step 2, and commit. CI refuses to deploy while the placeholder is
@@ -249,9 +255,19 @@ and Hyperdrive (read) on the account; Zone (read) and Zone Settings (edit) on
      `wrangler.jsonc` and arrive with the deploy. A queue added there later
      is made by running the script again (`--only queues`) before the deploy
      that binds it.
-   - It checks that the Hyperdrive in `wrangler.jsonc` exists. It is the
-     app's (`infrawrench-db`, "Cloudflare edge" above) and nothing is
-     created: the forge's tables are in the app's database.
+   - It checks that the Hyperdrive in `wrangler.jsonc` exists and has query
+     caching off, and creates nothing. It is the forge's own,
+     `infrawrench-git-db`: the same origin as the app's `infrawrench-db`
+     ("Cloudflare edge" above; the forge's tables are in the app's
+     database) but made with `--caching-disabled`, because Hyperdrive
+     never drops a cached read when a write lands and the forge must read
+     its own writes (a branch page marked ready for review read as a draft
+     again for up to a minute on the cached one). Make it once, before the
+     first deploy, with the same origin, user and password as
+     `infrawrench-db`: `wrangler hyperdrive create infrawrench-git-db
+--caching-disabled --origin-connection-limit 20` and the origin flags,
+     or a `POST` to the Hyperdrive API with the password in the body, then
+     put its id in `wrangler.jsonc`.
    - `WORKOS_COOKIE_PASSWORD` (48 random bytes) and `SSH_HOST_KEY`: an
      ed25519 key from `ssh-keygen -t ed25519`, stored with `wrangler secret
 put` and deleted from disk. Both are made only when absent and never

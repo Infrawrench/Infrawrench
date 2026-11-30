@@ -86,7 +86,10 @@ export interface RateLimit {
 }
 
 export interface Env {
-  /** Hyperdrive in front of the app's Postgres. A per-invocation client: `db/client.ts`. */
+  /**
+   * Hyperdrive in front of the app's Postgres, with query caching off (a
+   * cached read can predate a write). A per-invocation client: `db/client.ts`.
+   */
   readonly HYPERDRIVE: Hyperdrive;
   /** R2 bucket `infrawrench-git`: `repos/<repoId>/packs/...`, Terraform state versions. */
   readonly OBJECTS: R2Bucket;

@@ -107,7 +107,14 @@
     ],
   },
 
-  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "e95b5c1b39ce4188918003909487b125" }],
+  // `infrawrench-git-db`: the app's Postgres through a Hyperdrive of the
+  // forge's own with query caching off. Hyperdrive never drops a cached read
+  // when a write lands, so on the app's (cached) config a page read right
+  // after a change, or an access check right after a revocation, could answer
+  // from before it for up to a minute. Every read the forge makes decides
+  // something, so none of them may be stale. `infra/git/setup.mjs hyperdrive`
+  // checks that it exists and that caching stays off.
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "0cd6725dd92e4ea4966237ee1f503780" }],
   "r2_buckets": [{ "binding": "OBJECTS", "bucket_name": "infrawrench-git" }],
 
   // One Durable Object per repository (`idFromName(repoId)`) and one per

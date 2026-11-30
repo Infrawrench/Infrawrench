@@ -195,9 +195,16 @@ export interface BranchSecretFile {
 }
 
 /**
- * The secret files at a ref: what an agent working on the branch is told.
- * A tree with no `.gitattributes` that mentions `iwsecret` has none and is
- * answered after one walk of its directories; the answer is kept by tree.
+ * The secret files at a ref: what an agent working on the branch is told,
+ * whose values traces and findings are masked with, and what CI and
+ * Terraform runs may be lent. A tree with no `.gitattributes` that mentions
+ * `iwsecret` has none and is answered after one walk of its directories; the
+ * answer is kept by tree.
+ *
+ * Only marked paths are listed (`SecretMarks.ofMarked`). A pointer at a path
+ * nothing marks is still a secret file wherever a single file is served
+ * (trees, blobs, diffs), but finding one here would take a storage read per
+ * file in the tree.
  */
 export async function secretFiles(
   cx: ReaderContext,
@@ -243,7 +250,7 @@ export async function secretFiles(
         truncated = true;
         break;
       }
-      const secret = await marks.of(root, file.path, file);
+      const secret = await marks.ofMarked(root, file.path, file);
       if (secret) out.push({ path: file.path, mode: secret.mode, purged: secret.purged });
     }
     return { files: out, truncated };

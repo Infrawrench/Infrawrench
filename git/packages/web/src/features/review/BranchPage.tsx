@@ -23,7 +23,7 @@ import { Timeline } from "../issues/Timeline";
 import { ReviewEntry, Reviewers } from "../branch-page/Reviews";
 import { InfrastructureBox } from "../branch-page/InfrastructureBox";
 import { MergeBox } from "../branch-page/MergeBox";
-import { refreshBranchPage, useBranchPage } from "../branch-page/BranchLayout";
+import { refreshBranchPage, showBranchPage, useBranchPage } from "../branch-page/BranchLayout";
 import { ReviewButton } from "../branch-page/ReviewForm";
 import { countThreads } from "../branch-page/review-threads";
 import { AgentPanel } from "./Agent";
@@ -111,15 +111,15 @@ export function BranchPage({
   });
   const close = useMutation({
     mutationFn: () => api.branches.close({ params }),
-    onSuccess: refreshBranchPage,
+    onSuccess: (next) => showBranchPage(repo, next),
   });
   const reopen = useMutation({
     mutationFn: () => api.branches.reopen({ params }),
-    onSuccess: refreshBranchPage,
+    onSuccess: (next) => showBranchPage(repo, next),
   });
   const toDraft = useMutation({
     mutationFn: () => api.branches.setDraft({ params, payload: { draft: true } }),
-    onSuccess: refreshBranchPage,
+    onSuccess: (next) => showBranchPage(repo, next),
   });
   const reviewed = useMutation({
     mutationFn: (version: number) =>
