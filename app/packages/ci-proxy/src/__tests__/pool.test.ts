@@ -6,6 +6,7 @@ import {
   expectedSeconds,
   linkFactor,
   placementOrder,
+  wantsFastCores,
   placementShare,
   Pool,
   runCores,
@@ -43,6 +44,7 @@ function capacity(c: Partial<Capacity> & { name: string }): Capacity {
     platforms: ["wasm"],
     coreSpeed: null,
     cores: null,
+    coresPhysical: null,
     cpuBusy: null,
     storeMbps: null,
     ...c,
@@ -732,6 +734,7 @@ const fast = capacity({
   name: "ci-1",
   cpus: 32,
   cores: 20,
+  coresPhysical: 16,
   cpuBusy: 0,
   coreSpeed: 1.3,
   slotsTotal: 128,
@@ -763,18 +766,23 @@ describe("placement by core speed and the link between runners", () => {
     expect(placed([wide, fast])).toEqual(["ci-1", "ci-2"]);
   });
 
-  it("puts a run a little wider than the faster runner there, with the other helping", () => {
-    // 24 cores: 20 on ci-1 at full speed, 4 lent by ci-2.
-    expect(placed([wide, fast], 24)).toEqual(["ci-1", "ci-2"]);
+  it("keeps the faster runner for runs that fit its physical cores", () => {
+    expect(wantsFastCores([fast, wide], 16)).toBe(true);
+    expect(wantsFastCores([fast, wide], 17)).toBe(false);
+    expect(placed([wide, fast], 16)).toEqual(["ci-1", "ci-2"]);
+    // A speed counted, as narrow runs have it, would have put a run of 24
+    // cores there with ci-2 helping.
     const speeds = relativeSpeeds([fast, wide]);
-    const onFast = runThroughput(fast, [wide], 24, speeds) ?? 0;
-    const onWide = runThroughput(wide, [fast], 24, speeds) ?? 0;
-    expect(onFast).toBeGreaterThan(onWide);
+    expect(runThroughput(fast, [wide], 24, speeds) ?? 0).toBeGreaterThan(
+      runThroughput(wide, [fast], 24, speeds) ?? 0,
+    );
   });
 
-  it("puts a run much wider than the faster runner on the larger one", () => {
-    // 60 cores: sharing two thirds of it costs more than ci-1's speed wins.
+  it("puts a wider run on the larger runner, and on the faster one only when it has more room", () => {
+    expect(placed([wide, fast], 24)).toEqual(["ci-2", "ci-1"]);
     expect(placed([wide, fast], 60)).toEqual(["ci-2", "ci-1"]);
+    const full = { ...wide, cpuBusy: 96, runsActive: 6, slotsFree: 0, memoryUsed: 290 * GiB };
+    expect(placed([full, fast], 24)).toEqual(["ci-1", "ci-2"]);
   });
 
   it("keeps a wide run on one runner, the larger, when the link makes sharing cost too much", () => {

@@ -94,11 +94,20 @@ over how fast it gets through it, and that is three things:
 So `runThroughput` for a runner is `min(runCores, cores wanted)` times its
 speed, plus what its helpers lend while the run wants more. Runners are
 ordered by it, highest first; within 2% of each other, and for runners
-that report no memory budget (last), by the older order below. A run that
-fits the fastest runner goes there even when a larger one is idle; a wider
-one goes there too when its helpers make up the rest; and a wide run whose
-helpers are behind a slow link goes to the largest runner, which is what
-"a huge network hit keeps a run on one machine" comes to. The run is then
+that report no memory budget (last), by the older order below.
+
+Speed only counts for a run narrow enough to want it (`wantsFastCores`):
+one whose `cores` fit the physical cores (`cores_physical`) of the runner
+with the fastest ones. Such a run goes to the fast runner even when a
+larger one is idle, and moves to the others as the fast one fills. A wider
+run is ranked with every runner at the same speed, so it goes where it
+gets the most cores, and to the fast runner only when that one has more
+room: the fast runner is kept for narrow runs unless the others are short
+of capacity. On cicdbench, runs of 6 to 15 cores took 5 to 30% less on a
+16-core 5.75 GHz host than on a 96-core 4.5 GHz one, and runs of 30 to 57
+cores 20 to 110% more, alone or split from it. A wide run whose helpers
+are behind a slow link stays on one runner, which is what "a huge network
+hit keeps a run on one machine" comes to. The run is then
 offered as a helper only to the runners `sharesWith` allows, so a run
 behind a slow link is never shared, and the runners decide which jobs move
 (`ci-runner/README.md`, "Split runs"), including holding jobs back for a

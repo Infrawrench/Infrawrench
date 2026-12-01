@@ -86,6 +86,8 @@ export interface Capacity {
    * `null` from a runner older than the field.
    */
   cores: number | null;
+  /** Its physical cores (hardware threads of one core counted once). */
+  coresPhysical: number | null;
   /** How many of its CPUs are busy now, averaged over a few seconds. */
   cpuBusy: number | null;
   /**
@@ -364,16 +366,40 @@ export function runThroughput(
 }
 
 /**
+ * Whether a run of `demand` cores is narrow enough to want fast cores:
+ * it fits the physical cores of the runner with the fastest ones. A wider
+ * run is paced by how many cores it gets, not how fast one is, and goes
+ * where it gets the most (on cicdbench, runs of 30 to 57 cores took 20 to
+ * 110% longer on a 16-core 5.75 GHz host, alone or split from it, than on
+ * a 96-core 4.5 GHz one, while runs of 6 to 15 cores took 5 to 30% less).
+ * `true` when no runner reports a speed.
+ */
+export function wantsFastCores(runners: readonly Capacity[], demand: number): boolean {
+  const speeds = relativeSpeeds(runners);
+  // Every runner the same speed (or not saying): nothing to prefer.
+  if (runners.every((r) => speeds.get(r.name) === 1)) return true;
+  const fastest = runners.find((r) => speeds.get(r.name) === 1);
+  const cores = fastest?.coresPhysical ?? fastest?.cores ?? null;
+  return cores === null || demand <= cores;
+}
+
+/**
  * Orders runners for a new run that keeps `demand` cores busy, best
  * first: the highest `runThroughput`, then `byPlacement` among runners it
  * cannot tell apart (within 2%) and for runners that report no memory
- * budget, which come last.
+ * budget, which come last. A run too wide for the fastest runner's cores
+ * (`wantsFastCores`) is ranked with every runner at the same speed, so it
+ * goes to the runner where it gets the most cores, and to the fast one
+ * only when that one has more room: the fast runner is kept for narrow
+ * runs unless the others are short of capacity.
  */
 export function placementOrder(
   runners: readonly Capacity[],
   demand: number = TYPICAL_RUN_CORES,
 ): Capacity[] {
-  const speeds = relativeSpeeds(runners);
+  const speeds = wantsFastCores(runners, demand)
+    ? relativeSpeeds(runners)
+    : new Map(runners.map((r) => [r.name, 1]));
   const score = new Map(
     runners.map((r) => [
       r.name,
@@ -504,6 +530,7 @@ export class Pool {
           platforms: [],
           coreSpeed: null,
           cores: null,
+          coresPhysical: null,
           cpuBusy: null,
           storeMbps: null,
         };
@@ -530,6 +557,7 @@ export class Pool {
             platforms?: unknown;
             core_speed?: unknown;
             cores?: unknown;
+            cores_physical?: unknown;
             cpu_busy?: unknown;
             store_mbps?: unknown;
           };
@@ -554,6 +582,7 @@ export class Pool {
             platforms: platformsOf(body.platforms),
             coreSpeed: positive(body.core_speed),
             cores: positive(body.cores),
+            coresPhysical: positive(body.cores_physical),
             cpuBusy: bytes(body.cpu_busy),
             storeMbps: positive(body.store_mbps),
           };
