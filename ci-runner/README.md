@@ -1453,8 +1453,10 @@ on) is read as if it did not.
   without the primary starting them. Slots alone rarely make a job wait
   (a runner has four per vCPU), so the primary also holds a job back
   while its host's cores are all busy (`split::held_for_help`: busy CPUs, a
-  moving average from `/proc/stat`, past its physical cores plus a
-  quarter for each further hardware thread): the job waits in the queue,
+  moving average from `/proc/stat`, or the cores promised to the jobs
+  running now if that is more, since a burst of jobs that all became
+  ready at once has not shown in the load yet, past its physical cores
+  plus a quarter for each further hardware thread): the job waits in the queue,
   which asks for help, for at most ten seconds, and then starts on the
   primary as it would have. Not held back: a job that took less than 20
   seconds last time, a job with a native tool, and any job once the run
@@ -5348,7 +5350,7 @@ anything), `cores` (what jobs can keep busy at full speed: the physical
 cores and a quarter for each further hardware thread, at most `cpus`),
 `cores_physical`, `cpu_busy` (busy CPUs now, a moving average of
 `/proc/stat` over about two seconds) and `store_mbps` (how fast it reads
-objects of a MiB or more from the store, round trip included; `null`
+objects of 16 MiB or more from the store, round trip included; `null`
 until it has read one). Each is `null` where the host cannot say.
 
 A request body (for `runs` and `prepare`):

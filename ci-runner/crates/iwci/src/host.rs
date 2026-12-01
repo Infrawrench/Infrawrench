@@ -248,6 +248,10 @@ fn parse_proc_stat(text: &str) -> Option<ProcStat> {
 /// `/v1/capacity`.
 #[derive(Clone)]
 pub struct Cores {
+    /// The cores promised to jobs running now, in hundredths
+    /// ([`Cores::claim`]): what a burst of jobs that all started a moment
+    /// ago will keep busy, before the load says so.
+    claimed: Arc<AtomicU64>,
     /// [`core_budget`] for the runner's `cpus`.
     pub budget: f64,
     /// [`physical_cores`].
@@ -275,11 +279,38 @@ impl Cores {
     pub fn of_host(cpus: usize) -> Self {
         let physical = physical_cores();
         Cores {
+            claimed: Arc::default(),
             budget: core_budget(cpus, physical),
             physical,
             speed: Some(measure_core_speed()),
             load: CpuLoad::get(),
         }
+    }
+
+    /// Cores without a measurement, for tests and hosts that cannot say.
+    pub fn new(budget: f64, load: Option<Arc<CpuLoad>>) -> Self {
+        Cores {
+            claimed: Arc::default(),
+            budget,
+            physical: None,
+            speed: None,
+            load,
+        }
+    }
+
+    /// Promises `cores` to a job starting now, until the claim is dropped.
+    pub fn claim(&self, cores: f64) -> CoreClaim {
+        let amount = (cores.max(0.0) * 100.0).round() as u64;
+        self.claimed.fetch_add(amount, Ordering::SeqCst);
+        CoreClaim {
+            claimed: self.claimed.clone(),
+            amount,
+        }
+    }
+
+    /// The cores promised to running jobs.
+    pub fn claimed(&self) -> f64 {
+        self.claimed.load(Ordering::SeqCst) as f64 / 100.0
     }
 
     /// Busy cores now, averaged; `None` where the load cannot be read.
@@ -288,13 +319,28 @@ impl Cores {
     }
 
     /// Whether `more` busy cores would take the host past what its cores
-    /// can run at full speed. `false` while the load is unknown: a host
-    /// that cannot say is never counted out.
+    /// can run at full speed: the busier of the load measured and the
+    /// cores promised to running jobs, since jobs that all started a
+    /// moment ago have not shown in the load yet. `false` while the load
+    /// is unknown: a host that cannot say is never counted out.
     pub fn saturated(&self, more: f64) -> bool {
         self.load
             .as_ref()
             .and_then(|l| l.busy())
-            .is_some_and(|busy| busy + more > self.budget)
+            .is_some_and(|busy| busy.max(self.claimed()) + more > self.budget)
+    }
+}
+
+/// Cores promised to one running job ([`Cores::claim`]), given back when
+/// dropped.
+pub struct CoreClaim {
+    claimed: Arc<AtomicU64>,
+    amount: u64,
+}
+
+impl Drop for CoreClaim {
+    fn drop(&mut self) {
+        self.claimed.fetch_sub(self.amount, Ordering::SeqCst);
     }
 }
 
@@ -325,21 +371,24 @@ mod tests {
 
     #[test]
     fn saturated_only_when_known() {
-        let cores = Cores {
-            budget: 20.0,
-            physical: None,
-            speed: None,
-            load: None,
-        };
+        let cores = Cores::new(20.0, None);
         assert!(!cores.saturated(100.0));
-        let cores = Cores {
-            budget: 20.0,
-            physical: None,
-            speed: None,
-            load: Some(CpuLoad::fixed(18.0)),
-        };
+        let cores = Cores::new(20.0, Some(CpuLoad::fixed(18.0)));
         assert!(!cores.saturated(1.0));
         assert!(cores.saturated(4.0));
+    }
+
+    #[test]
+    fn cores_promised_to_jobs_count_before_the_load_shows_them() {
+        // Twelve jobs of two cores started a moment ago: the load is still
+        // near nothing, the claims are not.
+        let cores = Cores::new(20.0, Some(CpuLoad::fixed(0.5)));
+        let claims: Vec<_> = (0..9).map(|_| cores.claim(2.0)).collect();
+        assert_eq!(cores.claimed(), 18.0);
+        assert!(cores.saturated(4.0));
+        drop(claims);
+        assert_eq!(cores.claimed(), 0.0);
+        assert!(!cores.saturated(4.0));
     }
 
     #[test]

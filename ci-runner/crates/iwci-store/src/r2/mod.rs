@@ -571,8 +571,9 @@ impl R2Store {
 }
 
 /// The smallest object whose download says how fast the link to the store
-/// is: below it, the time is mostly the round trip.
-pub const THROUGHPUT_MIN_BYTES: usize = 1 << 20;
+/// is: below it, the time is mostly the round trip (ci-1's reads of a few
+/// MiB from the bucket in Europe averaged 80 to 300 Mbit/s).
+pub const THROUGHPUT_MIN_BYTES: usize = 16 << 20;
 
 /// How fast this process reads from its stores, in megabits a second: a
 /// moving average over every object of at least [`THROUGHPUT_MIN_BYTES`]

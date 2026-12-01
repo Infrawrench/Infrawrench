@@ -89,8 +89,8 @@ export interface Capacity {
   /** How many of its CPUs are busy now, averaged over a few seconds. */
   cpuBusy: number | null;
   /**
-   * How fast it reads from the store, in megabits a second (objects of a
-   * MiB or more, round trip included); `null` until it has read one.
+   * How fast it reads from the store, in megabits a second (objects of
+   * 16 MiB or more, round trip included); `null` until it has read one.
    */
   storeMbps: number | null;
 }

@@ -2560,7 +2560,7 @@ pub fn run<T: Tools>(
         for _ in 0..options.parallelism.max(1) {
             scope.spawn(|| {
                 loop {
-                    let (template, job, mut lookup, inherited, reserved, rank, slot, handed) = {
+                    let (template, job, mut lookup, inherited, reserved, rank, slot, handed, _cores) = {
                         let mut s = state.lock().unwrap();
                         loop {
                             // Read before the budget is, so memory given
@@ -2637,8 +2637,18 @@ pub fn run<T: Tools>(
                                     .needs
                                     .iter()
                                     .any(|n| s.finished.get(n).is_some_and(|f| f.tainted));
+                                // Its cores are promised from now, under
+                                // the lock, so the next job weighed sees
+                                // them before the load does.
+                                let claim = options
+                                    .helping
+                                    .as_ref()
+                                    .and_then(|h| h.cores())
+                                    .filter(|_| !cancelled)
+                                    .map(|c| c.claim(split::job_cores(&job)));
                                 break (
                                     template, job, lookup, inherited, reserved, rank, slot, handed,
+                                    claim,
                                 );
                             }
                             if !cancelled && !helper {

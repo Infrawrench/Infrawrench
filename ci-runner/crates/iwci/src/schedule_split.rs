@@ -587,7 +587,14 @@ pub(super) fn held_for_help(
     let Some(cores) = options.helping.as_ref().and_then(|h| h.cores()) else {
         return false;
     };
-    cores.saturated(f64::from(job.cpus.unwrap_or(1).max(1)))
+    cores.saturated(job_cores(job))
+}
+
+/// The cores a job keeps busy, for [`crate::host::Cores::claim`]: its
+/// `cpus:`, or one (two in a machine, `--machine-cpus`'s default).
+pub(super) fn job_cores(job: &PlannedJob) -> f64 {
+    let default = if job.vm.is_some() { 2 } else { 1 };
+    f64::from(job.cpus.unwrap_or(default).max(1))
 }
 
 /// What this runner still owes the others of a split run: something the

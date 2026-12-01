@@ -1993,12 +1993,10 @@ fn a_helper_with_machines_runs_a_machine_job() {
 /// A primary whose host's cores are all busy.
 fn saturated(mut options: Options) -> Options {
     let helping = Helping::default();
-    helping.set_cores(crate::host::Cores {
-        budget: 4.0,
-        physical: Some(4),
-        speed: Some(1.0),
-        load: Some(crate::host::CpuLoad::fixed(4.0)),
-    });
+    helping.set_cores(crate::host::Cores::new(
+        4.0,
+        Some(crate::host::CpuLoad::fixed(4.0)),
+    ));
     options.helping = Some(Arc::new(helping));
     options
 }
