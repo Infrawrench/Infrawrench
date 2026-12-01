@@ -4435,6 +4435,32 @@ jobs:
 Caches live in the object store beside the tools, so on R2 every runner
 shares them.
 
+**`iwci serve` keeps a copy of each cache on its own disk too**
+(`adapters/cache_disk.rs`, in `<cache>/job-caches`), so a warm run does
+not download what this runner saved or read a moment ago. A runner on a
+1 Gbit port reads eight caches at once at about 835 Mbit/s where one on a
+fast network reads 2.8 Gbit/s; the copy takes the network out of a warm
+restore altogether.
+
+- **An entry is revalidated on every read**, with a conditional GET
+  against the version the copy is of (its ETag). An unchanged entry costs
+  one round trip and no body; one another runner saved since is read
+  again and replaces the copy; one that is gone (evicted, cleared, expired
+  from the quota) removes the copy and is a miss. So the disk never
+  restores anything the store no longer has, and clearing a repository's
+  caches clears them on every runner at once.
+- **A part of a split entry is never revalidated**: a new save writes new
+  parts under a new name, and a part is only read through an entry that
+  was just revalidated and names it.
+- **A save writes through**, so the runner that saved a cache restores it
+  from its disk.
+- Every copy carries its SHA-256, checked on every read; a copy that does
+  not match is read from the store again. Files are named by the SHA-256
+  of their key. The copies are held to `--cache-disk` (default a quarter of
+  the file system, at most 256 GiB; `off` turns them off), least recently
+  used first, and nothing is written while the file system has under 10%
+  free. `iwci run` reads the store every time.
+
 ### Turborepo's remote cache
 
 A repository built with Turborepo gets a remote cache without configuring
