@@ -248,6 +248,16 @@ describe("withPlatforms", () => {
     expect(body["platforms"]).toEqual(["linux", "windows"]);
   });
 
+  it("sends how many cores its live pipelines keep busy at once, added up", () => {
+    const body = withPlatforms(dispatchBody(push, TOKEN), [
+      { ...entry, file: "a.yml", pipeline: "A", cores: 12 },
+      { ...entry, file: "b.yml", pipeline: "B", cores: 4 },
+      { ...entry, file: "c.yml", pipeline: "C", cores: 30, cancelled: true },
+      { ...entry, file: "d.yml", pipeline: "D" },
+    ]);
+    expect(body["cores"]).toBe(16);
+  });
+
   it("sends nothing new when every job runs on wasm, or the row predates platforms", () => {
     const plain = dispatchBody(push, TOKEN);
     expect(withPlatforms(dispatchBody(push, TOKEN), [])).toEqual(plain);
@@ -255,6 +265,7 @@ describe("withPlatforms", () => {
       withPlatforms(dispatchBody(push, TOKEN), [{ ...entry, file: "c.yml", pipeline: "C" }]),
     ).toEqual(plain);
     expect("platforms" in plain).toBe(false);
+    expect("cores" in plain).toBe(false);
   });
 });
 

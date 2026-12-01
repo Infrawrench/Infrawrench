@@ -4,9 +4,14 @@ import {
   byPlacement,
   coreShare,
   expectedSeconds,
+  linkFactor,
+  placementOrder,
   placementShare,
   Pool,
   runCores,
+  runThroughput,
+  relativeSpeeds,
+  sharesWith,
   type Capacity,
 } from "../pool";
 import { MemoryRunnerList } from "../runners";
@@ -36,6 +41,10 @@ function capacity(c: Partial<Capacity> & { name: string }): Capacity {
     runsHelping: 0,
     notify: false,
     platforms: ["wasm"],
+    coreSpeed: null,
+    cores: null,
+    cpuBusy: null,
+    storeMbps: null,
     ...c,
   };
 }
@@ -712,5 +721,125 @@ describe("placement by platform", () => {
       "ci-2": idle("http://ci-2.test", 16),
     });
     expect(await run(["windows"])).toBe("ci-2");
+  });
+});
+
+// ci-1 and ci-2 as they were measured on 2026-12-01: a Ryzen 9 9950X (16
+// cores, 32 threads, 5.75 GHz) and an EPYC 9R45 metal host (96 cores,
+// 4.5 GHz), both idle, both sharing runs. Speeds are in the ratio the
+// cicdbench runs that one job paces (django, email-sdk) showed.
+const fast = capacity({
+  name: "ci-1",
+  cpus: 32,
+  cores: 20,
+  cpuBusy: 0,
+  coreSpeed: 1.3,
+  slotsTotal: 128,
+  slotsFree: 128,
+  memoryTotal: 150 * GiB,
+  memoryUsed: 0,
+  split: true,
+  storeMbps: 900,
+});
+const wide = capacity({
+  name: "ci-2",
+  cpus: 96,
+  cores: 96,
+  cpuBusy: 0,
+  coreSpeed: 1.0,
+  slotsTotal: 384,
+  slotsFree: 384,
+  memoryTotal: 300 * GiB,
+  memoryUsed: 0,
+  split: true,
+  storeMbps: 900,
+});
+const placed = (runners: Capacity[], demand?: number) =>
+  placementOrder(runners, demand).map((r) => r.name);
+
+describe("placement by core speed and the link between runners", () => {
+  it("puts a run that fits the faster runner there, though a larger one is idle", () => {
+    expect(placed([wide, fast], 8)).toEqual(["ci-1", "ci-2"]);
+    expect(placed([wide, fast])).toEqual(["ci-1", "ci-2"]);
+  });
+
+  it("puts a run wider than the faster runner there too, with the other helping", () => {
+    // 60 cores: 20 on ci-1 at full speed, 40 lent by ci-2.
+    expect(placed([wide, fast], 60)).toEqual(["ci-1", "ci-2"]);
+    const speeds = relativeSpeeds([fast, wide]);
+    const onFast = runThroughput(fast, [wide], 60, speeds) ?? 0;
+    const onWide = runThroughput(wide, [fast], 60, speeds) ?? 0;
+    expect(onFast).toBeGreaterThan(onWide);
+  });
+
+  it("keeps a wide run on one runner, the larger, when the link makes sharing cost too much", () => {
+    const slowLink = { ...fast, storeMbps: 60 };
+    expect(linkFactor(slowLink, wide)).toBe(0);
+    expect(sharesWith(slowLink, wide)).toBe(false);
+    expect(placed([wide, slowLink], 60)).toEqual(["ci-2", "ci-1"]);
+    // A narrow run still goes to the faster cores.
+    expect(placed([wide, slowLink], 8)).toEqual(["ci-1", "ci-2"]);
+  });
+
+  it("counts a link in between in proportion", () => {
+    expect(linkFactor({ ...fast, storeMbps: 450 }, wide)).toBeCloseTo(0.5);
+    expect(linkFactor({ ...fast, storeMbps: null }, wide)).toBe(1);
+  });
+
+  it("moves a run to the larger runner once the faster one's cores are busy", () => {
+    const busy = { ...fast, cpuBusy: 20, runsActive: 6, slotsFree: 32 };
+    expect(placed([wide, busy], 8)).toEqual(["ci-2", "ci-1"]);
+  });
+
+  it("ignores speed when a runner does not say, as runners before it", () => {
+    const old = { ...fast, coreSpeed: null };
+    expect([...relativeSpeeds([old, wide]).values()]).toEqual([1, 1]);
+    expect(placed([wide, old], 8)[0]).toBe("ci-2");
+  });
+
+  it("offers a run only to helpers worth it", async () => {
+    const runs: Array<{ runner: string; body: Record<string, unknown> }> = [];
+    const caps: Record<string, Capacity> = {
+      "ci-1": { ...fast, storeMbps: 60 },
+      "ci-2": wide,
+    };
+    const fetchFn = async (input: string, init?: RequestInit): Promise<Response> => {
+      const url = new URL(input);
+      const runner = url.hostname.split(".")[0] ?? "";
+      if (url.pathname === "/v1/capacity") {
+        const c = caps[runner]!;
+        return Response.json({
+          slots_total: c.slotsTotal,
+          slots_free: c.slotsFree,
+          runs_active: c.runsActive,
+          cpus: c.cpus,
+          cores: c.cores,
+          cpu_busy: c.cpuBusy,
+          core_speed: c.coreSpeed,
+          store_mbps: c.storeMbps,
+          memory_total: c.memoryTotal,
+          memory_used: c.memoryUsed,
+          split: true,
+          version: "0.3.70",
+        });
+      }
+      runs.push({ runner, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return Response.json({ id: "0".repeat(32) }, { status: 202 });
+    };
+    const pool = new Pool(
+      [
+        { name: "ci-1", url: "http://ci-1.test" },
+        { name: "ci-2", url: "http://ci-2.test" },
+      ],
+      RUNNER_KEY,
+      fetchFn,
+    );
+    const placedRun = await pool.place("/v1/runs", (_runner, helpers) =>
+      JSON.stringify({ helpers: helpers.map((h) => h.name) }),
+    );
+    // A narrow run on the faster runner, whose link is too slow to share.
+    expect(placedRun?.runner).toBe("ci-1");
+    expect(placedRun?.helpers).toEqual([]);
+    expect(runs[0]?.body).toEqual({ helpers: [] });
   });
 });

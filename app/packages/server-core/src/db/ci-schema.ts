@@ -88,6 +88,11 @@ export interface CiConcurrencyEntry {
    * runners said.
    */
   platforms?: string[];
+  /**
+   * About how many cores its jobs keep busy at once at most, as the runner
+   * worked it out; absent from a row read before runners said.
+   */
+  cores?: number;
 }
 
 /**

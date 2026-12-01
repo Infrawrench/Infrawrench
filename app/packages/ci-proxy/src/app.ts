@@ -139,6 +139,25 @@ export function takePlatforms(request: Record<string, unknown>): string[] | Resp
   return [...new Set(value as string[])];
 }
 
+/** The most cores a request may say its run keeps busy. */
+const MAX_RUN_CORES = 4096;
+
+/**
+ * Takes `cores` out of a run or prepare request: about how many cores the
+ * run keeps busy at once, the sum of what the runner's `/v1/concurrency`
+ * said for each of its pipelines (`cores`). The proxy places by it
+ * (`placementOrder`) and never sends it on. Absent means not known
+ * (`TYPICAL_RUN_CORES`); anything but a number from 1 to 4096 is a 400.
+ */
+export function takeCores(request: Record<string, unknown>): number | null | Response {
+  const value = request.cores;
+  delete request.cores;
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > MAX_RUN_CORES)
+    return error(400, `\`cores\` is a number from 1 to ${MAX_RUN_CORES}`);
+  return value;
+}
+
 /** Where a runner tells the caller that a run changed (`notify` in a run request). */
 export interface NotifyTarget {
   url: string;
@@ -226,6 +245,12 @@ const HELP_TIMEOUT_MS = 5000;
  * has room; a helper that joins is sent the run's secrets by the runner
  * that has it, sealed through the store, never through an offer.
  *
+ * Only runners worth it are offered the run (`sharesWith`): one whose
+ * link to the store, or the primary's, is too slow for a job to be worth
+ * moving is offered nothing, so such a run stays on the runner it was
+ * placed on, which placement made the one where it finishes soonest on
+ * its own (`placementOrder`).
+ *
  * Nothing is kept about the run: a helper that refuses, is down or
  * answers late is one helper fewer, and cancelling, status and logs go to
  * the runner that has the run, which ends its helpers itself.
@@ -236,6 +261,7 @@ const HELP_TIMEOUT_MS = 5000;
  *
  * `platforms` (from `takePlatforms`) narrows where the run is placed, not
  * who is offered it: which jobs a helper may take is the runners' to say.
+ * `cores` (from `takeCores`) is how wide the run is, for placing it.
  * `notify` (from `takeNotify`) goes to the runner that has the run when it
  * takes the field, and to no helper: the caller follows the one run.
  */
@@ -245,26 +271,28 @@ async function placeRun(
   request: Record<string, unknown>,
   platforms: readonly string[] = [],
   notify: NotifyTarget | null = null,
+  cores: number | null = null,
 ): Promise<Placed | null> {
-  // `platforms` is the proxy's alone: no runner is ever sent it.
-  const { split: _split, platforms: _platforms, notify: _notify, ...rest } = request;
+  // `platforms` and `cores` are the proxy's alone: no runner is ever sent them.
+  const { split: _split, platforms: _platforms, notify: _notify, cores: _cores, ...rest } = request;
   // What a helper is sent: nothing secret but the token to fetch with.
   const { secrets: _secrets, lent: _lent, ...offer } = rest;
   const waits = new URLSearchParams(search).get("wait") === "true";
-  const helpers = (runner: Capacity, others: Capacity[]) =>
-    waits || !runner.split ? [] : others.filter((o) => o.split).slice(0, MAX_HELPERS);
+  const helpers = (runner: Capacity, worth: Capacity[]) =>
+    waits || !runner.split ? [] : worth.slice(0, MAX_HELPERS);
   const placed = await deps.pool.place(
     `/v1/runs${search}`,
-    (runner, others) =>
+    (runner, worth) =>
       JSON.stringify({
         ...rest,
-        ...(helpers(runner, others).length > 0 ? { split: { runner: runner.name } } : {}),
+        ...(helpers(runner, worth).length > 0 ? { split: { runner: runner.name } } : {}),
         ...(notify && runner.notify ? { notify } : {}),
       }),
     platforms,
+    cores ?? undefined,
   );
   if (!placed?.response.ok) return placed;
-  const offered = helpers(placed.capacity, placed.others);
+  const offered = helpers(placed.capacity, placed.helpers);
   if (offered.length === 0) return placed;
   const started = (await placed.response
     .clone()
@@ -546,9 +574,14 @@ export async function handle(request: Request, deps: Deps): Promise<Response> {
         // What it runs jobs on (`wasm`, and `linux` with VMs).
         platforms: r.platforms,
         // What placement ranks by: the cores a new run could expect here,
-        // and how long a typical pull request's run would then take.
+        // and how long a typical pull request's run would then take; how
+        // fast and how busy its cores are, and its link to the store.
         run_cores: r.up ? runCores(r) : null,
         expected_seconds: r.up ? finite(expectedSeconds(r)) : null,
+        core_speed: r.coreSpeed,
+        cores: r.cores,
+        cpu_busy: r.cpuBusy,
+        store_mbps: r.storeMbps,
       })),
       slots_total: up.reduce((n, r) => n + r.slotsTotal, 0),
       // A draining runner takes no new runs, so its free slots are not free.
@@ -560,26 +593,33 @@ export async function handle(request: Request, deps: Deps): Promise<Response> {
     const body = await readBody(request);
     if (body instanceof Response) return body;
     let text = body.text;
-    const named = "platforms" in body.value || "notify" in body.value;
+    const named = "platforms" in body.value || "notify" in body.value || "cores" in body.value;
     const platforms = takePlatforms(body.value);
     if (platforms instanceof Response) return platforms;
+    const cores = takeCores(body.value);
+    if (cores instanceof Response) return cores;
     const notify = takeNotify(body.value);
     if (notify instanceof Response) return notify;
     if (path === "/v1/runs") {
       const withValues = await withStoredValues(deps, body.value);
       if (withValues instanceof Response) return withValues;
-      const placed = await placeRun(deps, url.search, withValues, platforms, notify);
+      const placed = await placeRun(deps, url.search, withValues, platforms, notify, cores);
       if (!placed) return full();
       return relay(placed.runner, placed.response);
     }
     if (named || "trusted" in body.value || "lent" in body.value) {
       // Preparing runs no job, so it needs neither `trusted` nor `lent`,
-      // and nobody follows it, so no `notify`; `platforms` was the proxy's.
-      // Both are already out.
+      // and nobody follows it, so no `notify`; `platforms` and `cores` were
+      // the proxy's. They are already out.
       const { trusted: _, lent: _lent, ...rest } = body.value;
       text = JSON.stringify(rest);
     }
-    const placed = await deps.pool.place(`${path}${url.search}`, text, platforms);
+    const placed = await deps.pool.place(
+      `${path}${url.search}`,
+      text,
+      platforms,
+      cores ?? undefined,
+    );
     if (!placed) return full();
     return relay(placed.runner, placed.response);
   }
@@ -593,14 +633,15 @@ export async function handle(request: Request, deps: Deps): Promise<Response> {
     // read variables, never secrets, so only variables are added.
     const body = await readBody(request);
     if (body instanceof Response) return body;
-    // They place nothing and start no run, so `platforms` and `notify` are
-    // dropped too.
+    // They place nothing and start no run, so `platforms`, `cores` and
+    // `notify` are dropped too.
     const {
       trusted: _trusted,
       secrets: _secrets,
       lent: _lent,
       platforms: _platforms,
       notify: _notify,
+      cores: _cores,
       ...rest
     } = body.value;
     const { owner, repoId } = identify(rest);

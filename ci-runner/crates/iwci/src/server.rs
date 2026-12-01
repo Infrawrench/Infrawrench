@@ -608,6 +608,17 @@ impl Server {
         // What jobs can run on here (`platform:`): the proxy places a run
         // that needs a virtual machine on a runner that has one.
         capacity["platforms"] = json!(self.runner.platforms());
+        // How fast one core is, how many cores jobs can keep busy at full
+        // speed and how many are busy now, and how fast this runner reads
+        // from the store: the proxy places a run by them, and shares it
+        // with another runner only where the link makes that pay
+        // (`crate::host`; the proxy's README, "Placement").
+        let cores = self.runner.helping.as_ref().and_then(|h| h.cores());
+        capacity["core_speed"] = json!(cores.and_then(|c| c.speed));
+        capacity["cores"] = json!(cores.map(|c| c.budget));
+        capacity["cores_physical"] = json!(cores.and_then(|c| c.physical));
+        capacity["cpu_busy"] = json!(cores.and_then(|c| c.busy()));
+        capacity["store_mbps"] = json!(iwci_store::store_throughput_mbps());
         capacity
     }
 

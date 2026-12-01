@@ -1,7 +1,9 @@
 // The runners behind the proxy. A run is placed on the runner where it
-// is expected to finish soonest: the one with the most cores for each run
-// it has, held to what its job memory lets a run use (`byPlacement`, and
-// the README's "Placement"); a runner that answers 429,
+// is expected to finish soonest: the cores it can have there, as many as
+// the run keeps busy at once, each counted by how fast it is, plus what
+// other runners would add by helping where the link between them is fast
+// enough (`placementOrder`, and the README's "Placement"); a runner that
+// answers 429,
 // or that is draining before an update or a stop, is passed over, and the
 // caller only hears 429 when every runner is full, draining or down. Run
 // ids carry the runner's name (`<name>.<id>`), so status and log requests
@@ -72,6 +74,25 @@ export interface Capacity {
    * the field; empty for a runner that did not answer.
    */
   platforms: string[];
+  /**
+   * How fast one of its cores is, measured by the runner at start; only a
+   * ratio between runners means anything. `null` from a runner older than
+   * the field.
+   */
+  coreSpeed: number | null;
+  /**
+   * The cores its jobs can keep busy at full speed: its physical cores
+   * and a quarter for each further hardware thread, at most `cpus`.
+   * `null` from a runner older than the field.
+   */
+  cores: number | null;
+  /** How many of its CPUs are busy now, averaged over a few seconds. */
+  cpuBusy: number | null;
+  /**
+   * How fast it reads from the store, in megabits a second (objects of a
+   * MiB or more, round trip included); `null` until it has read one.
+   */
+  storeMbps: number | null;
 }
 
 /** A run placed on a runner, and the runners it was not placed on. */
@@ -82,6 +103,12 @@ export interface Placed {
   capacity: Capacity;
   /** The other runners that were up and not draining, best placed first. */
   others: Capacity[];
+  /**
+   * The others worth offering the run to as helpers (`sharesWith`): ones
+   * that share runs, with a link to the store fast enough that moving a
+   * job pays. Empty when the run stays on its runner.
+   */
+  helpers: Capacity[];
 }
 
 /**
@@ -150,9 +177,13 @@ export const TYPICAL_RUN_WORK = 2400;
  * and the cores it will take are only visible in `runs_active`.
  */
 export function coreShare(c: Capacity): number | null {
-  if (c.cpus === null || c.cpus <= 0) return null;
-  const idle = Math.max(0, c.cpus - (c.slotsTotal - c.slotsFree));
-  return (c.cpus + idle) / 2 / (c.runsActive + 1);
+  // The cores a runner can keep busy at full speed, and how many of them
+  // are busy now, where it says; otherwise its vCPUs, and the slots in use.
+  const total = c.cores !== null && c.cores > 0 ? c.cores : c.cpus;
+  if (total === null || total <= 0) return null;
+  const busy = c.cpuBusy ?? (c.cpus !== null ? c.slotsTotal - c.slotsFree : 0);
+  const idle = Math.max(0, total - busy);
+  return (total + idle) / 2 / (c.runsActive + 1);
 }
 
 /**
@@ -222,9 +253,146 @@ export function byPlacement(a: Capacity, b: Capacity): number {
   );
 }
 
+/**
+ * The cores a run keeps busy at once when the request does not say
+ * (`cores`, from the runner's `/v1/concurrency`): about what a pull
+ * request's run of a monorepo does.
+ */
+export const TYPICAL_RUN_CORES = 8;
+
+/**
+ * Below this many megabits a second between a runner and the store,
+ * moving a job to another runner costs more than its cores win back: its
+ * workspace, caches and the artifacts it needs all cross that link. A run
+ * then stays on one runner. Above `LINK_FULL_MBPS` sharing costs nothing
+ * worth counting, and in between it is counted in proportion.
+ */
+export const LINK_FLOOR_MBPS = 100;
+export const LINK_FULL_MBPS = 800;
+
+/**
+ * What a helper's core is worth to a shared run, link aside, against one
+ * of the run's own runner: a helper builds the run's workspace a second
+ * time, and what its jobs need and leave crosses the store.
+ */
+export const SHARE_EFFICIENCY = 0.9;
+
+/**
+ * How much of a helper's work counts for a run shared between `a` and
+ * `b`: 0 when the slower of their links to the store is under
+ * `LINK_FLOOR_MBPS`, 1 above `LINK_FULL_MBPS`. A runner that has not
+ * measured its link yet counts as fast: nothing says otherwise.
+ */
+export function linkFactor(a: Capacity, b: Capacity): number {
+  const mbps = Math.min(a.storeMbps ?? LINK_FULL_MBPS, b.storeMbps ?? LINK_FULL_MBPS);
+  return Math.min(1, Math.max(0, (mbps - LINK_FLOOR_MBPS) / (LINK_FULL_MBPS - LINK_FLOOR_MBPS)));
+}
+
+/**
+ * Each runner's core speed over the fastest's (1 for the fastest), by
+ * name. Every runner counts 1 when any of them does not say: a ratio to
+ * a runner that cannot be compared would favour whichever says less.
+ */
+export function relativeSpeeds(runners: readonly Capacity[]): Map<string, number> {
+  const speeds = runners.map((r) => r.coreSpeed);
+  const known = speeds.every((s): s is number => s !== null && s > 0);
+  const fastest = known ? Math.max(...(speeds as number[])) : 1;
+  return new Map(runners.map((r) => [r.name, known ? (r.coreSpeed as number) / fastest : 1]));
+}
+
+/**
+ * The cores a runner has idle now for another runner's run: its cores
+ * less those busy, as a helper takes only what its own runs leave.
+ */
+export function spareCores(c: Capacity): number {
+  const total = c.cores !== null && c.cores > 0 ? c.cores : (c.cpus ?? 0);
+  const busy = c.cpuBusy ?? (c.cpus !== null ? c.slotsTotal - c.slotsFree : 0);
+  return Math.max(0, total - busy);
+}
+
+/** Whether `helper` may be offered a run that `runner` has. */
+export function sharesWith(runner: Capacity, helper: Capacity): boolean {
+  return runner.split && helper.split && helper !== runner && linkFactor(runner, helper) > 0;
+}
+
+/**
+ * How fast a run that keeps `demand` cores busy goes on `runner`, in cores
+ * of the fastest runner's speed: the cores it can have there
+ * (`runCores`), up to `demand`, times their speed; then, while the run
+ * wants more, what each other runner it may be shared with has idle,
+ * fastest first, times its speed, the link between them (`linkFactor`)
+ * and what sharing costs (`SHARE_EFFICIENCY`). `null` when the runner reports no memory budget.
+ *
+ * A run's time is its work over this, so the order of runners is the
+ * order of when it would finish. A run that fits a fast runner goes there
+ * even when a larger one is idle: one slow core is a slow `tsc` or linker
+ * whatever the others do. A run wider than the fast runner goes there
+ * too when its helpers make up the rest, and to the largest runner when
+ * they cannot, which is what a slow link to the store comes to.
+ */
+export function runThroughput(
+  runner: Capacity,
+  others: readonly Capacity[],
+  demand: number,
+  speeds: Map<string, number>,
+): number | null {
+  const cores = runCores(runner);
+  if (cores === null) return null;
+  const own = Math.min(Math.max(cores, 0), demand);
+  let throughput = own * (speeds.get(runner.name) ?? 1);
+  let wanted = demand - own;
+  const helpers = others
+    .filter((h) => sharesWith(runner, h))
+    .sort((a, b) => (speeds.get(b.name) ?? 1) - (speeds.get(a.name) ?? 1));
+  for (const helper of helpers) {
+    if (wanted <= 0) break;
+    const lent = Math.min(spareCores(helper), wanted);
+    throughput +=
+      lent * (speeds.get(helper.name) ?? 1) * linkFactor(runner, helper) * SHARE_EFFICIENCY;
+    wanted -= lent;
+  }
+  return throughput;
+}
+
+/**
+ * Orders runners for a new run that keeps `demand` cores busy, best
+ * first: the highest `runThroughput`, then `byPlacement` among runners it
+ * cannot tell apart (within 2%) and for runners that report no memory
+ * budget, which come last.
+ */
+export function placementOrder(
+  runners: readonly Capacity[],
+  demand: number = TYPICAL_RUN_CORES,
+): Capacity[] {
+  const speeds = relativeSpeeds(runners);
+  const score = new Map(
+    runners.map((r) => [
+      r.name,
+      runThroughput(
+        r,
+        runners.filter((o) => o !== r),
+        demand,
+        speeds,
+      ),
+    ]),
+  );
+  return [...runners].sort((a, b) => {
+    const sa = score.get(a.name) ?? null;
+    const sb = score.get(b.name) ?? null;
+    if ((sa === null) !== (sb === null)) return sa === null ? 1 : -1;
+    if (sa !== null && sb !== null && Math.abs(sa - sb) > 0.02 * Math.max(sa, sb)) return sb - sa;
+    return byPlacement(a, b);
+  });
+}
+
 /** A non-negative count (bytes, isolates) from a capacity body, or `null`. */
 function bytes(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** A positive number from a capacity body, or `null`. */
+function positive(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 /** The platforms a capacity body lists: its strings, or `["wasm"]` when it lists none. */
@@ -325,6 +493,10 @@ export class Pool {
           runsHelping: 0,
           notify: false,
           platforms: [],
+          coreSpeed: null,
+          cores: null,
+          cpuBusy: null,
+          storeMbps: null,
         };
         try {
           const res = await this.call(name, "/v1/capacity", {
@@ -347,6 +519,10 @@ export class Pool {
             runs_helping?: unknown;
             notify?: unknown;
             platforms?: unknown;
+            core_speed?: unknown;
+            cores?: unknown;
+            cpu_busy?: unknown;
+            store_mbps?: unknown;
           };
           return {
             name,
@@ -367,6 +543,10 @@ export class Pool {
             runsHelping: bytes(body.runs_helping) ?? 0,
             notify: body.notify === true,
             platforms: platformsOf(body.platforms),
+            coreSpeed: positive(body.core_speed),
+            cores: positive(body.cores),
+            cpuBusy: bytes(body.cpu_busy),
+            storeMbps: positive(body.store_mbps),
           };
         } catch {
           return down;
@@ -385,22 +565,28 @@ export class Pool {
    * A request that needs `platforms` is tried only on the runners that have
    * all of them, when any that is up does; otherwise on every runner, as
    * one that needs none (see the top of this file). Either way `others` is
-   * every other runner that is up and not draining.
+   * every other runner that is up and not draining. `demand` is the cores
+   * the run keeps busy at once (`placementOrder`).
    */
   async place(
     path: string,
-    body: string | ((runner: Capacity, others: Capacity[]) => string),
+    body: string | ((runner: Capacity, helpers: Capacity[]) => string),
     platforms: readonly string[] = [],
+    demand: number = TYPICAL_RUN_CORES,
   ): Promise<Placed | null> {
-    const order = (await this.capacity()).filter((c) => c.up && !c.draining).sort(byPlacement);
+    const order = placementOrder(
+      (await this.capacity()).filter((c) => c.up && !c.draining),
+      demand,
+    );
     const capable = order.filter((c) => hasPlatforms(c, platforms));
     for (const runner of capable.length > 0 ? capable : order) {
       const others = order.filter((c) => c !== runner);
+      const helpers = others.filter((o) => sharesWith(runner, o));
       let response: Response;
       try {
         response = await this.call(runner.name, path, {
           method: "POST",
-          body: typeof body === "string" ? body : body(runner, others),
+          body: typeof body === "string" ? body : body(runner, helpers),
         });
       } catch {
         continue;
@@ -409,7 +595,7 @@ export class Pool {
         await response.body?.cancel();
         continue;
       }
-      return { runner: runner.name, response, capacity: runner, others };
+      return { runner: runner.name, response, capacity: runner, others, helpers };
     }
     return null;
   }

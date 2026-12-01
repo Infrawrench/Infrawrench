@@ -866,9 +866,8 @@ jobs:
 - **What it cannot have.** Keys that only mean something in an isolate are
   errors: `using`, `args`, `deps`, `tools`, `services` and
   `task-cache` (the script installs and starts what it needs, and `cache:`
-  keeps it between runs). A machine job stays on
-  the runner that has its run; helpers never take one
-  ([Split runs](#split-runs)).
+  keeps it between runs). A machine job can run on a helper that has
+  machines of its kind, like any other job ([Split runs](#split-runs)).
 
 ### The run's scratch directory
 
@@ -1438,14 +1437,29 @@ that is the runners' to decide, from what each job needs and what each
 runner has free. A pipeline that still says `split:` (it once turned this
 on) is read as if it did not.
 
-- **A run stays on one runner while that runner has room.** The proxy
-  places it on the runner where it is expected to finish soonest, which
-  is the one with the most cores for it (see the proxy's placement), so
-  the heavier runner takes it when it can. The primary asks for help only
-  once a job another runner could run has waited two seconds in its
-  queue, and a helper that has joined takes only jobs that have waited
-  that long without the primary starting them. A run that fits one
-  runner never pays for a second clone or for files crossing the store.
+- **A run goes to the fastest cores first, and spills over when they are
+  busy.** The proxy places it on the runner where it is expected to
+  finish soonest: the cores it can have there, each counted by how fast
+  it is, plus what other runners would add by helping where the link to
+  the store makes that pay (see the proxy's placement). One slow core is a
+  slow `tsc`, bundler or linker whatever the other cores do, so a run that
+  fits the runner with the fastest cores goes there even when a larger
+  runner is idle, and a wider one goes there too when helpers make up the
+  rest. Where a runner's link to the store is too slow for a job to be
+  worth moving, the proxy offers its runs to no helper and places a wide
+  run on the largest runner instead. The primary asks for help once a job
+  another runner could run has waited two seconds in its queue, and a
+  helper that has joined takes only jobs that have waited that long
+  without the primary starting them. Slots alone rarely make a job wait
+  (a runner has four per vCPU), so the primary also holds a job back
+  while its host's cores are all busy (`split::held_for_help`: busy CPUs, a
+  moving average from `/proc/stat`, past its physical cores plus a
+  quarter for each further hardware thread): the job waits in the queue,
+  which asks for help, for at most ten seconds, and then starts on the
+  primary as it would have. Not held back: a job that took less than 20
+  seconds last time, a job with a native tool, and any job once the run
+  asked ten seconds ago and no helper joined. A run that fits one runner's
+  cores never pays for a second clone or for files crossing the store.
 - **`/tmp/workflow` is shared across runners.** Every runner keeps its
   own copy, and what a job writes there reaches the others: a file is
   sent once nothing has it open for writing, when the job that wrote it
@@ -1482,7 +1496,9 @@ on) is read as if it did not.
   build at once when it joins), holds none of the runs its runner may
   help (`--helping`), and looks at the store once every five seconds.
   Once asked, it joins when it has a free slot, none of its own runs'
-  jobs waits for memory, and it helps fewer than `--helping` runs.
+  jobs waits for memory, and it helps fewer than `--helping` runs. It
+  takes no job while its own host's cores are all busy: the job would run
+  no faster there than where it waits.
 - **A helper's own runs come first.** A helper starts a job only with a
   slot that is free and memory that fits at that moment, never waiting for
   either, and never while a job of one of its own runs waits for memory or
@@ -1509,10 +1525,13 @@ on) is read as if it did not.
   `artifacts:`, which are never sent from a job that reads a secret; and
   one of its writes to `/tmp/workflow` is never sent from a helper, which
   hands the job back instead. A job lent anything, one with
-  `changes: commit`, one that keeps `downloads:`, a cloud job, a machine
-  job, and one that needs a job (directly or through others) that reads a
-  secret or is lent something stay on the primary. A job larger than the
-  helper's whole memory budget stays with the primary too.
+  `changes: commit`, one that keeps `downloads:`, a cloud job, a job with
+  a native tool (in a gVisor sandbox), and one that needs a job (directly
+  or through others) that reads a secret or is lent something stay on the
+  primary. A machine job, or one whose workspace runs install scripts,
+  runs on a helper only when the helper has machines of its kind. A job
+  larger than the helper's whole memory budget stays with the primary
+  too.
 - **How artifacts cross.** A task-cached job's artifacts are in the task
   cache entry it saves, which every runner reads. A job without one that
   passes has its artifacts stored for the run, under the name of the
@@ -5300,27 +5319,37 @@ without a credential 64 between them; a request on one more is answered
 room within 10 s is answered `503` with `Retry-After`; an artifact upload
 streams through and holds none. A connection idle for 5 minutes is closed.
 
-| Route                                   | Does                                                                                                                                                                    |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /healthz`                          | `200 ok`, unauthenticated.                                                                                                                                              |
-| `GET /v1/capacity`                      | Slots (total, free), active runs, memory reserved and waited for, the process's own memory (below), V8's out-of-memory losses (below), and the `platforms` it runs.     |
-| `POST /v1/runs[?wait=true]`             | Runs a request (below): `202` with an id, or with `wait=true` the result when done. With `notify`, posts each change of the run's state to the caller (below).          |
-| `GET /v1/runs/{id}[?owner=]`            | A run's state and report, and while it runs its `progress` (each pipeline's jobs and their states so far); `?owner=` reads it from the store when this runner lacks it. |
-| `GET /v1/runs/{id}/logs`                | The run's log as Server-Sent Events: everything so far, then live until it ends.                                                                                        |
-| `POST /v1/runs/{id}/cancel`             | Cancels a run on this runner, or only some of its pipelines (below).                                                                                                    |
-| `GET /v1/runs/{id}/jobs[/{job}]`        | The run's cloud jobs and their state, nothing secret (below).                                                                                                           |
-| `POST /v1/runs/{id}/jobs/{job}/claim`   | Claims a cloud job for its executor: the spec, the environment with its secrets, a claim token (below).                                                                 |
-| `POST /v1/runs/{id}/jobs/{job}/log`     | A cloud job's output; every call renews the claim's lease.                                                                                                              |
-| `POST /v1/runs/{id}/jobs/{job}/finish`  | How a cloud job went.                                                                                                                                                   |
-| `GET .../jobs/{job}/inputs?claim=`      | A cloud job's input artifacts, a tar archive. The claim token instead of the key.                                                                                       |
-| `PUT .../jobs/{job}/artifacts?claim=`   | A cloud job's own artifacts, a tar archive. The claim token instead of the key.                                                                                         |
-| `POST /v1/concurrency`                  | The pipelines a request (below) would run and each one's `concurrency:` group, without running anything (below).                                                        |
-| `POST /v1/prepare`                      | Warms a request's clone, dependency installs and tools without running a job.                                                                                           |
-| `GET /v1/storage/{owner}[?quota=]`      | The owner's storage (caches and downloads), total and per repository, against its quota.                                                                                |
-| `DELETE /v1/storage/{owner}/{repo-id}`  | Deletes one repository's caches, never its downloads (below), and answers what went.                                                                                    |
-| `GET /v1/usage/{owner}[?month=YYYY-MM]` | The owner's billed usage for a month, total and per repository.                                                                                                         |
-| `POST /v1/schedules/read`               | A repository's scheduled pipelines on a branch (file, name, crons, the file's text and its `platforms`), and its `manual` ones (file, name and inputs).                 |
-| `POST /v1/drain`                        | Stops taking runs; running ones finish. `/v1/capacity` shows `draining`.                                                                                                |
+| Route                                   | Does                                                                                                                                                                                   |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /healthz`                          | `200 ok`, unauthenticated.                                                                                                                                                             |
+| `GET /v1/capacity`                      | Slots (total, free), active runs, memory reserved and waited for, the process's own memory (below), V8's out-of-memory losses (below), the `platforms` it runs, and its cores (below). |
+| `POST /v1/runs[?wait=true]`             | Runs a request (below): `202` with an id, or with `wait=true` the result when done. With `notify`, posts each change of the run's state to the caller (below).                         |
+| `GET /v1/runs/{id}[?owner=]`            | A run's state and report, and while it runs its `progress` (each pipeline's jobs and their states so far); `?owner=` reads it from the store when this runner lacks it.                |
+| `GET /v1/runs/{id}/logs`                | The run's log as Server-Sent Events: everything so far, then live until it ends.                                                                                                       |
+| `POST /v1/runs/{id}/cancel`             | Cancels a run on this runner, or only some of its pipelines (below).                                                                                                                   |
+| `GET /v1/runs/{id}/jobs[/{job}]`        | The run's cloud jobs and their state, nothing secret (below).                                                                                                                          |
+| `POST /v1/runs/{id}/jobs/{job}/claim`   | Claims a cloud job for its executor: the spec, the environment with its secrets, a claim token (below).                                                                                |
+| `POST /v1/runs/{id}/jobs/{job}/log`     | A cloud job's output; every call renews the claim's lease.                                                                                                                             |
+| `POST /v1/runs/{id}/jobs/{job}/finish`  | How a cloud job went.                                                                                                                                                                  |
+| `GET .../jobs/{job}/inputs?claim=`      | A cloud job's input artifacts, a tar archive. The claim token instead of the key.                                                                                                      |
+| `PUT .../jobs/{job}/artifacts?claim=`   | A cloud job's own artifacts, a tar archive. The claim token instead of the key.                                                                                                        |
+| `POST /v1/concurrency`                  | The pipelines a request (below) would run and each one's `concurrency:` group, without running anything (below).                                                                       |
+| `POST /v1/prepare`                      | Warms a request's clone, dependency installs and tools without running a job.                                                                                                          |
+| `GET /v1/storage/{owner}[?quota=]`      | The owner's storage (caches and downloads), total and per repository, against its quota.                                                                                               |
+| `DELETE /v1/storage/{owner}/{repo-id}`  | Deletes one repository's caches, never its downloads (below), and answers what went.                                                                                                   |
+| `GET /v1/usage/{owner}[?month=YYYY-MM]` | The owner's billed usage for a month, total and per repository.                                                                                                                        |
+| `POST /v1/schedules/read`               | A repository's scheduled pipelines on a branch (file, name, crons, the file's text and its `platforms`), and its `manual` ones (file, name and inputs).                                |
+| `POST /v1/drain`                        | Stops taking runs; running ones finish. `/v1/capacity` shows `draining`.                                                                                                               |
+
+`/v1/capacity`'s cores, for the proxy's placement (`crate::host`):
+`core_speed` (how fast one core is, from a fixed single-threaded
+workload timed at start, best of five; only a ratio between runners means
+anything), `cores` (what jobs can keep busy at full speed: the physical
+cores and a quarter for each further hardware thread, at most `cpus`),
+`cores_physical`, `cpu_busy` (busy CPUs now, a moving average of
+`/proc/stat` over about two seconds) and `store_mbps` (how fast it reads
+objects of a MiB or more from the store, round trip included; `null`
+until it has read one). Each is `null` where the host cannot say.
 
 A request body (for `runs` and `prepare`):
 
@@ -5636,12 +5665,18 @@ it is masked, and an untrusted run is given none of it:
   the same body as a run and resolves it as a run would (the commit, the
   pipeline files or `pipeline`, `base` for `paths:`), without a job slot,
   answering only the pipelines the event triggers:
-  `{ "commit", "pipelines": [{ "file", "name", "concurrency": { "group", "cancel-in-progress" }, "platforms": [...], "jobs": [...] }], "invalid": [{ "file", "errors" }] }`,
+  `{ "commit", "pipelines": [{ "file", "name", "concurrency": { "group", "cancel-in-progress" }, "platforms": [...], "cores", "jobs": [...] }], "invalid": [{ "file", "errors" }] }`,
   with `"concurrency": null` for a pipeline without one. `platforms` lists
   the virtual machines its jobs run in (`linux`; sorted, empty
   when every job is `wasm`), which the app sends the proxy so it can place
   the run ([Platforms](#platforms)); a run request itself never carries
-  it. `jobs` lists each
+  it. `cores` is about the most cores the pipeline's jobs keep busy at
+  once (`runner::pipeline_cores`): its jobs grouped by how many `needs`
+  deep they are, each group's `cpus:` added up (one for a job without it,
+  two for a machine job, none for a cloud job; a matrix counts each entry,
+  one whose entries depend on outputs counts one), and the largest group.
+  The app sends the run's total to the proxy as `cores`, which places by
+  it and never sends it on. `jobs` lists each
   job key that runs on a cloud account or is lent anything, which is what
   the app resolves before it dispatches the run:
   `{ "key", "cloud"?: { "provider", "kind", "connection"?, "machine"?, "image"?, "region"?, "gpu"? }, "connections"?: [{ "name", "namespace"? }], "ssh-keys"?: [...], "resources"?: { "<name>": ["<output>", ...] }, "env-from"?: [...], "github-token"?: { "<permission>": "read" | "write" }, "env-file"?: { "path", "environment"?, "vars"?: { "<name>": "<value>" } }, "secret-files"?: ["<path>", ...] }`

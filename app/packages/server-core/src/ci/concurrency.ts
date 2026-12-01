@@ -169,6 +169,8 @@ export interface ResolvedPipelines {
      * absent when all run on `wasm`, and from runners before platforms.
      */
     platforms?: unknown;
+    /** About how many cores its jobs keep busy at once at most (runners from 0.3.70). */
+    cores?: unknown;
   }>;
   /**
    * Pipeline files that do not parse, which `pipelines` leaves out and the
@@ -298,15 +300,38 @@ export function entriesFrom(answer: ResolvedPipelines): CiConcurrencyEntry[] {
     if (typeof p.file !== "string") continue;
     const group = p.concurrency?.group;
     const platforms = platformList(p.platforms);
+    const cores =
+      typeof p.cores === "number" && Number.isInteger(p.cores) && p.cores >= 1
+        ? Math.min(p.cores, MAX_RUN_CORES)
+        : null;
     out.push({
       file: p.file,
       pipeline: typeof p.name === "string" ? p.name : p.file,
       group: typeof group === "string" && group.length > 0 ? group : null,
       cancelInProgress: p.concurrency?.["cancel-in-progress"] === true,
       ...(platforms.length > 0 ? { platforms } : {}),
+      ...(cores !== null ? { cores } : {}),
     });
   }
   return out;
+}
+
+/** The most cores the proxy takes as a run's `cores`. */
+export const MAX_RUN_CORES = 4096;
+
+/**
+ * About how many cores a run keeps busy at once: what its pipelines that
+ * will run each said, added up, since they run side by side. `null` when
+ * none said (rows and runners from before `cores`), which the proxy reads
+ * as a typical run.
+ */
+export function runCores(entries: readonly CiConcurrencyEntry[]): number | null {
+  const live = entries.filter((e) => !e.cancelled && e.cores !== undefined);
+  if (live.length === 0) return null;
+  return Math.min(
+    live.reduce((n, e) => n + (e.cores ?? 0), 0),
+    MAX_RUN_CORES,
+  );
 }
 
 /**

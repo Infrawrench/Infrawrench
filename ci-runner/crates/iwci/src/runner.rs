@@ -5,7 +5,7 @@
 //! store, the job slots and memory budget); a [`RunRequest`] says which
 //! commit to run and for whom.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -612,6 +612,64 @@ pub struct PipelineConcurrency {
     /// the app asks the proxy for a runner that has them. Empty when every
     /// job runs on `wasm`.
     pub platforms: Vec<&'static str>,
+    /// About how many cores its jobs keep busy at once at most
+    /// ([`pipeline_cores`]): the app sends the run's total to the proxy,
+    /// which places a run wider than a runner's free cores where that
+    /// finishes it soonest.
+    pub cores: u32,
+}
+
+/// The cores a machine job without `cpus:` is given (`--machine-cpus`'s
+/// default), for [`pipeline_cores`].
+const MACHINE_CPUS: u32 = 2;
+
+/// The most cores a pipeline asks for at once, about: its jobs grouped by
+/// how many `needs` deep they are, each group's `cpus:` added up (a matrix
+/// counts each entry; one whose entries are only known once its `needs`
+/// finish counts one), and the largest group. A job without `cpus:` counts
+/// one core (two in a machine); a cloud job counts none, since it runs on
+/// the account. An estimate for placing the run, never a limit.
+pub fn pipeline_cores(plan: &iwci_spec::Plan) -> u32 {
+    let mut depth: HashMap<&str, usize> = HashMap::new();
+    // `needs` has no cycles (validation), so this settles in as many
+    // passes as the deepest chain.
+    for _ in 0..=plan.jobs.len() {
+        let mut changed = false;
+        for t in &plan.jobs {
+            let d = t
+                .needs
+                .iter()
+                .map(|n| depth.get(n.as_str()).map_or(1, |d| d + 1))
+                .max()
+                .unwrap_or(0);
+            if depth.get(t.key.as_str()) != Some(&d) {
+                depth.insert(&t.key, d);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut levels: HashMap<usize, u64> = HashMap::new();
+    for t in &plan.jobs {
+        if t.cloud.is_some() {
+            continue;
+        }
+        let default = if t.vm.is_some() { MACHINE_CPUS } else { 1 };
+        let cores: u64 = match &t.instances {
+            Some(jobs) => jobs
+                .iter()
+                .map(|j| u64::from(j.cpus.unwrap_or(default).max(1)))
+                .sum(),
+            None => u64::from(default),
+        };
+        *levels
+            .entry(depth.get(t.key.as_str()).copied().unwrap_or(0))
+            .or_default() += cores;
+    }
+    let most = levels.values().copied().max().unwrap_or(1);
+    u32::try_from(most).unwrap_or(u32::MAX).clamp(1, 4096)
 }
 
 /// A job key's cloud block and what it is lent, by name: what the app
@@ -706,6 +764,7 @@ impl Runner {
             pipelines.push(PipelineConcurrency {
                 file: file.clone(),
                 jobs: JobNeeds::of(&plan),
+                cores: pipeline_cores(&plan),
                 platforms: plan
                     .vm_platforms()
                     .into_iter()
@@ -1500,6 +1559,23 @@ fn fetch_ref(requested: Option<&str>, branch: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_cores_is_the_widest_level_of_needs() {
+        let ctx = iwci_spec::Context {
+            commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "main".into(),
+            repo_id: "repo_1".into(),
+            event: iwci_spec::Event::Push,
+            packages: iwci_spec::PackagesSource::Unknown,
+            ..Default::default()
+        };
+        // build (1) first; then a 3-entry matrix of 4 cores and a machine
+        // job without `cpus:` (2) together; then one more.
+        let yaml = "name: t\njobs:\n  build:\n    using: env:bash@5\n    run: 'true'\n  test:\n    needs: [build]\n    using: env:bash@5\n    cpus: 4\n    matrix:\n      n: [1, 2, 3]\n    run: 'true'\n  vm:\n    needs: [build]\n    platform: linux\n    run: 'true'\n  last:\n    needs: [test, vm]\n    using: env:bash@5\n    run: 'true'\n";
+        let plan = iwci_spec::parse(yaml, &ctx).unwrap();
+        assert_eq!(pipeline_cores(&plan), 14);
+    }
 
     #[test]
     fn the_concurrency_answer_always_lists_its_invalid_files() {

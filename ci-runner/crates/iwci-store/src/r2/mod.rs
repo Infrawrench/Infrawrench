@@ -570,9 +570,48 @@ impl R2Store {
     }
 }
 
+/// The smallest object whose download says how fast the link to the store
+/// is: below it, the time is mostly the round trip.
+pub const THROUGHPUT_MIN_BYTES: usize = 1 << 20;
+
+/// How fast this process reads from its stores, in megabits a second: a
+/// moving average over every object of at least [`THROUGHPUT_MIN_BYTES`]
+/// read, its round trip included (what a job waiting on the object sees).
+/// Bits of an `f64` in an atomic; zero until the first such read.
+static THROUGHPUT_MBPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How much a new reading moves the average: the last ten or so count.
+const THROUGHPUT_WEIGHT: f64 = 0.1;
+
+/// What [`THROUGHPUT_MBPS`] holds, when anything large has been read.
+pub fn store_throughput_mbps() -> Option<f64> {
+    let mbps = f64::from_bits(THROUGHPUT_MBPS.load(std::sync::atomic::Ordering::Relaxed));
+    (mbps > 0.0).then_some(mbps)
+}
+
+/// Counts one read of `bytes` that took `elapsed` toward
+/// [`store_throughput_mbps`].
+pub fn record_store_read(bytes: usize, elapsed: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    if bytes < THROUGHPUT_MIN_BYTES || elapsed.is_zero() {
+        return;
+    }
+    let mbps = bytes as f64 * 8.0 / 1e6 / elapsed.as_secs_f64();
+    let _ = THROUGHPUT_MBPS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+        let old = f64::from_bits(old);
+        let new = if old > 0.0 {
+            old + (mbps - old) * THROUGHPUT_WEIGHT
+        } else {
+            mbps
+        };
+        Some(new.to_bits())
+    });
+}
+
 impl ObjectStore for R2Store {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         validate_key(key)?;
+        let started = std::time::Instant::now();
         let x = self.request("GET", key, Some(key), "", None, &[], MAX_OBJECT_SIZE)?;
         match x.status {
             200 => {
@@ -584,6 +623,7 @@ impl ObjectStore for R2Store {
                         what: format!("{key}: body length differs from Content-Length"),
                     });
                 }
+                record_store_read(x.body.len(), started.elapsed());
                 Ok(Some(x.body))
             }
             404 => Ok(None),

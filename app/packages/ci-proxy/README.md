@@ -61,10 +61,46 @@ itself) is never given a run, and its free slots do not count.
 ## Placement
 
 A run (or a prepare) goes to the runner where it is expected to finish
-soonest: the first in this order that takes it, from each runner's
-`/v1/capacity` at that moment (`byPlacement` in `src/pool.ts`). A run's
-time is its CPU work over the cores it gets, so runners are ranked by the
-cores a new run could expect to keep busy, `runCores`:
+soonest: the first in `placementOrder` (`src/pool.ts`) that takes it,
+from each runner's `/v1/capacity` at that moment. A run's time is its work
+over how fast it gets through it, and that is three things:
+
+- **How wide the run is.** The app sends `cores`, about the most cores
+  the run's pipelines keep busy at once (the runners' `/v1/concurrency`
+  works it out from `needs`, `cpus:` and matrices). The proxy takes it
+  out of the request; without it, a run counts `TYPICAL_RUN_CORES` (8).
+- **How fast each runner's cores are.** Each runner times a fixed
+  single-threaded workload at start (`core_speed`), and placement counts
+  a core by its speed over the fastest runner's. One slow core is a slow
+  `tsc`, bundler or linker whatever the others do: on the cicdbench
+  repositories a 5.75 GHz Ryzen 9 9950X ran the steps one job paces 13 to
+  40% faster than a 4.5 GHz EPYC, and lost by up to 2x only where a run was
+  wider than its 16 cores. When any runner does not report a speed, every
+  runner counts the same.
+- **Whether sharing pays.** A run wider than a runner can be shared with
+  the others (`sharesWith`), which lend their idle cores (`cores` less
+  `cpu_busy`), fastest first. A lent core counts at `SHARE_EFFICIENCY`
+  (0.9: the helper builds the workspace again, and what its jobs need and
+  leave crosses the store) times `linkFactor`: 0 when the slower of the
+  two runners' links to the store (`store_mbps`) is under 100 Mbit/s, 1
+  above 800, in proportion between. A runner with no measurement yet
+  counts as fast.
+
+So `runThroughput` for a runner is `min(runCores, cores wanted)` times its
+speed, plus what its helpers lend while the run wants more. Runners are
+ordered by it, highest first; within 2% of each other, and for runners
+that report no memory budget (last), by the older order below. A run that
+fits the fastest runner goes there even when a larger one is idle; a wider
+one goes there too when its helpers make up the rest; and a wide run whose
+helpers are behind a slow link goes to the largest runner, which is what
+"a huge network hit keeps a run on one machine" comes to. The run is then
+offered as a helper only to the runners `sharesWith` allows, so a run
+behind a slow link is never shared, and the runners decide which jobs move
+(`ci-runner/README.md`, "Split runs"), including holding jobs back for a
+helper while the primary's cores are busy.
+
+The older order, which still decides ties, ranks runners by the cores a
+new run could expect to keep busy, `runCores`:
 
 ```
 min(core share, memory share / 2 GiB)
@@ -76,8 +112,9 @@ The _core share_ is the runner's cores among the runs it would then have:
 (cpus + idle) / 2 / (runs_active + 1)
 ```
 
-where `idle` is `cpus` less the jobs running now (`slots_total -
-slots_free`), floored at none. The _memory share_ is the same shape over
+where `cpus` is the runner's `cores` when it reports them and `idle` is
+that less its `cpu_busy` (or, from a runner before those, `cpus` less the
+jobs running now, `slots_total - slots_free`), floored at none. The _memory share_ is the same shape over
 job memory, with a runner's _room_ being its budget less what running jobs
 hold and what jobs ready to start ask for (`memory_total - memory_used -
 memory_waiting`):
@@ -101,7 +138,8 @@ memory alone, as before, saw two nearly equal runners (24 and 25.7 GiB),
 and under load could send a run to ci-1 while ci-2 had cores idle. A
 runner that does not report `cpus` is ranked by its memory share alone.
 
-`GET /v1/capacity` shows the result for each runner: `run_cores`, and
+`GET /v1/capacity` shows the result for each runner: `run_cores`,
+`core_speed`, `cores`, `cpu_busy`, `store_mbps`, and
 `expected_seconds`, which is a typical pull request's CPU work (2,400
 core-seconds, `TYPICAL_RUN_WORK`) over it; `null` when a runner is owed
 more than its whole budget. Every runner's estimate is the same work over

@@ -275,6 +275,11 @@ pub struct Helping {
     /// (`None` for no limit). A run counts from when it is asked for help
     /// and this runner has room, not from when it is offered.
     runs: Mutex<(usize, Option<usize>)>,
+    /// The host's cores and how busy they are (`iwci serve` sets it):
+    /// a run's jobs go to a helper while this host's cores are all busy
+    /// ([`held_for_help`]), and a helper takes none while its own are
+    /// ([`spare`]). Unset, neither happens.
+    cores: std::sync::OnceLock<crate::host::Cores>,
 }
 
 /// A run this runner helps, off the count when dropped.
@@ -321,6 +326,16 @@ impl HelpingState {
 impl Helping {
     fn lock(&self) -> MutexGuard<'_, HelpingState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The host's cores, measured once at start.
+    pub fn set_cores(&self, cores: crate::host::Cores) {
+        let _ = self.cores.set(cores);
+    }
+
+    /// What [`Helping::set_cores`] was given.
+    pub fn cores(&self) -> Option<&crate::host::Cores> {
+        self.cores.get()
     }
 
     /// Helps at most `max` runs at once.
@@ -503,6 +518,78 @@ pub(super) fn tied(job: &PlannedJob) -> bool {
         || !job.access.is_empty()
 }
 
+/// Whether this runner has the machines `job` needs: a machine of its
+/// `platform:`, and a Linux machine when its workspace runs install
+/// scripts. A job that needs none needs nothing here.
+pub(super) fn machines_for(options: &Options, job: &PlannedJob, workspace: &WorkspaceSpec) -> bool {
+    let mut needs: Vec<iwci_spec::VmOs> = job.vm.iter().map(|vm| vm.os).collect();
+    if workspace.install_scripts {
+        needs.push(iwci_spec::VmOs::Linux);
+    }
+    if needs.is_empty() {
+        return true;
+    }
+    let Some(machines) = &options.machines else {
+        return false;
+    };
+    let has = machines.platforms();
+    needs.iter().all(|os| has.contains(os))
+}
+
+/// How long the primary holds a job back for a helper while its own cores
+/// are all busy ([`held_for_help`]): then it starts the job itself. A
+/// helper that has joined takes a job within a second or two of its
+/// waiting [`Timing::ask_after`]; one that has not been asked yet looks
+/// every [`Timing::offer`].
+pub(super) const HOLD_FOR_HELP: Duration = Duration::from_secs(10);
+
+/// The shortest job, as it took last time, worth holding back for a
+/// helper: a shorter one loses more to waiting than to busy cores.
+pub(super) const HOLD_WORTH: Duration = Duration::from_secs(20);
+
+/// Whether the primary holds `job` back for a helper rather than start it
+/// now. A run's jobs go to the runner with the fastest cores first; once
+/// those cores are all busy, a job started there anyway slows itself and
+/// every other job on them, and a helper with idle cores runs it at full
+/// speed (`ci-runner/README.md`, "Split runs"). So, while this host's
+/// cores are all busy, a job a helper could run (in a virtual machine
+/// too; not with a native tool) waits in the queue, which is what asks
+/// for help and what a helper takes from, for at most [`HOLD_FOR_HELP`],
+/// and then starts here as it would have. Not held: a job that took less
+/// than [`HOLD_WORTH`] last time, and any job once the run asked for help
+/// that long ago without a helper joining.
+pub(super) fn held_for_help(
+    sharing: &Sharing<'_>,
+    options: &Options,
+    job: &PlannedJob,
+    lookup: &Lookup,
+) -> bool {
+    if sharing.helper || sharing.unfit.load(Ordering::SeqCst) || !sharing.may_share(job) {
+        return false;
+    }
+    if job.vm.is_none() && lookup.sandbox.is_some() {
+        return false;
+    }
+    if lookup
+        .history_ms
+        .is_some_and(|ms| ms < HOLD_WORTH.as_millis() as u64)
+    {
+        return false;
+    }
+    // Held only while it has waited less than that; never one with no
+    // time to count from, which could then wait for good.
+    if lookup.queued.is_none_or(|at| at.elapsed() >= HOLD_FOR_HELP) {
+        return false;
+    }
+    if sharing.gave_up() {
+        return false;
+    }
+    let Some(cores) = options.helping.as_ref().and_then(|h| h.cores()) else {
+        return false;
+    };
+    cores.saturated(f64::from(job.cpus.unwrap_or(1).max(1)))
+}
+
 /// What this runner still owes the others of a split run: something the
 /// store would not take when it was first written.
 enum Owed {
@@ -546,6 +633,10 @@ pub(super) struct Sharing<'a> {
     /// time this runner looks at the store, for as long as the run lasts:
     /// a job whose word is lost is one the primary waits out.
     owed: Mutex<Vec<Owed>>,
+    /// When the primary asked for help, if it has.
+    asked_at: Mutex<Option<Instant>>,
+    /// Whether a helper has joined the run.
+    joined: AtomicBool,
 }
 
 /// What another runner's record of a job comes to here.
@@ -628,7 +719,20 @@ impl<'a> Sharing<'a> {
             running: AtomicU64::new(0),
             unfit: AtomicBool::new(false),
             owed: Mutex::default(),
+            asked_at: Mutex::default(),
+            joined: AtomicBool::new(false),
         })
+    }
+
+    /// Whether the run asked for help [`HOLD_FOR_HELP`] ago or more and no
+    /// helper has joined: no job is held back for one any more.
+    pub fn gave_up(&self) -> bool {
+        !self.joined.load(Ordering::SeqCst)
+            && self
+                .asked_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|at| at.elapsed() >= HOLD_FOR_HELP)
     }
 
     /// Whether `job` may run on a helper. Nothing tied to the runner that
@@ -1079,6 +1183,16 @@ pub(super) fn spare(
     if options.slots.as_ref().is_some_and(|s| s.free() == 0) {
         return None;
     }
+    // Nor while this host's cores are all busy: a job taken now would run
+    // no faster here than where it waits.
+    if options
+        .helping
+        .as_ref()
+        .and_then(|h| h.cores())
+        .is_some_and(|c| c.saturated(1.0))
+    {
+        return None;
+    }
     // Only what has waited as long as the primary waits before it asks:
     // a job the primary had room for is started there within that time,
     // so a run stays on one runner while it can. In queue order, last
@@ -1246,6 +1360,9 @@ pub(super) fn watch<'p>(
             // A layer not readable yet is looked for again next time.
             let _ = shared.scratch.catch_up(split, runner, *layers);
         }
+        if seen.as_ref().is_some_and(|s| !s.helpers.is_empty()) {
+            sharing.joined.store(true, Ordering::SeqCst);
+        }
         let now = Instant::now();
         if sharing.helper && silent("", seen.as_ref().map(|s| s.primary), now) >= timing.lease {
             // The primary is gone: so is this runner.
@@ -1378,7 +1495,7 @@ pub(super) fn watch<'p>(
                 ask = !asked
                     && s.queue.iter().any(|(_, (_, job, lookup))| {
                         sharing.may_share(job)
-                            && lookup.sandbox.is_none()
+                            && (job.vm.is_some() || lookup.sandbox.is_none())
                             && lookup
                                 .queued
                                 .is_some_and(|at| at.elapsed() >= timing.ask_after)
@@ -1403,6 +1520,7 @@ pub(super) fn watch<'p>(
         }
         if ask {
             asked = true;
+            *sharing.asked_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             split.ask();
         }
         wake.notify_all();

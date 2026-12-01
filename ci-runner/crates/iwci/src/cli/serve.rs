@@ -114,7 +114,20 @@ pub fn serve(mut args: Args) -> Result<ExitCode, String> {
     // Cloud jobs wait here for the app to claim them.
     runner.external = Some(Arc::new(crate::external::ExternalJobs::new()));
     // Jobs taken from other runners' runs give way to this runner's own.
-    runner.helping = Some(Arc::new(crate::schedule::Helping::default()));
+    let helping = Arc::new(crate::schedule::Helping::default());
+    // How fast and how busy this host's cores are: what the proxy places
+    // runs by, and what sends a split run's jobs to a helper.
+    let cores = crate::host::Cores::of_host(runner.cpus);
+    eprintln!(
+        "iwci serve: cores: {} for jobs ({} physical), core speed {:.1}",
+        cores.budget,
+        cores
+            .physical
+            .map_or("unknown".to_string(), |p| p.to_string()),
+        cores.speed.unwrap_or(0.0)
+    );
+    helping.set_cores(cores);
+    runner.helping = Some(helping);
     let no_warm = args.flag("--no-warm");
     let warm_every = match args.value("--warm-every")? {
         None => DEFAULT_WARM_EVERY_SECS,

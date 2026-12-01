@@ -2255,8 +2255,7 @@ pub fn run<T: Tools>(
         .map(|(id, ms)| (id.clone(), *ms))
         .collect();
     // A virtual machine is reserved like a sandbox: its own overhead on
-    // top of the job's `memory:`, and it stays with the runner that has
-    // the run.
+    // top of the job's `memory:`.
     let sandbox = |job: &PlannedJob| match &job.vm {
         Some(vm) => Some(options.machines.as_ref().map_or(0, |m| m.overhead(vm.os))),
         None => sandbox_need(tools, job),
@@ -2580,6 +2579,20 @@ pub fn run<T: Tools>(
                             // A helper's slot is taken with its job: it
                             // never waits for one.
                             let mut slot = None;
+                            // In a split run, a job a helper could run at
+                            // full speed waits a while for one when this
+                            // host's cores are all busy
+                            // (`split::held_for_help`).
+                            let held: Vec<bool> = match sharing.filter(|_| !helper && !cancelled) {
+                                Some(sh) => s
+                                    .queue
+                                    .iter()
+                                    .map(|(_, (_, j, l))| split::held_for_help(sh, options, j, l))
+                                    .collect(),
+                                None => Vec::new(),
+                            };
+                            let holding = held.iter().any(|h| *h);
+                            let free = |pos: &usize| !held.get(*pos).copied().unwrap_or(false);
                             let fits = match &options.memory {
                                 _ if cancelled => {
                                     s.queue.len().checked_sub(1).map(|pos| (pos, None))
@@ -2590,24 +2603,27 @@ pub fn run<T: Tools>(
                                 _ if helper => sharing
                                     .and_then(|sh| split::spare(sh, options, &s.queue, &mut slot)),
                                 Some(budget) => {
-                                    let asks = s.queue.iter().rev().map(|(_, (_, j, l))| Ask {
-                                        bytes: l.reserve,
-                                        limit: j
-                                            .memory_bytes
-                                            .saturating_add(l.sandbox.unwrap_or(0)),
-                                        expected: l.expected,
+                                    let open: Vec<usize> =
+                                        (0..s.queue.len()).rev().filter(free).collect();
+                                    let asks = open.iter().map(|&pos| {
+                                        let (_, (_, j, l)) = &s.queue[pos];
+                                        Ask {
+                                            bytes: l.reserve,
+                                            limit: j
+                                                .memory_bytes
+                                                .saturating_add(l.sandbox.unwrap_or(0)),
+                                            expected: l.expected,
+                                        }
                                     });
                                     match budget.admit(asks) {
-                                        Admission::Start(nth, lease) => {
-                                            Some((s.queue.len() - 1 - nth, Some(lease)))
-                                        }
+                                        Admission::Start(nth, lease) => Some((open[nth], Some(lease))),
                                         Admission::Wait { held_back: held } => {
                                             held_back = held;
                                             None
                                         }
                                     }
                                 }
-                                None => s.queue.len().checked_sub(1).map(|pos| (pos, None)),
+                                None => (0..s.queue.len()).rev().find(free).map(|pos| (pos, None)),
                             };
                             if let Some((pos, reserved)) = fits {
                                 let rank = s.queue[pos].0;
@@ -2671,6 +2687,10 @@ pub fn run<T: Tools>(
                             // looks again by itself too: room its own runs
                             // leave wakes nobody.
                             let limit = if helper && !s.queue.is_empty() {
+                                Some(split::SPARE_RECHECK)
+                            } else if holding {
+                                // Held for a helper: the time it may wait,
+                                // and the host's load, change by themselves.
                                 Some(split::SPARE_RECHECK)
                             } else {
                                 held_back.then_some(HELD_BACK_RECHECK)
@@ -3219,14 +3239,15 @@ fn activate<'p>(s: &mut State<'p>, plan: &'p Plan, options: &Options) {
                         entry: std::cmp::Reverse(i),
                         ..rank
                     };
-                    // A job in a sandbox stays on the runner that has the
-                    // run: a helper may not offer one. Nor one whose
-                    // workspace runs install scripts, which takes a virtual
-                    // machine the helper may not have.
+                    // A helper runs a job in a virtual machine, or one
+                    // whose workspace runs install scripts (which takes a
+                    // Linux machine), only when it has machines of that
+                    // kind; one with a native tool, in a gVisor sandbox,
+                    // stays on the runner that has the run.
                     if let Some(sharing) = sharing.as_ref().filter(|_| helper)
                         && (!split::runs_here(sharing, template, &job, &s.finished, options)
-                            || (s.sandbox)(&job).is_some()
-                            || plan.workspaces[job.workspace].install_scripts)
+                            || !split::machines_for(options, &job, &plan.workspaces[job.workspace])
+                            || (job.vm.is_none() && (s.sandbox)(&job).is_some()))
                     {
                         // Only the primary runs it; this run waits to hear
                         // how it went.

@@ -1967,3 +1967,87 @@ fn a_helper_job_that_reads_a_secret_and_writes_the_scratch_is_handed_back() {
         "nothing it wrote was sent"
     );
 }
+
+#[test]
+fn a_helper_with_machines_runs_a_machine_job() {
+    // Both runners have machines: a machine job the helper claimed runs
+    // there, as any other job would.
+    let p =
+        plan("name: x\njobs:\n  vm:\n    platform: linux\n    run: check\n    matrix: [a, b]\n");
+    let store = Arc::new(SplitStore::default());
+    store.give("vm[b]", "ci-2");
+    let mut first = options(Some(primary(&store, PATIENT)), 1);
+    first.machines = Some(Arc::new(super::machines_tests::FakeMachines::new()));
+    let mut second = options(Some(helper(&store, PATIENT)), 2);
+    second.machines = Some(Arc::new(super::machines_tests::FakeMachines::new()));
+    let (one, two) = both(&p, &first, &second);
+    assert!(one.report.passed(), "{:#?}", one.report.jobs);
+    assert!(two.report.passed(), "{:#?}", two.report.jobs);
+    // Machine jobs run through the machines, not the executor `ran`
+    // counts: the claims and the primary's report say where they ran.
+    assert!(store.tried_by("ci-2").contains(&"vm[b]".to_string()));
+    assert_eq!(one.job("vm[b]").remote.as_deref(), Some("ci-2"));
+    assert_eq!(one.job("vm[a]").remote, None);
+}
+
+/// A primary whose host's cores are all busy.
+fn saturated(mut options: Options) -> Options {
+    let helping = Helping::default();
+    helping.set_cores(crate::host::Cores {
+        budget: 4.0,
+        physical: Some(4),
+        speed: Some(1.0),
+        load: Some(crate::host::CpuLoad::fixed(4.0)),
+    });
+    options.helping = Some(Arc::new(helping));
+    options
+}
+
+#[test]
+fn a_primary_out_of_cores_holds_jobs_for_a_helper() {
+    // The primary has slots for every job, but its cores are all busy:
+    // the jobs wait in its queue, it asks, and the helper, whose cores are
+    // idle, takes them.
+    let p = plan("name: x\njobs:\n  w:\n    using: builtin:slow@1\n    matrix: [a, b, c, d]\n");
+    let store = Arc::new(SplitStore::default());
+    let first = saturated(options(Some(primary(&store, PATIENT)), 4));
+    let second = options(Some(helper(&store, PATIENT)), 4);
+    let (one, two) = both(&p, &first, &second);
+    assert!(one.report.passed(), "{:#?}", one.report.jobs);
+    assert!(two.report.passed(), "{:#?}", two.report.jobs);
+    assert!(store.asked.load(Ordering::SeqCst));
+    assert!(
+        !two.ran.is_empty(),
+        "the helper took what the primary held back: {:?} {:?}",
+        one.ran,
+        two.ran
+    );
+}
+
+#[test]
+fn a_primary_out_of_cores_runs_its_jobs_when_no_helper_comes() {
+    // Nobody helps: the held jobs start on the primary once the run has
+    // asked and waited `HOLD_FOR_HELP`, or once each has waited that long.
+    // `HOLD_FOR_HELP` is ten seconds, so this only checks that the run
+    // finishes and every job ran here.
+    let p = plan("name: x\njobs:\n  w:\n    using: builtin:ok@1\n    matrix: [a, b]\n");
+    let store = Arc::new(SplitStore::default());
+    let first = saturated(options(Some(primary(&store, FAST)), 2));
+    let started = Instant::now();
+    let report = go(&p, &SplitExec::napping(Duration::ZERO), &first);
+    assert!(report.passed(), "{:#?}", report.jobs);
+    assert!(started.elapsed() < crate::schedule::split::HOLD_FOR_HELP + Duration::from_secs(5));
+}
+
+#[test]
+fn a_helper_out_of_cores_takes_nothing() {
+    // The primary has one slot and four jobs; the helper's own cores are
+    // all busy, so it leaves them to the primary.
+    let p = plan("name: x\njobs:\n  w:\n    using: builtin:slow@1\n    matrix: [a, b, c, d]\n");
+    let store = Arc::new(SplitStore::default());
+    let first = options(Some(primary(&store, PATIENT)), 1);
+    let second = saturated(options(Some(helper(&store, PATIENT)), 4));
+    let (one, two) = both(&p, &first, &second);
+    assert!(one.report.passed(), "{:#?}", one.report.jobs);
+    assert!(two.ran.is_empty(), "{:?}", two.ran);
+}

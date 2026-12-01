@@ -67,6 +67,7 @@ import {
   admitRun,
   resendCancels,
   resolveConcurrency,
+  runCores,
   runPlatforms,
   sendCancel,
 } from "./concurrency.js";
@@ -466,10 +467,11 @@ export function dispatchBody(
 
 /**
  * Adds to a run's `POST /v1/runs` body the platforms other than `wasm` its
- * pipelines run jobs on, which the proxy places it by and takes out before
- * a runner sees it. Left out when there are none, so a proxy from before
- * platforms is sent nothing new. Never on the `/v1/concurrency` body, which
- * is read before the pipelines are known and goes on to a runner.
+ * pipelines run jobs on, and about how many cores they keep busy at once
+ * (`cores`), which the proxy places it by and takes out before a runner
+ * sees them. Each is left out when not known, so a proxy from before it is
+ * sent nothing new. Never on the `/v1/concurrency` body, which is read
+ * before the pipelines are known and goes on to a runner.
  */
 export function withPlatforms(
   body: Record<string, unknown>,
@@ -477,6 +479,8 @@ export function withPlatforms(
 ): Record<string, unknown> {
   const platforms = runPlatforms(concurrency);
   if (platforms.length > 0) body["platforms"] = platforms;
+  const cores = runCores(concurrency);
+  if (cores !== null) body["cores"] = cores;
   return body;
 }
 
