@@ -44,7 +44,7 @@ use serde::Serialize;
 
 #[path = "schedule_split.rs"]
 mod split;
-pub use split::{Claim, Done, Helping, Joined, Kept, Seen, Split, Timing};
+pub use split::{Claim, Done, Helping, Joined, Kept, MACHINE_BURST, Seen, Split, Timing};
 
 #[path = "schedule_scratch.rs"]
 mod scratch;

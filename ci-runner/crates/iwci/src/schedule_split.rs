@@ -92,7 +92,7 @@ impl Default for Timing {
             poll: Duration::from_secs(1),
             ask_after: Duration::from_secs(2),
             lease: Duration::from_secs(45),
-            offer: Duration::from_secs(5),
+            offer: Duration::from_secs(2),
         }
     }
 }
@@ -539,9 +539,11 @@ pub(super) fn machines_for(options: &Options, job: &PlannedJob, workspace: &Work
 /// How long the primary holds a job back for a helper while its own cores
 /// are all busy ([`held_for_help`]) when no helper has joined: then it
 /// starts the job itself. A helper not asked yet looks every
-/// [`Timing::offer`] (5 s), then waits for the run's sealed secrets (a
-/// second or two) before it plans the run.
-pub(super) const HOLD_FOR_HELP: Duration = Duration::from_secs(10);
+/// [`Timing::offer`] (2 s), then waits for the run's sealed secrets (a
+/// second or two) and plans the run before the primary sees it has
+/// joined; with 10 s, ci-2 was seen about half a second after every held
+/// job of tRPC's had started on ci-1.
+pub(super) const HOLD_FOR_HELP: Duration = Duration::from_secs(15);
 
 /// How long after a helper joins a job is still held for it, from when it
 /// joined: it builds the run's workspace before it takes its first job.
@@ -605,14 +607,31 @@ pub(super) fn held_for_help(
     let Some(cores) = options.helping.as_ref().and_then(|h| h.cores()) else {
         return false;
     };
-    cores.saturated(job_cores(job))
+    let held = cores.saturated(job_cores(job));
+    if held {
+        // A held job asks at once: every second of `ask_after` is a
+        // second less for a helper to join in.
+        sharing.holding.store(true, Ordering::SeqCst);
+    }
+    held
 }
 
+/// How much more than its vCPUs a machine job keeps busy: machines burst
+/// into idle cores (`iwci-vm`'s weighted cgroup), and fastapi's test jobs,
+/// two vCPUs each, kept 2.9 cores busy on ci-1.
+pub const MACHINE_BURST: f64 = 1.5;
+
 /// The cores a job keeps busy, for [`crate::host::Cores::claim`]: its
-/// `cpus:`, or one (two in a machine, `--machine-cpus`'s default).
+/// `cpus:`, or one (two in a machine, `--machine-cpus`'s default), and a
+/// machine's times [`MACHINE_BURST`].
 pub(super) fn job_cores(job: &PlannedJob) -> f64 {
     let default = if job.vm.is_some() { 2 } else { 1 };
-    f64::from(job.cpus.unwrap_or(default).max(1))
+    let cpus = f64::from(job.cpus.unwrap_or(default).max(1));
+    if job.vm.is_some() {
+        cpus * MACHINE_BURST
+    } else {
+        cpus
+    }
 }
 
 /// What this runner still owes the others of a split run: something the
@@ -662,6 +681,8 @@ pub(super) struct Sharing<'a> {
     asked_at: Mutex<Option<Instant>>,
     /// Whether a helper has joined the run.
     joined: AtomicBool,
+    /// Whether a job has been held back for a helper ([`held_for_help`]).
+    holding: AtomicBool,
     /// When the first helper was seen to have joined.
     joined_at: Mutex<Option<Instant>>,
 }
@@ -748,6 +769,7 @@ impl<'a> Sharing<'a> {
             owed: Mutex::default(),
             asked_at: Mutex::default(),
             joined: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
             joined_at: Mutex::default(),
         })
     }
@@ -1523,13 +1545,14 @@ pub(super) fn watch<'p>(
                 // Only once a job another runner could run has waited:
                 // a run stays on one runner while that runner has room.
                 ask = !asked
-                    && s.queue.iter().any(|(_, (_, job, lookup))| {
-                        sharing.may_share(job)
-                            && (job.vm.is_some() || lookup.sandbox.is_none())
-                            && lookup
-                                .queued
-                                .is_some_and(|at| at.elapsed() >= timing.ask_after)
-                    });
+                    && (sharing.holding.load(Ordering::SeqCst)
+                        || s.queue.iter().any(|(_, (_, job, lookup))| {
+                            sharing.may_share(job)
+                                && (job.vm.is_some() || lookup.sandbox.is_none())
+                                && lookup
+                                    .queued
+                                    .is_some_and(|at| at.elapsed() >= timing.ask_after)
+                        }));
             }
         }
         if left_behind && let Some(cancel) = &options.cancel {

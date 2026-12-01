@@ -1457,12 +1457,14 @@ on) is read as if it did not.
   running now if that is more, since a burst of jobs that all became
   ready at once has not shown in the load yet, past its physical cores
   plus a quarter for each further hardware thread): the job waits in the queue,
-  which asks for help, for ten seconds, or until 15 seconds after a
+  which asks for help at once, for 15 seconds, or until 15 seconds after a
   helper joined when that is later (a helper builds the run's workspace
   before it takes a job), never more than 30 seconds, and then starts on
   the primary as it would have. Not held back: a job that took less than
   20 seconds last time, a job with a native tool, and any job once the run
-  asked ten seconds ago and no helper joined. A run that fits one runner's
+  asked 15 seconds ago and no helper joined. A machine job counts its
+  vCPUs times 1.5 (`MACHINE_BURST`), since machines burst into idle cores:
+  fastapi's two-vCPU test jobs kept 2.9 cores busy each. A run that fits one runner's
   cores never pays for a second clone or for files crossing the store.
 - **`/tmp/workflow` is shared across runners.** Every runner keeps its
   own copy, and what a job writes there reaches the others: a file is
@@ -1498,7 +1500,7 @@ on) is read as if it did not.
 - **The primary asks, the helper decides.** Until it is asked, a helper
   only fetches the commit (when the request names one, so that it can
   build at once when it joins), holds none of the runs its runner may
-  help (`--helping`), and looks at the store once every five seconds.
+  help (`--helping`), and looks at the store once every two seconds.
   Once asked, it joins when it has a free slot, none of its own runs'
   jobs waits for memory, and it helps fewer than `--helping` runs. It
   takes no job while its own host's cores are all busy: the job would run
@@ -1607,7 +1609,7 @@ on) is read as if it did not.
   in the same way.
 - **Cost.** A primary makes two small writes to the store for each job it
   starts and one listing a second while a pipeline runs; a helper that is
-  never asked makes one listing every five seconds. A helper that joins adds a write for its key
+  never asked makes one listing every two seconds. A helper that joins adds a write for its key
   and the primary one for the sealed secrets. A job that writes to
   `/tmp/workflow` adds one write for its layer's list and one per object
   of its files (4 MiB of small files to an object), and each runner reads

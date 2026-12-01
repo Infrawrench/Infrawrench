@@ -657,12 +657,18 @@ pub fn pipeline_cores(plan: &iwci_spec::Plan) -> u32 {
             continue;
         }
         let default = if t.vm.is_some() { MACHINE_CPUS } else { 1 };
+        // A machine keeps more busy than its vCPUs (`MACHINE_BURST`).
+        let busy = |cpus: u32| -> u64 {
+            let cpus = u64::from(cpus.max(1));
+            if t.vm.is_some() {
+                (cpus as f64 * crate::schedule::MACHINE_BURST).ceil() as u64
+            } else {
+                cpus
+            }
+        };
         let cores: u64 = match &t.instances {
-            Some(jobs) => jobs
-                .iter()
-                .map(|j| u64::from(j.cpus.unwrap_or(default).max(1)))
-                .sum(),
-            None => u64::from(default),
+            Some(jobs) => jobs.iter().map(|j| busy(j.cpus.unwrap_or(default))).sum(),
+            None => busy(default),
         };
         *levels
             .entry(depth.get(t.key.as_str()).copied().unwrap_or(0))
@@ -1571,10 +1577,11 @@ mod tests {
             ..Default::default()
         };
         // build (1) first; then a 3-entry matrix of 4 cores and a machine
-        // job without `cpus:` (2) together; then one more.
+        // job without `cpus:` (2 vCPUs, 3 cores with its burst) together;
+        // then one more.
         let yaml = "name: t\njobs:\n  build:\n    using: env:bash@5\n    run: 'true'\n  test:\n    needs: [build]\n    using: env:bash@5\n    cpus: 4\n    matrix:\n      n: [1, 2, 3]\n    run: 'true'\n  vm:\n    needs: [build]\n    platform: linux\n    run: 'true'\n  last:\n    needs: [test, vm]\n    using: env:bash@5\n    run: 'true'\n";
         let plan = iwci_spec::parse(yaml, &ctx).unwrap();
-        assert_eq!(pipeline_cores(&plan), 14);
+        assert_eq!(pipeline_cores(&plan), 15);
     }
 
     #[test]
