@@ -227,6 +227,13 @@ pub(super) fn open_runner(
     // with `cpus:` holds that many vCPUs' slots.
     let per_cpu = if shared_slots { limits.jobs_per_cpu } else { 1 };
     let machines = machines(args, &cache, limits, &runtime)?;
+    // The server keeps job caches on its disk too; `iwci run` reads them
+    // from the store, as a one-off run would gain little.
+    let cache_disk = if shared_slots {
+        cache_disk(args, &cache)?
+    } else {
+        None
+    };
     Ok(Runner {
         runtime: Arc::new(runtime),
         store,
@@ -257,7 +264,37 @@ pub(super) fn open_runner(
         machines,
         spill: spill(args, &cache)?,
         remote_cache,
+        cache_disk,
     })
+}
+
+/// `--cache-disk <size>|off`: how much of the cache directory's disk
+/// copies of job caches may take (`adapters::cache_disk`); by default a
+/// quarter of the file system, at most 256 GiB.
+fn cache_disk(
+    args: &mut Args,
+    cache: &std::path::Path,
+) -> Result<Option<Arc<crate::adapters::cache_disk::CacheDisk>>, String> {
+    let dir = cache.join("job-caches");
+    let budget = match args.value("--cache-disk")? {
+        Some(text) if text == "off" => return Ok(None),
+        Some(text) => iwci_spec::parse_size(&text).ok_or_else(|| {
+            format!("--cache-disk takes a size such as `100GiB`, or `off`, not `{text}`")
+        })?,
+        None => {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            crate::adapters::cache_disk::default_budget(&dir)
+        }
+    };
+    let disk = crate::adapters::cache_disk::CacheDisk::open(&dir, budget)
+        .map_err(|e| format!("--cache-disk {}: {e}", dir.display()))?;
+    eprintln!(
+        "iwci: job caches kept on disk in {} too, up to {} GiB ({} GiB now)",
+        dir.display(),
+        budget >> 30,
+        disk.used() >> 30
+    );
+    Ok(Some(Arc::new(disk)))
 }
 
 /// `--remote-cache on|off` (default `on`): serves Turborepo's remote cache

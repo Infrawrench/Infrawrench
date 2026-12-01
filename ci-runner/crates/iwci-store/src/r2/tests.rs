@@ -264,13 +264,24 @@ fn handle(state: &State, mut stream: TcpStream) {
     let mut objects = state.objects.lock().unwrap();
     match req.method.as_str() {
         "GET" | "HEAD" => match objects.get(&key) {
-            Some(b) => respond(
-                &mut stream,
-                200,
-                &[("content-type", "application/octet-stream".into())],
-                b,
-                head,
-            ),
+            // As R2 does: an ETag on every read, and a 304 with no body
+            // when `If-None-Match` names the version there.
+            Some(b) => {
+                let etag = format!("\"{}\"", &crate::keys::sha256_hex(b)[..32]);
+                if req.headers.get("if-none-match") == Some(&etag) {
+                    return respond(&mut stream, 304, &[("etag", etag)], b"", true);
+                }
+                respond(
+                    &mut stream,
+                    200,
+                    &[
+                        ("content-type", "application/octet-stream".into()),
+                        ("etag", etag),
+                    ],
+                    b,
+                    head,
+                )
+            }
             None => respond(&mut stream, 404, &[], &error_xml("NoSuchKey"), head),
         },
         "PUT" => {
@@ -285,8 +296,9 @@ fn handle(state: &State, mut stream: TcpStream) {
                     false,
                 );
             }
+            let etag = format!("\"{}\"", &crate::keys::sha256_hex(&req.body)[..32]);
             objects.insert(key, req.body);
-            respond(&mut stream, 200, &[("etag", "\"x\"".into())], b"", false);
+            respond(&mut stream, 200, &[("etag", etag)], b"", false);
         }
         "DELETE" => {
             objects.remove(&key);
@@ -399,6 +411,33 @@ fn full_request_path_against_emulator() {
 /// #1129: every delete removed the object and then failed with "object
 /// larger than 0 bytes", because the body of R2's empty 204 was read with a
 /// limit of 0, which ureq fails on the first read.
+#[test]
+fn a_conditional_read_sends_no_body_for_the_version_it_names() {
+    let (state, endpoint) = serve();
+    let store = R2Store::with_endpoint(&endpoint, BUCKET, creds(), fast_options(2)).unwrap();
+    let key = "caches/o/r/b-1/k.zst";
+    let tag = store.put_tagged(key, b"one", "application/zstd").unwrap();
+    assert!(tag.is_some());
+    assert_eq!(
+        store.get_if_changed(key, tag.as_deref()).unwrap(),
+        crate::Revalidated::Unchanged
+    );
+    store.put(key, b"two", "application/zstd").unwrap();
+    let changed = store.get_if_changed(key, tag.as_deref()).unwrap();
+    let crate::Revalidated::Changed { bytes, etag } = changed else {
+        panic!("{changed:?}");
+    };
+    assert_eq!(bytes, b"two");
+    assert!(etag.is_some() && etag != tag);
+    store.delete(key).unwrap();
+    assert_eq!(
+        store.get_if_changed(key, etag.as_deref()).unwrap(),
+        crate::Revalidated::Missing
+    );
+    // Signed with the condition like any other header.
+    assert_eq!(state.bad_signatures.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn delete_succeeds_on_r2s_empty_204_and_on_a_body() {
     let (state, endpoint) = serve();

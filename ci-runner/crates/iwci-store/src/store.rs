@@ -29,6 +29,20 @@ pub struct ObjectInfo {
     pub modified: Option<u64>,
 }
 
+/// What a conditional read found ([`ObjectStore::get_if_changed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revalidated {
+    /// There is no such object.
+    Missing,
+    /// The object is still the version the tag names: nothing was read.
+    Unchanged,
+    /// The object, and the tag of this version where the store gives one.
+    Changed {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
 /// A flat key-value store of immutable-ish objects, shaped like S3.
 ///
 /// Every method validates its key with [`crate::keys::validate_key`] (or
@@ -62,6 +76,29 @@ pub trait ObjectStore: Send + Sync {
     /// Only mutable objects (job caches) are ever deleted: the immutable
     /// namespaces have no delete path anywhere in the runner.
     fn delete(&self, key: &str) -> Result<(), StoreError>;
+
+    /// The object unless it is still the version `etag` names, for a copy
+    /// kept elsewhere that only needs reading again when it changed. The
+    /// default reads it every time and gives no tag, so nothing is kept.
+    fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Revalidated, StoreError> {
+        let _ = etag;
+        Ok(match self.get(key)? {
+            None => Revalidated::Missing,
+            Some(bytes) => Revalidated::Changed { bytes, etag: None },
+        })
+    }
+
+    /// [`ObjectStore::put`], answering the tag of the version written where
+    /// the store gives one ([`ObjectStore::get_if_changed`]).
+    fn put_tagged(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.put(key, bytes, content_type)?;
+        Ok(None)
+    }
 
     /// [`ObjectStore::list`] with each object's size and age, for quotas.
     /// The default asks `head` per key; stores that list sizes override it.
@@ -103,6 +140,17 @@ impl<S: ObjectStore + ?Sized> ObjectStore for std::sync::Arc<S> {
     }
     fn delete(&self, key: &str) -> Result<(), StoreError> {
         (**self).delete(key)
+    }
+    fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Revalidated, StoreError> {
+        (**self).get_if_changed(key, etag)
+    }
+    fn put_tagged(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<Option<String>, StoreError> {
+        (**self).put_tagged(key, bytes, content_type)
     }
     fn list_detailed(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StoreError> {
         (**self).list_detailed(prefix)
@@ -346,6 +394,36 @@ impl ObjectStore for LocalStore {
         }
         Ok(out)
     }
+
+    // A directory has no tags of its own: the contents' SHA-256 stands in,
+    // so a copy kept in front of a local store (tests, `--store <dir>`)
+    // behaves as one in front of R2 does.
+    fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Revalidated, StoreError> {
+        Ok(match self.get(key)? {
+            None => Revalidated::Missing,
+            Some(bytes) => {
+                let tag = sha256_hex(&bytes);
+                if etag == Some(tag.as_str()) {
+                    Revalidated::Unchanged
+                } else {
+                    Revalidated::Changed {
+                        bytes,
+                        etag: Some(tag),
+                    }
+                }
+            }
+        })
+    }
+
+    fn put_tagged(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.put(key, bytes, content_type)?;
+        Ok(Some(sha256_hex(bytes)))
+    }
 }
 
 /// A local cache in front of a remote store, for blobs only.
@@ -435,6 +513,30 @@ impl<C: ObjectStore, R: ObjectStore> ObjectStore for LayeredStore<C, R> {
     fn delete(&self, key: &str) -> Result<(), StoreError> {
         self.remote.delete(key)?;
         self.cache.delete(key)
+    }
+
+    // Only blobs are cached here; anything else is the remote's.
+    fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Revalidated, StoreError> {
+        if blob_digest(key).is_some() {
+            return Ok(match self.get(key)? {
+                None => Revalidated::Missing,
+                Some(bytes) => Revalidated::Changed { bytes, etag: None },
+            });
+        }
+        self.remote.get_if_changed(key, etag)
+    }
+
+    fn put_tagged(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if blob_digest(key).is_some() {
+            self.put(key, bytes, content_type)?;
+            return Ok(None);
+        }
+        self.remote.put_tagged(key, bytes, content_type)
     }
 
     fn list_detailed(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StoreError> {

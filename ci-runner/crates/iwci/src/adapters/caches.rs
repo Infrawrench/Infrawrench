@@ -31,6 +31,9 @@ pub struct StoreCaches {
     /// How old another save's parts must be before a save of the same key
     /// removes them ([`STALE_PARTS_SECS`]; 0 in tests).
     stale_parts_secs: u64,
+    /// Copies of entries and parts on this runner's disk, read again from
+    /// the store only when they changed ([`super::cache_disk`]).
+    disk: Option<Arc<super::cache_disk::CacheDisk>>,
 }
 
 /// The most an entry's object holds before the entry is split. Well under
@@ -143,7 +146,39 @@ impl StoreCaches {
             read_scopes,
             part_bytes: PART_BYTES,
             stale_parts_secs: STALE_PARTS_SECS,
+            disk: None,
         }
+    }
+
+    /// Keeps what it reads and writes on this runner's disk too.
+    pub fn with_disk(mut self, disk: Option<Arc<super::cache_disk::CacheDisk>>) -> Self {
+        self.disk = disk;
+        self
+    }
+
+    /// An entry object, or (`part`) one of a split entry's parts, through
+    /// the disk copy when there is one.
+    fn fetch(&self, object: &str, part: bool) -> Result<Option<Vec<u8>>, String> {
+        match &self.disk {
+            Some(disk) => disk.get(self.store.as_ref(), object, part),
+            None => self.store.get(object),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// [`StoreCaches::fetch`]'s counterpart for a save.
+    fn store_object(
+        &self,
+        object: &str,
+        bytes: &[u8],
+        kind: &str,
+        part: bool,
+    ) -> Result<(), String> {
+        match &self.disk {
+            Some(disk) => disk.put(self.store.as_ref(), object, bytes, kind, part),
+            None => self.store.put(object, bytes, kind),
+        }
+        .map_err(|e| e.to_string())
     }
 
     /// Where this run saves its entries, and where it reads them, in
@@ -263,7 +298,7 @@ impl StoreCaches {
     /// format wrote is a miss: the next save replaces it, and so is one
     /// whose parts are not all there.
     fn load_now(&self, object: &str, key: &str, max_bytes: u64) -> Loaded {
-        let Some(bytes) = self.store.get(object).map_err(|e| e.to_string())? else {
+        let Some(bytes) = self.fetch(object, false)? else {
             return Ok(None);
         };
         // The stored key comes first, so a hash collision (or a stale
@@ -356,7 +391,7 @@ impl StoreCaches {
             let reads: Vec<_> = (1..parts)
                 .map(|i| {
                     let key = part_key(object, nonce, i);
-                    threads.spawn(move || self.store.get(&key).map_err(|e| e.to_string()))
+                    threads.spawn(move || self.fetch(&key, true))
                 })
                 .collect();
             reads
@@ -1265,9 +1300,7 @@ impl Caches for StoreCaches {
                     .map(|(i, chunk)| {
                         let key = part_key(&object, nonce, i + 1);
                         threads.spawn(move || {
-                            self.store
-                                .put(&key, chunk, "application/octet-stream")
-                                .map_err(|e| e.to_string())
+                            self.store_object(&key, chunk, "application/octet-stream", true)
                         })
                     })
                     .collect();
@@ -1282,9 +1315,7 @@ impl Caches for StoreCaches {
         }
         let mut first = header;
         first.extend_from_slice(head);
-        self.store
-            .put(&object, &first, "application/zstd")
-            .map_err(|e| e.to_string())?;
+        self.store_object(&object, &first, "application/zstd", false)?;
         // Parts an earlier save of this key left: replaced now. Not a
         // concurrent save's, whose header may yet land after this one's.
         let mine = nonce.as_deref().map(|n| format!("{object}.{n}-"));

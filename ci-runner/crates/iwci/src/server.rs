@@ -1496,6 +1496,7 @@ mod tests {
             download_limits: Default::default(),
             external: None,
             helping: Some(Arc::new(crate::schedule::Helping::default())),
+            cache_disk: None,
             #[cfg(target_os = "linux")]
             sandbox: None,
             machines: None,

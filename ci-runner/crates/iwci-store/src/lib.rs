@@ -151,5 +151,7 @@ pub use r2::{
     Credentials, R2Options, R2Store, RetryPolicy, THROUGHPUT_MIN_BYTES, UrlStyle, account_endpoint,
     record_store_read, store_throughput_mbps,
 };
-pub use store::{LayeredStore, LocalStore, MAX_OBJECT_SIZE, ObjectInfo, ObjectMeta, ObjectStore};
+pub use store::{
+    LayeredStore, LocalStore, MAX_OBJECT_SIZE, ObjectInfo, ObjectMeta, ObjectStore, Revalidated,
+};
 pub use version::{PreId, Version, VersionError, VersionReq};

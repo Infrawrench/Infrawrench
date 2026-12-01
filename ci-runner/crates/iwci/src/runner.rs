@@ -54,6 +54,10 @@ pub struct Runner {
     /// The helper jobs running here, which give way to this runner's own
     /// runs (`iwci serve`); `None` for a single `iwci run`.
     pub helping: Option<Arc<schedule::Helping>>,
+    /// Copies of job caches on this runner's disk (`iwci serve`), read
+    /// again from the store only when they changed; `None` reads the store
+    /// every time.
+    pub cache_disk: Option<Arc<crate::adapters::cache_disk::CacheDisk>>,
     /// Where jobs with native tools run (`--native-sandbox`); `None`
     /// refuses them.
     #[cfg(target_os = "linux")]
@@ -1046,15 +1050,18 @@ impl Runner {
             .clone()
             .unwrap_or_else(|| "main".to_string());
         let quota = req.storage_quota.or(self.default_storage_quota);
-        let caches = Arc::new(StoreCaches::new(
-            self.store.clone(),
-            &r.owner,
-            &r.repo_id,
-            &r.branch,
-            &default_branch,
-            r.event,
-            quota,
-        ));
+        let caches = Arc::new(
+            StoreCaches::new(
+                self.store.clone(),
+                &r.owner,
+                &r.repo_id,
+                &r.branch,
+                &default_branch,
+                r.event,
+                quota,
+            )
+            .with_disk(self.cache_disk.clone()),
+        );
         workspaces.scripts = Some(crate::install_scripts::ScriptHost {
             machines: self.machines.clone(),
             caches: Some(caches.clone()),

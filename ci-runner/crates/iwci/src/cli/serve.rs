@@ -9,7 +9,7 @@
 //!     [--warm-every 10m | --no-warm] [--keep-installs-unpacked 24h]
 //!     [--update-channel stable [--update-every 5m]]
 //!     [--restart-after-lost-isolates 8 | --restart-after-lost-isolates 0]
-//!     [--helping 2]
+//!     [--helping 2] [--cache-disk <size> | --cache-disk off]
 //! ```
 //!
 //! SIGTERM and SIGINT drain (no new runs, running ones finish) and then

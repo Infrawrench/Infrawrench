@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::error::StoreError;
 use crate::keys::{sha256_hex, validate_key, validate_prefix};
-use crate::store::{MAX_OBJECT_SIZE, ObjectInfo, ObjectMeta, ObjectStore, check_size};
+use crate::store::{MAX_OBJECT_SIZE, ObjectInfo, ObjectMeta, ObjectStore, Revalidated, check_size};
 
 /// An R2 API token's S3 credentials.
 ///
@@ -241,6 +241,8 @@ struct Exchange {
     status: u16,
     body: Vec<u8>,
     content_length: Option<u64>,
+    /// The `ETag` of the object read or written, as R2 sent it.
+    etag: Option<String>,
 }
 
 /// Error bodies are a few hundred bytes of XML; anything larger is not one.
@@ -463,6 +465,12 @@ impl R2Store {
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty() && v.len() <= 256 && v.is_ascii())
+            .map(str::to_owned);
         let body_limit = if (200..300).contains(&status) {
             limit
         } else {
@@ -493,6 +501,7 @@ impl R2Store {
             status,
             body,
             content_length,
+            etag,
         })
     }
 
@@ -629,6 +638,61 @@ impl ObjectStore for R2Store {
             }
             404 => Ok(None),
             _ => Err(Self::http_error("GET", key, &x)),
+        }
+    }
+
+    fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Revalidated, StoreError> {
+        validate_key(key)?;
+        let started = std::time::Instant::now();
+        let condition;
+        let headers: &[(&str, &str)] = match etag {
+            Some(tag) => {
+                condition = [("if-none-match", tag)];
+                &condition
+            }
+            None => &[],
+        };
+        let x = self.request("GET", key, Some(key), "", None, headers, MAX_OBJECT_SIZE)?;
+        match x.status {
+            200 => {
+                if x.content_length.is_some_and(|n| n != x.body.len() as u64) {
+                    return Err(StoreError::InvalidResponse {
+                        what: format!("{key}: body length differs from Content-Length"),
+                    });
+                }
+                record_store_read(x.body.len(), started.elapsed());
+                Ok(Revalidated::Changed {
+                    bytes: x.body,
+                    etag: x.etag,
+                })
+            }
+            304 => Ok(Revalidated::Unchanged),
+            404 => Ok(Revalidated::Missing),
+            _ => Err(Self::http_error("GET", key, &x)),
+        }
+    }
+
+    fn put_tagged(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<Option<String>, StoreError> {
+        validate_key(key)?;
+        check_size(key, bytes.len())?;
+        let headers = [("content-type", content_type)];
+        let x = self.request(
+            "PUT",
+            key,
+            Some(key),
+            "",
+            Some(bytes),
+            &headers,
+            ERROR_BODY_LIMIT,
+        )?;
+        match x.status {
+            200..=299 => Ok(x.etag),
+            _ => Err(Self::http_error("PUT", key, &x)),
         }
     }
 

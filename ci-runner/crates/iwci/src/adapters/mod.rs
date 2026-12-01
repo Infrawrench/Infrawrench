@@ -1,3 +1,4 @@
+pub mod cache_disk;
 pub mod caches;
 pub mod downloads;
 pub mod inflight;
