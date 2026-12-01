@@ -80,8 +80,10 @@ over how fast it gets through it, and that is three things:
 - **Whether sharing pays.** A run wider than a runner can be shared with
   the others (`sharesWith`), which lend their idle cores (`cores` less
   `cpu_busy`), fastest first. A lent core counts at `SHARE_EFFICIENCY`
-  (0.9: the helper builds the workspace again, and what its jobs need and
-  leave crosses the store) times `linkFactor`: 0 when the slower of the
+  (0.6: the helper joins seconds into the run and builds the workspace
+  again, and what its jobs need and leave crosses the store; on cicdbench
+  a run a little wider than ci-1 went faster split from it, and runs of
+  36 and 57 cores went faster on ci-2 alone) times `linkFactor`: 0 when the slower of the
   two runners' links to the store (`store_mbps`) is under 25 Mbit/s, 1
   above 200, in proportion between. A job's caches come from the store
   wherever it runs, so what moving it adds is the artifacts it needs (at

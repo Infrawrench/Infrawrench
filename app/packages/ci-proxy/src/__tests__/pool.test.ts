@@ -763,13 +763,18 @@ describe("placement by core speed and the link between runners", () => {
     expect(placed([wide, fast])).toEqual(["ci-1", "ci-2"]);
   });
 
-  it("puts a run wider than the faster runner there too, with the other helping", () => {
-    // 60 cores: 20 on ci-1 at full speed, 40 lent by ci-2.
-    expect(placed([wide, fast], 60)).toEqual(["ci-1", "ci-2"]);
+  it("puts a run a little wider than the faster runner there, with the other helping", () => {
+    // 24 cores: 20 on ci-1 at full speed, 4 lent by ci-2.
+    expect(placed([wide, fast], 24)).toEqual(["ci-1", "ci-2"]);
     const speeds = relativeSpeeds([fast, wide]);
-    const onFast = runThroughput(fast, [wide], 60, speeds) ?? 0;
-    const onWide = runThroughput(wide, [fast], 60, speeds) ?? 0;
+    const onFast = runThroughput(fast, [wide], 24, speeds) ?? 0;
+    const onWide = runThroughput(wide, [fast], 24, speeds) ?? 0;
     expect(onFast).toBeGreaterThan(onWide);
+  });
+
+  it("puts a run much wider than the faster runner on the larger one", () => {
+    // 60 cores: sharing two thirds of it costs more than ci-1's speed wins.
+    expect(placed([wide, fast], 60)).toEqual(["ci-2", "ci-1"]);
   });
 
   it("keeps a wide run on one runner, the larger, when the link makes sharing cost too much", () => {

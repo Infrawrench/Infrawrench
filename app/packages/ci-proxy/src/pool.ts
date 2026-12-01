@@ -277,10 +277,14 @@ export const LINK_FULL_MBPS = 200;
 
 /**
  * What a helper's core is worth to a shared run, link aside, against one
- * of the run's own runner: a helper builds the run's workspace a second
- * time, and what its jobs need and leave crosses the store.
+ * of the run's own runner: a helper joins seconds into the run, builds
+ * the workspace a second time, and what its jobs need and leave crosses
+ * the store. Measured on cicdbench (2026-12-01): split from ci-1, fastapi
+ * (21 cores) beat ci-2 alone, while tRPC (36) and ripgrep (57) took 288 s
+ * and 283 s against 234 s and 201 s on ci-2 alone. 0.6 places the first
+ * on ci-1 and the others on ci-2; 0.9 had placed all three on ci-1.
  */
-export const SHARE_EFFICIENCY = 0.9;
+export const SHARE_EFFICIENCY = 0.6;
 
 /**
  * How much of a helper's work counts for a run shared between `a` and
