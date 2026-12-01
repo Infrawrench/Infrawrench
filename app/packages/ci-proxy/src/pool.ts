@@ -262,13 +262,18 @@ export const TYPICAL_RUN_CORES = 8;
 
 /**
  * Below this many megabits a second between a runner and the store,
- * moving a job to another runner costs more than its cores win back: its
- * workspace, caches and the artifacts it needs all cross that link. A run
+ * moving a job to another runner costs more than its cores win back. A
+ * job's caches come from the store wherever it runs; what moving it adds
+ * is the artifacts it needs (at most 64 MiB) and the run's scratch files,
+ * so only a slow link makes that a large share of a job's time. A run
  * then stays on one runner. Above `LINK_FULL_MBPS` sharing costs nothing
- * worth counting, and in between it is counted in proportion.
+ * worth counting, and in between it is counted in proportion. (Measured
+ * 2026-12-01: ci-1 reads the store at 77 to 263 Mbit/s, ci-2 at 285; a
+ * floor of 100 had runs shared or not by which side of it ci-1 happened
+ * to be on.)
  */
-export const LINK_FLOOR_MBPS = 100;
-export const LINK_FULL_MBPS = 800;
+export const LINK_FLOOR_MBPS = 25;
+export const LINK_FULL_MBPS = 200;
 
 /**
  * What a helper's core is worth to a shared run, link aside, against one

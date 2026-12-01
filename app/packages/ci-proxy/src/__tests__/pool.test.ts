@@ -773,7 +773,7 @@ describe("placement by core speed and the link between runners", () => {
   });
 
   it("keeps a wide run on one runner, the larger, when the link makes sharing cost too much", () => {
-    const slowLink = { ...fast, storeMbps: 60 };
+    const slowLink = { ...fast, storeMbps: 10 };
     expect(linkFactor(slowLink, wide)).toBe(0);
     expect(sharesWith(slowLink, wide)).toBe(false);
     expect(placed([wide, slowLink], 60)).toEqual(["ci-2", "ci-1"]);
@@ -782,7 +782,7 @@ describe("placement by core speed and the link between runners", () => {
   });
 
   it("counts a link in between in proportion", () => {
-    expect(linkFactor({ ...fast, storeMbps: 450 }, wide)).toBeCloseTo(0.5);
+    expect(linkFactor({ ...fast, storeMbps: 112.5 }, wide)).toBeCloseTo(0.5);
     expect(linkFactor({ ...fast, storeMbps: null }, wide)).toBe(1);
   });
 
@@ -800,7 +800,7 @@ describe("placement by core speed and the link between runners", () => {
   it("offers a run only to helpers worth it", async () => {
     const runs: Array<{ runner: string; body: Record<string, unknown> }> = [];
     const caps: Record<string, Capacity> = {
-      "ci-1": { ...fast, storeMbps: 60 },
+      "ci-1": { ...fast, storeMbps: 10 },
       "ci-2": wide,
     };
     const fetchFn = async (input: string, init?: RequestInit): Promise<Response> => {

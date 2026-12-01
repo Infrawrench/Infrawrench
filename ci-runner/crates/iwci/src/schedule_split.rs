@@ -537,11 +537,20 @@ pub(super) fn machines_for(options: &Options, job: &PlannedJob, workspace: &Work
 }
 
 /// How long the primary holds a job back for a helper while its own cores
-/// are all busy ([`held_for_help`]): then it starts the job itself. A
-/// helper that has joined takes a job within a second or two of its
-/// waiting [`Timing::ask_after`]; one that has not been asked yet looks
-/// every [`Timing::offer`].
+/// are all busy ([`held_for_help`]) when no helper has joined: then it
+/// starts the job itself. A helper not asked yet looks every
+/// [`Timing::offer`] (5 s), then waits for the run's sealed secrets (a
+/// second or two) before it plans the run.
 pub(super) const HOLD_FOR_HELP: Duration = Duration::from_secs(10);
+
+/// How long after a helper joins a job is still held for it, from when it
+/// joined: it builds the run's workspace before it takes its first job.
+/// In 0.3.71 a helper joined about 8 s into the hold and every held job
+/// had started on the primary before it could take one.
+pub(super) const HOLD_AFTER_JOIN: Duration = Duration::from_secs(15);
+
+/// The longest any job is held for a helper, however recently one joined.
+pub(super) const HOLD_MAX: Duration = Duration::from_secs(30);
 
 /// The shortest job, as it took last time, worth holding back for a
 /// helper: a shorter one loses more to waiting than to busy cores.
@@ -554,10 +563,11 @@ pub(super) const HOLD_WORTH: Duration = Duration::from_secs(20);
 /// speed (`ci-runner/README.md`, "Split runs"). So, while this host's
 /// cores are all busy, a job a helper could run (in a virtual machine
 /// too; not with a native tool) waits in the queue, which is what asks
-/// for help and what a helper takes from, for at most [`HOLD_FOR_HELP`],
-/// and then starts here as it would have. Not held: a job that took less
-/// than [`HOLD_WORTH`] last time, and any job once the run asked for help
-/// that long ago without a helper joining.
+/// for help and what a helper takes from, for [`HOLD_FOR_HELP`], or until
+/// [`HOLD_AFTER_JOIN`] after a helper joined when that is later (at most
+/// [`HOLD_MAX`]), and then starts here as it would have. Not held: a job
+/// that took less than [`HOLD_WORTH`] last time, and any job once the run
+/// asked for help [`HOLD_FOR_HELP`] ago without a helper joining.
 pub(super) fn held_for_help(
     sharing: &Sharing<'_>,
     options: &Options,
@@ -578,7 +588,15 @@ pub(super) fn held_for_help(
     }
     // Held only while it has waited less than that; never one with no
     // time to count from, which could then wait for good.
-    if lookup.queued.is_none_or(|at| at.elapsed() >= HOLD_FOR_HELP) {
+    let Some(waited) = lookup.queued.map(|at| at.elapsed()) else {
+        return false;
+    };
+    let helper_starting = sharing
+        .joined_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < HOLD_AFTER_JOIN);
+    if waited >= HOLD_MAX || (waited >= HOLD_FOR_HELP && !helper_starting) {
         return false;
     }
     if sharing.gave_up() {
@@ -644,6 +662,8 @@ pub(super) struct Sharing<'a> {
     asked_at: Mutex<Option<Instant>>,
     /// Whether a helper has joined the run.
     joined: AtomicBool,
+    /// When the first helper was seen to have joined.
+    joined_at: Mutex<Option<Instant>>,
 }
 
 /// What another runner's record of a job comes to here.
@@ -728,6 +748,7 @@ impl<'a> Sharing<'a> {
             owed: Mutex::default(),
             asked_at: Mutex::default(),
             joined: AtomicBool::new(false),
+            joined_at: Mutex::default(),
         })
     }
 
@@ -1367,8 +1388,10 @@ pub(super) fn watch<'p>(
             // A layer not readable yet is looked for again next time.
             let _ = shared.scratch.catch_up(split, runner, *layers);
         }
-        if seen.as_ref().is_some_and(|s| !s.helpers.is_empty()) {
-            sharing.joined.store(true, Ordering::SeqCst);
+        if seen.as_ref().is_some_and(|s| !s.helpers.is_empty())
+            && !sharing.joined.swap(true, Ordering::SeqCst)
+        {
+            *sharing.joined_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
         let now = Instant::now();
         if sharing.helper && silent("", seen.as_ref().map(|s| s.primary), now) >= timing.lease {

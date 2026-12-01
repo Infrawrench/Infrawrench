@@ -82,9 +82,12 @@ over how fast it gets through it, and that is three things:
   `cpu_busy`), fastest first. A lent core counts at `SHARE_EFFICIENCY`
   (0.9: the helper builds the workspace again, and what its jobs need and
   leave crosses the store) times `linkFactor`: 0 when the slower of the
-  two runners' links to the store (`store_mbps`) is under 100 Mbit/s, 1
-  above 800, in proportion between. A runner with no measurement yet
-  counts as fast.
+  two runners' links to the store (`store_mbps`) is under 25 Mbit/s, 1
+  above 200, in proportion between. A job's caches come from the store
+  wherever it runs, so what moving it adds is the artifacts it needs (at
+  most 64 MiB) and the run's scratch files; only a slow link makes that a
+  large share of its time. A runner with no measurement yet counts as
+  fast.
 
 So `runThroughput` for a runner is `min(runCores, cores wanted)` times its
 speed, plus what its helpers lend while the run wants more. Runners are

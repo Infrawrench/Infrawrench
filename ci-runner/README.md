@@ -1457,9 +1457,11 @@ on) is read as if it did not.
   running now if that is more, since a burst of jobs that all became
   ready at once has not shown in the load yet, past its physical cores
   plus a quarter for each further hardware thread): the job waits in the queue,
-  which asks for help, for at most ten seconds, and then starts on the
-  primary as it would have. Not held back: a job that took less than 20
-  seconds last time, a job with a native tool, and any job once the run
+  which asks for help, for ten seconds, or until 15 seconds after a
+  helper joined when that is later (a helper builds the run's workspace
+  before it takes a job), never more than 30 seconds, and then starts on
+  the primary as it would have. Not held back: a job that took less than
+  20 seconds last time, a job with a native tool, and any job once the run
   asked ten seconds ago and no helper joined. A run that fits one runner's
   cores never pays for a second clone or for files crossing the store.
 - **`/tmp/workflow` is shared across runners.** Every runner keeps its
