@@ -1,0 +1,88 @@
+# yaml-language-server: $schema=../../ci-runner/schema/ci.schema.json
+#
+# Deploys mcp-search (app/packages/mcp-search, mcp-search.infrawrench.com),
+# the MCP server search engine fed by MCPNow.
+#
+# A pull request builds the Worker the way a deploy would and uploads
+# nothing (`wrangler deploy --dry-run`), with no credentials. A push to main
+# deploys it with the Infrawrench CF connection lent to the job
+# (`connections:`, which sets CLOUDFLARE_API_TOKEN and
+# CLOUDFLARE_ACCOUNT_ID). That connection is lent to this repository's main
+# branch only, so the deploy job cannot run anywhere else.
+#
+# The deploy owns three things besides the Worker. The AI Search namespace
+# is created when it is missing (the Worker creates the instance inside it
+# on first use). The D1 database is provisioned by the first `wrangler
+# deploy`, by name, so on that first deploy its migrations can only follow;
+# on every later one they come first, so new code never meets an old
+# schema. The schema is additive, which keeps the old code working on the
+# new one for the seconds in between.
+name: Deploy mcp-search
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - app/packages/mcp-search/**
+      - pnpm-lock.yaml
+      - .infrawrench/ci/mcp-search-deploy.yml
+  pull-request:
+    paths: *inputs
+
+concurrency:
+  group: mcp-search-deploy-${{ commit.branch }}
+  cancel-in-progress: true
+
+# The root importer too: it lists rolldown's WebAssembly build, which
+# rolldown (under Vitest) leaves out of its own optional dependencies.
+workspace:
+  deps:
+    - pnpm: { only: [".", app/packages/mcp-search] }
+
+jobs:
+  # As test.yml runs every package's Vitest: the runner writes no
+  # node_modules/.bin, so `vitest` runs as its entry point, and
+  # node-preload.cjs answers for the native packages Vite loads.
+  test:
+    name: Test
+    using: env:bash-node@24.0.18
+    cwd: /app/app/packages/mcp-search
+    env:
+      NODE_OPTIONS: --require /app/.infrawrench/ci/node-preload.cjs
+    run: node node_modules/vitest/vitest.mjs run --maxWorkers=2
+    network: false
+    memory: 3GiB
+    timeout: 15m
+
+  dry-run:
+    name: Build (dry run)
+    if: event == 'pull-request'
+    using: env:bash-node@24.0.18
+    tools: [builtin:wrangler@4]
+    cwd: /app/app/packages/mcp-search
+    run: wrangler deploy --dry-run
+    memory: 2GiB
+    timeout: 10m
+
+  deploy:
+    name: Deploy to Cloudflare
+    if: event == 'push'
+    needs: [test]
+    using: env:bash-node@24.0.18
+    tools: [builtin:wrangler@4]
+    connections: [Infrawrench CF]
+    cwd: /app/app/packages/mcp-search
+    run: |
+      set -euo pipefail
+      if ! wrangler ai-search namespace get mcp-search >/dev/null 2>&1; then
+        wrangler ai-search namespace create mcp-search --description "mcp-search.infrawrench.com"
+      fi
+      if wrangler d1 info infrawrench-mcp-search >/dev/null 2>&1; then
+        wrangler d1 migrations apply infrawrench-mcp-search --remote
+        wrangler deploy
+      else
+        wrangler deploy
+        wrangler d1 migrations apply infrawrench-mcp-search --remote
+      fi
+    memory: 2GiB
+    timeout: 10m
