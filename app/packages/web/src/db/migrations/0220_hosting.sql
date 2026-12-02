@@ -9,6 +9,13 @@ CREATE TABLE "hosting_database_branches" (
 	"created_at" timestamp DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE "hosting_database_usage" (
+	"database_id" text NOT NULL,
+	"organization_id" text NOT NULL,
+	"hour" timestamp NOT NULL,
+	"storage_gb" double precision NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "hosting_databases" (
 	"id" text PRIMARY KEY NOT NULL,
 	"project_id" text NOT NULL,
@@ -219,6 +226,15 @@ CREATE TABLE "hosting_usage_minutes" (
 	"egress_bytes" double precision DEFAULT 0 NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE "hosting_usage_reports" (
+	"organization_id" text NOT NULL,
+	"meter" text NOT NULL,
+	"day" text NOT NULL,
+	"quantity" double precision NOT NULL,
+	"reported_at" timestamp,
+	"created_at" timestamp DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "hosting_variables" (
 	"id" text PRIMARY KEY NOT NULL,
 	"project_id" text NOT NULL,
@@ -239,6 +255,7 @@ CREATE TABLE "hosting_variables" (
 ALTER TABLE "hosting_database_branches" ADD CONSTRAINT "hosting_database_branches_database_id_hosting_databases_id_fk" FOREIGN KEY ("database_id") REFERENCES "public"."hosting_databases"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_database_branches" ADD CONSTRAINT "hosting_database_branches_environment_id_hosting_environments_id_fk" FOREIGN KEY ("environment_id") REFERENCES "public"."hosting_environments"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_database_branches" ADD CONSTRAINT "hosting_database_branches_organization_id_organizations_id_fk" FOREIGN KEY ("organization_id") REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "hosting_database_usage" ADD CONSTRAINT "hosting_database_usage_organization_id_organizations_id_fk" FOREIGN KEY ("organization_id") REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_databases" ADD CONSTRAINT "hosting_databases_project_id_hosting_projects_id_fk" FOREIGN KEY ("project_id") REFERENCES "public"."hosting_projects"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_databases" ADD CONSTRAINT "hosting_databases_organization_id_organizations_id_fk" FOREIGN KEY ("organization_id") REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_databases" ADD CONSTRAINT "hosting_databases_account_id_accounts_id_fk" FOREIGN KEY ("account_id") REFERENCES "public"."accounts"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
@@ -270,12 +287,15 @@ ALTER TABLE "hosting_services" ADD CONSTRAINT "hosting_services_project_id_hosti
 ALTER TABLE "hosting_services" ADD CONSTRAINT "hosting_services_organization_id_organizations_id_fk" FOREIGN KEY ("organization_id") REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_usage_minutes" ADD CONSTRAINT "hosting_usage_minutes_organization_id_organizations_id_fk" FOREIGN KEY ("organization_id") REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_usage_minutes" ADD CONSTRAINT "hosting_usage_minutes_environment_id_hosting_environments_id_fk" FOREIGN KEY ("environment_id") REFERENCES "public"."hosting_environments"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "hosting_usage_reports" ADD CONSTRAINT "hosting_usage_reports_organization_id_organizations_id_fk" FOREIGN KEY ("organization_id") REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_variables" ADD CONSTRAINT "hosting_variables_project_id_hosting_projects_id_fk" FOREIGN KEY ("project_id") REFERENCES "public"."hosting_projects"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_variables" ADD CONSTRAINT "hosting_variables_organization_id_organizations_id_fk" FOREIGN KEY ("organization_id") REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_variables" ADD CONSTRAINT "hosting_variables_environment_id_hosting_environments_id_fk" FOREIGN KEY ("environment_id") REFERENCES "public"."hosting_environments"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_variables" ADD CONSTRAINT "hosting_variables_service_id_hosting_services_id_fk" FOREIGN KEY ("service_id") REFERENCES "public"."hosting_services"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "hosting_variables" ADD CONSTRAINT "hosting_variables_database_id_hosting_databases_id_fk" FOREIGN KEY ("database_id") REFERENCES "public"."hosting_databases"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE UNIQUE INDEX "hosting_database_branches_unique" ON "hosting_database_branches" USING btree ("database_id","environment_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "hosting_database_usage_unique" ON "hosting_database_usage" USING btree ("database_id","hour");--> statement-breakpoint
+CREATE INDEX "hosting_database_usage_org_hour_idx" ON "hosting_database_usage" USING btree ("organization_id","hour");--> statement-breakpoint
 CREATE UNIQUE INDEX "hosting_databases_project_name_unique" ON "hosting_databases" USING btree ("project_id","name");--> statement-breakpoint
 CREATE INDEX "hosting_databases_next_check_idx" ON "hosting_databases" USING btree ("next_check_at");--> statement-breakpoint
 CREATE INDEX "hosting_deployments_release_idx" ON "hosting_deployments" USING btree ("release_id");--> statement-breakpoint
@@ -299,4 +319,6 @@ CREATE INDEX "hosting_routes_environment_idx" ON "hosting_routes" USING btree ("
 CREATE UNIQUE INDEX "hosting_services_project_name_unique" ON "hosting_services" USING btree ("project_id","name");--> statement-breakpoint
 CREATE UNIQUE INDEX "hosting_usage_minutes_unique" ON "hosting_usage_minutes" USING btree ("environment_id","route_id","placement_key","minute");--> statement-breakpoint
 CREATE INDEX "hosting_usage_minutes_org_minute_idx" ON "hosting_usage_minutes" USING btree ("organization_id","minute");--> statement-breakpoint
+CREATE UNIQUE INDEX "hosting_usage_reports_unique" ON "hosting_usage_reports" USING btree ("organization_id","meter","day");--> statement-breakpoint
+CREATE INDEX "hosting_usage_reports_unreported_idx" ON "hosting_usage_reports" USING btree ("reported_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "hosting_variables_scope_name_unique" ON "hosting_variables" USING btree ("project_id",coalesce("environment_id", ''),coalesce("service_id", ''),"name");

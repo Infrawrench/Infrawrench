@@ -471,6 +471,45 @@ app_env = {
   # PRICING_WAREHOUSE_URL is optional (defaults to the public endpoint).
   # PRICING_WAREHOUSE_READ_TOKEN = "..."
 
+  # Infrawrench Hosting (OPTIONAL as a whole; web/.env.example has the detail).
+  # Unset, the hosting API answers but creating a project is a 409 naming the
+  # missing variable and nothing deploys.
+  #
+  # Required for hosting: the user-app domain and its Cloudflare zone id; the
+  # Cloudflare account, a token with Workers Scripts: Edit on the account and
+  # SSL and Certificates: Edit on that zone, and the Workers for Platforms
+  # dispatch namespace; the router's admin origin and bearer (without them no
+  # route table is published, so nothing serves); and the ingest bearer the
+  # router and fleet send (unset: no logs, metrics, route costs or metered
+  # usage). The ingest token is also the router Worker's secret.
+  # HOSTING_APP_DOMAIN         = "infrawrench.app"
+  # HOSTING_CF_ACCOUNT_ID      = "..."
+  # HOSTING_CF_API_TOKEN       = "..."
+  # HOSTING_DISPATCH_NAMESPACE = "infrawrench-hosting"
+  # HOSTING_CF_ZONE_ID         = "..."
+  # HOSTING_ROUTER_URL         = "https://router-admin.infrawrench.app"
+  # HOSTING_ROUTER_ADMIN_TOKEN = "<openssl rand -base64 48>"
+  # HOSTING_INGEST_TOKEN       = "<openssl rand -base64 48>"
+  #
+  # Optional: the VM fleet's control endpoint and bearer (without them, our
+  # placement runs Workers and static files only); the organization whose
+  # connected accounts hold databases we provision (without it "Provisioned by
+  # us" is not offered); the custom-domain CNAME target (defaults to
+  # edge.<HOSTING_APP_DOMAIN>); the tail Worker user Workers log to (without
+  # it, no app logs from Workers); and a Stripe meter event per hosting meter
+  # (unset: measured and shown, not billed).
+  # HOSTING_FLEET_URL           = "https://fleet.infrawrench.app"
+  # HOSTING_FLEET_TOKEN         = "<openssl rand -base64 48>"
+  # HOSTING_PROVISIONING_ORG_ID = "org_..."
+  # HOSTING_CNAME_TARGET        = "edge.infrawrench.app"
+  # HOSTING_TAIL_WORKER         = "infrawrench-hosting-tail"
+  # INFRAWRENCH_STRIPE_HOSTING_REQUESTS_METER_EVENT                  = "hosting_requests"
+  # INFRAWRENCH_STRIPE_HOSTING_CPU_MS_METER_EVENT                    = "hosting_cpu_ms"
+  # INFRAWRENCH_STRIPE_HOSTING_MEMORY_GB_SECONDS_METER_EVENT         = "hosting_memory_gb_seconds"
+  # INFRAWRENCH_STRIPE_HOSTING_EGRESS_BYTES_METER_EVENT              = "hosting_egress_bytes"
+  # INFRAWRENCH_STRIPE_HOSTING_RETAINED_RELEASES_METER_EVENT         = "hosting_retained_release_hours"
+  # INFRAWRENCH_STRIPE_HOSTING_DATABASE_STORAGE_GB_HOURS_METER_EVENT = "hosting_database_storage_gb_hours"
+
   # AWS Lambda gateway (lambda.tf, infra/README.md "Lambda gateway"). Nothing
   # to set here: LAMBDA_GATEWAY_SECRET (generated) and LAMBDA_GATEWAY_URL (the
   # function URL) are merged into the edge-env secret by terraform for the

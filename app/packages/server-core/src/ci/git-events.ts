@@ -35,6 +35,7 @@ import { announceAwaitingApproval, dispatchRun, recordEventRun } from "./runs.js
 import { noteRepository } from "./schedules.js";
 import { GIT_SOURCE_INSTALLATION_ID, gitOwnerKey } from "./source.js";
 import { gitCiHome } from "../git/workspace.js";
+import { enqueuePushDeploys } from "../hosting/engine.js";
 
 /** One ref a push moved, as the repository's Durable Object reports it. */
 export interface GitPushInput {
@@ -254,15 +255,64 @@ export async function acceptGitEvent(
 }
 
 /**
+ * What a branch push asks of Hosting: the repository, the branch and its new
+ * commit, or a null commit when the branch was deleted (which removes the
+ * branch's preview environment). Tags and other refs ask nothing. Pure.
+ */
+export function hostingPushOf(input: GitEventInput): {
+  repository: string;
+  branch: string;
+  commitSha: string | null;
+  commitMessage: string | null;
+  pusher: string | null;
+} | null {
+  if (typeof input !== "object" || input === null || input.kind !== "push") return null;
+  const repository = input.repository;
+  if (typeof repository !== "object" || repository === null || !validGitRepositoryRef(repository)) {
+    return null;
+  }
+  const ref = text(input.ref);
+  if (!ref?.startsWith(BRANCHES) || ref.length === BRANCHES.length) return null;
+  const sha = input.deleted === true ? null : commit(input.after);
+  return {
+    repository: gitRepoFullName(repository),
+    branch: ref.slice(BRANCHES.length),
+    commitSha: sha,
+    commitMessage: null,
+    pusher: text(input.pusher),
+  };
+}
+
+/** Deploy the Hosting environments that follow a pushed branch. Never fails the push. */
+async function deployPush(input: GitEventInput): Promise<void> {
+  const push = hostingPushOf(input);
+  if (!push) return;
+  try {
+    await enqueuePushDeploys(push);
+  } catch (err) {
+    console.warn(
+      `[hosting] queuing deploys for ${push.repository}@${push.branch} failed:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+/**
  * Records an event's run and starts it: dispatched to the runners, or for a
  * fork's pull request shown on the commit as waiting for a maintainer. The
  * queue consumer's one call. The `ci` poller pass retries a dispatch that
  * does not go through, so a failure here after the run is recorded is
  * logged, not thrown: retrying the message would only find the run again.
+ *
+ * A branch push also queues the Hosting deploys of every environment that
+ * follows the branch (`enqueuePushDeploys`), whether or not CI runs.
  */
 export async function handleGitEvent(
   input: GitEventInput,
 ): Promise<{ id: string; status: CiRunStatus } | null> {
+  // Hosting follows every branch push, CI or not, and before CI's run so a
+  // deploy is not held up by dispatching one.
+  await deployPush(input);
   const accepted = await acceptGitEvent(input);
   if (!accepted) return null;
   try {

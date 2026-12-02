@@ -68,6 +68,13 @@ export const SYSTEM_ROLE_DEFINITIONS: Record<SystemRoleKey, SystemRoleDefinition
       // owners.
       "git:read",
       "git:write",
+      // Members shape hosting projects (services, routes, variables, preview
+      // environments) the way they write dashboards and push to the forge.
+      // Changing what an environment serves (deploy, roll back, canary,
+      // deleting what was deployed) is `hosting:deploy`, which stays with
+      // admins and owners, so a team chooses who may change production.
+      "hosting:read",
+      "hosting:write",
       // Both halves, for members. See the note in the catalog: an incident is
       // declared by whoever noticed, and gating that on admin is how orgs end
       // up with a Slack thread instead of a record. The governance side effects

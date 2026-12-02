@@ -95,6 +95,20 @@ vi.mock("@infrawrench/server-core/trials/pass", () => ({
   runTrialExpiryPass: () => Promise.resolve({ due: 0, destroyed: 0, failed: 0 }),
 }));
 
+// Hosting's passes reach plugins, Cloudflare, the router and the fleet; the
+// engine's own suite drives them (`server-core/src/hosting/__tests__`).
+vi.mock("@infrawrench/server-core/hosting/passes", () => ({
+  HOSTING_DEPLOY_LOOP_MS: 2_000,
+  HOSTING_UPKEEP_INTERVAL_MS: 60_000,
+  HOSTING_BILLING_INTERVAL_MS: 3_600_000,
+  HOSTING_REAPER_INTERVAL_MS: 21_600_000,
+  runHostingDeployPass: () => Promise.resolve(),
+  runHostingRouterPass: () => Promise.resolve(),
+  runHostingUpkeepPass: () => Promise.resolve(),
+  runHostingBillingPass: () => Promise.resolve(),
+  runHostingReaperPass: () => Promise.resolve(),
+}));
+
 // The forge's commit emails read their columns at module scope, which the
 // schema mock above does not carry; the pass is driven against a real
 // database by the forge's own suite (`git/packages/worker`, `commit-emails`).

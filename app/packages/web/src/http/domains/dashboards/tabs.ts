@@ -10,7 +10,13 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { Predicate } from "effect";
 import { db } from "../../../db/client";
-import { accounts, chatConversations, dashboards, resources } from "../../../db/schema";
+import {
+  accounts,
+  chatConversations,
+  dashboards,
+  hostingProjects,
+  resources,
+} from "../../../db/schema";
 import { filterVisibleObjects } from "../../../services/object-sharing";
 import { stringField } from "./store";
 
@@ -75,6 +81,7 @@ const ALWAYS_VALID_TAB_KINDS: ReadonlySet<string> = new Set([
   "services",
   "delivery",
   "ci",
+  "hosting",
   "workflows",
   "settings",
 ]);
@@ -100,6 +107,7 @@ export async function validateTabs(
     const accountId = stringField(target, "accountId");
     const resourceId = stringField(target, "resourceId");
     const conversationId = target["conversationId"];
+    const projectId = stringField(target, "projectId");
     // A window of a remote application belongs to a session that lived in the
     // page that opened it, so a restored tab has nothing to reattach to. The
     // application is still running on the host and its launcher will list it.
@@ -154,6 +162,20 @@ export async function validateTabs(
             eq(accounts.id, accountId),
             eq(accounts.organizationId, organizationId),
             isNull(accounts.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (row) validIds.add(tab.id);
+    } else if (kind === "project" && projectId) {
+      // A project tab lives while its project does; the environment it
+      // remembers is state only.
+      const [row] = await db
+        .select({ id: hostingProjects.id })
+        .from(hostingProjects)
+        .where(
+          and(
+            eq(hostingProjects.id, projectId),
+            eq(hostingProjects.organizationId, organizationId),
           ),
         )
         .limit(1);

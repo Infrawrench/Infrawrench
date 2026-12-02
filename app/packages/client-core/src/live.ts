@@ -31,6 +31,9 @@ export const LIVE_TOPICS = [
   "account-resources",
   "resource",
   "ci-runs",
+  // Hosting: releases, environments, databases and domains of the org's
+  // projects, so a deploy's progress shows as it happens on every surface.
+  "hosting",
 ] as const;
 
 export type LiveTopic = (typeof LIVE_TOPICS)[number];

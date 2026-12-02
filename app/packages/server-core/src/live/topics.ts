@@ -157,6 +157,30 @@ export const LIVE_TOPIC_DEFINITIONS: Readonly<Record<LiveTopic, LiveTopicDefinit
       params: [org],
     }),
   },
+  // Every hosting project of the org: what a deploy moves as it runs. Each
+  // unsettled or live release's status and `updated_at` (the engine bumps it
+  // with every step and target change), each environment's live release and
+  // router versions (a flip, a canary, a publish), and database and domain
+  // statuses. Settled releases are left out to keep the result small; one
+  // leaving the list is a change too, as is an environment starting teardown.
+  hosting: {
+    permission: "hosting:read",
+    requires: [],
+    signal: (org) => ({
+      sql:
+        "SELECT 'release' AS kind, id, status, number AS n, NULL::integer AS m, updated_at AS at " +
+        "FROM hosting_releases WHERE organization_id = $1 " +
+        "AND status IN ('building', 'planned', 'deploying', 'live') " +
+        "UNION ALL SELECT 'environment', id, coalesce(current_release_id, ''), router_version, " +
+        "published_router_version, NULL::timestamp FROM hosting_environments " +
+        "WHERE organization_id = $1 AND deleting_at IS NULL " +
+        "UNION ALL SELECT 'database', id, status, NULL::integer, NULL::integer, NULL::timestamp " +
+        "FROM hosting_databases WHERE organization_id = $1 " +
+        "UNION ALL SELECT 'domain', id, status, NULL::integer, NULL::integer, NULL::timestamp " +
+        "FROM hosting_domains WHERE organization_id = $1",
+      params: [org],
+    }),
+  },
 };
 
 export function liveTopicDefinition(topic: string): LiveTopicDefinition | undefined {

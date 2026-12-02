@@ -280,6 +280,8 @@
     "./heartbeats/suggestions": "./src/heartbeats/suggestions.ts",
     "./hosting/engine": "./src/hosting/engine.ts",
     "./hosting/errors": "./src/hosting/errors.ts",
+    "./hosting/passes": "./src/hosting/passes.ts",
+    "./hosting/push": "./src/hosting/push.ts",
     "./hosting/store": "./src/hosting/store.ts",
     "./status-pages/store": "./src/status-pages/store.ts",
     "./status-pages/notices": "./src/status-pages/notices.ts",

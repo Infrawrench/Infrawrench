@@ -552,3 +552,52 @@ export const hostingLogLines = pgTable(
     atIdx: index("hosting_log_lines_at_idx").on(t.at),
   }),
 );
+
+/**
+ * Hourly storage of the databases we provision, read from the resource's
+ * sizing field (`disk-gb` / `disk-mb`), for the `database-storage-gb-hours`
+ * meter. Not a FK to the node: usage outlives a deleted node.
+ */
+export const hostingDatabaseUsage = pgTable(
+  "hosting_database_usage",
+  {
+    databaseId: text("database_id").notNull(),
+    organizationId: text("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    hour: timestamp("hour").notNull(),
+    storageGb: doublePrecision("storage_gb").notNull(),
+  },
+  (t) => ({
+    databaseHourUnique: uniqueIndex("hosting_database_usage_unique").on(t.databaseId, t.hour),
+    orgHourIdx: index("hosting_database_usage_org_hour_idx").on(t.organizationId, t.hour),
+  }),
+);
+
+/**
+ * One organization's usage of one meter on one UTC day, as sent to Stripe:
+ * written when the day is over, sent once (`reported_at`), with the
+ * identifier `hosting-<org>-<meter>-<day>` so a retry is deduplicated.
+ */
+export const hostingUsageReports = pgTable(
+  "hosting_usage_reports",
+  {
+    organizationId: text("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    meter: text("meter").notNull(),
+    /** `YYYY-MM-DD`, UTC. */
+    day: text("day").notNull(),
+    quantity: doublePrecision("quantity").notNull(),
+    reportedAt: timestamp("reported_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    orgMeterDayUnique: uniqueIndex("hosting_usage_reports_unique").on(
+      t.organizationId,
+      t.meter,
+      t.day,
+    ),
+    unreportedIdx: index("hosting_usage_reports_unreported_idx").on(t.reportedAt),
+  }),
+);

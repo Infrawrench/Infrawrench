@@ -22,6 +22,7 @@ import { pagingProvidersDomain } from "./domains/paging-providers/index";
 import { incidentsDomain } from "./domains/incidents/index";
 import { probesDomain } from "./domains/probes/index";
 import { heartbeatsDomain } from "./domains/heartbeats/index";
+import { hostingDomain } from "./domains/hosting/index";
 import { envFilesDomain } from "./domains/env-files/index";
 import { liveDomain } from "./domains/live/index";
 import { slosDomain } from "./domains/slos/index";
@@ -126,6 +127,7 @@ import { productsDomain } from "./domains/products/index";
 import { ciDomain } from "./domains/ci/index";
 import { ciJobsDomain } from "./domains/ci-jobs/index";
 import { ciNotifyDomain } from "./domains/ci-notify/index";
+import { hostingIngestDomain } from "./domains/hosting/ingest";
 import { orgConfigDomain } from "./domains/org-config/index";
 import { costVisibilityDomain } from "./domains/cost-visibility/index";
 import { sharingDomain } from "./domains/sharing/index";
@@ -199,6 +201,7 @@ export const DOMAINS: readonly Domain[] = [
   incidentsDomain,
   probesDomain,
   heartbeatsDomain,
+  hostingDomain,
   envFilesDomain,
   liveDomain,
   slosDomain,
@@ -334,6 +337,7 @@ export const DOMAINS: readonly Domain[] = [
   issueWebhooksDomain,
   ciJobsDomain,
   ciNotifyDomain,
+  hostingIngestDomain,
   internalRelayDomain,
   callbackDomain,
   slackOAuthDomain,

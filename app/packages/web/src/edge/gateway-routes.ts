@@ -114,6 +114,13 @@ const NODE_ROUTES: readonly RegExp[] = [
   // Resolving an .infraenv reads each resource output through its plugin
   // client. Describing it, the picker and the GitHub routes stay on the edge.
   new RegExp(`${ORG}/env-files/resolve$`),
+  // Hosting reads that reach plugin code: where services can run (each deploy
+  // target's regions), what a database node can be (each plugin's managed
+  // database types and the accounts that hold them), and a route's cost on
+  // every placement (plugin pricing). The rest of hosting's reads are Postgres.
+  new RegExp(
+    `${ORG}/hosting/(placements|projects/[^/]+/(database-options|environments/[^/]+/route-costs))$`,
+  ),
   new RegExp(
     `${ORG}/(` +
       [
@@ -168,6 +175,22 @@ const MUTATIONS_ON_GATEWAY: readonly RegExp[] = [
   // Evaluating a scorecard runs the org-wide posture, orphan and backup scans,
   // which bind plugin remediation functions the edge registry only stubs.
   new RegExp(`${ORG}/scorecards/[^/]+/evaluate$`),
+  // Hosting writes that reach plugins, the provider APIs or the build and
+  // deploy engine: applying an app.yml (it can create database nodes),
+  // database nodes, route tables (checked against each placement's limits from
+  // its plugin), location previews, custom domains, deploys and every release
+  // action. Project, service, environment and variable edits are Postgres and
+  // stay on the edge.
+  new RegExp(
+    `${ORG}/hosting/projects/[^/]+/(` +
+      [
+        "config",
+        "databases(/.*)?",
+        "environments/[^/]+/(routes|resolve-location|deploy|canary|revoke-pins|domains(/.*)?)",
+        "releases/[^/]+/(apply|cancel|rollback|promote)",
+      ].join("|") +
+      ")$",
+  ),
 ];
 
 const ACCOUNT_IN_PATH = new RegExp(`${ORG}/accounts/([^/]+)`);

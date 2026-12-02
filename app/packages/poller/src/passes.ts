@@ -25,6 +25,17 @@ import { runCiCloudPass } from "@infrawrench/server-core/ci/cloud-jobs";
 import { runGitStoragePass } from "@infrawrench/server-core/git/billing";
 import { runGitCommitEmailPass } from "@infrawrench/server-core/git/commit-emails";
 import { runGitTerraformPass } from "@infrawrench/server-core/git-terraform/pass";
+import {
+  HOSTING_BILLING_INTERVAL_MS,
+  HOSTING_DEPLOY_LOOP_MS,
+  HOSTING_REAPER_INTERVAL_MS,
+  HOSTING_UPKEEP_INTERVAL_MS,
+  runHostingBillingPass,
+  runHostingDeployPass,
+  runHostingReaperPass,
+  runHostingRouterPass,
+  runHostingUpkeepPass,
+} from "@infrawrench/server-core/hosting/passes";
 import { eq } from "drizzle-orm";
 import { nextCronOccurrence } from "@infrawrench/client-core";
 import { db } from "@infrawrench/server-core/db/client";
@@ -582,6 +593,45 @@ export const PASSES: readonly Pass[] = [
     name: "git-terraform",
     runtime: "gateway",
     run: guarded("[terraform] forge tick failed:", () => runGitTerraformPass()),
+  },
+
+  // Hosting. All on the gateway: deploys call plugin code for arbitrary
+  // accounts, Cloudflare, the hosting router and the VM fleet. Releases
+  // carry a row lease (`claimed_until`), so the deploy pass runs on a loop of
+  // its own, watched as a CI run is; the rest are throttled by interval.
+  {
+    kind: "periodic",
+    name: "hosting-deploy",
+    runtime: "gateway",
+    ownLoopMs: HOSTING_DEPLOY_LOOP_MS,
+    run: guarded("[hosting] deploy tick failed:", () => runHostingDeployPass()),
+  },
+  {
+    kind: "periodic",
+    name: "hosting-router",
+    runtime: "gateway",
+    run: guarded("[hosting] router tick failed:", () => runHostingRouterPass()),
+  },
+  {
+    kind: "periodic",
+    name: "hosting-upkeep",
+    runtime: "gateway",
+    minIntervalMs: HOSTING_UPKEEP_INTERVAL_MS,
+    run: guarded("[hosting] upkeep tick failed:", () => runHostingUpkeepPass()),
+  },
+  {
+    kind: "periodic",
+    name: "hosting-billing",
+    runtime: "gateway",
+    minIntervalMs: HOSTING_BILLING_INTERVAL_MS,
+    run: guarded("[hosting] billing tick failed:", () => runHostingBillingPass()),
+  },
+  {
+    kind: "periodic",
+    name: "hosting-reaper",
+    runtime: "gateway",
+    minIntervalMs: HOSTING_REAPER_INTERVAL_MS,
+    run: guarded("[hosting] reaper tick failed:", () => runHostingReaperPass()),
   },
 
   // AI request attribution: read configured request-log sources (Bedrock
