@@ -6,6 +6,7 @@ import {
   type FocusServiceClassification,
 } from "../focus.js";
 import { CI_EXECUTOR_KINDS } from "../ci.js";
+import { regionOptionSchema } from "./create.schema.js";
 import { PRODUCT_IDS } from "../preflight.js";
 import { findUnsafeSvgConstructs } from "../svg-safety.js";
 import {
@@ -537,9 +538,10 @@ export const pluginManifestSchema = Schema.Struct({
             maxRequestBodyBytes: Schema.NullOr(PositiveInt),
             maxDurationSeconds: Schema.NullOr(PositiveInt),
           }),
-          invoke: Schema.Literals(["http", "aws-lambda"]),
+          invoke: Schema.Literals(["http", "aws-lambda", "bearer-http"]),
           typicalDeploySeconds: Schema.optional(PositiveInt),
           memoryOptionsMb: Schema.optional(Schema.Array(PositiveInt)),
+          regions: Schema.optional(Schema.Array(regionOptionSchema)),
         }),
       ).check(Schema.isMinLength(1)),
       helpLink: Schema.optional(Schema.Struct({ label: NonEmpty, url: Url })),

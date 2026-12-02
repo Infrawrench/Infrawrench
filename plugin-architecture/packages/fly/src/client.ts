@@ -27,11 +27,28 @@ import type {
 } from "@infrawrench/plugin-base";
 import {
   ListTruncatedError,
+  hostFetch,
   joinSubtitle,
   labeledFieldItems,
   pathEncode,
+  pushOciImage,
   withMetricsCapability,
+  type DeployInvokeDetails,
+  type DeployPreflightResult,
+  type DeploySpec,
+  type DeployTaggedVersion,
+  type DeployedVersion,
 } from "@infrawrench/plugin-base";
+import {
+  flyDeployListTagged,
+  flyDeployPreflight,
+  flyDeployTeardown,
+  flyDeployVersion,
+  flyInvokeDetails,
+  flyPromote,
+  flyPrune,
+  type FlyDeployCalls,
+} from "./deploy-machines.js";
 import {
   createFlyApi,
   flyList,
@@ -130,6 +147,9 @@ interface FlyLogsResponse {
 export class FlyClient implements PluginClient {
   private readonly api: FlyApi;
   private readonly orgSlug: string;
+  private readonly token: string;
+  private readonly caCert: string;
+  private readonly services: HostServices | undefined;
   private readonly resourceTypes: ResourceTypeDefinition[];
 
   constructor(
@@ -140,6 +160,9 @@ export class FlyClient implements PluginClient {
     const token = credentials["apiToken"];
     if (!token) throw new Error("Fly plugin: missing apiToken credential");
     this.orgSlug = credentials["orgSlug"] ?? "personal";
+    this.token = token;
+    this.caCert = credentials["caCert"] ?? "";
+    this.services = services;
     this.resourceTypes = resourceTypes;
     this.api = createFlyApi({
       token,
@@ -168,6 +191,79 @@ export class FlyClient implements PluginClient {
 
   ciListTagged(tagKey: string, _regions: readonly string[]): PluginEffect<CiTaggedCompute[]> {
     return attempt(() => flyCiListTagged(this.api, this.orgSlug, tagKey));
+  }
+
+  // Hosted services (see deploy-machines.ts)
+
+  /** Everything a hosting deploy calls Fly through, bound to this connection. */
+  private get deployCalls(): FlyDeployCalls {
+    const transport = {
+      http: this.services?.http,
+      ...(this.caCert ? { caCert: this.caCert } : {}),
+    };
+    return {
+      api: this.api,
+      orgSlug: this.orgSlug,
+      send: async <T>(method: "POST" | "DELETE", path: string, body?: unknown) => {
+        const res = await hostFetch(transport, `https://api.machines.dev${path}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        const text = await res.text();
+        if (!res.ok) {
+          throw Object.assign(
+            new Error(`Fly API error ${res.status} for ${method} ${path}: ${text.slice(0, 300)}`),
+            { status: res.status },
+          );
+        }
+        return (text ? JSON.parse(text) : {}) as T;
+      },
+      // The registry takes the token without the `FlyV1 ` scheme flyctl prints.
+      registryPassword: this.token.replace(/^FlyV1\s+/, ""),
+      // The build artifact is the host's own short-lived URL, not Fly's.
+      download: async (url) => {
+        const res = await globalThis.fetch(url);
+        if (!res.ok) throw new Error(`Downloading the artifact failed: ${res.status}`);
+        return new Uint8Array(await res.arrayBuffer());
+      },
+      pushImage: (target, image) =>
+        pushOciImage((url, init) => hostFetch(transport, url, init), target, image),
+    };
+  }
+
+  deployPreflight(target: string, region?: string): PluginEffect<DeployPreflightResult> {
+    return attempt(() => flyDeployPreflight(this.deployCalls, target, region));
+  }
+
+  deployVersion(spec: DeploySpec): PluginEffect<DeployedVersion> {
+    return attempt(() => flyDeployVersion(this.deployCalls, spec));
+  }
+
+  deployInvokeDetails(version: DeployedVersion): PluginEffect<DeployInvokeDetails> {
+    return attempt(async () => flyInvokeDetails(version));
+  }
+
+  deployPromote(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => flyPromote(this.deployCalls, version));
+  }
+
+  deployPrune(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => flyPrune(this.deployCalls, version));
+  }
+
+  deployTeardown(target: string, region: string, name: string): PluginEffect<void> {
+    return attempt(() => flyDeployTeardown(this.deployCalls, target, region, name));
+  }
+
+  deployListTagged(
+    tagKey: string,
+    _regions: readonly string[],
+  ): PluginEffect<DeployTaggedVersion[]> {
+    return attempt(() => flyDeployListTagged(this.deployCalls, tagKey));
   }
 
   private regionCache: FlyPlatformRegion[] | null = null;

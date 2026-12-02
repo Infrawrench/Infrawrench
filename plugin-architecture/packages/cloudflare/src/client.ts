@@ -5,9 +5,25 @@ import { hostFetch, reportUnreadListPart } from "@infrawrench/plugin-base";
 import type {
   CiCredentialRequest,
   CiLentMaterial,
+  DeployInvokeDetails,
+  DeployPreflightResult,
+  DeploySpec,
+  DeployTaggedVersion,
+  DeployedVersion,
   HostServices,
   PluginEffect,
 } from "@infrawrench/plugin-base";
+import {
+  liveWorkersDeployCalls,
+  workersDeployVersion,
+  workersInvokeDetails,
+  workersListTagged,
+  workersPreflight,
+  workersPromote,
+  workersPrune,
+  workersTeardown,
+  type WorkersDeployCalls,
+} from "./deploy-workers.js";
 import type {
   AiRequestLogFetchRange,
   AiRequestLogFetchResult,
@@ -165,6 +181,45 @@ export class CloudflareClient implements PluginClient {
     return attempt(async () =>
       lendCloudflareToken(this.api.apiToken, await this.api.getAccountId()),
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // Hosting: the Workers deploy target (`manifest.deployTarget`, deploy-workers.ts)
+  // -------------------------------------------------------------------------
+
+  private get deployCalls(): WorkersDeployCalls {
+    return liveWorkersDeployCalls(this.api);
+  }
+
+  deployPreflight(target: string, region?: string): PluginEffect<DeployPreflightResult> {
+    return attempt(() => workersPreflight(this.deployCalls, target, region));
+  }
+
+  deployVersion(spec: DeploySpec): PluginEffect<DeployedVersion> {
+    return attempt(() => workersDeployVersion(this.deployCalls, spec));
+  }
+
+  deployInvokeDetails(version: DeployedVersion): PluginEffect<DeployInvokeDetails> {
+    return attempt(async () => workersInvokeDetails(version));
+  }
+
+  deployPromote(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => workersPromote(this.deployCalls, version));
+  }
+
+  deployPrune(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => workersPrune(this.deployCalls, version));
+  }
+
+  deployTeardown(target: string, region: string, name: string): PluginEffect<void> {
+    return attempt(() => workersTeardown(this.deployCalls, target, region, name));
+  }
+
+  deployListTagged(
+    tagKey: string,
+    regions: readonly string[],
+  ): PluginEffect<DeployTaggedVersion[]> {
+    return attempt(() => workersListTagged(this.deployCalls, tagKey, regions));
   }
 
   verifyCredentials(): PluginEffect<PreflightResult> {

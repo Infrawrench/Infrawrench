@@ -1,3 +1,4 @@
+import type { RegionOption } from "./create.js";
 /**
  * Deploy targets: a plugin can run a hosted service in the connected account
  * (`manifest.deployTarget`), on the pattern of `ciExecutor`.
@@ -38,13 +39,22 @@ export interface DeployTargetKindDeclaration {
   limits: DeployTargetLimits;
   /**
    * How the router reaches a version: `http` (an HTTPS origin), or an invoke
-   * protocol the router implements (`aws-lambda`). See {@link DeployInvokeDetails}.
+   * protocol the router implements (`aws-lambda`, `bearer-http`). See
+   * {@link DeployInvokeDetails}.
    */
-  invoke: "http" | "aws-lambda";
+  invoke: "http" | "aws-lambda" | "bearer-http";
   /** Roughly how long a deploy takes, for the plan. */
   typicalDeploySeconds?: number;
   /** Sizes offered in the service's settings, smallest first. Free text is not allowed. */
   memoryOptionsMb?: readonly number[];
+  /**
+   * Where it runs, each with its `place`, so a hosting location resolves to
+   * the nearest one (`DeploySpec.region` is the chosen `id`). Leave it out for
+   * a target that runs in one place the connection decides (a Kubernetes
+   * cluster, a global network): such a target resolves to no region,
+   * without a refusal, and gets an empty `DeploySpec.region`.
+   */
+  regions?: readonly RegionOption[];
 }
 
 /** `manifest.deployTarget`: the kinds of compute this plugin can host services on. */
@@ -129,18 +139,55 @@ export type DeployInvokeDetails =
       resource: string;
       /** The published version the router passes as the qualifier. */
       qualifier: string;
+    }
+  | {
+      /**
+       * An HTTPS origin that wants a short-lived bearer token on every request
+       * (Cloud Run without public access): the router sends
+       * `${endpoint}${path}${search}` with the token from
+       * {@link DeployBearerCredentials} in `tokenHeader`.
+       */
+      protocol: "bearer-http";
+      /** An HTTPS origin, no path, e.g. `https://r-1a2b---web-abc123-nw.a.run.app`. */
+      endpoint: string;
+      /** Constant headers the router adds to every request. Nothing secret. */
+      headers?: Readonly<Record<string, string>>;
+      /**
+       * The header the token goes in as `Bearer <token>`, lowercase;
+       * `authorization` when absent. A provider that reads the token from a
+       * header of its own (Cloud Run's `x-serverless-authorization`) leaves the
+       * app's own `Authorization` header to the app.
+       */
+      tokenHeader?: string;
     };
 
 /**
  * Short-lived credentials the router signs invocations with, from a role that
  * can invoke only what this connection deployed. Refreshed by the host before
- * `expiresAt`; nothing long-lived ever reaches the router.
+ * `expiresAt`; nothing long-lived ever reaches the router. Keys to sign with
+ * (`aws-lambda`), or a bearer token (`bearer-http`).
  */
-export interface DeployRouterCredentials {
+export type DeployRouterCredentials = DeploySigningCredentials | DeployBearerCredentials;
+
+/** Keys the router signs requests with (SigV4 for `aws-lambda`). */
+export interface DeploySigningCredentials {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken: string | null;
   expiresAt: string;
+  bearerToken?: never;
+}
+
+/**
+ * A token the router sends as it is (`bearer-http`): an OpenID Connect ID
+ * token for one service, say. It must stop working by `expiresAt`.
+ */
+export interface DeployBearerCredentials {
+  bearerToken: string;
+  expiresAt: string;
+  accessKeyId?: never;
+  secretAccessKey?: never;
+  sessionToken?: never;
 }
 
 /** Something a plugin finds tagged for hosting, for the reaper. */

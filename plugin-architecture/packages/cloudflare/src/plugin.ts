@@ -8,6 +8,7 @@ import type {
 } from "@infrawrench/plugin-base";
 import { CLOUDFLARE_FOCUS } from "./focus-services.js";
 import { CloudflareClient } from "./client.js";
+import { CLOUDFLARE_DEPLOY_TARGET } from "./deploy-workers.js";
 import { cloudflareOAuth, completeCloudflareOAuth } from "./oauth.js";
 import { cloudflareTerraformExport } from "./terraform.js";
 import { parseStatusFeed, statusFeed } from "./status-feed.js";
@@ -119,6 +120,8 @@ export const manifest = {
       "The connection's API token as CLOUDFLARE_API_TOKEN and its account as CLOUDFLARE_ACCOUNT_ID, which Wrangler and Cloudflare's CLI read.",
     shortLived: false,
   },
+  // Hosting can run services as Workers in this account (deploy-workers.ts).
+  deployTarget: CLOUDFLARE_DEPLOY_TARGET,
 } satisfies PluginManifest;
 
 export type Credentials = CredentialsOf<typeof manifest>;

@@ -26,6 +26,7 @@ import { KUBERNETES_NETWORK_FLOW_CAPABILITY } from "./network-flows.js";
 import { KUBERNETES_JIT_ACCESS } from "./jit-access.js";
 import { KUBECTL } from "./ci-credential.js";
 import { KUBERNETES_CI_EXECUTOR } from "./ci-executor.js";
+import { KUBERNETES_DEPLOY_TARGET } from "./deploy-deployment.js";
 
 export const manifest = {
   id: "kubernetes",
@@ -134,6 +135,28 @@ export const manifest = {
         emptyLabel: "Default labels",
       },
     },
+    {
+      key: "hostingRegistry",
+      label: "Hosting registry",
+      description:
+        "Optional. Where Hosting pushes each release's image for the cluster to pull: one of " +
+        "the registries the cluster already has a pull secret for. The secret's credentials " +
+        "must be allowed to push.",
+      sensitive: false,
+      optional: true,
+      providerOptions: { dependsOn: ["kubeconfig"], emptyLabel: "None" },
+    },
+    {
+      key: "hostingDomain",
+      label: "Hosting domain",
+      description:
+        "Optional. Hosting serves each release at <release>.<domain> through your ingress " +
+        "controller, which needs a wildcard DNS record for the domain and a default " +
+        "certificate covering it. Offered from the wildcard hosts your Ingresses already serve.",
+      sensitive: false,
+      optional: true,
+      providerOptions: { dependsOn: ["kubeconfig"], emptyLabel: "None" },
+    },
   ]),
   /**
    * Kubernetes has no billing API. What this reports is a DERIVED allocation:
@@ -189,6 +212,9 @@ export const manifest = {
   // with no service account token mounted. Needs create, get, list and
   // delete on jobs.batch in that namespace. See `ci-executor.ts`.
   ciExecutor: KUBERNETES_CI_EXECUTOR,
+  // Hosting can run services as a Deployment per release (deploy-deployment.ts),
+  // pushed to `hostingRegistry` and served on `hostingDomain`.
+  deployTarget: KUBERNETES_DEPLOY_TARGET,
   ciCredential: {
     description:
       "A kubeconfig for this cluster in /root/.kube, named after the connection, with KUBECONFIG and KUBE_CONFIG_PATH pointing at it: kubectl reads the first, Terraform's Kubernetes and Helm providers the second. A service account token is swapped for a short-lived one where the cluster allows it.",
@@ -231,6 +257,13 @@ export const plugin = definePlugin({
    */
   listCredentialOptions(fieldKey, credentials, services) {
     return attempt(async () => {
+      if (fieldKey === "hostingRegistry" || fieldKey === "hostingDomain") {
+        if (!credentials["kubeconfig"]) throw new Error("Paste the kubeconfig first.");
+        const client = new KubernetesClient(credentials, services);
+        return fieldKey === "hostingRegistry"
+          ? client.listHostingRegistryOptions()
+          : client.listHostingDomainOptions();
+      }
       const kind =
         fieldKey === "costNodeLabelKeys"
           ? "node"

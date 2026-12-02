@@ -6,6 +6,7 @@ import type {
 } from "@infrawrench/plugin-base";
 import { caCertCredentialField } from "@infrawrench/plugin-base";
 import { FLY_CI_EXECUTOR } from "./ci-executor.js";
+import { FLY_DEPLOY_TARGET } from "./deploy-machines.js";
 import { FlyClient } from "./client.js";
 import { parseStatusFeed, statusFeed } from "./status-feed.js";
 import { AppResourceType } from "./resources/app.js";
@@ -20,7 +21,8 @@ import { flyRemediationCommands } from "./remediation.js";
 
 export const manifest = {
   id: "fly",
-  egressHosts: ["api.machines.dev", "api.fly.io"],
+  // `registry.fly.io`: where hosted services' images go.
+  egressHosts: ["api.machines.dev", "api.fly.io", "registry.fly.io"],
   displayName: "Fly.io",
   logoSvg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
     <rect width="100" height="100" rx="12" fill="#7B3BE2"/>
@@ -54,6 +56,9 @@ export const manifest = {
   // CI jobs on a Machine of their own that destroys itself (`cloud: fly/container`).
   // See `ci-executor.ts`.
   ciExecutor: FLY_CI_EXECUTOR,
+  // Hosted services: one app per release, with one Machine that idles to
+  // stopped, reached at `<app>.fly.dev`. See `deploy-machines.ts`.
+  deployTarget: FLY_DEPLOY_TARGET,
 } satisfies PluginManifest;
 
 export type Credentials = CredentialsOf<typeof manifest>;

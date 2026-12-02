@@ -20,6 +20,24 @@ const showWhenConditionSchema = Schema.Struct({
   fieldValuesNot: Schema.optional(Schema.Array(Schema.String)),
 });
 
+/** A `RegionOption`: a create form's region, and a deploy target's. */
+export const regionOptionSchema = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  location: Schema.optional(Schema.String),
+  flag: Schema.optional(Schema.String),
+  availableFor: Schema.optional(Schema.Array(Schema.String)),
+  place: Schema.optional(
+    Schema.Struct({
+      country: Schema.String,
+      lat: Num,
+      lon: Num,
+      metro: Schema.optional(Schema.String),
+      workersPlacement: Schema.optional(Schema.String),
+    }),
+  ),
+});
+
 const createFieldShape = Schema.Struct({
   key: Schema.String,
   label: Schema.String,
@@ -79,26 +97,7 @@ const createFieldShape = Schema.Struct({
       }),
     ),
   ),
-  regions: Schema.optional(
-    Schema.Array(
-      Schema.Struct({
-        id: Schema.String,
-        label: Schema.String,
-        location: Schema.optional(Schema.String),
-        flag: Schema.optional(Schema.String),
-        availableFor: Schema.optional(Schema.Array(Schema.String)),
-        place: Schema.optional(
-          Schema.Struct({
-            country: Schema.String,
-            lat: Num,
-            lon: Num,
-            metro: Schema.optional(Schema.String),
-            workersPlacement: Schema.optional(Schema.String),
-          }),
-        ),
-      }),
-    ),
-  ),
+  regions: Schema.optional(Schema.Array(regionOptionSchema)),
   minGb: Schema.optional(Num),
   maxGb: Schema.optional(Num),
   defaultGb: Schema.optional(Num),

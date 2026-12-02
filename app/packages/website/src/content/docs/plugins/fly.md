@@ -75,6 +75,22 @@ The Machine holds no Fly.io token: it gets the job's script and nothing else of 
 
 Fly.io no longer offers GPU Machines (they were unavailable after August 1, 2026), so `cloud.gpu` is refused.
 
+## Hosting
+
+A Fly.io connection can be a deploy target for Infrawrench Hosting: each release of a service runs on a Fly Machine in the organization, and Infrawrench's router sends it the service's requests over HTTPS. A build's container image runs unchanged; it must have a `linux/amd64` image.
+
+Every release gets a Fly app of its own, named after the service with a short hash of the organization and service and a hash of the release, so a deploy that is retried creates nothing new. The app gets its own `<app>.fly.dev` address with a shared IPv4 and an IPv6 address (both free), the release's image in Fly's registry, the service's variables as Fly secrets, and one Machine. The Machine serves HTTPS on port 443 (port 80 redirects), and Fly Proxy starts it on a request and stops it when it is idle, so a release that gets no traffic costs only its stopped Machine's storage.
+
+Because each release keeps its own address, the release being promoted and the one before it both answer while clients move over. Promoting a release only marks its Machine; the router decides where requests go. Old releases are pruned by deleting their app, with its Machine, addresses and image, but never the release that is marked as promoted. Removing the service deletes every release app it has in the organization.
+
+- **Health checks**: a service with a health check path gets an HTTP check on it; a Machine that doesn't pass within five minutes fails the deploy, naming the check's last output.
+- **Start command**: used only when the image has no entrypoint or command of its own.
+- **Variables** become Fly secrets on the release's app, never part of the Machine's config. Fly secret names are letters, digits and underscores.
+- **Limits**: Fly sets no limit on a request's duration or body size beyond what your app's own server sets, responses stream, and WebSockets stay open. Memory can be set from 256 MB to 16 GB; a Machine gets one shared vCPU for each 2 GB.
+- **Private network**: release apps join the organization's default private network, like apps you make yourself, so they reach your other Fly apps over it.
+
+The connection must use an organization token (`fly tokens create org`); an app deploy token can't create apps. Choosing the target lists the organization's apps to check that, and checks the region against Fly's list.
+
 ## Tips and limits
 
 - A token scoped to one org won't see apps from another.

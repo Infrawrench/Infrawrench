@@ -268,6 +268,22 @@ Capacity runway tracks each D1 database's size against the 10 GB per-database li
 
 The token needs **Account Analytics:Read** for account resources and **Zone Analytics:Read** for zone resources. The "Create a token with these scopes" link includes both. A resource with no traffic in the selected window shows an empty Metrics tab, which is expected.
 
+## Hosting
+
+A Cloudflare connection can be a deploy target for Infrawrench Hosting: each service runs as a Worker in the account, and Infrawrench's router sends it the service's requests. The build's worker bundle is uploaded as it is, with its static assets.
+
+Each service gets one Worker, named after the service and the place it runs near, and tagged as Infrawrench Hosting's. Every release uploads one [version](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/) of it without deploying it, and the version's tag names its release, so a deploy that is retried uploads nothing new. Each version gets its own preview URL on the account's `workers.dev` subdomain, which is where the router sends that release's requests, so two releases can serve at once. Promoting a release deploys its version to 100% of the Worker. Removing the service deletes the Worker with all its versions.
+
+- **Old versions stay.** Cloudflare has no way to delete a single version, so nothing is pruned; the account keeps a Worker's newest 100 versions and any that are deployed.
+- **Variables** are uploaded as secrets: at most 128 (64 on the Free plan), each at most 5 KB.
+- **Static assets** are uploaded once per file and served by Cloudflare before the Worker runs; each file can be at most 25 MiB. A bundle's `iw-worker.json` can turn on single-page app handling.
+- **Where it runs**: the region you pick is a [placement hint](https://developers.cloudflare.com/workers/configuration/placement/), so the Worker runs near that AWS region, close to a database there. It is not data residency: requests still arrive at whichever Cloudflare location is nearest the visitor.
+- **Limits**: a request body can be at most 100 MB, WebSockets and streamed responses work, and a request has no time limit while the client stays connected. CPU time is what runs out: 10 ms per request on the Free plan, 30 seconds by default and up to 5 minutes on a paid plan. A request can make 50 subrequests on Free and 10,000 on a paid plan. Each Worker has 128 MB of memory, so there is no size to pick. See [Workers limits](https://developers.cloudflare.com/workers/platform/limits/).
+- **Durable Objects**: a Worker that defines a Durable Object gets no preview URLs, so it can't be hosted this way. Put the Durable Object in a Worker of its own and bind to it.
+- **Preview URLs are public.** Anyone who knows a release's `workers.dev` address can reach it without going through the router.
+
+The account needs a `workers.dev` subdomain (set one under **Workers & Pages** in the dashboard). Choosing the target checks it, and that the token can read the account's Workers; it writes nothing. The token needs **Account · Workers Scripts: Edit** and **Account · Account Settings: Read**. Cloudflare doesn't say which permissions a token holds, so a token that can read Workers but not write them only fails on its first deploy.
+
 ## Tips & limits
 
 - Very large zones (thousands of records) load in chunks.

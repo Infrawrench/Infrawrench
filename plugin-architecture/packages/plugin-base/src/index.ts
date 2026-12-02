@@ -360,7 +360,9 @@ export type {
   DeployArtifactKind,
   DeployInvokeDetails,
   DeployPreflightResult,
+  DeployBearerCredentials,
   DeployRouterCredentials,
+  DeploySigningCredentials,
   DeploySpec,
   DeployTaggedVersion,
   DeployTargetDeclaration,
@@ -374,6 +376,22 @@ export {
   DEPLOY_RELEASE_TAG,
   DEPLOY_TAG,
 } from "./deploy-target.js";
+export type {
+  OciDescriptor,
+  OciLayoutImage,
+  RegistryFetch,
+  RegistryPushTarget,
+} from "./deploy-image.js";
+export {
+  REGISTRY_CHUNK_BYTES,
+  deploySha256Hex,
+  parseAuthChallenge,
+  pushOciImage,
+  readDeployTar,
+  readOciImageLayout,
+  registryErrorStatus,
+  verifiedArtifact,
+} from "./deploy-image.js";
 
 export type {
   ResourceTypeDefinition,

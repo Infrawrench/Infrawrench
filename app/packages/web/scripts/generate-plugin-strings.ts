@@ -56,6 +56,9 @@ for (const plugin of BUNDLED_PLUGINS) {
     add(kind.regionLabel);
   }
   add(manifest.ciExecutor?.helpLink?.label);
+  // Hosting: the target names on a service's placement and the permissions link.
+  for (const target of manifest.deployTarget?.targets ?? []) add(target.label);
+  add(manifest.deployTarget?.helpLink?.label);
   add(manifest.ciCredential?.description);
   add(manifest.warehouseSink?.label);
   add(manifest.warehouseSink?.description);

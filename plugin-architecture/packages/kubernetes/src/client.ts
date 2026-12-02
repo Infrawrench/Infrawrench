@@ -60,6 +60,27 @@ import type {
   CiTaggedCompute,
 } from "@infrawrench/plugin-base";
 import { kubeContext, lendKubeconfig, type InlineCredentials } from "./ci-credential.js";
+import { hostFetch } from "@infrawrench/plugin-base";
+import type {
+  DeployInvokeDetails,
+  DeployPreflightResult,
+  DeploySpec,
+  DeployTaggedVersion,
+  DeployedVersion,
+} from "@infrawrench/plugin-base";
+import {
+  deploymentDeployVersion,
+  deploymentInvokeDetails,
+  deploymentListTagged,
+  deploymentPreflight,
+  deploymentPromote,
+  deploymentPrune,
+  deploymentTeardown,
+  hostingDomainOptions,
+  hostingRegistryOptions,
+  type KubernetesDeployCalls,
+  type KubernetesDeploySettings,
+} from "./deploy-deployment.js";
 import {
   ciListTagged,
   ciPreflight,
@@ -153,10 +174,17 @@ export class KubernetesClient implements PluginClient {
   /** The kubeconfig as stored, for lending a CI job its own copy. */
   private readonly kubeconfig: string;
 
+  /** Where Hosting pushes images and serves releases (`hostingRegistry`, `hostingDomain`). */
+  private readonly deploySettings: KubernetesDeploySettings;
+
   constructor(credentials: Credentials, services?: HostServices) {
     const kubeconfig = credentials["kubeconfig"];
     if (!kubeconfig) throw new Error("Kubernetes plugin: missing kubeconfig credential");
     this.kubeconfig = kubeconfig;
+    this.deploySettings = {
+      registry: credentials["hostingRegistry"],
+      domain: credentials["hostingDomain"],
+    };
     // Node prices arrive from the parent cloud plugin through the peer
     // integration's credentialMappings, or from the optional field on a
     // standalone Kubernetes account. Absent means "no money", not "free".
@@ -311,6 +339,80 @@ export class KubernetesClient implements PluginClient {
     } catch {
       return "default";
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Hosting: the Deployment target (`manifest.deployTarget`, deploy-deployment.ts)
+  // -------------------------------------------------------------------------
+
+  private get deployCalls(): KubernetesDeployCalls {
+    const http = this.services?.http;
+    return {
+      k8s: <T>(path: string, init?: { method?: string; body?: unknown; contentType?: string }) =>
+        this.k8sFetch<T>(path, {
+          method: init?.method ?? "GET",
+          headers: {
+            "Content-Type": init?.contentType ?? "application/json",
+            Accept: "application/json",
+          },
+          ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+        }),
+      // Registries and release hosts are the user's, so through the host's
+      // service (its egress guard) when there is one.
+      http: (url, init) =>
+        hostFetch({ http }, url, {
+          method: init.method,
+          ...(init.headers ? { headers: init.headers } : {}),
+          ...(init.body ? { body: init.body as BodyInit } : {}),
+        }),
+      download: async (url: string) => {
+        // The build artifact is the host's own short-lived URL.
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`Downloading the artifact failed: ${res.status}`);
+        return new Uint8Array(await res.arrayBuffer());
+      },
+    };
+  }
+
+  /** The `hostingRegistry` picker's options: registries the cluster already pulls from. */
+  listHostingRegistryOptions(): Promise<CredentialFieldOption[]> {
+    return hostingRegistryOptions(this.deployCalls);
+  }
+
+  /** The `hostingDomain` picker's options: wildcard domains the cluster's Ingresses serve. */
+  listHostingDomainOptions(): Promise<CredentialFieldOption[]> {
+    return hostingDomainOptions(this.deployCalls);
+  }
+
+  deployPreflight(target: string, _region?: string): PluginEffect<DeployPreflightResult> {
+    return attempt(() => deploymentPreflight(this.deployCalls, this.deploySettings, target));
+  }
+
+  deployVersion(spec: DeploySpec): PluginEffect<DeployedVersion> {
+    return attempt(() => deploymentDeployVersion(this.deployCalls, this.deploySettings, spec));
+  }
+
+  deployInvokeDetails(version: DeployedVersion): PluginEffect<DeployInvokeDetails> {
+    return attempt(async () => deploymentInvokeDetails(version));
+  }
+
+  deployPromote(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => deploymentPromote(this.deployCalls, version));
+  }
+
+  deployPrune(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => deploymentPrune(this.deployCalls, version));
+  }
+
+  deployTeardown(target: string, region: string, name: string): PluginEffect<void> {
+    return attempt(() => deploymentTeardown(this.deployCalls, target, region, name));
+  }
+
+  deployListTagged(
+    tagKey: string,
+    regions: readonly string[],
+  ): PluginEffect<DeployTaggedVersion[]> {
+    return attempt(() => deploymentListTagged(this.deployCalls, tagKey, regions));
   }
 
   ciPreflight(kind: CiExecutorKind, region?: string): PluginEffect<CiPreflightResult> {

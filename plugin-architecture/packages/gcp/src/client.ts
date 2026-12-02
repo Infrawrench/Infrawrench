@@ -76,6 +76,27 @@ import {
   gcpCiTeardown,
 } from "./ci-executor.js";
 import type { GcpCiCalls } from "./ci-shared.js";
+import {
+  cloudRunDeployVersion,
+  cloudRunInvokeDetails,
+  cloudRunListTagged,
+  cloudRunPreflight,
+  cloudRunPromote,
+  cloudRunPrune,
+  cloudRunRouterCredentials,
+  cloudRunTeardown,
+  type GcpDeployCalls,
+  type GcpDeployMethod,
+} from "./deploy-cloud-run.js";
+import {
+  pushOciImage,
+  type DeployInvokeDetails,
+  type DeployPreflightResult,
+  type DeployRouterCredentials,
+  type DeploySpec,
+  type DeployTaggedVersion,
+  type DeployedVersion,
+} from "@infrawrench/plugin-base";
 import { gkeCiToken, lendGcpToken, tokenFromGenerate } from "./ci-credential.js";
 import {
   buildCostEstimate,
@@ -1403,6 +1424,79 @@ export class GcpClient implements PluginClient {
 
   ciListTagged(tagKey: string, regions: readonly string[]): PluginEffect<CiTaggedCompute[]> {
     return attempt(() => gcpCiListTagged(this.ciCalls, tagKey, regions));
+  }
+
+  /** Everything a hosting deploy calls Google through (`deploy-cloud-run.ts`), bound to this connection. */
+  private get deployCalls(): GcpDeployCalls {
+    const call = async <T>(method: GcpDeployMethod, url: string, body?: unknown) => {
+      const send = async (tok: string) =>
+        this.request(url, {
+          method,
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+      let res = await send(await this.token());
+      if (res.status === 401) {
+        invalidateAccessToken(this.key);
+        res = await send(await this.token());
+      }
+      if (!res.ok) throw gcpApiError(res.status, url, await res.text(), this.project);
+      const text = await res.text();
+      return (text ? JSON.parse(text) : {}) as T;
+    };
+    return {
+      project: this.project,
+      clientEmail: this.key.client_email,
+      call,
+      accessToken: () => this.token(),
+      // The build artifact is the host's own short-lived URL, not Google's, so
+      // it is fetched directly rather than through a bastion's Google-only egress.
+      download: async (url) => {
+        const res = await globalThis.fetch(url);
+        if (!res.ok) throw new Error(`Downloading the artifact failed: ${res.status}`);
+        return new Uint8Array(await res.arrayBuffer());
+      },
+      pushImage: (target, image) =>
+        pushOciImage((url, init) => this.request(url, init), target, image),
+    };
+  }
+
+  deployPreflight(target: string, region?: string): PluginEffect<DeployPreflightResult> {
+    return attempt(() => cloudRunPreflight(this.deployCalls, target, region));
+  }
+
+  deployVersion(spec: DeploySpec): PluginEffect<DeployedVersion> {
+    return attempt(() => cloudRunDeployVersion(this.deployCalls, spec));
+  }
+
+  deployInvokeDetails(version: DeployedVersion): PluginEffect<DeployInvokeDetails> {
+    return attempt(async () => cloudRunInvokeDetails(version));
+  }
+
+  deployPromote(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => cloudRunPromote(this.deployCalls, version));
+  }
+
+  deployPrune(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => cloudRunPrune(this.deployCalls, version));
+  }
+
+  deployTeardown(target: string, region: string, name: string): PluginEffect<void> {
+    return attempt(() => cloudRunTeardown(this.deployCalls, target, region, name));
+  }
+
+  deployListTagged(
+    tagKey: string,
+    regions: readonly string[],
+  ): PluginEffect<DeployTaggedVersion[]> {
+    return attempt(() => cloudRunListTagged(this.deployCalls, tagKey, regions));
+  }
+
+  deployRouterCredentials(version: DeployedVersion): PluginEffect<DeployRouterCredentials> {
+    return attempt(() => cloudRunRouterCredentials(this.deployCalls, version));
   }
 
   /** An access token for a CI job (`manifest.ciCredential`, `ci-credential.ts`). */

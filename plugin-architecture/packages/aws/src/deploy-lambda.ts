@@ -14,6 +14,7 @@
  * Everything AWS is reached through {@link AwsDeployCalls}, so tests run on a
  * fake with no network; `liveDeployCalls` binds it to a connection's keys.
  */
+import { AWS_REGIONS } from "./constants.js";
 import {
   DEPLOY_RELEASE_TAG,
   DEPLOY_TAG,
@@ -69,6 +70,7 @@ export const AWS_DEPLOY_TARGET = {
       },
       typicalDeploySeconds: 60,
       memoryOptionsMb: LAMBDA_MEMORY_OPTIONS_MB,
+      regions: AWS_REGIONS,
     },
   ],
   helpLink: {

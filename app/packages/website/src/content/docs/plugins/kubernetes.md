@@ -140,6 +140,30 @@ jobs:
 
 A CoreWeave CKS, EKS, GKE, AKS or DOKS cluster runs jobs the same way, either connected as a Kubernetes connection with its kubeconfig, or straight from its cloud connection: grant the cluster to CI as a Kubernetes connection, switch on running jobs on it (and, separately, lending it), and name it by its name in pipelines (`cloud: { provider: kubernetes, kind: cluster, connection: gke-prod }`, `connections: [gke-prod]`). See [a cluster or database in a cloud account](../features/ci.md#a-cluster-or-database-in-a-cloud-account).
 
+## Hosting
+
+A Kubernetes connection can be a deploy target for Infrawrench Hosting: each release of a service runs as a Deployment on the cluster, and Infrawrench's router sends it the service's requests. A build's container image runs unchanged.
+
+The router runs on Cloudflare and reaches a release only over HTTPS on a public hostname, so the cluster needs two things, both set on the connection:
+
+- **Hosting registry**: where images are pushed. The picker lists the registries the cluster already pulls from with a `kubernetes.io/dockerconfigjson` secret, with the paths its running images use. The image is pushed with that secret's credentials, so they need push access, and the secret is copied into the project's namespace for pulling.
+- **Hosting domain**: a wildcard domain an ingress controller already serves. The picker lists the `*.<domain>` hosts in your Ingresses' TLS settings. Each release gets an Ingress for `<release>.<domain>`, so `*.<domain>` has to resolve to the ingress controller, and the controller's default certificate has to cover it (no certificate is copied into Infrawrench's namespaces).
+
+Each project gets a namespace of its own, `iw-<project>`, created on first deploy and labelled as Infrawrench Hosting's; a namespace by that name that Infrawrench didn't make is left alone and the deploy stops. Each release is a Deployment, a Service, an Ingress and a Secret with its variables, all labelled with the service and the release, so a deploy that is retried creates nothing new. The image is referenced by digest. A deploy waits for the Deployment to be ready and for the release to answer its health check through the Ingress.
+
+Promoting a release points a stable Service, named after the service, at its pods, for clients inside the cluster that don't go through the router. Old releases are pruned, but never the one the stable Service selects. Removing the service deletes its objects in every hosting namespace, and deletes the namespace only when nothing else is in it; anything that isn't Infrawrench Hosting's keeps the namespace in place.
+
+- **Limits** come from the ingress controller. Each Ingress carries ingress-nginx's annotations raising its defaults to a 100 MB request body and an hour per request; another controller uses its own settings. WebSockets and streamed responses work. Memory can be set from 128 MB to 16 GB, as both the request and the limit.
+- **Architecture**: a multi-platform image is pushed for the architecture most of the cluster's nodes run.
+- The app's pods get no service account token and no service environment variables. `PORT` is set to the port the service listens on, unless you set it yourself.
+
+Choosing the target checks the connection's permissions with access reviews and names any that are missing, and checks that the registry accepts the pull secret's credentials; it writes nothing. The connection needs, cluster-wide:
+
+- `get`, `list`, `create` and `delete` on `namespaces`, `deployments.apps` and `ingresses.networking.k8s.io`.
+- `get`, `list`, `create`, `patch` and `delete` on `services`.
+- `get`, `list`, `create`, `update` and `delete` on `secrets`.
+- `list` on `nodes` and `pods`, for the architecture and the registry picker. Removing a service also lists the other kinds a namespace can hold (StatefulSets, DaemonSets, Jobs, CronJobs, ConfigMaps, ServiceAccounts, PersistentVolumeClaims, Roles and RoleBindings); a namespace with a kind it can't list is kept.
+
 ## Tips and limits
 
 - In the web app, terminals and port forwards go through Infrawrench's servers. Long sessions are fine, but heavy streaming over days (a continuous log tail, say) may reconnect.

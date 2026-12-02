@@ -9,6 +9,7 @@ import { GCP_FOCUS } from "./focus-services.js";
 import { GcpClient } from "./client.js";
 import { GCP_CI_CREDENTIAL } from "./ci-credential.js";
 import { GCP_CI_EXECUTOR } from "./ci-executor.js";
+import { GCP_DEPLOY_TARGET } from "./deploy-cloud-run.js";
 import { parseStatusFeed, statusFeed } from "./status-feed.js";
 import { gcpPriceCatalog } from "./price-catalog.js";
 import { gcpPreflight, buildGcpPolicyTemplate } from "./preflight.js";
@@ -76,7 +77,8 @@ import { GCP_JIT_ACCESS } from "./jit-access.js";
 
 export const manifest = {
   id: "gcp",
-  egressHosts: ["*.googleapis.com", "*.google.com"],
+  // `*.pkg.dev`: Artifact Registry's Docker hosts, where hosted services' images go.
+  egressHosts: ["*.googleapis.com", "*.google.com", "*.pkg.dev"],
   displayName: "Google Cloud",
   logoSvg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
     <rect width="100" height="100" rx="12" fill="#4285F4"/>
@@ -197,6 +199,10 @@ export const manifest = {
   // An access token for a CI job's `connections:`, never the key. See
   // `ci-credential.ts`.
   ciCredential: GCP_CI_CREDENTIAL,
+  // Hosted services on Cloud Run, reached by the router with a Google ID
+  // token for a per-connection account that may only invoke them. Needs the
+  // permissions `deployPreflight` names. See `deploy-cloud-run.ts`.
+  deployTarget: GCP_DEPLOY_TARGET,
 } satisfies PluginManifest;
 
 export type Credentials = CredentialsOf<typeof manifest>;

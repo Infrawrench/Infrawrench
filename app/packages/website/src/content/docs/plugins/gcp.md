@@ -177,6 +177,32 @@ The Compute Engine, Cloud Run Admin and Cloud Build APIs must be enabled for the
 
 With **Lend its credentials to jobs** switched on, a job that names the connection in `connections:` gets an access token for its service account, never the key: `gcloud` reads it through `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, Terraform through `GOOGLE_OAUTH_ACCESS_TOKEN`, and `CLOUDSDK_CORE_PROJECT` names the project. A token lasts an hour. For longer runs, allow the account longer tokens with the organization policy `constraints/iam.allowServiceAccountCredentialLifetimeExtension` and give it `roles/iam.serviceAccountTokenCreator` on itself; the token then lasts as long as the run may. See [Connections](../features/ci.md#connections).
 
+## Hosting
+
+A Google Cloud connection can be a deploy target for Infrawrench Hosting: each service runs as a Cloud Run service in the project, and Infrawrench's router sends it the service's requests. A build's container image runs unchanged; it must have a `linux/amd64` image, which is what Cloud Run runs.
+
+Each service gets one Cloud Run service, named after the Infrawrench service and labelled as Infrawrench Hosting's. Every release is one revision of it, named after the release, so a deploy that is retried creates nothing new. A new revision gets no traffic and a tag of its own, which gives it its own URL; the router sends a release's requests to that URL, so the release being promoted and the one before it both answer while clients move over. Promoting a release sends all of the service's traffic to its revision and keeps every tag. Old revisions are pruned with their tag and image, but never a revision that takes any traffic. The first release of a service is the exception: Cloud Run always sends a service's traffic somewhere, so it serves from the start.
+
+- **Images** are pushed to an Artifact Registry repository named `iw-hosting` in the service's region, made on first use, under the service's name. Revisions run the image by its digest. A start command is used only when the image has no entrypoint or command of its own.
+- **Health checks**: a service with a health check path gets a startup probe on it; a revision that doesn't answer within two minutes never becomes ready, and the deploy fails before it can be promoted.
+- **Variables** are set on the container. Cloud Run sets `PORT`, `K_SERVICE`, `K_REVISION` and `K_CONFIGURATION` itself and refuses them, along with names that are empty, contain `=` or start with `X_GOOGLE_`.
+- **Limits**: a request body can be at most 32 MiB (the router talks HTTP/1), a request can run for at most 60 minutes, responses stream, and WebSockets work for as long as the request timeout. Memory can be set from 512 MiB to 32 GiB; the vCPUs follow it (1 up to 4 GiB, 2 up to 8 GiB, 4 up to 16 GiB, 6 up to 24 GiB, 8 above).
+
+The services keep Cloud Run's invoker check on, so nothing reaches a revision without a token. Infrawrench creates two service accounts on first use, neither with any role in the project:
+
+- `iw-hosting-run` is the account revisions run as, instead of the project's default compute account (which usually holds Editor). Grant it what your app needs to call other Google Cloud APIs, and nothing more.
+- `iw-router-<id>`, one per connection, is the account the router reaches services as. It is given `roles/run.invoker` on each hosted service and nothing else, and the connection's own service account is given "Service Account OpenID Connect Identity Token Creator" on it alone. Each time the router asks, the connection mints a Google ID token for it that lasts one hour and names the service as its audience.
+
+A new account or grant can take a minute or so to reach Google's token service and Cloud Run, so the first requests after a first deploy may wait or answer 403 briefly. Removing the service deletes the Cloud Run service with every revision and its images and, once no hosted service is left in the project, both accounts.
+
+Choosing the target checks the connection's permissions on the project and names any that are missing, along with any API that is switched off (Cloud Run Admin, Artifact Registry, IAM and IAM Service Account Credentials). The connection needs:
+
+- **Cloud Run**: `run.services.create`, `run.services.get`, `run.services.update`, `run.services.delete`, `run.services.list`, `run.services.getIamPolicy`, `run.services.setIamPolicy`, `run.revisions.get`, `run.revisions.list`, `run.revisions.delete`, `run.operations.get` and `run.locations.list`.
+- **Artifact Registry**: `artifactregistry.repositories.create`, `artifactregistry.repositories.get`, `artifactregistry.repositories.uploadArtifacts`, `artifactregistry.repositories.deleteArtifacts`, `artifactregistry.versions.delete` and `artifactregistry.packages.delete`.
+- **IAM**: `iam.serviceAccounts.get`, `iam.serviceAccounts.create`, `iam.serviceAccounts.delete`, `iam.serviceAccounts.actAs`, `iam.serviceAccounts.getIamPolicy` and `iam.serviceAccounts.setIamPolicy`.
+
+The predefined roles Cloud Run Admin, Artifact Registry Administrator and Service Account Admin plus Service Account User cover all of them.
+
 ## Tips and limits
 
 - Service account keys never expire on Google's side, but rotating them is good practice. Paste a new key any time.

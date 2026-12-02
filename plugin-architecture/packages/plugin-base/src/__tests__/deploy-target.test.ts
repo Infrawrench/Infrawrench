@@ -75,6 +75,12 @@ describe("deployTargetProblems", () => {
     ]);
     // An HTTP target is reached without credentials.
     expect(problems({ targets: [service] }, withoutCredentials)).toEqual([]);
+    // A bearer-http target needs a token from somewhere.
+    expect(
+      problems({ targets: [{ ...service, invoke: "bearer-http" }] }, withoutCredentials),
+    ).toEqual([
+      "deployTarget.targets[service].invoke is bearer-http but the client has no deployRouterCredentials()",
+    ]);
   });
 
   it("refuses limits a route table could not be checked against", () => {
@@ -145,5 +151,10 @@ describe("deployTarget in MANIFEST_REQUIREMENTS", () => {
     expect(empty.success).toBe(false);
     const none = validate(pluginManifestSchema, { ...manifest, deployTarget: { targets: [] } });
     expect(none.success).toBe(false);
+    const bearer = validate(pluginManifestSchema, {
+      ...manifest,
+      deployTarget: { targets: [{ ...service, invoke: "bearer-http" }] },
+    });
+    expect(bearer.success ? [] : bearer.issues).toEqual([]);
   });
 });
