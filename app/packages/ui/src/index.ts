@@ -489,6 +489,8 @@ export {
   servicesTabTarget,
   deliveryTabTarget,
   ciTabTarget,
+  hostingTabTarget,
+  projectTabTarget,
   dnsTabTarget,
   iacTabTarget,
   environmentDiffTabTarget,
@@ -1621,3 +1623,6 @@ export {
 
 /** Migration estimates: what a service or a set of resources would cost on another provider. */
 export * from "./migration-estimates/index.js";
+
+/** Hosting: projects, environments and the deploy canvas. */
+export * from "./hosting/index.js";

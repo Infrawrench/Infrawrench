@@ -3,6 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useRouterState } from "@tanstack/react-router";
 import {
   WorkspaceTabsViewport as BaseViewport,
+  getWorkspaceTabId,
   lazyPanel,
   useUIStore,
   workspaceTabTargetsEqual,
@@ -46,6 +47,8 @@ import {
   offboardingTabTarget,
   slosTabTarget,
   ciTabTarget,
+  hostingTabTarget,
+  projectTabTarget,
   servicesTabTarget,
   invoicesTabTarget,
   workflowsTabTarget,
@@ -179,6 +182,12 @@ const WebDeliveryPanel = lazyPanel(() =>
   import("./WebDeliveryPanel").then((m) => m.WebDeliveryPanel),
 );
 const WebCiPanel = lazyPanel(() => import("./WebCiPanel").then((m) => m.WebCiPanel));
+const WebHostingPanel = lazyPanel(() =>
+  import("./WebHostingPanels").then((m) => m.WebHostingPanel),
+);
+const WebProjectPanel = lazyPanel(() =>
+  import("./WebHostingPanels").then((m) => m.WebProjectPanel),
+);
 const WebEnvironmentsPanel = lazyPanel(() =>
   import("./WebEnvironmentsPanel").then((m) => m.WebEnvironmentsPanel),
 );
@@ -1081,6 +1090,44 @@ function renderPanel(tab: WorkspaceTab, orgId: string, navigate: ReturnType<type
           onSelectRun={(runId) =>
             void navigate(getWorkspaceNavigateArgs(ciTabTarget(runId ?? undefined)))
           }
+        />
+      );
+    case "hosting":
+      return (
+        <WebHostingPanel
+          key={orgId}
+          orgId={orgId}
+          onOpenProject={(projectId) =>
+            void navigate(getWorkspaceNavigateArgs(projectTabTarget(projectId)))
+          }
+        />
+      );
+    case "project":
+      return (
+        <WebProjectPanel
+          key={`${orgId}:${t.projectId}`}
+          orgId={orgId}
+          projectId={t.projectId}
+          environmentId={t.environmentId}
+          // The URL owns which environment shows, the SLOs rule.
+          onEnvironmentChange={(environmentId) =>
+            void navigate(
+              getWorkspaceNavigateArgs(projectTabTarget(t.projectId, environmentId), true),
+            )
+          }
+          onOpenResource={(ref) =>
+            void navigate(
+              getWorkspaceNavigateArgs(
+                resourceTabTarget(ref.accountId, ref.resourceId, ref.pluginId, ref.resourceTypeId),
+              ),
+            )
+          }
+          onProjectDeleted={() => {
+            const { workspaceTabs, closeWorkspaceTab } = useUIStore.getState();
+            const id = getWorkspaceTabId(projectTabTarget(t.projectId));
+            if (workspaceTabs.some((tab) => tab.id === id)) closeWorkspaceTab(id);
+            void navigate(getWorkspaceNavigateArgs(hostingTabTarget()));
+          }}
         />
       );
     case "chat":

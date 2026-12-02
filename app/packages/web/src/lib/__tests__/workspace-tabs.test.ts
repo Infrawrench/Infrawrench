@@ -251,6 +251,24 @@ describe("getWorkspaceNavigateArgs", () => {
     });
   });
 
+  it("returns hosting route args, the project as a path segment and its environment as a query value", () => {
+    expect(getWorkspaceNavigateArgs({ kind: "hosting" })).toEqual({
+      to: "/org/$orgId/hosting",
+      params: { orgId: "test-org" },
+    });
+    expect(getWorkspaceNavigateArgs({ kind: "project", projectId: "p-1" })).toEqual({
+      to: "/org/$orgId/hosting/$projectId",
+      params: { orgId: "test-org", projectId: "p-1" },
+    });
+    expect(
+      getWorkspaceNavigateArgs({ kind: "project", projectId: "p-1", environmentId: "env-2" }),
+    ).toEqual({
+      to: "/org/$orgId/hosting/$projectId",
+      params: { orgId: "test-org", projectId: "p-1" },
+      search: { environment: "env-2" },
+    });
+  });
+
   it("returns delivery route args", () => {
     expect(getWorkspaceNavigateArgs({ kind: "delivery" })).toEqual({
       to: "/org/$orgId/delivery",
@@ -736,6 +754,21 @@ describe("syncWorkspaceRouteFromPath", () => {
 
   it("parses the delivery path", () => {
     expect(syncWorkspaceRouteFromPath("/org/myorg/delivery")).toEqual({ kind: "delivery" });
+  });
+
+  it("parses the hosting paths, a project per tab with its environment", () => {
+    expect(syncWorkspaceRouteFromPath("/org/myorg/hosting")).toEqual({ kind: "hosting" });
+    expect(syncWorkspaceRouteFromPath("/org/myorg/hosting/p-1", undefined, "")).toEqual({
+      kind: "project",
+      projectId: "p-1",
+    });
+    expect(
+      syncWorkspaceRouteFromPath("/org/myorg/hosting/p-1", undefined, "?environment=env-2"),
+    ).toEqual({ kind: "project", projectId: "p-1", environmentId: "env-2" });
+    // A value the router JSON-quoted reads back without its quotes.
+    expect(
+      syncWorkspaceRouteFromPath("/org/myorg/hosting/p-1", undefined, "?environment=%2242%22"),
+    ).toEqual({ kind: "project", projectId: "p-1", environmentId: "42" });
   });
 
   it("parses the ci paths", () => {

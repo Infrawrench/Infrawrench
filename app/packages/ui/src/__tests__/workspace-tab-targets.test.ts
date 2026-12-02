@@ -28,6 +28,8 @@ import {
   slosTabTarget,
   servicesTabTarget,
   deliveryTabTarget,
+  hostingTabTarget,
+  projectTabTarget,
   workflowsTabTarget,
   environmentsTabTarget,
   envFilesTabTarget,
@@ -400,6 +402,41 @@ describe("invoices tab identity", () => {
 
   it("is never equal to another kind", () => {
     expect(workspaceTabTargetsEqual(invoicesTabTarget(), { kind: "cost-reports" })).toBe(false);
+  });
+});
+
+describe("hosting tab identity", () => {
+  it("is one Hosting tab and one tab per project", () => {
+    expect(hostingTabTarget()).toEqual({ kind: "hosting" });
+    expect(getWorkspaceTabId(hostingTabTarget())).toBe("hosting");
+    expect(projectTabTarget("p-1")).toEqual({ kind: "project", projectId: "p-1" });
+    expect(projectTabTarget("p-1", "env-2")).toEqual({
+      kind: "project",
+      projectId: "p-1",
+      environmentId: "env-2",
+    });
+    // The environment is remembered state: the same tab whatever it shows.
+    expect(getWorkspaceTabId(projectTabTarget("p-1"))).toBe("project:p-1");
+    expect(getWorkspaceTabId(projectTabTarget("p-1", "env-2"))).toBe("project:p-1");
+    expect(getWorkspaceTabId(projectTabTarget("p-2"))).toBe("project:p-2");
+  });
+
+  it("has fallback titles", () => {
+    expect(getWorkspaceTabFallbackTitle(hostingTabTarget())).toBe("Hosting");
+    expect(getWorkspaceTabFallbackTitle(projectTabTarget("p-1"))).toBe("Project");
+  });
+
+  it("compares the environment so the route sync records it", () => {
+    expect(workspaceTabTargetsEqual(hostingTabTarget(), hostingTabTarget())).toBe(true);
+    expect(workspaceTabTargetsEqual(projectTabTarget("p-1"), projectTabTarget("p-1"))).toBe(true);
+    expect(
+      workspaceTabTargetsEqual(projectTabTarget("p-1", "e"), projectTabTarget("p-1", "e")),
+    ).toBe(true);
+    expect(workspaceTabTargetsEqual(projectTabTarget("p-1"), projectTabTarget("p-1", "e"))).toBe(
+      false,
+    );
+    expect(workspaceTabTargetsEqual(projectTabTarget("p-1"), projectTabTarget("p-2"))).toBe(false);
+    expect(workspaceTabTargetsEqual(projectTabTarget("p-1"), hostingTabTarget())).toBe(false);
   });
 });
 

@@ -85,7 +85,7 @@ export const PRODUCTS: readonly ProductDef[] = [
   {
     id: "delivery",
     name: PRODUCT_NAMES.delivery,
-    tools: ["ci", "git", "delivery", "environments", "env-files", "environment-diff"],
+    tools: ["ci", "hosting", "git", "delivery", "environments", "env-files", "environment-diff"],
   },
   {
     id: "automation",
@@ -113,6 +113,8 @@ interface TabTargetLike {
  */
 export function toolKeyForTabTarget(target: TabTargetLike | undefined): string | undefined {
   if (!target) return undefined;
+  // A Hosting project's tab belongs to the Hosting tool.
+  if (target.kind === "project") return "hosting";
   return productForTool(target.kind) ? target.kind : undefined;
 }
 

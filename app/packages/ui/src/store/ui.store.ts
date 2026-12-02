@@ -95,6 +95,13 @@ export type WorkspaceTabTarget =
    * the open run, so reactivation and reload return to it.
    */
   | { kind: "ci"; runId?: string }
+  /** Hosting: the organization's projects. Single-instance, no state. */
+  | { kind: "hosting" }
+  /**
+   * One Hosting project's canvas, a tab per project, remembering the
+   * environment it shows so reactivation and reload return to it.
+   */
+  | { kind: "project"; projectId: string; environmentId?: string }
   | { kind: "workflows"; workflowId?: string }
   | { kind: "settings"; section?: string }
   | { kind: "chat"; conversationId?: string }
@@ -277,6 +284,12 @@ export function getWorkspaceTabId(target: WorkspaceTabTarget): string {
       return "delivery";
     case "ci":
       return "ci";
+    case "hosting":
+      return "hosting";
+    case "project":
+      // Keyed by project, not environment: switching environments retargets
+      // the open tab.
+      return `project:${target.projectId}`;
     case "workflows":
       // Not keyed by workflow: opening a second workflow should retarget the
       // open Workflows tab rather than pile up a tab per workflow. The id on
@@ -394,6 +407,11 @@ export function getWorkspaceTabFallbackTitle(target: WorkspaceTabTarget): string
       return "Delivery";
     case "ci":
       return "CI";
+    case "hosting":
+      return "Hosting";
+    // Replaced by the project's name once it loads.
+    case "project":
+      return "Project";
     case "workflows":
       return "Workflows";
     case "settings":
@@ -473,6 +491,15 @@ export function workspaceTabTargetsEqual(a: WorkspaceTabTarget, b: WorkspaceTabT
     case "ci":
       // And again for the open run.
       return a.runId === (b as { runId?: string }).runId;
+    case "hosting":
+      return true;
+    case "project":
+      // One tab per project, the environment compared so the route sync
+      // records which one the tab shows.
+      return (
+        a.projectId === (b as { projectId: string }).projectId &&
+        a.environmentId === (b as { environmentId?: string }).environmentId
+      );
     case "services": {
       // Same trick again, over both the open service and the view.
       const other = b as { serviceId?: string; view?: "scorecards" };

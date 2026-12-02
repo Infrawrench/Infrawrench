@@ -38,6 +38,7 @@ import { Route as OrgOrgIdExpiringRouteImport } from './routes/org.$orgId.expiri
 import { Route as OrgOrgIdGraphRouteImport } from './routes/org.$orgId.graph'
 import { Route as OrgOrgIdHeartbeatsRouteImport } from './routes/org.$orgId.heartbeats'
 import { Route as OrgOrgIdHomeRouteImport } from './routes/org.$orgId.home'
+import { Route as OrgOrgIdHostingRouteImport } from './routes/org.$orgId.hosting'
 import { Route as OrgOrgIdIacRouteImport } from './routes/org.$orgId.iac'
 import { Route as OrgOrgIdIncidentsRouteImport } from './routes/org.$orgId.incidents'
 import { Route as OrgOrgIdInvoicesRouteImport } from './routes/org.$orgId.invoices'
@@ -73,6 +74,7 @@ import { Route as OrgOrgIdCostCanvasesCanvasIdRouteImport } from './routes/org.$
 import { Route as OrgOrgIdCostReportsReportIdRouteImport } from './routes/org.$orgId.cost-reports.$reportId'
 import { Route as OrgOrgIdDashboardDashboardIdRouteImport } from './routes/org.$orgId.dashboard.$dashboardId'
 import { Route as OrgOrgIdHomeProductIdRouteImport } from './routes/org.$orgId.home.$productId'
+import { Route as OrgOrgIdHostingProjectIdRouteImport } from './routes/org.$orgId.hosting.$projectId'
 import { Route as OrgOrgIdIncidentsIncidentIdRouteImport } from './routes/org.$orgId.incidents.$incidentId'
 import { Route as OrgOrgIdInvoicesInvoiceIdRouteImport } from './routes/org.$orgId.invoices.$invoiceId'
 import { Route as OrgOrgIdK8sEfficiencyReportIdRouteImport } from './routes/org.$orgId.k8s-efficiency.$reportId'
@@ -265,6 +267,11 @@ const OrgOrgIdHomeRoute = OrgOrgIdHomeRouteImport.update({
   path: '/home',
   getParentRoute: () => OrgOrgIdRoute,
 } as any)
+const OrgOrgIdHostingRoute = OrgOrgIdHostingRouteImport.update({
+  id: '/hosting',
+  path: '/hosting',
+  getParentRoute: () => OrgOrgIdRoute,
+} as any)
 const OrgOrgIdIacRoute = OrgOrgIdIacRouteImport.update({
   id: '/iac',
   path: '/iac',
@@ -447,6 +454,12 @@ const OrgOrgIdHomeProductIdRoute = OrgOrgIdHomeProductIdRouteImport.update({
   path: '/$productId',
   getParentRoute: () => OrgOrgIdHomeRoute,
 } as any)
+const OrgOrgIdHostingProjectIdRoute =
+  OrgOrgIdHostingProjectIdRouteImport.update({
+    id: '/$projectId',
+    path: '/$projectId',
+    getParentRoute: () => OrgOrgIdHostingRoute,
+  } as any)
 const OrgOrgIdIncidentsIncidentIdRoute =
   OrgOrgIdIncidentsIncidentIdRouteImport.update({
     id: '/$incidentId',
@@ -736,6 +749,7 @@ export interface FileRoutesByFullPath {
   '/org/$orgId/graph': typeof OrgOrgIdGraphRoute
   '/org/$orgId/heartbeats': typeof OrgOrgIdHeartbeatsRoute
   '/org/$orgId/home': typeof OrgOrgIdHomeRouteWithChildren
+  '/org/$orgId/hosting': typeof OrgOrgIdHostingRouteWithChildren
   '/org/$orgId/iac': typeof OrgOrgIdIacRoute
   '/org/$orgId/incidents': typeof OrgOrgIdIncidentsRouteWithChildren
   '/org/$orgId/invoices': typeof OrgOrgIdInvoicesRouteWithChildren
@@ -771,6 +785,7 @@ export interface FileRoutesByFullPath {
   '/org/$orgId/cost-reports/$reportId': typeof OrgOrgIdCostReportsReportIdRoute
   '/org/$orgId/dashboard/$dashboardId': typeof OrgOrgIdDashboardDashboardIdRoute
   '/org/$orgId/home/$productId': typeof OrgOrgIdHomeProductIdRoute
+  '/org/$orgId/hosting/$projectId': typeof OrgOrgIdHostingProjectIdRoute
   '/org/$orgId/incidents/$incidentId': typeof OrgOrgIdIncidentsIncidentIdRoute
   '/org/$orgId/invoices/$invoiceId': typeof OrgOrgIdInvoicesInvoiceIdRoute
   '/org/$orgId/k8s-efficiency/$reportId': typeof OrgOrgIdK8sEfficiencyReportIdRoute
@@ -846,6 +861,7 @@ export interface FileRoutesByTo {
   '/org/$orgId/graph': typeof OrgOrgIdGraphRoute
   '/org/$orgId/heartbeats': typeof OrgOrgIdHeartbeatsRoute
   '/org/$orgId/home': typeof OrgOrgIdHomeRouteWithChildren
+  '/org/$orgId/hosting': typeof OrgOrgIdHostingRouteWithChildren
   '/org/$orgId/iac': typeof OrgOrgIdIacRoute
   '/org/$orgId/incidents': typeof OrgOrgIdIncidentsRouteWithChildren
   '/org/$orgId/invoices': typeof OrgOrgIdInvoicesRouteWithChildren
@@ -880,6 +896,7 @@ export interface FileRoutesByTo {
   '/org/$orgId/cost-reports/$reportId': typeof OrgOrgIdCostReportsReportIdRoute
   '/org/$orgId/dashboard/$dashboardId': typeof OrgOrgIdDashboardDashboardIdRoute
   '/org/$orgId/home/$productId': typeof OrgOrgIdHomeProductIdRoute
+  '/org/$orgId/hosting/$projectId': typeof OrgOrgIdHostingProjectIdRoute
   '/org/$orgId/incidents/$incidentId': typeof OrgOrgIdIncidentsIncidentIdRoute
   '/org/$orgId/invoices/$invoiceId': typeof OrgOrgIdInvoicesInvoiceIdRoute
   '/org/$orgId/k8s-efficiency/$reportId': typeof OrgOrgIdK8sEfficiencyReportIdRoute
@@ -958,6 +975,7 @@ export interface FileRoutesById {
   '/org/$orgId/graph': typeof OrgOrgIdGraphRoute
   '/org/$orgId/heartbeats': typeof OrgOrgIdHeartbeatsRoute
   '/org/$orgId/home': typeof OrgOrgIdHomeRouteWithChildren
+  '/org/$orgId/hosting': typeof OrgOrgIdHostingRouteWithChildren
   '/org/$orgId/iac': typeof OrgOrgIdIacRoute
   '/org/$orgId/incidents': typeof OrgOrgIdIncidentsRouteWithChildren
   '/org/$orgId/invoices': typeof OrgOrgIdInvoicesRouteWithChildren
@@ -993,6 +1011,7 @@ export interface FileRoutesById {
   '/org/$orgId/cost-reports/$reportId': typeof OrgOrgIdCostReportsReportIdRoute
   '/org/$orgId/dashboard/$dashboardId': typeof OrgOrgIdDashboardDashboardIdRoute
   '/org/$orgId/home/$productId': typeof OrgOrgIdHomeProductIdRoute
+  '/org/$orgId/hosting/$projectId': typeof OrgOrgIdHostingProjectIdRoute
   '/org/$orgId/incidents/$incidentId': typeof OrgOrgIdIncidentsIncidentIdRoute
   '/org/$orgId/invoices/$invoiceId': typeof OrgOrgIdInvoicesInvoiceIdRoute
   '/org/$orgId/k8s-efficiency/$reportId': typeof OrgOrgIdK8sEfficiencyReportIdRoute
@@ -1072,6 +1091,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/graph'
     | '/org/$orgId/heartbeats'
     | '/org/$orgId/home'
+    | '/org/$orgId/hosting'
     | '/org/$orgId/iac'
     | '/org/$orgId/incidents'
     | '/org/$orgId/invoices'
@@ -1107,6 +1127,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/cost-reports/$reportId'
     | '/org/$orgId/dashboard/$dashboardId'
     | '/org/$orgId/home/$productId'
+    | '/org/$orgId/hosting/$projectId'
     | '/org/$orgId/incidents/$incidentId'
     | '/org/$orgId/invoices/$invoiceId'
     | '/org/$orgId/k8s-efficiency/$reportId'
@@ -1182,6 +1203,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/graph'
     | '/org/$orgId/heartbeats'
     | '/org/$orgId/home'
+    | '/org/$orgId/hosting'
     | '/org/$orgId/iac'
     | '/org/$orgId/incidents'
     | '/org/$orgId/invoices'
@@ -1216,6 +1238,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/cost-reports/$reportId'
     | '/org/$orgId/dashboard/$dashboardId'
     | '/org/$orgId/home/$productId'
+    | '/org/$orgId/hosting/$projectId'
     | '/org/$orgId/incidents/$incidentId'
     | '/org/$orgId/invoices/$invoiceId'
     | '/org/$orgId/k8s-efficiency/$reportId'
@@ -1293,6 +1316,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/graph'
     | '/org/$orgId/heartbeats'
     | '/org/$orgId/home'
+    | '/org/$orgId/hosting'
     | '/org/$orgId/iac'
     | '/org/$orgId/incidents'
     | '/org/$orgId/invoices'
@@ -1328,6 +1352,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/cost-reports/$reportId'
     | '/org/$orgId/dashboard/$dashboardId'
     | '/org/$orgId/home/$productId'
+    | '/org/$orgId/hosting/$projectId'
     | '/org/$orgId/incidents/$incidentId'
     | '/org/$orgId/invoices/$invoiceId'
     | '/org/$orgId/k8s-efficiency/$reportId'
@@ -1593,6 +1618,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OrgOrgIdHomeRouteImport
       parentRoute: typeof OrgOrgIdRoute
     }
+    '/org/$orgId/hosting': {
+      id: '/org/$orgId/hosting'
+      path: '/hosting'
+      fullPath: '/org/$orgId/hosting'
+      preLoaderRoute: typeof OrgOrgIdHostingRouteImport
+      parentRoute: typeof OrgOrgIdRoute
+    }
     '/org/$orgId/iac': {
       id: '/org/$orgId/iac'
       path: '/iac'
@@ -1837,6 +1869,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/org/$orgId/home/$productId'
       preLoaderRoute: typeof OrgOrgIdHomeProductIdRouteImport
       parentRoute: typeof OrgOrgIdHomeRoute
+    }
+    '/org/$orgId/hosting/$projectId': {
+      id: '/org/$orgId/hosting/$projectId'
+      path: '/$projectId'
+      fullPath: '/org/$orgId/hosting/$projectId'
+      preLoaderRoute: typeof OrgOrgIdHostingProjectIdRouteImport
+      parentRoute: typeof OrgOrgIdHostingRoute
     }
     '/org/$orgId/incidents/$incidentId': {
       id: '/org/$orgId/incidents/$incidentId'
@@ -2234,6 +2273,18 @@ const OrgOrgIdHomeRouteWithChildren = OrgOrgIdHomeRoute._addFileChildren(
   OrgOrgIdHomeRouteChildren,
 )
 
+interface OrgOrgIdHostingRouteChildren {
+  OrgOrgIdHostingProjectIdRoute: typeof OrgOrgIdHostingProjectIdRoute
+}
+
+const OrgOrgIdHostingRouteChildren: OrgOrgIdHostingRouteChildren = {
+  OrgOrgIdHostingProjectIdRoute: OrgOrgIdHostingProjectIdRoute,
+}
+
+const OrgOrgIdHostingRouteWithChildren = OrgOrgIdHostingRoute._addFileChildren(
+  OrgOrgIdHostingRouteChildren,
+)
+
 interface OrgOrgIdIncidentsRouteChildren {
   OrgOrgIdIncidentsIncidentIdRoute: typeof OrgOrgIdIncidentsIncidentIdRoute
 }
@@ -2448,6 +2499,7 @@ interface OrgOrgIdRouteChildren {
   OrgOrgIdGraphRoute: typeof OrgOrgIdGraphRoute
   OrgOrgIdHeartbeatsRoute: typeof OrgOrgIdHeartbeatsRoute
   OrgOrgIdHomeRoute: typeof OrgOrgIdHomeRouteWithChildren
+  OrgOrgIdHostingRoute: typeof OrgOrgIdHostingRouteWithChildren
   OrgOrgIdIacRoute: typeof OrgOrgIdIacRoute
   OrgOrgIdIncidentsRoute: typeof OrgOrgIdIncidentsRouteWithChildren
   OrgOrgIdInvoicesRoute: typeof OrgOrgIdInvoicesRouteWithChildren
@@ -2501,6 +2553,7 @@ const OrgOrgIdRouteChildren: OrgOrgIdRouteChildren = {
   OrgOrgIdGraphRoute: OrgOrgIdGraphRoute,
   OrgOrgIdHeartbeatsRoute: OrgOrgIdHeartbeatsRoute,
   OrgOrgIdHomeRoute: OrgOrgIdHomeRouteWithChildren,
+  OrgOrgIdHostingRoute: OrgOrgIdHostingRouteWithChildren,
   OrgOrgIdIacRoute: OrgOrgIdIacRoute,
   OrgOrgIdIncidentsRoute: OrgOrgIdIncidentsRouteWithChildren,
   OrgOrgIdInvoicesRoute: OrgOrgIdInvoicesRouteWithChildren,

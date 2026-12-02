@@ -188,6 +188,9 @@ async function validateWorkspaceTab(tab: WorkspaceTab): Promise<WorkspaceTab | n
     target.kind === "services" ||
     target.kind === "delivery" ||
     target.kind === "ci" ||
+    target.kind === "hosting" ||
+    // A project lives in the cloud; a deleted one shows its own error.
+    target.kind === "project" ||
     target.kind === "workflows" ||
     target.kind === "chat" ||
     target.kind === "settings"

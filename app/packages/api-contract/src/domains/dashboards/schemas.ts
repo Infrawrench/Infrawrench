@@ -354,6 +354,8 @@ const TAB_KINDS = [
   "services",
   "delivery",
   "ci",
+  "hosting",
+  "project",
   "workflows",
   "settings",
   "chat",
@@ -404,6 +406,13 @@ const TabTarget = Schema.Struct({
    * to invalidate the tab: an unknown run just shows its error.
    */
   runId: Schema.optionalKey(Uuid),
+  /** The Hosting project a `project` tab shows. The tab is dropped once the project is gone. */
+  projectId: Schema.optionalKey(Uuid),
+  /**
+   * Which environment a `project` tab was on. Omitted for production. Never
+   * used to invalidate the tab: a deleted environment lands on production.
+   */
+  environmentId: Schema.optionalKey(Uuid),
   /**
    * Which service the Services tab was last on. Omitted for the list and the
    * scorecards view. Never used to invalidate the tab: a deleted service just

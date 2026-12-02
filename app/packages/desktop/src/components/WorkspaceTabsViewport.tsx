@@ -198,6 +198,12 @@ const DesktopDeliveryPanel = lazyPanel(() =>
 const DesktopCiPanel = lazyPanel(() =>
   import("@/components/DesktopCiPanel").then((m) => m.DesktopCiPanel),
 );
+const DesktopHostingPanel = lazyPanel(() =>
+  import("@/components/DesktopHostingPanels").then((m) => m.DesktopHostingPanel),
+);
+const DesktopProjectPanel = lazyPanel(() =>
+  import("@/components/DesktopHostingPanels").then((m) => m.DesktopProjectPanel),
+);
 const DesktopEnvironmentsPanel = lazyPanel(() =>
   import("@/components/DesktopEnvironmentsPanel").then((m) => m.DesktopEnvironmentsPanel),
 );
@@ -932,6 +938,10 @@ function renderPanel(
       return <DesktopDeliveryPanel />;
     case "ci":
       return <DesktopCiPanel runId={t.runId} />;
+    case "hosting":
+      return <DesktopHostingPanel />;
+    case "project":
+      return <DesktopProjectPanel projectId={t.projectId} environmentId={t.environmentId} />;
     case "settings":
       return <DesktopSettingsPanel section={t.section ?? ""} />;
     case "chat":

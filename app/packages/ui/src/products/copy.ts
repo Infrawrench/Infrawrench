@@ -93,6 +93,7 @@ export function useToolDescriptions(): Record<string, string> {
       expiring: gt("Certificates, domains, tokens and passwords that are running out."),
       backups: gt("What is recoverable, and how old the newest backup is."),
       ci: gt("Pipelines on every push and pull request."),
+      hosting: gt("Apps deployed from your repositories, on our compute or in your accounts."),
       delivery: gt("How often, how fast and how safely you ship."),
       environments: gt("Short-lived copies of an environment, made from a template."),
       "env-files": gt("Each project's environment variables, committed as references."),

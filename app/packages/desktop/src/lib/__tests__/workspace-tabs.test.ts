@@ -328,6 +328,22 @@ describe("getWorkspaceNavigateArgs", () => {
     expect(getWorkspaceNavigateArgs({ kind: "delivery" })).toEqual({ to: "/delivery" });
   });
 
+  it("returns hosting route args, clearing ?environment= for production", () => {
+    expect(getWorkspaceNavigateArgs({ kind: "hosting" })).toEqual({ to: "/hosting" });
+    expect(getWorkspaceNavigateArgs({ kind: "project", projectId: "p-1" })).toEqual({
+      to: "/hosting/$projectId",
+      params: { projectId: "p-1" },
+      search: {},
+    });
+    expect(
+      getWorkspaceNavigateArgs({ kind: "project", projectId: "p-1", environmentId: "env-2" }),
+    ).toEqual({
+      to: "/hosting/$projectId",
+      params: { projectId: "p-1" },
+      search: { environment: "env-2" },
+    });
+  });
+
   it("returns query-monitors route args", () => {
     expect(getWorkspaceNavigateArgs({ kind: "query-monitors" })).toEqual({ to: "/query-monitors" });
   });
@@ -488,6 +504,19 @@ describe("syncWorkspaceRouteFromPath", () => {
 
   it("parses the delivery path", () => {
     expect(syncWorkspaceRouteFromPath("/delivery")).toEqual({ kind: "delivery" });
+  });
+
+  it("parses the hosting paths, a project per tab with its environment", () => {
+    expect(syncWorkspaceRouteFromPath("/hosting")).toEqual({ kind: "hosting" });
+    expect(syncWorkspaceRouteFromPath("/hosting/p-1")).toEqual({
+      kind: "project",
+      projectId: "p-1",
+    });
+    expect(syncWorkspaceRouteFromPath("/hosting/p-1", undefined, "?environment=env-2")).toEqual({
+      kind: "project",
+      projectId: "p-1",
+      environmentId: "env-2",
+    });
   });
 
   it("parses the ci path and its open run", () => {

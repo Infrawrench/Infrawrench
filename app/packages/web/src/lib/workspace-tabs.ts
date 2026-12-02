@@ -44,6 +44,8 @@ import {
   servicesTabTarget,
   deliveryTabTarget,
   ciTabTarget,
+  hostingTabTarget,
+  projectTabTarget,
   chatTabTarget,
   workflowsTabTarget,
   settingsTabTarget,
@@ -71,6 +73,8 @@ export {
   servicesTabTarget,
   deliveryTabTarget,
   ciTabTarget,
+  hostingTabTarget,
+  projectTabTarget,
   workflowsTabTarget,
   costReportsTabTarget,
   resourceReportsTabTarget,
@@ -339,6 +343,21 @@ export function getWorkspaceNavigateArgs(
             params: { orgId },
             ...(replace ? { replace: true } : {}),
           };
+    case "hosting":
+      return {
+        to: "/org/$orgId/hosting",
+        params: { orgId },
+        ...(replace ? { replace: true } : {}),
+      };
+    case "project":
+      // The project is a path segment; the environment it shows is a query
+      // value, absent for production.
+      return {
+        to: "/org/$orgId/hosting/$projectId",
+        params: { orgId, projectId: target.projectId },
+        ...(target.environmentId ? { search: { environment: target.environmentId } } : {}),
+        ...(replace ? { replace: true } : {}),
+      };
     case "dns":
       return {
         to: "/org/$orgId/dns",
@@ -754,6 +773,15 @@ export function syncWorkspaceRouteFromPath(
   }
   if (s[0] === "ci") {
     return ciTabTarget(s[1] ? decodeURIComponent(s[1]) : undefined);
+  }
+  if (s[0] === "hosting") {
+    // /hosting is the projects; /hosting/{id} one project, its own tab.
+    if (!s[1]) return hostingTabTarget();
+    const params = new URLSearchParams(
+      search ?? (typeof window === "undefined" ? "" : window.location.search),
+    );
+    const environment = params.get("environment")?.replace(/^"(.*)"$/, "$1") || undefined;
+    return projectTabTarget(decodeURIComponent(s[1]), environment);
   }
   if (s[0] === "dns") {
     return dnsTabTarget();

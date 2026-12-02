@@ -30,6 +30,7 @@ import { Route as ExpiringRouteImport } from './routes/expiring'
 import { Route as GraphRouteImport } from './routes/graph'
 import { Route as HeartbeatsRouteImport } from './routes/heartbeats'
 import { Route as HomeRouteImport } from './routes/home'
+import { Route as HostingRouteImport } from './routes/hosting'
 import { Route as IacRouteImport } from './routes/iac'
 import { Route as IncidentsRouteImport } from './routes/incidents'
 import { Route as InvoicesRouteImport } from './routes/invoices'
@@ -58,6 +59,7 @@ import { Route as WallboardRouteImport } from './routes/wallboard'
 import { Route as WorkflowsRouteImport } from './routes/workflows'
 import { Route as AccountsAccountIdRouteImport } from './routes/accounts.$accountId'
 import { Route as DashboardDashboardIdRouteImport } from './routes/dashboard.$dashboardId'
+import { Route as HostingProjectIdRouteImport } from './routes/hosting.$projectId'
 import { Route as ResourceAccountIdResourceIdRouteImport } from './routes/resource.$accountId.$resourceId'
 
 const IndexRoute = IndexRouteImport.update({
@@ -163,6 +165,11 @@ const HeartbeatsRoute = HeartbeatsRouteImport.update({
 const HomeRoute = HomeRouteImport.update({
   id: '/home',
   path: '/home',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const HostingRoute = HostingRouteImport.update({
+  id: '/hosting',
+  path: '/hosting',
   getParentRoute: () => rootRouteImport,
 } as any)
 const IacRoute = IacRouteImport.update({
@@ -305,6 +312,11 @@ const DashboardDashboardIdRoute = DashboardDashboardIdRouteImport.update({
   path: '/dashboard/$dashboardId',
   getParentRoute: () => rootRouteImport,
 } as any)
+const HostingProjectIdRoute = HostingProjectIdRouteImport.update({
+  id: '/$projectId',
+  path: '/$projectId',
+  getParentRoute: () => HostingRoute,
+} as any)
 const ResourceAccountIdResourceIdRoute =
   ResourceAccountIdResourceIdRouteImport.update({
     id: '/resource/$accountId/$resourceId',
@@ -334,6 +346,7 @@ export interface FileRoutesByFullPath {
   '/graph': typeof GraphRoute
   '/heartbeats': typeof HeartbeatsRoute
   '/home': typeof HomeRoute
+  '/hosting': typeof HostingRouteWithChildren
   '/iac': typeof IacRoute
   '/incidents': typeof IncidentsRoute
   '/invoices': typeof InvoicesRoute
@@ -362,6 +375,7 @@ export interface FileRoutesByFullPath {
   '/workflows': typeof WorkflowsRoute
   '/accounts/$accountId': typeof AccountsAccountIdRoute
   '/dashboard/$dashboardId': typeof DashboardDashboardIdRoute
+  '/hosting/$projectId': typeof HostingProjectIdRoute
   '/resource/$accountId/$resourceId': typeof ResourceAccountIdResourceIdRoute
 }
 export interface FileRoutesByTo {
@@ -386,6 +400,7 @@ export interface FileRoutesByTo {
   '/graph': typeof GraphRoute
   '/heartbeats': typeof HeartbeatsRoute
   '/home': typeof HomeRoute
+  '/hosting': typeof HostingRouteWithChildren
   '/iac': typeof IacRoute
   '/incidents': typeof IncidentsRoute
   '/invoices': typeof InvoicesRoute
@@ -414,6 +429,7 @@ export interface FileRoutesByTo {
   '/workflows': typeof WorkflowsRoute
   '/accounts/$accountId': typeof AccountsAccountIdRoute
   '/dashboard/$dashboardId': typeof DashboardDashboardIdRoute
+  '/hosting/$projectId': typeof HostingProjectIdRoute
   '/resource/$accountId/$resourceId': typeof ResourceAccountIdResourceIdRoute
 }
 export interface FileRoutesById {
@@ -439,6 +455,7 @@ export interface FileRoutesById {
   '/graph': typeof GraphRoute
   '/heartbeats': typeof HeartbeatsRoute
   '/home': typeof HomeRoute
+  '/hosting': typeof HostingRouteWithChildren
   '/iac': typeof IacRoute
   '/incidents': typeof IncidentsRoute
   '/invoices': typeof InvoicesRoute
@@ -467,6 +484,7 @@ export interface FileRoutesById {
   '/workflows': typeof WorkflowsRoute
   '/accounts/$accountId': typeof AccountsAccountIdRoute
   '/dashboard/$dashboardId': typeof DashboardDashboardIdRoute
+  '/hosting/$projectId': typeof HostingProjectIdRoute
   '/resource/$accountId/$resourceId': typeof ResourceAccountIdResourceIdRoute
 }
 export interface FileRouteTypes {
@@ -493,6 +511,7 @@ export interface FileRouteTypes {
     | '/graph'
     | '/heartbeats'
     | '/home'
+    | '/hosting'
     | '/iac'
     | '/incidents'
     | '/invoices'
@@ -521,6 +540,7 @@ export interface FileRouteTypes {
     | '/workflows'
     | '/accounts/$accountId'
     | '/dashboard/$dashboardId'
+    | '/hosting/$projectId'
     | '/resource/$accountId/$resourceId'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -545,6 +565,7 @@ export interface FileRouteTypes {
     | '/graph'
     | '/heartbeats'
     | '/home'
+    | '/hosting'
     | '/iac'
     | '/incidents'
     | '/invoices'
@@ -573,6 +594,7 @@ export interface FileRouteTypes {
     | '/workflows'
     | '/accounts/$accountId'
     | '/dashboard/$dashboardId'
+    | '/hosting/$projectId'
     | '/resource/$accountId/$resourceId'
   id:
     | '__root__'
@@ -597,6 +619,7 @@ export interface FileRouteTypes {
     | '/graph'
     | '/heartbeats'
     | '/home'
+    | '/hosting'
     | '/iac'
     | '/incidents'
     | '/invoices'
@@ -625,6 +648,7 @@ export interface FileRouteTypes {
     | '/workflows'
     | '/accounts/$accountId'
     | '/dashboard/$dashboardId'
+    | '/hosting/$projectId'
     | '/resource/$accountId/$resourceId'
   fileRoutesById: FileRoutesById
 }
@@ -650,6 +674,7 @@ export interface RootRouteChildren {
   GraphRoute: typeof GraphRoute
   HeartbeatsRoute: typeof HeartbeatsRoute
   HomeRoute: typeof HomeRoute
+  HostingRoute: typeof HostingRouteWithChildren
   IacRoute: typeof IacRoute
   IncidentsRoute: typeof IncidentsRoute
   InvoicesRoute: typeof InvoicesRoute
@@ -828,6 +853,13 @@ declare module '@tanstack/react-router' {
       path: '/home'
       fullPath: '/home'
       preLoaderRoute: typeof HomeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/hosting': {
+      id: '/hosting'
+      path: '/hosting'
+      fullPath: '/hosting'
+      preLoaderRoute: typeof HostingRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/iac': {
@@ -1026,6 +1058,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardDashboardIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/hosting/$projectId': {
+      id: '/hosting/$projectId'
+      path: '/$projectId'
+      fullPath: '/hosting/$projectId'
+      preLoaderRoute: typeof HostingProjectIdRouteImport
+      parentRoute: typeof HostingRoute
+    }
     '/resource/$accountId/$resourceId': {
       id: '/resource/$accountId/$resourceId'
       path: '/resource/$accountId/$resourceId'
@@ -1035,6 +1074,17 @@ declare module '@tanstack/react-router' {
     }
   }
 }
+
+interface HostingRouteChildren {
+  HostingProjectIdRoute: typeof HostingProjectIdRoute
+}
+
+const HostingRouteChildren: HostingRouteChildren = {
+  HostingProjectIdRoute: HostingProjectIdRoute,
+}
+
+const HostingRouteWithChildren =
+  HostingRoute._addFileChildren(HostingRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
@@ -1058,6 +1108,7 @@ const rootRouteChildren: RootRouteChildren = {
   GraphRoute: GraphRoute,
   HeartbeatsRoute: HeartbeatsRoute,
   HomeRoute: HomeRoute,
+  HostingRoute: HostingRouteWithChildren,
   IacRoute: IacRoute,
   IncidentsRoute: IncidentsRoute,
   InvoicesRoute: InvoicesRoute,

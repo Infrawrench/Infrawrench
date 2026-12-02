@@ -43,6 +43,7 @@ import { CostsIcon } from "@infrawrench/ui/cost";
 import { CostReportsIcon } from "@infrawrench/ui/cost-reports";
 import { ResourceReportsIcon } from "@infrawrench/ui/resource-reports";
 import { MigrationEstimatesIcon } from "@infrawrench/ui/migration-estimates/MigrationEstimatesIcon";
+import { HostingIcon } from "@infrawrench/ui/hosting/icons";
 import { CostCanvasesIcon } from "@infrawrench/ui/cost-canvases";
 import { KubernetesEfficiencyIcon } from "@infrawrench/ui/k8s-efficiency";
 import { InvoicesIcon } from "@infrawrench/ui/invoices";
@@ -289,6 +290,13 @@ export function useOrgTools(): SidebarToolDef[] {
             label: gt("CI"),
             icon: <CiIcon />,
             onClick: () => void navigate({ to: "/ci", search: {} }),
+          },
+          // Cloud-only: projects are deployed by the cloud's control plane.
+          {
+            key: "hosting",
+            label: gt("Hosting"),
+            icon: <HostingIcon />,
+            onClick: () => void navigate({ to: "/hosting" }),
           },
           // git.infrawrench.com is its own site, so this is a link out, not a
           // tab: the organisation's namespace in the browser, or Settings >

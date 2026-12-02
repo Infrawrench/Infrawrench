@@ -258,6 +258,14 @@ export function ciTabTarget(runId?: string): WorkspaceTabTarget {
   return { kind: "ci", ...(runId ? { runId } : {}) };
 }
 
+export function hostingTabTarget(): WorkspaceTabTarget {
+  return { kind: "hosting" };
+}
+
+export function projectTabTarget(projectId: string, environmentId?: string): WorkspaceTabTarget {
+  return { kind: "project", projectId, ...(environmentId ? { environmentId } : {}) };
+}
+
 export function agentsTabTarget(): WorkspaceTabTarget {
   return { kind: "agents" };
 }

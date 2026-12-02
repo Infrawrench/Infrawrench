@@ -30,6 +30,9 @@ describe("product registry", () => {
   it("maps a tab to its tool, and leaves non-tool tabs out", () => {
     expect(toolKeyForTabTarget({ kind: "costs" })).toBe("costs");
     expect(toolKeyForTabTarget({ kind: "ci" })).toBe("ci");
+    expect(toolKeyForTabTarget({ kind: "hosting" })).toBe("hosting");
+    // A project tab is the Hosting tool's.
+    expect(toolKeyForTabTarget({ kind: "project" })).toBe("hosting");
     expect(toolKeyForTabTarget({ kind: "dashboard" })).toBeUndefined();
     expect(toolKeyForTabTarget({ kind: "home" })).toBeUndefined();
     expect(toolKeyForTabTarget(undefined)).toBeUndefined();
