@@ -222,6 +222,35 @@ describe("ingest", () => {
 });
 
 describe("keeping current with MCPNow", () => {
+  it("leaves events the inbox holds to the inbox, and applies each server's in order", async () => {
+    const e = env();
+    const weather1 = updatedEvent(1, probeData({ instructions: "first" }));
+    const maps = updatedEvent(2, mapsProbe());
+    const weather3 = updatedEvent(3, probeData({ instructions: "third" }));
+    for (const raw of [weather3, maps, weather1]) {
+      await storeDelivery(e.DB, ev(raw), JSON.stringify(raw), NOW);
+    }
+    const client = fakeClient({
+      events: async () => ({
+        events: [ev(weather1), ev(maps), ev(weather3)],
+        nextAfter: 3,
+        hasMore: false,
+      }),
+    });
+    expect(await catchUpEvents(e.DB, deps(client))).toBe(0);
+    expect(await getState(e.DB, "events_after")).toBe("3");
+    expect(await e.DB.prepare("SELECT COUNT(*) AS n FROM servers").first("n")).toBe(0);
+    expect(await drainInbox(e.DB, NOW)).toBe(3);
+    expect(
+      await e.DB.prepare("SELECT instructions FROM servers WHERE url = ?")
+        .bind(WEATHER)
+        .first("instructions"),
+    ).toBe("third");
+    expect(
+      await e.DB.prepare("SELECT COUNT(*) AS n FROM inbox WHERE applied_at IS NULL").first("n"),
+    ).toBe(0);
+  });
+
   it("catches up on the event log from the cursor and remembers it", async () => {
     const e = env();
     const asked: number[] = [];
