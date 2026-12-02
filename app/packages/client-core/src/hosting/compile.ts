@@ -62,6 +62,9 @@ export function compileHostingRouteTable(input: {
 /** The bundle published to the router: the live table and every retained one. */
 export function buildHostingRouterBundle(input: {
   environmentId: string;
+  projectId: string;
+  organizationId: string;
+  workerLimits: { cpuMs: number; subrequests: number };
   hosts: readonly string[];
   current: HostingRouteTable;
   retained: readonly { table: HostingRouteTable; retainedUntil: number }[];

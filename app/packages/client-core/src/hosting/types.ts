@@ -537,6 +537,10 @@ export interface HostingRouteTable {
 export interface HostingRouterBundle {
   version: 1;
   environmentId: string;
+  projectId: string;
+  organizationId: string;
+  /** Workers custom limits for user Workers, from the organization's plan. */
+  workerLimits: { cpuMs: number; subrequests: number };
   /** Every hostname that serves the environment. */
   hosts: readonly string[];
   currentReleaseId: string;
