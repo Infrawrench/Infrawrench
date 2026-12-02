@@ -1,0 +1,34 @@
+# Written by infra/hosting-fleet (Terraform); edits here are overwritten.
+[Unit]
+Description=Infrawrench hosting agent (iwh-agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Root: the agent makes network namespaces, taps and nftables rules, opens
+# /dev/kvm and manages its instances' cgroups.
+EnvironmentFile=/etc/iwh/iwh-agent.env
+ExecStart=/opt/iwh/bin/iwh-agent --config /etc/iwh/agent.json
+Restart=always
+RestartSec=5
+# SIGTERM drains: no new instances, requests in flight (WebSockets
+# included) finish up to shutdownDrainSeconds, a last usage report goes
+# out, then the machines stop. The signal goes to the agent alone
+# (`mixed`): the VMMs in its cgroup keep serving while it drains, and
+# whatever is left when it exits is killed.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=${stop_timeout_seconds}
+# The unit's cgroup is the agent's to divide: it moves itself to agent/ and
+# gives each instance a cgroup under machines/ with cpu.max and memory.max
+# (hosting-runtime/crates/iwh-agent/src/host.rs, prepare_cgroups).
+Delegate=yes
+NoNewPrivileges=yes
+# No ProtectSystem= or PrivateTmp=: either gives the unit a mount namespace
+# of its own, and `ip netns add` bind-mounts each instance's namespace under
+# /run/netns, which must stay visible to the host (and to the next run's
+# clean-up). The guests are the boundary; the agent is the host's.
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

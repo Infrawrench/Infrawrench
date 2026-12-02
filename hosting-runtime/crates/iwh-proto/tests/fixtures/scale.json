@@ -1,0 +1,10 @@
+{
+  "scaling": {
+    "policy": "persistent",
+    "minInstances": 1,
+    "maxInstances": 4,
+    "targetConcurrency": 80,
+    "memoryMb": 1024,
+    "cpus": 1
+  }
+}

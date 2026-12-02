@@ -1,0 +1,52 @@
+# yaml-language-server: $schema=../../ci-runner/schema/ci.schema.json
+#
+# `hosting-runtime/` is a standalone Rust workspace outside the pnpm
+# workspace (the serving runtime for the hosting product's VM tiers), so
+# nothing in test.yml reaches it. This is its whole CI.
+#
+# A machine (`platform: linux`), not an isolate with `builtin:rust`: the
+# toolchain is the one `rust-toolchain.toml` pins, with the musl targets,
+# which rustup installs and the builtin cannot; and the Linux-only code (the
+# guest's init, AF_VSOCK, the userfaultfd page server) is only compiled and
+# its tests only run on Linux. Nothing here needs KVM: the VMM is faked
+# behind its API socket and the guest agent runs as a plain process.
+# `PHASE0.md` is the part that needs a KVM host, and it is run by hand.
+name: Hosting runtime
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - hosting-runtime/**
+      - .infrawrench/ci/hosting-runtime.yml
+  pull-request:
+    paths: *inputs
+
+concurrency:
+  group: hosting-runtime-${{ commit.branch }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Format, lint and test
+    platform: linux
+    cwd: /app/hosting-runtime
+    cache:
+      key: hosting-runtime-${{ hashFiles('hosting-runtime/Cargo.lock', 'hosting-runtime/rust-toolchain.toml') }}
+      restore-keys: ["hosting-runtime-"]
+      paths:
+        - /root/.rustup/toolchains
+        - /root/.cargo/registry
+        - /app/hosting-runtime/target
+    env:
+      CARGO_TERM_COLOR: always
+    run: |
+      # The toolchain file is the single source of truth for the version.
+      rustup show active-toolchain || rustup toolchain install
+
+      cargo fmt --all -- --check
+      cargo clippy --workspace --all-targets -- -D warnings
+      cargo test --workspace
+    cpus: 4
+    memory: 8GiB
+    timeout: 30m

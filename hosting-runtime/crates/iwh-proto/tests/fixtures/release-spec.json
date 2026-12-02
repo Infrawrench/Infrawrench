@@ -1,0 +1,24 @@
+{
+  "site": "lhr-1",
+  "image": {
+    "url": "https://images.example.net/p/0b7d/r/5e1f/rootfs.erofs",
+    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "sizeBytes": 73400320
+  },
+  "port": 3000,
+  "start": "node server.js",
+  "healthCheckPath": "/healthz",
+  "healthTimeoutSeconds": 60,
+  "env": { "NODE_ENV": "production", "PORT": "3000" },
+  "scaling": {
+    "policy": "fluid",
+    "minInstances": 0,
+    "maxInstances": 10,
+    "targetConcurrency": 50,
+    "memoryMb": 512,
+    "cpus": 0.5
+  },
+  "environmentId": "6f1c2a8e-4c1e-4b54-9d55-2a8c6c7b1f10",
+  "organizationId": "1d0f4c7a-2a51-4f0d-8c11-0e7f6e2b9a33",
+  "serviceId": "a3c9e1d2-7b4f-4e8a-9c0d-5f6a7b8c9d0e"
+}

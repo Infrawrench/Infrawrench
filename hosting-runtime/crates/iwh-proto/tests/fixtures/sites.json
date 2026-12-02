@@ -1,0 +1,24 @@
+{
+  "sites": [
+    {
+      "id": "lhr-1",
+      "label": "London 1",
+      "country": "GB",
+      "lat": 51.5072,
+      "lon": -0.1276,
+      "metro": "london",
+      "workersPlacement": "aws:eu-west-2",
+      "origin": "https://lhr-1.fleet.example.net"
+    },
+    {
+      "id": "ams-1",
+      "label": "Amsterdam 1",
+      "country": "NL",
+      "lat": 52.3676,
+      "lon": 4.9041,
+      "metro": null,
+      "workersPlacement": null,
+      "origin": "https://ams-1.fleet.example.net"
+    }
+  ]
+}

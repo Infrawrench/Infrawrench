@@ -1,0 +1,28 @@
+{
+  "instances": [
+    {
+      "environmentId": "6f1c2a8e-4c1e-4b54-9d55-2a8c6c7b1f10",
+      "releaseId": "5e1f0c2a-1b2c-4d3e-8f90-a1b2c3d4e5f6",
+      "serviceId": "a3c9e1d2-7b4f-4e8a-9c0d-5f6a7b8c9d0e",
+      "site": "lhr-1",
+      "instances": 2,
+      "cpuMs": 1834.5,
+      "memoryGbSeconds": 42.25,
+      "at": "2026-12-02T10:15:00Z"
+    }
+  ],
+  "logs": [
+    {
+      "environmentId": "6f1c2a8e-4c1e-4b54-9d55-2a8c6c7b1f10",
+      "line": {
+        "at": "2026-12-02T10:14:59.123Z",
+        "releaseId": "5e1f0c2a-1b2c-4d3e-8f90-a1b2c3d4e5f6",
+        "serviceName": null,
+        "placementKey": null,
+        "level": "info",
+        "source": "app",
+        "message": "listening on 3000"
+      }
+    }
+  ]
+}

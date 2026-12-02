@@ -1,0 +1,16 @@
+[package]
+name = "iwh-proto"
+description = "Wire types of the hosting runtime: the fleet control API, the ingest report and the host-to-guest channel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Built into the host agent and the guest agent: serde only.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

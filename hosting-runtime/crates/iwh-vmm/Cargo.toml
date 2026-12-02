@@ -1,0 +1,23 @@
+[package]
+name = "iwh-vmm"
+description = "The VMM layer of the hosting runtime: boot, snapshot, restore and destroy on Cloud Hypervisor or Firecracker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iwh-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+getrandom.workspace = true
+
+# The userfaultfd page server and process placement (network namespace,
+# cgroup) exist only where the VMMs do.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

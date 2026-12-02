@@ -1,0 +1,36 @@
+[package]
+name = "iwh-agent"
+description = "The host agent of the hosting runtime: the fleet control API, the request proxy behind the site's tunnel, scaling, billing and egress rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iwh-proto.workspace = true
+iwh-vmm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+getrandom.workspace = true
+# SIGTERM means drain, not die; and Linux-only plumbing (cgroup.kill).
+libc.workspace = true
+# The control API: a small synchronous HTTP server, a thread per request,
+# as `iwci serve` does.
+tiny_http = "0.12"
+# Outbound HTTPS: image downloads, usage reports, other sites' agents. The
+# same build ci-runner uses (rustls with the bundled roots, no gzip: an
+# image's digest covers the bytes as served).
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+# The proxy parses only a request's head (method, path, headers) and pipes
+# the rest; hyper's parser, no dependencies of its own.
+httparse = "1.10"
+
+[dev-dependencies]
+iwh-guest.workspace = true
+
+[lints]
+workspace = true

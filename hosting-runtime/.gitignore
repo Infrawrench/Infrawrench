@@ -1,0 +1,2 @@
+# One shared build directory for every crate in the workspace.
+/target/

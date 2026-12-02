@@ -1,0 +1,59 @@
+# Copy to terraform.tfvars (gitignored). See README.md.
+
+# Required. Every site of the fleet. `origin` and `control_url` are the two
+# public hostnames of the site's Cloudflare Tunnel.
+sites = [
+  {
+    id = "lhr-1", label = "London", country = "GB", lat = 51.51, lon = -0.13,
+    origin      = "https://lhr-1.fleet.example.net"
+    control_url = "https://control-lhr-1.fleet.example.net"
+  },
+  # {
+  #   id = "fra-1", label = "Frankfurt", country = "DE", lat = 50.11, lon = 8.68,
+  #   workers_placement = "aws:eu-central-1",
+  #   origin      = "https://fra-1.fleet.example.net"
+  #   control_url = "https://control-fra-1.fleet.example.net"
+  # },
+]
+
+# Required. One host per site, with KVM. Terraform needs SSH and
+# passwordless sudo on each.
+hosts = [
+  { name = "lhr-1-a", site = "lhr-1", ssh_host = "203.0.113.20", ssh_user = "ubuntu" },
+  # On Firecracker, restoring memory through userfaultfd:
+  # { name = "fra-1-a", site = "fra-1", ssh_host = "203.0.113.21", vmm = "firecracker", memory_restore = "userfault" },
+]
+
+# Each host's tunnel token, from the Cloudflare dashboard (Zero Trust >
+# Networks > Tunnels), by host name.
+tunnel_tokens = {
+  "lhr-1-a" = "replace-with-the-tunnel-token-for-lhr-1"
+}
+
+# Optional. The key Terraform connects with; empty uses the SSH agent.
+# ssh_private_key_path = "~/.ssh/hosting_fleet"
+
+# Required. Built for the hosts (linux x86_64); see hosting-runtime/README.md.
+agent_binary_path = "../../hosting-runtime/target/x86_64-unknown-linux-musl/release/iwh-agent"
+kernel_path       = "../../hosting-runtime/guest/out/vmlinux"
+base_image_path   = "../../hosting-runtime/guest/out/base.erofs"
+
+# Required for the VMM the hosts use: the release binary and the SHA-256
+# from that release's published checksums.
+cloud_hypervisor_binary_path = "downloads/cloud-hypervisor-static"
+cloud_hypervisor_sha256      = "replace-with-the-release-sha256"
+# firecracker_binary_path = "downloads/firecracker-x86_64"
+# firecracker_sha256      = "replace-with-the-release-sha256"
+
+# Required. Shared with the control plane (HOSTING_FLEET_TOKEN) and the
+# router Worker (FLEET_ROUTER_TOKEN). `openssl rand -hex 32` makes one.
+fleet_token  = "replace-with-a-long-random-fleet-token"
+router_token = "replace-with-a-long-random-router-token"
+
+# Optional, but nothing is billed without it: where usage and logs go, and
+# the control plane's HOSTING_INGEST_TOKEN.
+# ingest_url   = "https://app.example.net"
+# ingest_token = "replace-with-the-ingest-token"
+
+# Optional. How long a restart lets requests in flight finish.
+# shutdown_drain_seconds = 300

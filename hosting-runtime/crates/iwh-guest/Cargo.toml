@@ -1,0 +1,19 @@
+[package]
+name = "iwh-guest"
+description = "The guest agent of the hosting runtime: starts the app inside a virtual machine, reports when it is ready for a snapshot, and makes each restored clone unique"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# It runs inside every guest as a static musl binary, so: the protocol, and
+# libc for the syscalls a guest init needs.
+[dependencies]
+iwh-proto.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

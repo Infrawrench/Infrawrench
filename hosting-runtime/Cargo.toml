@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/iwh-proto",
+  "crates/iwh-vmm",
+  "crates/iwh-guest",
+  "crates/iwh-agent",
+  "crates/iwh-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "BUSL-1.1"
+publish = false
+
+[workspace.dependencies]
+iwh-proto = { path = "crates/iwh-proto" }
+iwh-vmm = { path = "crates/iwh-vmm" }
+iwh-guest = { path = "crates/iwh-guest" }
+iwh-agent = { path = "crates/iwh-agent" }
+
+# Every dependency below is one ci-runner or linux-appserver already builds,
+# so the hosts' toolchains, audits and caches cover them.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# Image downloads are checked against the SHA-256 the control plane sends.
+sha2 = "0.11"
+hex = "0.4"
+# Syscalls the standard library does not wrap: userfaultfd, AF_VSOCK,
+# SCM_RIGHTS, clock_settime, RNDADDENTROPY, signals.
+libc = "0.2"
+# Fresh randomness for restore identities and ids.
+getrandom = "0.3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# Nothing in the serving path may panic on input it did not write.
+unwrap_used = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
