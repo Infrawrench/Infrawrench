@@ -266,9 +266,11 @@ export interface components {
         };
         HnswConfig: {
             /** Format: uint */
-            ef_construct: number;
+            ef_construct?: number | null;
             /** Format: uint */
             full_scan_threshold: number;
+            indexing_algorithm?: components["schemas"]["IndexingAlgorithm"] | unknown;
+            indexing_effort?: components["schemas"]["IndexingEffort"] | unknown;
             inline_storage?: boolean | null;
             /** Format: uint */
             m: number;
@@ -288,6 +290,8 @@ export interface components {
             ef_construct?: number | null;
             /** Format: uint */
             full_scan_threshold?: number | null;
+            indexing_algorithm?: components["schemas"]["IndexingAlgorithm"] | unknown;
+            indexing_effort?: components["schemas"]["IndexingEffort"] | unknown;
             inline_storage?: boolean | null;
             /** Format: uint */
             m?: number | null;
@@ -302,6 +306,10 @@ export interface components {
         IdTrackerParams: {
             memory?: components["schemas"]["Memory"] | unknown;
         };
+        /** @enum {string} */
+        IndexingAlgorithm: "auto" | "hnsw";
+        /** @enum {string} */
+        IndexingEffort: "low" | "medium" | "high" | "xhigh";
         InferenceUsage: {
             models: {
                 [key: string]: components["schemas"]["ModelUsage"];
