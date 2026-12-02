@@ -449,6 +449,53 @@ infrawrench git repos     # repositories, most recently pushed first
 
 Claiming or renaming the namespace happens in **Settings > Git**. Everything about one repository happens on the forge.
 
+## Deploy with Infrawrench Hosting
+
+`hosting` drives Infrawrench Hosting: projects, deploys, releases, routes, logs and variables. Cloud only.
+
+```
+infrawrench hosting                                   # projects, with production's release
+infrawrench hosting project shop                      # environments, services, databases and domains
+infrawrench hosting deploy --wait                     # deploy production and follow it step by step
+infrawrench hosting deploy --env feat-cart --plan     # stop at the plan and print it
+infrawrench hosting apply 15                          # go ahead with a planned release (cancel 15 drops it)
+infrawrench up                                        # deploy the checked-out branch's environment and follow it
+infrawrench hosting releases --env production
+infrawrench hosting release 14                        # steps, targets and plan
+infrawrench hosting rollback                          # back to the newest retained release (asks unless -y)
+infrawrench hosting promote 7 --env feat-cart         # deploy production from a preview's release
+infrawrench hosting canary 15 10                      # 10% of new sessions to #15; 0 ends the split
+infrawrench hosting revoke-pins                       # move every pinned browser to the live release
+infrawrench hosting routes                            # placement, weights, traffic and cost per route
+infrawrench hosting logs --service web --since 30m --level error
+infrawrench hosting logs -f                           # keep printing new lines
+infrawrench hosting env --env production              # what a service gets there
+infrawrench hosting env set LOG_LEVEL=debug --env production
+infrawrench hosting env set STRIPE_KEY --secret < stripe-key.txt
+infrawrench hosting env set DATABASE_URL --from-database db:connectionString
+infrawrench hosting env unset LOG_LEVEL --env production
+infrawrench hosting run -- npm run dev                # run a command with production's plain variables
+infrawrench hosting config export --file .infrawrench/app.yml
+infrawrench hosting config apply --dry-run            # what .infrawrench/app.yml would change
+infrawrench hosting usage                             # this month's metered usage, priced
+```
+
+**Which project and environment.** `--project` takes a slug, a name or an id. Without it, the CLI uses the project whose repository is this checkout's `origin` remote, or your organization's only project. `--env` takes an environment's name, branch or id and defaults to production. A release is its number in that environment (`14` or `#14`) or its id. `infrawrench deploy` and `infrawrench up` are the same commands as `hosting deploy` and `hosting up`.
+
+**`up` never pushes.** It matches `origin` to a project, finds the environment for the branch you have checked out, deploys what the forge has for that branch and follows the release until it is live or fails. When your branch has commits its remote-tracking branch does not, or uncommitted changes, it says so and that they are not deployed. A branch with no environment yet gets one when you push it.
+
+**Following a release.** `--wait` (and `up`) print the step strip each time a step moves, then the address when the release is live. A failed or cancelled release exits 1 with the step and its message. Ctrl-C stops following; the release carries on.
+
+**Secrets are write-only.** `env set NAME --secret` reads the value from stdin: piped, or typed at a prompt with echo off. It refuses a value on the command line, where it would land in your shell history, and nothing prints a secret back, because the API never returns one. For the same reason `run` starts your command with the environment's plain variables only, and names the secrets and database references it left out: a database reference is resolved only when a release deploys.
+
+**Rolling back and pins.** `rollback`, `promote` and `revoke-pins` ask first; `-y` skips the question, and without a terminal they refuse unless you pass it. `rollback` without a number goes to the newest retained release before the live one whose window is still open.
+
+**Logs.** Times are UTC. `--since` takes `30m`, `6h`, `2d` or a timestamp and filters the newest `--limit` lines (200 by default). `--level`, `--source` (`request`, `app`, `build`, `deploy`) and `--grep` filter on the server.
+
+**`config apply`** sends `.infrawrench/app.yml` at the top of the checkout (or `--file`) to the server, which checks it and applies it; problems are listed and nothing changes, and the command exits 1. Changes take effect on the next deploy, like `env set`.
+
+Every command takes `--json`. The shapes are `{ org, projects }` (`projects`), `{ org, ...project }` (`project`), `{ org, project, environment, release }` (`deploy` and `up`, which adds `branch`, `ahead` and `dirty`; with `--wait` the release as it settled), `{ org, project, environment, releases }`, `{ org, project, release }` (`release`, `apply`, `cancel`, `rollback`, `promote`), `{ org, project, environment, routes, costs }` (`routes`), `{ org, project, environment, lines, cursor }` (`logs`; with `-f`, one JSON object per line), `{ org, project, environment, variables }` (`env`), `{ org, project, ...result }` (`config apply`) and `{ org, month, currency, meters }` (`usage`). `project` is `{ id, slug, name }` and `environment` `{ id, name }`; everything else is the server's JSON as it was sent.
+
 ## Track credits, savings and waste
 
 `credits` is the [credit burndown](./credit-burndown.md): prepaid balances with a measured burn rate and a runway, for providers that report one. It's a good one for a morning check, since a prepaid balance that runs out means an outage, not an invoice. Needs `costs:read`:

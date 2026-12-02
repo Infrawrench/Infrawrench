@@ -221,6 +221,29 @@ COMMANDS
                       push, size & address
   git secret          secret files in this checkout: install (the filter, diff, merge driver
                       & pre-push upload), add <path|glob>, status [--json]
+  hosting [projects]  Infrawrench Hosting projects: services, environments, production's release
+  hosting project [slug]  environments, services, databases and domains of one project
+  hosting deploy      deploy an environment (default production)   [--project <slug>] [--env <name>]
+                      [--commit <sha>] [--plan  stop at the plan] [--wait  follow it to live]
+                      [--revoke-pins]; also infrawrench deploy
+  hosting up          deploy the checked-out branch's environment of the project whose repository
+                      is origin, and follow it; says when commits are not pushed and never pushes;
+                      also infrawrench up
+  hosting releases    an environment's releases   [--env <name>] [--limit 20]
+  hosting release <n> one release: steps, targets, plan; apply <n> / cancel <n> for a planned one
+  hosting rollback [n]  back to a retained release (default the newest before live)   [-y]
+  hosting promote <n> --env <preview>  deploy production from a preview's release   [-y] [--wait]
+  hosting canary <n> <percent>  a share of new sessions to a release (0 ends it)
+  hosting revoke-pins end every pin to older releases at once   [-y]
+  hosting routes      routes with placement, weights, traffic and cost   [--env <name>]
+  hosting logs        an environment's logs   [--env] [--service] [-f/--follow] [--since 30m]
+                      [--level error] [--source request|app|build|deploy] [--grep text]
+  hosting env [list|set|unset]  variables; set NAME=value, NAME --secret (from stdin, never
+                      echoed), NAME --from-database db:output   [--env] [--service]
+  hosting run -- <cmd>  run a command with an environment's plain variables (secrets are
+                      write-only and database references unresolved, so both are left out)
+  hosting config export|apply  the project as .infrawrench/app.yml   [--file] [--dry-run]
+  hosting usage       this month's metered hosting usage, priced   [--month YYYY-MM] (cloud only)
   github-issues       findings filed as GitHub issues, open first, with any pull request
   github-issues settings  repository routing, Terraform sources and each GitHub App
                       installation's granted permissions (cloud only)

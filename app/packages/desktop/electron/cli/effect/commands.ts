@@ -102,6 +102,9 @@ export const COMMAND_LOADERS = {
   apps: () => import("../commands/apps").then((m) => m.apps),
   "ssh-fanout": () => import("../commands/ssh-fanout").then((m) => m.sshFanout),
   config: () => import("../commands/config").then((m) => m.config),
+  hosting: () => import("../commands/hosting").then((m) => m.hosting),
+  deploy: () => import("../commands/hosting").then((m) => m.deploy),
+  up: () => import("../commands/hosting").then((m) => m.up),
   // Static: `root.ts` imports their module for `home` anyway.
   tui: () => Promise.resolve(tui),
   help: () => Promise.resolve(help),

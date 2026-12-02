@@ -45,6 +45,7 @@ import {
   shortId,
 } from "../format";
 import { c, safe, type Column } from "../output";
+import { readSecretFromStdin } from "../secret-input";
 
 const PATH = "/leaked-secrets";
 
@@ -143,48 +144,9 @@ const findLeak = Effect.fnUntraced(function* (
   });
 });
 
-/**
- * Read the replacement value from stdin. Piped input is read to EOF; at a
- * terminal the value is typed with echo off (raw mode), so it is never shown
- * on screen either. Surrounding whitespace is dropped: a trailing newline
- * from `echo` or a paste is never part of a secret. `null` is Ctrl-C.
- */
-async function readSecretFromStdin(): Promise<string | null> {
-  const stdin = process.stdin;
-  if (!stdin.isTTY) {
-    const chunks: Buffer[] = [];
-    for await (const chunk of stdin) chunks.push(Buffer.from(chunk));
-    return Buffer.concat(chunks).toString("utf8").trim();
-  }
-  process.stderr.write("New value (input hidden, Enter to finish): ");
-  const typed = await new Promise<string | null>((resolve) => {
-    let buf = "";
-    const wasRaw = stdin.isRaw;
-    stdin.setRawMode?.(true);
-    stdin.resume();
-    const done = (value: string | null): void => {
-      stdin.off("data", onData);
-      stdin.setRawMode?.(wasRaw ?? false);
-      stdin.pause();
-      process.stderr.write("\n");
-      resolve(value);
-    };
-    function onData(data: Buffer): void {
-      for (const ch of data.toString("utf8")) {
-        if (ch === "\u0003") return done(null);
-        if (ch === "\r" || ch === "\n" || ch === "\u0004") return done(buf);
-        if (ch === "\u007f" || ch === "\b") buf = buf.slice(0, -1);
-        else buf += ch;
-      }
-    }
-    stdin.on("data", onData);
-  });
-  return typed === null ? null : typed.trim();
-}
-
 /** {@link readSecretFromStdin}: Ctrl-C is exit 130, nothing typed a usage error. */
 const readSecret = Effect.gen(function* () {
-  const value = yield* Effect.promise(readSecretFromStdin);
+  const value = yield* Effect.promise(() => readSecretFromStdin());
   if (value === null) {
     yield* Print.errLine(c.red("Canceled."));
     return yield* new CliExit({ exitCode: 130 });
