@@ -33,7 +33,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": Shared_c117bc2a[];
+                        "application/json": Shared_c39668aa[];
                     };
                 };
             };
@@ -50,10 +50,10 @@ export interface paths {
             };
             requestBody?: {
                 content: {
-                    "application/json": Shared_395b5e57;
+                    "application/json": Shared_807819f5;
                 };
             };
-            responses: responses_c5ee25de;
+            responses: responses_03301d11;
         };
         delete?: never;
         options?: never;
@@ -68,7 +68,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: get_efa7d02d;
+        get: get_1dcb1178;
         put?: never;
         post?: never;
         delete?: never;
@@ -77,7 +77,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/jobs/{namespace}/{jobId}/cancel": Shared_59e81e81;
+    "/api/jobs/{namespace}/{jobId}/cancel": Shared_4191c15a;
     "/api/jobs/hardware": {
         parameters: {
             query?: never;
@@ -833,7 +833,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": Shared_24895bc6[];
+                        "application/json": Shared_169afe1e[];
                     };
                 };
             };
@@ -853,14 +853,14 @@ export interface paths {
                     "application/json": {
                         /** @default false */
                         concurrency?: boolean;
-                        jobSpec: Shared_395b5e57;
+                        jobSpec: Shared_807819f5;
                         schedule: string;
                         /** @default false */
                         suspend?: boolean;
                     };
                 };
             };
-            responses: responses_791869c9;
+            responses: responses_5ea6115f;
         };
         delete?: never;
         options?: never;
@@ -886,7 +886,7 @@ export interface paths {
                 cookie?: never;
             };
             requestBody?: never;
-            responses: responses_791869c9;
+            responses: responses_5ea6115f;
         };
         put?: never;
         post?: never;
@@ -916,7 +916,7 @@ export interface paths {
         trace?: never;
     };
     "/api/scheduled-jobs/{namespace}/{jobId}/resume": Shared_667f3534;
-    "/api/scheduled-jobs/{namespace}/{jobId}/run": Shared_59e81e81;
+    "/api/scheduled-jobs/{namespace}/{jobId}/run": Shared_4191c15a;
     "/api/scheduled-jobs/{namespace}/{jobId}/schedule": {
         parameters: {
             query?: never;
@@ -943,7 +943,7 @@ export interface paths {
                     };
                 };
             };
-            responses: responses_791869c9;
+            responses: responses_5ea6115f;
         };
         delete?: never;
         options?: never;
@@ -1027,7 +1027,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": Shared_1a5c8e7d[];
+                        "application/json": Shared_91560c50[];
                     };
                 };
             };
@@ -1103,7 +1103,7 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            webhook: Shared_1a5c8e7d;
+                            webhook: Shared_91560c50;
                         };
                     };
                 };
@@ -1711,7 +1711,7 @@ type delete_48419cbc = {
     };
 };
 type flavor_62c2879a = "cpu-basic" | "cpu-upgrade" | "cpu-performance" | "cpu-xl" | "sprx8" | "zero-a10g" | "t4-small" | "t4-medium" | "l4x1" | "l4x4" | "l40sx1" | "l40sx4" | "l40sx8" | "a10g-small" | "a10g-large" | "a10g-largex2" | "a10g-largex4" | "a100-large" | "a100x4" | "a100x8" | "h200" | "h200x2" | "h200x4" | "h200x8" | "rtx-pro-6000" | "rtx-pro-6000x2" | "rtx-pro-6000x4" | "rtx-pro-6000x8" | "inf2x6";
-type get_efa7d02d = {
+type get_1dcb1178 = {
     parameters: {
         query?: never;
         header?: never;
@@ -1722,7 +1722,7 @@ type get_efa7d02d = {
         cookie?: never;
     };
     requestBody?: never;
-    responses: responses_c5ee25de;
+    responses: responses_03301d11;
 };
 type post_5f126862 = {
     parameters: {
@@ -1753,23 +1753,23 @@ type post_5f126862 = {
         };
     };
 };
-type responses_791869c9 = {
+type responses_03301d11 = {
     200: {
         headers: {
             [name: string]: unknown;
         };
         content: {
-            "application/json": Shared_24895bc6;
+            "application/json": Shared_c39668aa;
         };
     };
 };
-type responses_c5ee25de = {
+type responses_5ea6115f = {
     200: {
         headers: {
             [name: string]: unknown;
         };
         content: {
-            "application/json": Shared_c117bc2a;
+            "application/json": Shared_169afe1e;
         };
     };
 };
@@ -1782,59 +1782,7 @@ type responses_fc03269a = {
     };
 };
 type Shared_1433ae9d = "repo.content.read" | "repo.contribute.write" | "repo.write" | "inference.serverless.write" | "inference.endpoints.infer.write" | "inference.endpoints.write" | "org.read" | "org.write" | "collection.read" | "collection.write" | "resourceGroup.write" | "job.write" | "org.serviceAccounts.read" | "org.serviceAccounts.write" | "org.auditLog.write";
-type Shared_1a5c8e7d = {
-    disabled: boolean | "suspended-after-failure";
-    domains: ("repo" | "discussion")[];
-    hasSecret: boolean;
-    id: string;
-    job?: {
-        arguments?: string[];
-        command?: string[];
-        dockerImage?: string;
-        /** @default {} */
-        environment: {
-            [key: string]: string;
-        };
-        /** @enum {string} */
-        flavor: flavor_62c2879a;
-        labels?: {
-            [key: string]: string;
-        };
-        secrets?: string[];
-        spaceId: string;
-        /** @default null */
-        timeoutSeconds: number | null;
-    } | {
-        arguments?: string[];
-        command?: string[];
-        dockerImage: string;
-        /** @default {} */
-        environment: {
-            [key: string]: string;
-        };
-        /** @enum {string} */
-        flavor: flavor_62c2879a;
-        labels?: {
-            [key: string]: string;
-        };
-        secrets?: string[];
-        spaceId?: string;
-        /** @default null */
-        timeoutSeconds: number | null;
-    };
-    jobSourceId?: string;
-    /** Format: date-time */
-    lastTriggerAt?: string;
-    /** Format: uri */
-    url?: string;
-    watched: {
-        avatarUrl?: string;
-        name: string;
-        /** @enum {string} */
-        type: "dataset" | "model" | "space" | "bucket" | "kernel" | "container" | "user" | "org";
-    }[];
-};
-type Shared_24895bc6 = {
+type Shared_169afe1e = {
     concurrency: boolean;
     /** Format: date-time */
     createdAt: string;
@@ -1891,6 +1839,7 @@ type Shared_24895bc6 = {
         };
         resourceGroupId?: string;
         retry?: number;
+        schedulingTimeoutSeconds?: number;
         secrets?: string[];
         spaceId?: string;
         /** Format: date-time */
@@ -1995,100 +1944,7 @@ type Shared_35edec0c = {
     patch?: never;
     trace?: never;
 };
-type Shared_395b5e57 = {
-    /** @enum {string} */
-    arch?: "amd64" | "arm64";
-    arguments?: string[];
-    /** @default 1 */
-    attempts?: number;
-    command?: string[];
-    dockerImage?: string;
-    /** @default {} */
-    environment?: {
-        [key: string]: string;
-    };
-    expose?: {
-        ports: number[];
-        portsPublic?: number[];
-    };
-    flavor: string;
-    labels?: {
-        [key: string]: string;
-    };
-    network?: {
-        /** @default [] */
-        aliases?: string[];
-        group: string;
-    };
-    resourceGroupId?: string;
-    secrets?: {
-        [key: string]: string;
-    };
-    spaceId: string;
-    ssh?: {
-        /** @default false */
-        enabled?: boolean;
-    };
-    /** @default null */
-    timeoutSeconds?: number | null;
-    volumes?: {
-        /** Format: starts_with */
-        mountPath: string;
-        path?: string;
-        readOnly?: boolean;
-        revision?: string;
-        source: string;
-        /** @enum {string} */
-        type: "bucket" | "model" | "dataset" | "space";
-    }[];
-} | {
-    /** @enum {string} */
-    arch?: "amd64" | "arm64";
-    arguments?: string[];
-    /** @default 1 */
-    attempts?: number;
-    command?: string[];
-    dockerImage: string;
-    /** @default {} */
-    environment?: {
-        [key: string]: string;
-    };
-    expose?: {
-        ports: number[];
-        portsPublic?: number[];
-    };
-    flavor: string;
-    labels?: {
-        [key: string]: string;
-    };
-    network?: {
-        /** @default [] */
-        aliases?: string[];
-        group: string;
-    };
-    resourceGroupId?: string;
-    secrets?: {
-        [key: string]: string;
-    };
-    spaceId?: string;
-    ssh?: {
-        /** @default false */
-        enabled?: boolean;
-    };
-    /** @default null */
-    timeoutSeconds?: number | null;
-    volumes?: {
-        /** Format: starts_with */
-        mountPath: string;
-        path?: string;
-        readOnly?: boolean;
-        revision?: string;
-        source: string;
-        /** @enum {string} */
-        type: "bucket" | "model" | "dataset" | "space";
-    }[];
-};
-type Shared_59e81e81 = {
+type Shared_4191c15a = {
     parameters: {
         query?: never;
         header?: never;
@@ -2097,7 +1953,7 @@ type Shared_59e81e81 = {
     };
     get?: never;
     put?: never;
-    post: get_efa7d02d;
+    post: get_1dcb1178;
     delete?: never;
     options?: never;
     head?: never;
@@ -2178,7 +2034,156 @@ type Shared_6b5c0184 = {
     patch?: never;
     trace?: never;
 };
-type Shared_c117bc2a = {
+type Shared_807819f5 = {
+    /** @enum {string} */
+    arch?: "amd64" | "arm64";
+    arguments?: string[];
+    /** @default 1 */
+    attempts?: number;
+    command?: string[];
+    dockerImage?: string;
+    /** @default {} */
+    environment?: {
+        [key: string]: string;
+    };
+    expose?: {
+        ports: number[];
+        portsPublic?: number[];
+    };
+    flavor: string;
+    labels?: {
+        [key: string]: string;
+    };
+    network?: {
+        /** @default [] */
+        aliases?: string[];
+        group: string;
+    };
+    resourceGroupId?: string;
+    schedulingTimeoutSeconds?: number;
+    secrets?: {
+        [key: string]: string;
+    };
+    spaceId: string;
+    ssh?: {
+        /** @default false */
+        enabled?: boolean;
+    };
+    /** @default null */
+    timeoutSeconds?: number | null;
+    volumes?: {
+        /** Format: starts_with */
+        mountPath: string;
+        path?: string;
+        readOnly?: boolean;
+        revision?: string;
+        source: string;
+        /** @enum {string} */
+        type: "bucket" | "model" | "dataset" | "space";
+    }[];
+} | {
+    /** @enum {string} */
+    arch?: "amd64" | "arm64";
+    arguments?: string[];
+    /** @default 1 */
+    attempts?: number;
+    command?: string[];
+    dockerImage: string;
+    /** @default {} */
+    environment?: {
+        [key: string]: string;
+    };
+    expose?: {
+        ports: number[];
+        portsPublic?: number[];
+    };
+    flavor: string;
+    labels?: {
+        [key: string]: string;
+    };
+    network?: {
+        /** @default [] */
+        aliases?: string[];
+        group: string;
+    };
+    resourceGroupId?: string;
+    schedulingTimeoutSeconds?: number;
+    secrets?: {
+        [key: string]: string;
+    };
+    spaceId?: string;
+    ssh?: {
+        /** @default false */
+        enabled?: boolean;
+    };
+    /** @default null */
+    timeoutSeconds?: number | null;
+    volumes?: {
+        /** Format: starts_with */
+        mountPath: string;
+        path?: string;
+        readOnly?: boolean;
+        revision?: string;
+        source: string;
+        /** @enum {string} */
+        type: "bucket" | "model" | "dataset" | "space";
+    }[];
+};
+type Shared_91560c50 = {
+    disabled: boolean | "suspended-after-failure";
+    domains: ("repo" | "discussion")[];
+    hasSecret: boolean;
+    id: string;
+    job?: {
+        arguments?: string[];
+        command?: string[];
+        dockerImage?: string;
+        /** @default {} */
+        environment: {
+            [key: string]: string;
+        };
+        /** @enum {string} */
+        flavor: flavor_62c2879a;
+        labels?: {
+            [key: string]: string;
+        };
+        schedulingTimeoutSeconds?: number;
+        secrets?: string[];
+        spaceId: string;
+        /** @default null */
+        timeoutSeconds: number | null;
+    } | {
+        arguments?: string[];
+        command?: string[];
+        dockerImage: string;
+        /** @default {} */
+        environment: {
+            [key: string]: string;
+        };
+        /** @enum {string} */
+        flavor: flavor_62c2879a;
+        labels?: {
+            [key: string]: string;
+        };
+        schedulingTimeoutSeconds?: number;
+        secrets?: string[];
+        spaceId?: string;
+        /** @default null */
+        timeoutSeconds: number | null;
+    };
+    jobSourceId?: string;
+    /** Format: date-time */
+    lastTriggerAt?: string;
+    /** Format: uri */
+    url?: string;
+    watched: {
+        avatarUrl?: string;
+        name: string;
+        /** @enum {string} */
+        type: "dataset" | "model" | "space" | "bucket" | "kernel" | "container" | "user" | "org";
+    }[];
+};
+type Shared_c39668aa = {
     /** @enum {string} */
     arch?: "amd64" | "arm64";
     arguments?: string[];
@@ -2256,6 +2261,7 @@ type Shared_c117bc2a = {
     };
     resourceGroupId?: string;
     retry?: number;
+    schedulingTimeoutSeconds?: number;
     secrets?: string[];
     spaceId?: string;
     /** Format: date-time */
