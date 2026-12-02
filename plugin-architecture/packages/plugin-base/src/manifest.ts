@@ -403,6 +403,12 @@ export interface PluginManifest {
    * and an organization can opt the connection in to lending. See `ci.ts`.
    */
   ciCredential?: CiCredentialDeclaration;
+  /**
+   * If present, this plugin can host a service in the connected account (a
+   * function, a container service): Infrawrench Hosting deploys releases
+   * there and its router reaches them. See `deploy-target.ts`.
+   */
+  deployTarget?: DeployTargetDeclaration;
 }
 
 export interface RateLimitDeclaration {
@@ -1182,6 +1188,50 @@ export interface PluginClient {
    */
   lendCiCredential?(request: CiCredentialRequest): PluginEffect<CiLentMaterial>;
   /**
+   * Whether this connection can deploy to `target` in `region`, checked
+   * without side effects. Required when the manifest declares `deployTarget`.
+   * See `deploy-target.ts`.
+   */
+  deployPreflight?(target: string, region?: string): PluginEffect<DeployPreflightResult>;
+  /**
+   * Put one build into the provider as a new version beside the old ones,
+   * without serving it. Idempotent by `spec.name` and `spec.releaseId`: a
+   * repeat returns the version the first call made. Required with `deployTarget`.
+   */
+  deployVersion?(spec: DeploySpec): PluginEffect<DeployedVersion>;
+  /** How the router reaches a version. Required with `deployTarget`. */
+  deployInvokeDetails?(version: DeployedVersion): PluginEffect<DeployInvokeDetails>;
+  /**
+   * Make a version the provider's own default (an alias, the traffic split),
+   * for clients that bypass the router. Required with `deployTarget`; a target
+   * with no such notion succeeds without doing anything.
+   */
+  deployPromote?(version: DeployedVersion): PluginEffect<void>;
+  /**
+   * Remove one version the host no longer retains. Must succeed when it is
+   * already gone, and never remove the last version the host still serves.
+   * Required with `deployTarget`.
+   */
+  deployPrune?(version: DeployedVersion): PluginEffect<void>;
+  /**
+   * Remove everything deployed under `name` in `region`, every version.
+   * Must succeed when it is already gone. Required with `deployTarget`.
+   */
+  deployTeardown?(target: string, region: string, name: string): PluginEffect<void>;
+  /**
+   * Everything carrying the `tagKey` tag in `regions`, so the host can reap
+   * what no release owns. Required with `deployTarget`.
+   */
+  deployListTagged?(
+    tagKey: string,
+    regions: readonly string[],
+  ): PluginEffect<DeployTaggedVersion[]>;
+  /**
+   * Short-lived credentials the router signs invocations of `version` with.
+   * Required with `deployTarget` when a target's `invoke` is not `http`.
+   */
+  deployRouterCredentials?(version: DeployedVersion): PluginEffect<DeployRouterCredentials>;
+  /**
    * Invoke a plugin-defined action against a resource, e.g. restart VMs in an
    * instance group. `actionId` is plugin-specific. The host calls this in
    * response to an `ActionNode` whose `action` is `{ type: "plugin-action" }`.
@@ -1734,6 +1784,15 @@ import type {
   CiStartSpec,
   CiTaggedCompute,
 } from "./ci.js";
+import type {
+  DeployInvokeDetails,
+  DeployPreflightResult,
+  DeployRouterCredentials,
+  DeploySpec,
+  DeployTaggedVersion,
+  DeployTargetDeclaration,
+  DeployedVersion,
+} from "./deploy-target.js";
 import type { QuotaCapabilityDeclaration, QuotaUsage } from "./quotas.js";
 import type {
   IdleFindingRecord,

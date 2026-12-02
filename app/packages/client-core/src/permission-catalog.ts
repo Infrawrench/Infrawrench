@@ -55,6 +55,13 @@ export const ALL_PERMISSIONS = [
   // credentials to every pipeline with push access. Admins and owners hold
   // it; API keys and agents never reach its routes (`API_KEY_DENY_RULES`).
   "ci-access:write",
+  // Hosting (projects, environments, services, routes, releases). `write`
+  // edits a project's configuration; `deploy` makes a release serve traffic
+  // (deploy, promote, roll back, canary), split so a team can let everyone
+  // shape services while only maintainers change what production serves.
+  "hosting:read",
+  "hosting:write",
+  "hosting:deploy",
   // git.infrawrench.com, for the organisation's namespace there. `read`:
   // see and clone its repositories, private ones included. `write`: push,
   // merge, and create repositories in the namespace. `admin`: claim and rename

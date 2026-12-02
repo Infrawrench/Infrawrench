@@ -1025,6 +1025,7 @@ export * from "./restore-drills";
 export * from "./dns";
 export * from "./environment-diff";
 export * from "./environments";
+export * from "./hosting";
 export * from "./schedules";
 export * from "./probes";
 export * from "./heartbeats";

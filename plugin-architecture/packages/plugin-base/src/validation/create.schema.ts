@@ -87,6 +87,15 @@ const createFieldShape = Schema.Struct({
         location: Schema.optional(Schema.String),
         flag: Schema.optional(Schema.String),
         availableFor: Schema.optional(Schema.Array(Schema.String)),
+        place: Schema.optional(
+          Schema.Struct({
+            country: Schema.String,
+            lat: Num,
+            lon: Num,
+            metro: Schema.optional(Schema.String),
+            workersPlacement: Schema.optional(Schema.String),
+          }),
+        ),
       }),
     ),
   ),

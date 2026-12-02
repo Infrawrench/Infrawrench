@@ -356,6 +356,24 @@ export {
   ciBootstrapWithTools,
   ciShellQuote,
 } from "./ci.js";
+export type {
+  DeployArtifactKind,
+  DeployInvokeDetails,
+  DeployPreflightResult,
+  DeployRouterCredentials,
+  DeploySpec,
+  DeployTaggedVersion,
+  DeployTargetDeclaration,
+  DeployTargetKindDeclaration,
+  DeployTargetLimits,
+  DeployedVersion,
+} from "./deploy-target.js";
+export {
+  DEPLOY_ENVIRONMENT_TAG,
+  DEPLOY_PROJECT_TAG,
+  DEPLOY_RELEASE_TAG,
+  DEPLOY_TAG,
+} from "./deploy-target.js";
 
 export type {
   ResourceTypeDefinition,
@@ -696,6 +714,7 @@ export type {
   SelectOption,
   FieldAction,
   FieldActionResult,
+  RegionPlace,
 } from "./create.js";
 
 export {

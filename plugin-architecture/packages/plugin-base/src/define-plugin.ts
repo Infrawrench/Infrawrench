@@ -67,6 +67,18 @@ export const MANIFEST_REQUIREMENTS = [
     client: ["ciPreflight", "ciStart", "ciStatus", "ciTeardown", "ciListTagged"],
   },
   { when: ["ciCredential"], client: ["lendCiCredential"] },
+  {
+    when: ["deployTarget"],
+    client: [
+      "deployPreflight",
+      "deployVersion",
+      "deployInvokeDetails",
+      "deployPromote",
+      "deployPrune",
+      "deployTeardown",
+      "deployListTagged",
+    ],
+  },
 ] as const satisfies readonly {
   when: readonly string[];
   client?: readonly (keyof PluginClient)[];

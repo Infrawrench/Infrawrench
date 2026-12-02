@@ -522,6 +522,29 @@ export const pluginManifestSchema = Schema.Struct({
       tools: Schema.optional(Schema.Array(CiTool)),
     }),
   ),
+  deployTarget: Schema.optional(
+    Schema.Struct({
+      targets: Schema.Array(
+        Schema.Struct({
+          id: NonEmpty,
+          label: NonEmpty,
+          accepts: Schema.Array(
+            Schema.Literals(["worker-bundle", "static-assets", "container-image", "zip"]),
+          ).check(Schema.isMinLength(1)),
+          limits: Schema.Struct({
+            websockets: Schema.Boolean,
+            streaming: Schema.Boolean,
+            maxRequestBodyBytes: Schema.NullOr(PositiveInt),
+            maxDurationSeconds: Schema.NullOr(PositiveInt),
+          }),
+          invoke: Schema.Literals(["http", "aws-lambda"]),
+          typicalDeploySeconds: Schema.optional(PositiveInt),
+          memoryOptionsMb: Schema.optional(Schema.Array(PositiveInt)),
+        }),
+      ).check(Schema.isMinLength(1)),
+      helpLink: Schema.optional(Schema.Struct({ label: NonEmpty, url: Url })),
+    }),
+  ),
   tokenFormats: Schema.optional(
     Schema.Array(
       Schema.Struct({

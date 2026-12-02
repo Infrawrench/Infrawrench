@@ -38,6 +38,28 @@ export interface RegionOption {
    * When omitted the region is shown for every filter value.
    */
   availableFor?: string[];
+  /**
+   * Where the region physically is, so a hosting location can resolve to the
+   * nearest region of every provider (Hosting, "Locations"). A plugin that
+   * deploys or creates anything with a region declares it.
+   */
+  place?: RegionPlace;
+}
+
+/** A region's place: what a hosting location measures distance and jurisdiction against. */
+export interface RegionPlace {
+  /** ISO 3166-1 alpha-2 country code. */
+  country: string;
+  lat: number;
+  lon: number;
+  /** A hosting metro id (`london`, `ashburn`) when the region is in one. */
+  metro?: string;
+  /**
+   * The region as Cloudflare's Workers placement hints name it
+   * (`aws:eu-west-2`, `gcp:europe-west2`, `azure:uksouth`), when it has one,
+   * so a Worker talking to this region can run next to it.
+   */
+  workersPlacement?: string;
 }
 
 export interface ImageOption {
