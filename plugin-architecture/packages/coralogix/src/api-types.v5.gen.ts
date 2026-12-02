@@ -453,6 +453,7 @@ export interface components {
             dayOfWeek?: components["schemas"]["DayOfWeek"][];
             endTime?: components["schemas"]["TimeOfDay"];
             startTime?: components["schemas"]["TimeOfDay"];
+            timeZone?: string;
         };
         AddEnrichmentsResponse: {
             enrichments: components["schemas"]["Enrichment"][];
