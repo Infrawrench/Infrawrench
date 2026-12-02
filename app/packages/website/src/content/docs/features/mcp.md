@@ -19,7 +19,7 @@ The transport is **Streamable HTTP**, so you don't need a WebSocket or stdio bri
 
 ### Discovery
 
-The server publishes an [MCP Server Card](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2127-mcp-server-cards.md) at `https://app.infrawrench.com/api/mcp/server-card`, listed in the AI Catalog at `https://app.infrawrench.com/.well-known/ai-catalog.json` (and `https://infrawrench.com/.well-known/ai-catalog.json`). Registries and clients that support Server Cards can find the endpoint, its name and its documentation from either one without signing in. Infrawrench is also submitted to [MCPNow](https://mcpnow.app), which passes changes to the server on to the directories that subscribe to it.
+The server publishes an [MCP Server Card](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2127-mcp-server-cards.md) at `https://app.infrawrench.com/api/mcp/server-card`, listed in the AI Catalog at `https://app.infrawrench.com/.well-known/ai-catalog.json` (and `https://infrawrench.com/.well-known/ai-catalog.json`). Registries and clients that support Server Cards can find the endpoint, its name and its documentation from either one without signing in. Infrawrench is also submitted to [MCPNow](https://mcpnow.app), which passes changes to the server on to the directories that subscribe to it. To find other MCP servers, see [MCP Search](./mcp-search.md).
 
 ## Sign in
 

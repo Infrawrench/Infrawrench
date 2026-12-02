@@ -1,0 +1,48 @@
+// mcp-search.infrawrench.com: a search engine for MCP servers. MCPNow
+// (https://mcpnow.app) feeds it, D1 holds what it knows, and Cloudflare AI
+// Search answers free-text queries. See README.md for the design and the
+// one-time MCPNow registration.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "infrawrench-mcp-search",
+  "main": "src/index.ts",
+  // AI Search's namespace binding needs 2026-03-27 or later.
+  "compatibility_date": "2026-11-20",
+  "workers_dev": false,
+  "routes": [{ "pattern": "mcp-search.infrawrench.com", "custom_domain": true }],
+  "observability": { "enabled": true },
+
+  // The link preview renderer's fonts are bytes in the upload (src/og/assets.ts);
+  // a `.wasm` file is already a compiled module by wrangler's own rule.
+  "rules": [{ "type": "Data", "globs": ["**/*.woff"] }],
+
+  // Once a minute: drain webhook deliveries, catch up on MCPNow's event log,
+  // walk its history daily, re-read and re-check servers in rotation, keep
+  // AI Search in step and recompute FairRank (src/scheduled.ts).
+  "triggers": { "crons": ["* * * * *"] },
+
+  // No database_id: Wrangler provisions the database on the first deploy and
+  // finds it by name after that. Migrations run in the deploy job.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "infrawrench-mcp-search",
+      "migrations_dir": "migrations",
+    },
+  ],
+
+  // The `mcp-search` instance inside is created by the Worker on first use
+  // (built-in storage, hybrid keyword + vector), see src/index-sync.ts.
+  // Wrangler creates the namespace on deploy if it is missing.
+  "ai_search_namespaces": [{ "binding": "AI_SEARCH", "namespace": "mcp-search" }],
+
+  "vars": {
+    "PUBLIC_URL": "https://mcp-search.infrawrench.com",
+    // MCPNow index registration: the TXT record
+    // `<key>._authkey.mcp-search.infrawrench.com` must say
+    // "v=1; mcpnow=https://mcp-search.infrawrench.com/mcpnow-webhook".
+    // The key is public by design (it is in DNS).
+    "MCPNOW_INDEX_DOMAIN": "mcp-search.infrawrench.com",
+    "MCPNOW_INDEX_KEY": "mcp-search-index-1",
+  },
+}

@@ -19,7 +19,7 @@
  * Best-effort, like a check: a status that cannot be written is logged and
  * the run goes on.
  */
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { CiEvent } from "@infrawrench/client-core";
 
 import { orgAppUrl } from "../app-url.js";
@@ -69,6 +69,11 @@ export type GitStatusWriter = (status: GitCommitStatus) => Promise<void>;
  * The writer: an upsert on `git_commit_statuses`' unique index (repository,
  * commit, context). The row keeps its id and `createdAt`; `ciRunId` follows
  * the newest report, so a rerun's status names the rerun.
+ * A run never takes its own finished status back to `pending`: the poller
+ * and the runner's notices follow a run at once, and a slower one's older
+ * progress landing after a job's end left that job "running" on a passed
+ * commit for good. A rerun is another run, and a status no run reports
+ * (`ciRunId` null, a Terraform workspace's) is replaced as it comes.
  * A success can be the last check a draft waited on, so it then marks ready
  * the drafts that asked to be (`git/ready-when-checks-pass.ts`).
  * A finished check can be the last one of a head that failed, so it then
@@ -93,6 +98,10 @@ export const writeGitCommitStatus: GitStatusWriter = async (status) => {
     .onConflictDoUpdate({
       target: [gitCommitStatuses.repositoryId, gitCommitStatuses.sha, gitCommitStatuses.context],
       set: { state, description, targetUrl, ciRunId, updatedAt: new Date() },
+      setWhere: sql`excluded.state <> 'pending'
+        or excluded.ci_run_id is null
+        or ${gitCommitStatuses.state} = 'pending'
+        or ${gitCommitStatuses.ciRunId} is distinct from excluded.ci_run_id`,
     });
   // A draft that asked to be marked ready once its checks pass may be now.
   if (state === "success") await markReadyWhereChecksPassQuietly(repositoryId, sha);
@@ -180,8 +189,12 @@ export interface StatusTarget extends RunStatusTarget {
 export interface StatusPublisher {
   /** The run's own status: the one a protected branch requires. */
   run(target: RunStatusTarget, update: CheckUpdate): Promise<void>;
-  /** Each job's status, written only when it changed. */
-  jobs(target: StatusTarget, groups: readonly JobGroup[]): Promise<void>;
+  /** Each job's status, written only when it changed, or every one with `force`. */
+  jobs(
+    target: StatusTarget,
+    groups: readonly JobGroup[],
+    opts?: { force?: boolean },
+  ): Promise<void>;
   /** Closes the unfinished jobs of a run nothing will report on again. */
   abandonJobs(target: StatusTarget, reason: string): Promise<void>;
 }
@@ -225,7 +238,7 @@ export const gitStatusPublisher: StatusPublisher = {
     }
   },
 
-  async jobs(target, groups) {
+  async jobs(target, groups, opts = {}) {
     if (target.terraformRunId || isHostingRun(target)) return;
     const next = { ...target.jobChecks };
     let changed = false;
@@ -233,7 +246,7 @@ export const gitStatusPublisher: StatusPublisher = {
       const key = jobCheckKey(group.pipeline, group.key);
       const state = jobCheckState(group);
       const sent = jobCheckFingerprint(state);
-      if (next[key]?.sent === sent) continue;
+      if (!opts.force && next[key]?.sent === sent) continue;
       const context = jobCheckName(group, target.event);
       try {
         await write(target, {

@@ -1220,8 +1220,10 @@ export async function syncRun(
   // The run's own check first: it is the one a branch protection rule
   // waits for, and each job check after it is a GitHub call of its own.
   await upsertCheck(row, finishedCheck(row, jobs, passed, failedCount, cancelReason));
-  // Every job's check finished, including any no poll saw running.
-  await syncJobChecks(row, groupsFromJobs(jobs, CACHED_REASON));
+  // Every job's check finished, including any no poll saw running, and
+  // written whatever this row says was sent: another caller following the
+  // run may have written older progress over a job's end since it was read.
+  await syncJobChecks(row, groupsFromJobs(jobs, CACHED_REASON), { force: true });
   return "ended";
 }
 

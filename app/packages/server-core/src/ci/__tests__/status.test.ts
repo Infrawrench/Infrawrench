@@ -170,6 +170,22 @@ describe("a run on git.infrawrench.com", () => {
     expect(githubFetch).not.toHaveBeenCalled();
   });
 
+  it("writes every job's end when forced, whatever the row says was sent", async () => {
+    // The poller and the runner's notices follow a run at once: this row says
+    // the job's end was sent, while another caller's older progress has
+    // since written it as running again.
+    const run = gitRun();
+    await syncJobChecks(run, [group("passed"), group("passed", "lint")]);
+    written.length = 0;
+    await syncJobChecks(run, [group("passed"), group("passed", "lint")]);
+    expect(written).toEqual([]);
+    await syncJobChecks(run, [group("passed"), group("passed", "lint")], { force: true });
+    expect(written.map((s) => [s.context, s.state])).toEqual([
+      ["Test / build (push)", "success"],
+      ["Test / lint (push)", "success"],
+    ]);
+  });
+
   it("closes a lost run's unfinished jobs, and leaves the finished ones", async () => {
     const run = gitRun();
     await syncJobChecks(run, [group("running"), group("passed", "lint")]);
@@ -203,5 +219,20 @@ describe("a run on GitHub", () => {
     await syncJobChecks(run, [group("running")]);
     expect(written).toEqual([]);
     expect(githubFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("patches a job's check again when forced, though the row says it was sent", async () => {
+    const run = { ...gitRun(), gitRepositoryId: null, installationId: 7 };
+    await syncJobChecks(run, [group("passed")]);
+    await syncJobChecks(run, [group("passed")]);
+    expect(githubFetch).toHaveBeenCalledTimes(1);
+    await syncJobChecks(run, [group("passed")], { force: true });
+    expect(githubFetch).toHaveBeenCalledTimes(2);
+    const [, path, init] = githubFetch.mock.calls[1] as unknown as [number, string, RequestInit];
+    expect(path).toBe("/repos/acme/web/check-runs/4242");
+    expect(JSON.parse(init.body as string)).toMatchObject({
+      status: "completed",
+      conclusion: "success",
+    });
   });
 });

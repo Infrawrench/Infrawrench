@@ -288,16 +288,24 @@ export async function abandonJobChecks(run: JobCheckTarget, reason: string): Pro
   }
 }
 
-/** Brings the run's job checks up to date with `groups`, calling GitHub only for what changed. */
+/**
+ * Brings the run's job checks up to date with `groups`, calling GitHub only
+ * for what changed. `force` writes every group whatever `run.jobChecks`
+ * says was sent, which a finished run's report does: the run is followed
+ * by the poller and by its runner's notices at once, so the row a caller
+ * holds can say a job's end was sent while a slower caller's older progress
+ * has since written it as running again.
+ */
 export async function syncJobChecks(
   run: JobCheckTarget,
   groups: readonly JobGroup[],
+  opts: { force?: boolean } = {},
 ): Promise<void> {
   if (isHostingRun(run)) return;
   if (isGitSource(run)) {
     // Loaded here: `status.ts` reads this module's names.
     const { gitStatusPublisher } = await import("./status.js");
-    await gitStatusPublisher.jobs(run, groups);
+    await gitStatusPublisher.jobs(run, groups, opts);
     return;
   }
   const repo = run.repoFullName.split("/").map(encodeURIComponent).join("/");
@@ -309,7 +317,7 @@ export async function syncJobChecks(
     const state = jobCheckState(group);
     const sent = jobCheckFingerprint(state);
     const known = next[key];
-    if (known?.sent === sent) continue;
+    if (!opts.force && known?.sent === sent) continue;
     const now = new Date().toISOString();
     const body: Record<string, unknown> = {
       status: state.status,
