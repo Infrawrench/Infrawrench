@@ -8,3 +8,5 @@ export * from "./plan";
 export * from "./release";
 export * from "./limits";
 export * from "./metering";
+export * from "./display";
+export * from "./api";

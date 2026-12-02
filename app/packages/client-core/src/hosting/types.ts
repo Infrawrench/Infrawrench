@@ -417,6 +417,12 @@ export interface HostingReleaseTarget {
    * a Lambda version, a Cloud Run revision. Opaque except to whoever made it.
    */
   version: string | null;
+  /**
+   * The digest of the artifact this target runs, so the next deploy's plan
+   * can tell an unchanged build from a new one (`hostingPlanInputOf`).
+   * Absent on records written before it existed: those read as changed.
+   */
+  digest?: string | null;
   status: "pending" | "uploading" | "healthy" | "unhealthy" | "pruned";
   message: string | null;
 }
@@ -474,6 +480,8 @@ export interface HostingDeployPlan {
     pluginId: string;
     change: HostingPlanChange;
     detail: string | null;
+    /** The resource's configuration digest, so the next plan can diff against it. */
+    digest?: string | null;
   }[];
   migrations: readonly { name: string; phase: "expand" | "contract"; held: boolean }[];
   location: HostingLocationResolution | null;
@@ -611,6 +619,10 @@ export interface HostingAppConfig {
     on: string | null;
     weight: number | null;
     fallback: string | null;
+    /** `websockets: true`: the route needs WebSockets wherever it runs. */
+    websockets?: boolean | null;
+    /** `streaming: true`: the route streams its responses. */
+    streaming?: boolean | null;
   }[];
   databases: Readonly<
     Record<
