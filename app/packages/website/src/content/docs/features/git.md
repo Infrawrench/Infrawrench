@@ -35,7 +35,7 @@ Names use letters, digits, dots, dashes and underscores, start with a letter, di
 
 You need the `git:admin` permission. Admins and owners have it by default.
 
-An organization's namespace needs a [paid plan](../team-and-billing/billing-and-plans.md#git). On the free plan, **Settings > Git** and the forge's **Settings > Organisations** show **Organisations on git.infrawrench.com need a paid plan** with a button to billing where the name field would be. Your own username on git.infrawrench.com needs no plan. A namespace your organization already has stays, and you can still rename it, if the plan later ends.
+An organization's namespace needs a [paid plan](../team-and-billing/billing-and-plans.md#git). On the free plan, **Settings > Git** and the forge's **Settings > Organisations** show **Organisations on git.infrawrench.com need a paid plan** with a button to billing where the name field would be. An organization on [Infrawrench for Open Source](../team-and-billing/open-source.md) has the paid plan for free, and its page on git.infrawrench.com shows an **Open source** badge. Your own username on git.infrawrench.com needs no plan. A namespace your organization already has stays, and you can still rename it, if the plan later ends.
 
 <insert [Settings > Organisations on git.infrawrench.com: one organization with its git.infrawrench.com link and a Create a repository button, one with the Name field filled in, "Available" under it and the Claim button, one that says to ask an administrator, and one on the free plan with the paid plan sentence and Open billing] here>
 

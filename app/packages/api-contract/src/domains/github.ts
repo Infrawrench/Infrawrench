@@ -84,6 +84,7 @@ export class GithubGroup extends HttpApiGroup.make("github")
               "workflows",
               "settings/github-issues",
               "settings/pr-checks",
+              "settings/billing",
               "ci",
             ]).annotate({
               description:

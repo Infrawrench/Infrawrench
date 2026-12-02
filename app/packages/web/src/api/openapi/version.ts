@@ -639,4 +639,12 @@
 // (they used to record what would never run). Turning an account off,
 // cancelling, rejecting and deleting a value are unchanged. Additive: a new
 // declared error on five endpoints.
-export const API_VERSION = "1.136.0";
+// 1.137.0: Infrawrench for Open Source. `GET /org/{orgId}/billing/open-source`
+// (`OpenSourceStatus`: the bars, the organization's plan and the GitHub
+// organizations it can verify through) and `POST
+// /org/{orgId}/billing/open-source/verify` (`OpenSourceVerifyRequest` ->
+// `OpenSourceVerification`), which grants a complimentary plan to a GitHub
+// organization with a qualifying repository. `BillingStatus` answers
+// `openSource`, and `GET /org/{orgId}/github/install-url` takes
+// `return=settings/billing`. Additive.
+export const API_VERSION = "1.137.0";

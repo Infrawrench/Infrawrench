@@ -29,6 +29,8 @@ sidebar_order: 3
 
 On the free plan, inviting a teammate or connecting a fourth account is refused with a prompt to upgrade.
 
+Maintain a large open source project? [Infrawrench for Open Source](./open-source.md) gives your organization the paid plan free once you verify the GitHub organization that owns it.
+
 You can hold a paid seat two ways, and mix them: rent seats monthly at $20 each, or buy them outright as [prepaid capacity slots](#prepaid-capacity-slots) at $200 for two years. Either one puts your organization on the paid plan.
 
 ### AI usage
@@ -45,7 +47,7 @@ Paid organizations are billed for AI usage with no built-in limit. There's no se
 
 You're on the paid plan as soon as the payment is confirmed.
 
-The Billing page shows your current plan (with a status badge and, on a paid plan, your seats), the upgrade button, a **Manage subscription** button that opens the Stripe portal, and the **Prepaid capacity** card. On the free plan it also lists what Pro includes, Infrawrench CI and an organization's name on git.infrawrench.com among them.
+The Billing page shows your current plan (with a status badge and, on a paid plan, your seats), the upgrade button, a **Manage subscription** button that opens the Stripe portal, the **Prepaid capacity** card and the [**Open source**](./open-source.md) card. On the free plan it also lists what Pro includes, Infrawrench CI and an organization's name on git.infrawrench.com among them.
 
 You also get the choice right after creating an organization, where Free and Pro are shown side by side, including what each gets on git.infrawrench.com and that Infrawrench CI is part of Pro. **Continue with Free** costs nothing and you can upgrade later from Settings. **Upgrade to Pro** takes you straight to checkout.
 

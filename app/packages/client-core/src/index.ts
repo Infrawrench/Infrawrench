@@ -55,6 +55,7 @@ export * from "./ci";
 export * from "./git-forge";
 export * from "./git-bots";
 export * from "./git-names";
+export * from "./open-source";
 export * from "./git-branch-key";
 export * from "./ci-access";
 export * from "./ci-live";

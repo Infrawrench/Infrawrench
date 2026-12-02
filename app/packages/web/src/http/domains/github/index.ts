@@ -64,6 +64,7 @@ const INSTALL_RETURN_PAGES = new Set([
   "workflows",
   "settings/github-issues",
   "settings/pr-checks",
+  "settings/billing",
   "ci",
 ]);
 

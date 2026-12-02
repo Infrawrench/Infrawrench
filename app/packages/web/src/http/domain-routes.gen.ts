@@ -630,6 +630,8 @@ export const DOMAIN_ROUTES: readonly DomainRoute[] = [
   ["billing","POST","/api/org/:orgId/billing/checkout"],
   ["billing","POST","/api/org/:orgId/billing/capacity/checkout"],
   ["billing","POST","/api/org/:orgId/billing/portal"],
+  ["billing","GET","/api/org/:orgId/billing/open-source"],
+  ["billing","POST","/api/org/:orgId/billing/open-source/verify"],
   ["billing","POST","/api/org/:orgId/billing/measurement-consent"],
   ["business-metrics","GET","/api/org/:orgId/business-metrics"],
   ["business-metrics","POST","/api/org/:orgId/business-metrics"],

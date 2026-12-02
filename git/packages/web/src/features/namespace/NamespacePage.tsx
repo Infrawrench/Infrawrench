@@ -9,6 +9,7 @@ import {
 } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
 import { queries, usePages } from "../../api/queries";
+import { Badge } from "../../components/Badge";
 import { Button, ButtonLink } from "../../components/Button";
 import { Dialog, LinkTabs } from "../../components/controls";
 import { SearchInput, Select } from "../../components/forms";
@@ -97,6 +98,19 @@ function Profile({ namespace }: { namespace: Namespace }) {
         <div>
           <h1 className="text-base font-semibold text-on-surface">{name}</h1>
           <p className="text-on-surface-muted">{namespace.slug}</p>
+          {namespace.openSource === true ? (
+            // Infrawrench for Open Source: the organisation's plan is complimentary.
+            <a
+              href="https://infrawrench.com/open-source"
+              className="mt-1 inline-flex"
+              title="On Infrawrench for Open Source"
+            >
+              <Badge tone="success">
+                <Icon name="globe" size={10} />
+                Open source
+              </Badge>
+            </a>
+          ) : null}
         </div>
       </div>
       {namespace.description !== null && namespace.description !== "" ? (

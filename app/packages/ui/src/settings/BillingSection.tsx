@@ -4,6 +4,7 @@ import type { BillingStatus, CapacitySlot } from "../api-types.js";
 import { startProCheckout } from "./checkout.js";
 import { usePlanFeatureLines } from "./plan-features.js";
 import { useSettingsHost } from "./host.js";
+import { OpenSourcePlanCard } from "./OpenSourcePlanCard.js";
 
 /**
  * Largest quantity one purchase accepts. Mirrors `MAX_SLOTS_PER_PURCHASE` in
@@ -38,8 +39,12 @@ export function BillingSection() {
   const [slotQuantity, setSlotQuantity] = useState(1);
   const planLines = usePlanFeatureLines();
 
-  useEffect(() => {
+  const reload = () => {
     api.get<BillingStatus>(`/api/org/${orgId}/billing/status`).then(setStatus);
+  };
+
+  useEffect(() => {
+    reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -96,6 +101,7 @@ export function BillingSection() {
 
   const sub = status.subscription;
   const complimentary = status.complimentary;
+  const openSource = status.openSource ?? null;
   const capacity = status.capacity;
   const prepaidSeats = capacity.seats;
   const isActive = sub?.status === "active";
@@ -136,18 +142,28 @@ export function BillingSection() {
         <div className="flex items-center justify-between mb-4">
           <div>
             <h2 className="text-sm font-medium text-on-surface-secondary">
-              {complimentary ? gt("Complimentary Plan") : isFree ? gt("Free Plan") : gt("Pro Plan")}
+              {openSource
+                ? gt("Open Source Plan")
+                : complimentary
+                  ? gt("Complimentary Plan")
+                  : isFree
+                    ? gt("Free Plan")
+                    : gt("Pro Plan")}
             </h2>
             <p className="text-xs text-on-surface-muted mt-1">
-              {complimentary
-                ? gt("All Pro features included. This organization is never billed")
-                : isFree
-                  ? gt("1 user, 3 accounts, no audit trail")
-                  : gt("{count} seat{plural}: {summary}", {
-                      count: totalSeats,
-                      plural: totalSeats !== 1 ? "s" : "",
-                      summary: seatSummary,
-                    })}
+              {openSource
+                ? gt("All Pro features included through {org}. This organization is never billed", {
+                    org: openSource.githubLogin,
+                  })
+                : complimentary
+                  ? gt("All Pro features included. This organization is never billed")
+                  : isFree
+                    ? gt("1 user, 3 accounts, no audit trail")
+                    : gt("{count} seat{plural}: {summary}", {
+                        count: totalSeats,
+                        plural: totalSeats !== 1 ? "s" : "",
+                        summary: seatSummary,
+                      })}
             </p>
           </div>
           <span
@@ -161,17 +177,19 @@ export function BillingSection() {
                     : "bg-surface-overlay text-on-surface-tertiary"
             }`}
           >
-            {complimentary
-              ? gt("Complimentary")
-              : isActive
-                ? gt("Active")
-                : isTrial
-                  ? gt("Trial")
-                  : sub?.status === "past_due"
-                    ? gt("Past due")
-                    : prepaidSeats > 0
-                      ? gt("Prepaid")
-                      : gt("Free")}
+            {openSource
+              ? gt("Open source")
+              : complimentary
+                ? gt("Complimentary")
+                : isActive
+                  ? gt("Active")
+                  : isTrial
+                    ? gt("Trial")
+                    : sub?.status === "past_due"
+                      ? gt("Past due")
+                      : prepaidSeats > 0
+                        ? gt("Prepaid")
+                        : gt("Free")}
           </span>
         </div>
 
@@ -185,6 +203,24 @@ export function BillingSection() {
       </div>
 
       {error && <p className="text-sm text-danger mb-3">{error}</p>}
+
+      {/* An organization that earns the open source plan while paying keeps
+          its subscription until it cancels it: say so, and keep the way there. */}
+      {complimentary && subscriptionPaid && (
+        <div className="flex items-center gap-3 mb-3">
+          <p className="text-xs text-on-surface-muted">
+            {gt("The monthly subscription is still active. Cancel it to stop paying for seats.")}
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleManage()}
+            disabled={loading}
+            className="px-3 py-1.5 text-xs font-medium border border-border-strong text-on-surface-secondary hover:text-on-surface rounded-lg transition-colors"
+          >
+            {loading ? gt("Redirecting...") : gt("Manage subscription")}
+          </button>
+        </div>
+      )}
 
       {!complimentary && (
         <div className="flex gap-3">
@@ -324,6 +360,8 @@ export function BillingSection() {
           )}
         </div>
       )}
+
+      {(!complimentary || openSource) && <OpenSourcePlanCard onGranted={reload} />}
 
       {isFree && (
         <div className="mt-8 border border-border rounded-xl p-5">

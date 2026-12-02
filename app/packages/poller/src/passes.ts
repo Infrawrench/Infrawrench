@@ -25,6 +25,7 @@ import { runCiCloudPass } from "@infrawrench/server-core/ci/cloud-jobs";
 import { runGitStoragePass } from "@infrawrench/server-core/git/billing";
 import { runGitCommitEmailPass } from "@infrawrench/server-core/git/commit-emails";
 import { runGitTerraformPass } from "@infrawrench/server-core/git-terraform/pass";
+import { runOpenSourcePass } from "@infrawrench/server-core/open-source/program";
 import { eq } from "drizzle-orm";
 import { nextCronOccurrence } from "@infrawrench/client-core";
 import { db } from "@infrawrench/server-core/db/client";
@@ -783,6 +784,17 @@ export const PASSES: readonly Pass[] = [
     runtime: "edge",
     minIntervalMs: ISSUE_STATUS_PASS_INTERVAL_MS,
     run: guarded("[issue-status] poll tick failed:", () => runIssueStatusPass()),
+  },
+
+  // Infrawrench for Open Source: each granted plan is checked against GitHub
+  // weekly, moving a project that stopped qualifying into its grace period
+  // and ending the plan when that runs out. Claims due rows with FOR UPDATE
+  // SKIP LOCKED. Edge: Postgres plus api.github.com, no plugin code.
+  {
+    kind: "periodic",
+    name: "open-source",
+    runtime: "edge",
+    run: guarded("[open-source] check tick failed:", () => runOpenSourcePass({ limit: 10 })),
   },
 
   // Extended-support alerts: the same claim engine on a seven-day window

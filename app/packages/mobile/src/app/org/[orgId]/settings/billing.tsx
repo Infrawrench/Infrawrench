@@ -36,6 +36,8 @@ export default function BillingScreen() {
   // so does prepaid capacity, which is a paid plan with no subscription either.
   const sub = billing.data?.subscription ?? null;
   const complimentary = billing.data?.complimentary ?? false;
+  // Read-only here like the rest of billing: verifying is on web and desktop.
+  const openSource = billing.data?.openSource ?? null;
   const capacity = billing.data?.capacity ?? null;
   const prepaidSeats = capacity?.seats ?? 0;
 
@@ -43,7 +45,17 @@ export default function BillingScreen() {
     <Screen onRefresh={() => void billing.refetch()} refreshing={billing.isRefetching}>
       <SectionTitle>Current plan</SectionTitle>
       <Card list>
-        {complimentary ? (
+        {openSource ? (
+          <Row
+            title="Plan"
+            right={<Text style={{ color: colors.text }}>Open source</Text>}
+            subtitle={
+              openSource.status === "ending" && openSource.endsAt
+                ? `Verified through ${openSource.githubLogin}. Ends ${new Date(openSource.endsAt).toLocaleDateString()} unless the project qualifies again.`
+                : `All paid features through ${openSource.githubLogin}, never billed.`
+            }
+          />
+        ) : complimentary ? (
           <Row
             title="Plan"
             right={<Text style={{ color: colors.text }}>Complimentary</Text>}

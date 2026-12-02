@@ -47,6 +47,28 @@ vi.mock("@infrawrench/server-core/billing/capacity-slots", () => ({
 
 vi.mock("uuid", () => ({ v4: () => "sub-uuid-1" }));
 
+// The open source plan's decisions are server-core's (tested there against
+// Postgres); here only what the routes make of them.
+const mockOpenSourceProgram = vi.fn<() => Promise<unknown>>();
+const mockConnectedInstallations = vi.fn<() => Promise<unknown[]>>();
+const mockVerifyOpenSource = vi.fn<(input: unknown) => Promise<unknown>>();
+const mockGithubConfigured = vi.fn<() => boolean>(() => true);
+vi.mock("@infrawrench/server-core/open-source/program", () => {
+  class GithubUnavailableError extends Error {}
+  return {
+    GithubUnavailableError,
+    openSourceProgram: () => mockOpenSourceProgram(),
+    connectedInstallations: () => mockConnectedInstallations(),
+    verifyOpenSource: (input: unknown) => mockVerifyOpenSource(input),
+    isLiveProgram: (row: { status: string } | null) => row !== null && row.status !== "ended",
+  };
+});
+vi.mock("@infrawrench/server-core/github/app", () => ({
+  isGithubAppConfigured: () => mockGithubConfigured(),
+}));
+const mockLogAudit = vi.fn();
+vi.mock("@/services/audit", () => ({ logAudit: (...a: unknown[]) => mockLogAudit(...a) }));
+
 const { billingDomain } = await import("@/http/domains/billing/index");
 const BASE = "/api/org/org-1/billing";
 const buildApp = (permissions?: string[]) =>
@@ -83,6 +105,8 @@ describe("Billing routes", () => {
     vi.clearAllMocks();
     mockActiveCapacitySeats.mockResolvedValue(0);
     mockListCapacitySlots.mockResolvedValue([]);
+    mockOpenSourceProgram.mockResolvedValue(null);
+    mockConnectedInstallations.mockResolvedValue([]);
     mockInsert.mockReturnValue({ values: vi.fn().mockResolvedValue(undefined) });
     mockUpdate.mockReturnValue({
       set: () => ({
@@ -98,6 +122,7 @@ describe("Billing routes", () => {
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({
         complimentary: false,
+        openSource: null,
         subscription: null,
         capacity: noCapacity,
       });
@@ -125,6 +150,7 @@ describe("Billing routes", () => {
       const res = await buildApp().request("/status");
       expect(await res.json()).toEqual({
         complimentary: true,
+        openSource: null,
         subscription: null,
         capacity: noCapacity,
       });
@@ -147,6 +173,7 @@ describe("Billing routes", () => {
       const res = await buildApp().request("/status");
       expect(await res.json()).toEqual({
         complimentary: false,
+        openSource: null,
         // Prepaid capacity with no subscription at all: the shape a slot-only
         // org returns, which clients must not read as "free".
         subscription: null,
@@ -487,6 +514,163 @@ describe("Billing routes", () => {
         }),
       });
       expect(res.status).toBe(403);
+    });
+  });
+
+  describe("open source plan", () => {
+    const NOW = new Date("2026-12-01T00:00:00Z");
+    const row = {
+      status: "active",
+      githubLogin: "acme",
+      repositoryFullName: "acme/engine",
+      stars: 4200,
+      contributors: 130,
+      license: "Apache-2.0",
+      verifiedAt: NOW,
+      checkedAt: NOW,
+      endsAt: null,
+      endReason: null,
+    };
+    const verify = (body: unknown, permissions?: string[]) =>
+      buildApp(permissions).request("/open-source/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    it("states the bars and offers only GitHub organisations to verify through", async () => {
+      mockConnectedInstallations.mockResolvedValue([
+        { installationId: 1, accountLogin: "acme", accountType: "Organization" },
+        { installationId: 2, accountLogin: "someone", accountType: "User" },
+        { installationId: 3, accountLogin: null, accountType: null },
+      ]);
+      const res = await buildApp().request("/open-source");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        criteria: { minStars: 1000, minContributors: 25, activeWithinDays: 365, graceDays: 30 },
+        program: null,
+        githubAppConfigured: true,
+        githubOrganizations: [
+          { installationId: 1, login: "acme" },
+          { installationId: 3, login: null },
+        ],
+      });
+    });
+
+    it("shows a live plan on the billing status", async () => {
+      mockOpenSourceProgram.mockResolvedValue({ ...row, status: "ending", endsAt: NOW });
+      selectSequence(orgRow(true), []);
+      const res = await buildApp().request("/status");
+      expect((await res.json()).openSource).toEqual({
+        status: "ending",
+        githubLogin: "acme",
+        endsAt: "2026-12-01T00:00:00.000Z",
+      });
+    });
+
+    it("leaves an ended plan off the billing status", async () => {
+      mockOpenSourceProgram.mockResolvedValue({ ...row, status: "ended", endsAt: NOW });
+      selectSequence(orgRow(false), []);
+      const res = await buildApp().request("/status");
+      expect((await res.json()).openSource).toBeNull();
+    });
+
+    it("grants, answers the plan and records who did it", async () => {
+      mockVerifyOpenSource.mockResolvedValue({
+        kind: "granted",
+        login: "acme",
+        program: row,
+        repositories: [
+          {
+            fullName: "acme/engine",
+            private: false,
+            fork: false,
+            archived: false,
+            stars: 4200,
+            contributors: 130,
+            license: "Apache-2.0",
+            pushedAt: "2026-11-20T00:00:00Z",
+            shortfalls: [],
+          },
+        ],
+      });
+      const res = await verify({ installationId: 7 });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body).toMatchObject({
+        granted: true,
+        githubLogin: "acme",
+        program: { status: "active", repository: { fullName: "acme/engine", stars: 4200 } },
+        repositories: [{ fullName: "acme/engine", shortfalls: [] }],
+      });
+      expect(body.repositories[0]).not.toHaveProperty("private");
+      expect(mockVerifyOpenSource).toHaveBeenCalledWith({
+        organizationId: "org-1",
+        userId: "user-1",
+        installationId: 7,
+      });
+      expect(mockLogAudit).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "open_source_plan.grant", organizationId: "org-1" }),
+      );
+    });
+
+    it("answers 200 with what each repository missed when none qualifies", async () => {
+      mockVerifyOpenSource.mockResolvedValue({
+        kind: "ineligible",
+        login: "acme",
+        repositories: [
+          {
+            fullName: "acme/list",
+            private: false,
+            fork: false,
+            archived: false,
+            stars: 9000,
+            contributors: 3,
+            license: "CC0-1.0",
+            pushedAt: null,
+            shortfalls: ["license", "contributors", "inactive"],
+          },
+        ],
+      });
+      const res = await verify({ installationId: 7 });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        granted: false,
+        program: null,
+        repositories: [{ shortfalls: ["license", "contributors", "inactive"] }],
+      });
+      expect(mockLogAudit).not.toHaveBeenCalled();
+    });
+
+    it("words each refusal with its status", async () => {
+      const cases: Array<[unknown, number, RegExp]> = [
+        [{ kind: "not_connected" }, 404, /not connected/],
+        [{ kind: "uninstalled" }, 400, /no longer installed/],
+        [{ kind: "not_organization", login: "someone" }, 400, /personal GitHub account/],
+        [{ kind: "taken", login: "acme" }, 409, /another organization/],
+      ];
+      for (const [outcome, status, error] of cases) {
+        mockVerifyOpenSource.mockResolvedValueOnce(outcome);
+        const res = await verify({ installationId: 7 });
+        expect(res.status).toBe(status);
+        expect((await res.json()).error).toMatch(error);
+      }
+    });
+
+    it("answers 503 when GitHub cannot be asked or no app is configured", async () => {
+      const { GithubUnavailableError } =
+        await import("@infrawrench/server-core/open-source/program");
+      mockVerifyOpenSource.mockRejectedValueOnce(new GithubUnavailableError("down"));
+      expect((await verify({ installationId: 7 })).status).toBe(503);
+      mockGithubConfigured.mockReturnValueOnce(false);
+      expect((await verify({ installationId: 7 })).status).toBe(503);
+    });
+
+    it("refuses a bad body and a caller who cannot change billing", async () => {
+      expect((await verify({ installationId: "7" })).status).toBe(400);
+      expect((await verify({ installationId: 0 })).status).toBe(400);
+      expect((await verify({ installationId: 7 }, ["billing:read"])).status).toBe(403);
+      expect(mockVerifyOpenSource).not.toHaveBeenCalled();
     });
   });
 

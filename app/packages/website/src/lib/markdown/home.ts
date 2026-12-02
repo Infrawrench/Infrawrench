@@ -13,6 +13,7 @@
 import { featureSections } from "../../data/feature-sections";
 import { providerGroups } from "../../data/provider-groups";
 import { PROVIDER_COUNT_COPY, homeApps } from "../../data/home";
+import { OPEN_SOURCE } from "../../data/open-source";
 
 /** `app.` origin, derived from the marketing origin so previews stay coherent. */
 export function appOrigin(site: URL | undefined): string {
@@ -130,6 +131,16 @@ ${features}
 ${providerCount} providers across ${providerGroups.length} groups:
 
 ${providers}
+
+---
+
+## Infrawrench for Open Source
+
+Teams behind a large open source project get the paid plan free: every seat,
+every feature, CI and AI included. A repository in a GitHub organization needs
+an OSI-approved license, ${OPEN_SOURCE.minStars.toLocaleString("en-US")}+ stars, ${OPEN_SOURCE.minContributors}+ contributors and a push in the
+last ${OPEN_SOURCE.activeWithinDays} days; an owner installs the GitHub App and verifies from Settings,
+Billing. Details: ${site?.origin ?? "https://infrawrench.com"}/open-source
 
 ---
 

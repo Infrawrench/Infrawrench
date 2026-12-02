@@ -6201,3 +6201,4 @@ export * from "./git-review-schema.js";
 export * from "./git-chat-schema.js";
 export * from "./analytics-schema.js";
 export * from "./terraform-schema.js";
+export * from "./open-source-schema.js";
