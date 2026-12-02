@@ -22,7 +22,7 @@
 //   within its 600 s window.
 
 import { SEARCH_INSTANCE, mcpnowOrigin, type Env } from "./env";
-import { applyProbe, applyStatus, ensureServer, runBatches, serverId } from "./ingest";
+import { applyProbe, applyStatus, ensureServers, runBatches, serverId } from "./ingest";
 import { syncIndex } from "./index-sync";
 import {
   EVENT_RETENTION_MS,
@@ -209,10 +209,7 @@ export async function walkServers(db: D1Database, deps: Deps): Promise<number> {
   if (deps.now - walkedAt < DAY) return 0;
   const after = await getState(db, "servers_after");
   const page = await deps.client.servers(after && after !== "0" ? after : null);
-  let created = 0;
-  for (const entry of page.servers) {
-    if ((await ensureServer(db, entry.url, entry.firstSeenAt)).created) created++;
-  }
+  const created = await ensureServers(db, page.servers);
   if (page.hasMore && page.nextAfter) {
     await setState(db, "servers_after", page.nextAfter);
   } else {
