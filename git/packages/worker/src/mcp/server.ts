@@ -12,7 +12,7 @@ import { TOOLS, type ToolContext } from "./tools";
 export const MCP_SERVER_NAME = "infrawrench-git";
 export const MCP_SERVER_TITLE = "git.infrawrench.com";
 /** Bumped when a tool is added, removed or changes what it takes. */
-export const MCP_SERVER_VERSION = "1.2.0";
+export const MCP_SERVER_VERSION = "1.3.0";
 
 /**
  * The agent skill for the forge and Infrawrench CI together, as one file an
@@ -31,7 +31,11 @@ export const MCP_INSTRUCTIONS = [
   "",
   "If you review code here: read the change with get_branch and get_version_diff, then report_finding.",
   "",
+  "Everything a person does on a branch's page has a tool too: comment_on_branch and reply_to_thread, resolve_thread, submit_review with a verdict, set_draft, update_branch_page, send_instruction to the agent that writes the branch, dismiss_finding, and get_mergeability before merge_branch. Merge, close or delete only when you were asked to.",
+  "",
   "If you are given a task and no branch exists yet: start_work makes the branch and its page from the ask.",
+  "",
+  "To have a T3 Code thread on one of the person's own machines do the work: list_t3_environments and list_t3_models, then start_work with `t3_environment_id`, or set_branch_agent for a branch that exists.",
   "",
   "To show a screenshot or a recording in anything you write here (a trace entry, a finding, an ask): upload_media answers the Markdown to put in it.",
   "",
@@ -68,8 +72,8 @@ export const buildMcpServer = (cx: ServerContext): McpServer => {
         annotations: {
           title: tool.title,
           readOnlyHint: tool.readOnly,
-          // Nothing here deletes or overwrites: the writes add to a record.
-          destructiveHint: false,
+          // Most writes add to a record; merging, rewriting or deleting a branch says so.
+          destructiveHint: tool.destructive === true,
           idempotentHint: tool.idempotent,
           // Every tool reads and writes this forge and nothing beyond it.
           openWorldHint: false,

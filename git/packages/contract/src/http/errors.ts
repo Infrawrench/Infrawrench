@@ -124,6 +124,7 @@ export const ERROR_CODES = [
   "terraform_locked",
   "terraform_unavailable",
   "ci_unavailable",
+  "chat_unavailable",
   "must_fix_findings",
   "version_pruned",
   "not_implemented",

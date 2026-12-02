@@ -1,0 +1,92 @@
+---
+title: Chat with a repository
+description: Talk with Claude about a repository on git.infrawrench.com, let it run commands in a short-lived container, and turn the discussion into a branch page a T3 Code thread works on.
+sidebar_order: 10
+---
+
+Every repository on [git.infrawrench.com](./git-getting-started.md) has a **Chat** tab beside **Code**, and a **Chat** button beside the **Code** button on its front page. A chat is a conversation with Claude about the repository: it reads the code, the history, issues and branch pages, answers with paths and line numbers, and when the two of you agree on a change, it opens a [branch page](./git-branches.md) for it and hands the work to an agent.
+
+<insert [The Chat tab of a repository on git.infrawrench.com: the list of chats on the left, a conversation on the right with a question, Claude's answer citing two files, a few collapsed tool calls (List a directory, Read a file), and the message box at the bottom] here>
+
+## Model and effort
+
+Under the message box you pick the model that answers and how hard it thinks before it does. The choice goes with each message you send, so you can ask a quick question with a faster model and switch back for a careful one in the same chat; it is remembered in your browser for the next chat. A new chat also picks the branch it reads there, starting at the repository's default branch.
+
+| Model             | For                                     |
+| ----------------- | --------------------------------------- |
+| Claude Opus 5.5   | The default: the most careful reader    |
+| Claude Sonnet 5.5 | Faster, for everyday questions          |
+| Claude Haiku 5.5  | Fastest and cheapest, for quick lookups |
+
+Effort runs from **Low** to **Max** and starts at **Medium**. Higher effort thinks longer and costs more per message; the chat's cost beside its title counts every message at the price of the model that answered it.
+
+## Who can chat
+
+You have to be signed in. A chat runs on an organisation's AI allowance, the same pool as review agents and AI Chat in the Infrawrench app:
+
+| You                                 | The chat is billed to                                     | Container |
+| ----------------------------------- | --------------------------------------------------------- | --------- |
+| Have write access to the repository | The repository's organisation                             | Yes       |
+| Can read it (a public repository)   | The organisation your own namespace is connected to       | No        |
+| Neither connected nor able to write | Nobody, so there is no chat: connect your namespace first | No        |
+
+Connect your own namespace to an organisation under **Settings > Profile**. An organisation's monthly AI spend cap (under **Settings > AI Chat** in the Infrawrench app) applies to chats as it does to everything else on the pool.
+
+A chat is yours: nobody else sees it, including the repository's administrators, and you keep reading it only while you can read the repository.
+
+## What Claude can do
+
+It acts as you and can do no more than you could on the site.
+
+- **Read**: list directories and read files at any branch, tag or commit; read history, commits and comparisons; list branches; read issues.
+- **Branch pages**: everything the branch page does, through the same tools agents use over [MCP](./git-agents-and-mcp.md): open a page (**start_work**), edit its title and description, comment, review, resolve threads, send its agent instructions, ask for a review run, dismiss findings, mark it ready, update it from its base, merge it, close and reopen it.
+- **Hand work to T3 Code**: list your [T3 Code environments](./git-agents.md) and their models, and start a T3 Code thread on one of them for a branch page, so another machine does the work.
+
+### Approving what changes the forge
+
+Anything that changes the forge waits for you. When Claude wants to open a page, comment, send an instruction, merge or start a T3 Code thread, the chat stops and shows the call with exactly what it will send. **Approve** runs it as shown; **Decline** (with a reason if you like) tells Claude not to, and it asks what you want instead. Writing a message instead of answering declines it too.
+
+This is deliberate. Claude reads what is in the repository, and a README, an issue or a comment can say anything; nothing it reads can make it act with your account without you seeing it first.
+
+<insert [A chat waiting for approval: Claude's message proposing the branch page, then a card titled Start work from an ask showing the ask, title, branch, T3 Code environment and model as JSON, with Approve and Decline buttons] here>
+
+## The container
+
+With write access, Claude can start a Linux container with the repository's code at a branch unpacked in `/workspace`, to search it, run its tests or try a command, and tell you what happened. It is Debian with Node.js 24, running as root, so it can install what it needs with `apt-get` or the project's package manager; it has internet access for that.
+
+The container has no credentials and no Git history. Nothing done in it reaches the repository: changes reach the repository only through a branch page an agent works on. A [secret file](./git-secret-files.md) is in it as its pointer, never its contents.
+
+| Limit                                  | Value                      |
+| -------------------------------------- | -------------------------- |
+| Longest a container lives              | 30 minutes                 |
+| Stopped after no commands for          | 10 minutes                 |
+| Containers running at once, per person | 2                          |
+| Containers started per person, per day | 20                         |
+| Containers started per chat            | 5                          |
+| Longest command                        | 5 minutes                  |
+| Output kept per command                | The last 20,000 characters |
+
+While a command runs, its row in the chat shows how long it has been running and the last lines it printed, as they are printed, even with the row closed. Open the row for the command and everything it has printed so far. Once it ends, the row shows its exit code (in red when the command failed) and the end of its output, which is what Claude reads too.
+
+<insert [A chat with a Run a command row in progress: the command on the row, a running timer, and the last six lines of its output beneath it while the row is closed] here>
+
+The chat shows when its container runs, with **Stop** beside it. Removing a chat stops its container.
+
+## Limits
+
+| Limit                        | Value                |
+| ---------------------------- | -------------------- |
+| Messages per person, per day | 200                  |
+| Spend per message            | $3                   |
+| Spend per chat               | $25                  |
+| Model steps per message      | 40                   |
+| Chats kept per repository    | 50 (the oldest goes) |
+
+When one is reached the chat says which, and you can go on in a new chat.
+
+## From a discussion to a branch page
+
+1. Ask about the code and discuss the change.
+2. When you agree, ask Claude to open a branch page. It writes the ask for whoever does the work: the goal, what you decided and why, the files involved and how to check it.
+3. Tell it which T3 Code environment and model to use, or let it list them for you. Approve the call.
+4. The page opens as a draft and the thread starts on that machine. Follow it from the page, or ask Claude in the chat how it is going.

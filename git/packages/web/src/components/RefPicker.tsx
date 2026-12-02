@@ -26,6 +26,10 @@ export interface RefPickerProps {
   /** Leave tags out: a branch page's base is a branch. */
   readonly branchesOnly?: boolean;
   readonly align?: "start" | "end";
+  /** Which way the list opens: "top" where the picker sits at the foot of the window. */
+  readonly side?: "bottom" | "top";
+  /** The button's classes, in place of a secondary button's. */
+  readonly triggerClassName?: string;
 }
 
 const FULL_OID = /^[0-9a-f]{40}$/;
@@ -38,6 +42,8 @@ export function RefPicker({
   label = "branch or tag",
   branchesOnly = false,
   align = "start",
+  side = "bottom",
+  triggerClassName,
 }: RefPickerProps) {
   const [open, setOpen] = useState(false);
   const shown = FULL_OID.test(value) ? shortOid(value) : value;
@@ -45,6 +51,7 @@ export function RefPicker({
   return (
     <Popover
       align={align}
+      side={side}
       className="w-72"
       onOpenChange={setOpen}
       trigger={({ props }) => (
@@ -53,9 +60,9 @@ export function RefPicker({
           type="button"
           aria-haspopup="dialog"
           aria-label={`Switch ${label}: ${shown}`}
-          className={buttonClass("secondary", "md", "max-w-56")}
+          className={triggerClassName ?? buttonClass("secondary", "md", "max-w-56")}
         >
-          <Icon name={icon} />
+          <Icon name={icon} size={triggerClassName === undefined ? 14 : 12} className="shrink-0" />
           <span className="truncate">{shown}</span>
           <Icon name="chevronDown" size={12} className="text-on-surface-muted" />
         </button>

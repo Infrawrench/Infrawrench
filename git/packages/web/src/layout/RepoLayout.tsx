@@ -87,6 +87,12 @@ function tabsFor(repository: Repository, repo: RepoRef): LinkTab[] {
       icon: <Icon name="code" />,
       match: (pathname) => CODE_SECTIONS.has(repoSection(pathname)),
     },
+    {
+      label: "Chat",
+      href: paths.chat(repo),
+      icon: <Icon name="messageSquare" />,
+      match: section("chat"),
+    },
   ];
   if (repository.features.issues) {
     tabs.push({

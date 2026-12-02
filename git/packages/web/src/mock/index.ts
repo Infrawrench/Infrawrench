@@ -16,6 +16,8 @@ import { blobAt, rawDataUrl, resolveRef } from "./git";
 import { mockAvatar } from "./profile-data";
 import { mockUpload, storeMockUpload } from "./uploads-data";
 import { setUploadTransport } from "../lib/uploads";
+import { setChatTurnTransport } from "../features/chat/turn";
+import { mockChatTurn } from "./chats-data";
 
 type AnyHandler = (request: WireRequest) => unknown;
 
@@ -49,6 +51,7 @@ export function installMock(): void {
   });
   setOwnImageResolver((path) => mockAvatar(path) ?? mockUpload(path));
   setUploadTransport(storeMockUpload);
+  setChatTurnTransport(mockChatTurn);
   setTransport(async ({ group, endpoint, request }) => {
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     const handler = handlers.get(`${group}.${endpoint}`);

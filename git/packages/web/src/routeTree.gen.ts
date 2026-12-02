@@ -32,6 +32,8 @@ import { Route as OwnerRepoBlameSplatRouteImport } from './routes/$owner/$repo/b
 import { Route as OwnerRepoBlobSplatRouteImport } from './routes/$owner/$repo/blob.$'
 import { Route as OwnerRepoBranchesIndexRouteImport } from './routes/$owner/$repo/branches.index'
 import { Route as OwnerRepoBranchesSplatRouteImport } from './routes/$owner/$repo/branches.$'
+import { Route as OwnerRepoChatIndexRouteImport } from './routes/$owner/$repo/chat.index'
+import { Route as OwnerRepoChatChatIdRouteImport } from './routes/$owner/$repo/chat.$chatId'
 import { Route as OwnerRepoCiIndexRouteImport } from './routes/$owner/$repo/ci.index'
 import { Route as OwnerRepoCommitShaRouteImport } from './routes/$owner/$repo/commit.$sha'
 import { Route as OwnerRepoCommitsIndexRouteImport } from './routes/$owner/$repo/commits.index'
@@ -183,6 +185,16 @@ const OwnerRepoBranchesIndexRoute = OwnerRepoBranchesIndexRouteImport.update({
 const OwnerRepoBranchesSplatRoute = OwnerRepoBranchesSplatRouteImport.update({
   id: '/branches/$',
   path: '/branches/$',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoChatIndexRoute = OwnerRepoChatIndexRouteImport.update({
+  id: '/chat/',
+  path: '/chat/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoChatChatIdRoute = OwnerRepoChatChatIdRouteImport.update({
+  id: '/chat/$chatId',
+  path: '/chat/$chatId',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
 const OwnerRepoCiIndexRoute = OwnerRepoCiIndexRouteImport.update({
@@ -409,6 +421,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/blame/$': typeof OwnerRepoBlameSplatRoute
   '/$owner/$repo/blob/$': typeof OwnerRepoBlobSplatRoute
   '/$owner/$repo/branches/$': typeof OwnerRepoBranchesSplatRoute
+  '/$owner/$repo/chat/$chatId': typeof OwnerRepoChatChatIdRoute
   '/$owner/$repo/commit/$sha': typeof OwnerRepoCommitShaRoute
   '/$owner/$repo/commits/$': typeof OwnerRepoCommitsSplatRoute
   '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
@@ -430,6 +443,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/settings/secrets': typeof OwnerRepoSettingsSecretsRoute
   '/$owner/$repo/tree/$': typeof OwnerRepoTreeSplatRoute
   '/$owner/$repo/branches/': typeof OwnerRepoBranchesIndexRoute
+  '/$owner/$repo/chat/': typeof OwnerRepoChatIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/compare/': typeof OwnerRepoCompareIndexRoute
@@ -468,6 +482,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/blame/$': typeof OwnerRepoBlameSplatRoute
   '/$owner/$repo/blob/$': typeof OwnerRepoBlobSplatRoute
   '/$owner/$repo/branches/$': typeof OwnerRepoBranchesSplatRoute
+  '/$owner/$repo/chat/$chatId': typeof OwnerRepoChatChatIdRoute
   '/$owner/$repo/commit/$sha': typeof OwnerRepoCommitShaRoute
   '/$owner/$repo/commits/$': typeof OwnerRepoCommitsSplatRoute
   '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
@@ -488,6 +503,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/settings/secrets': typeof OwnerRepoSettingsSecretsRoute
   '/$owner/$repo/tree/$': typeof OwnerRepoTreeSplatRoute
   '/$owner/$repo/branches': typeof OwnerRepoBranchesIndexRoute
+  '/$owner/$repo/chat': typeof OwnerRepoChatIndexRoute
   '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/compare': typeof OwnerRepoCompareIndexRoute
@@ -530,6 +546,7 @@ export interface FileRoutesById {
   '/$owner/$repo/blame/$': typeof OwnerRepoBlameSplatRoute
   '/$owner/$repo/blob/$': typeof OwnerRepoBlobSplatRoute
   '/$owner/$repo/branches/$': typeof OwnerRepoBranchesSplatRoute
+  '/$owner/$repo/chat/$chatId': typeof OwnerRepoChatChatIdRoute
   '/$owner/$repo/commit/$sha': typeof OwnerRepoCommitShaRoute
   '/$owner/$repo/commits/$': typeof OwnerRepoCommitsSplatRoute
   '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
@@ -551,6 +568,7 @@ export interface FileRoutesById {
   '/$owner/$repo/settings/secrets': typeof OwnerRepoSettingsSecretsRoute
   '/$owner/$repo/tree/$': typeof OwnerRepoTreeSplatRoute
   '/$owner/$repo/branches/': typeof OwnerRepoBranchesIndexRoute
+  '/$owner/$repo/chat/': typeof OwnerRepoChatIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/compare/': typeof OwnerRepoCompareIndexRoute
@@ -594,6 +612,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/blame/$'
     | '/$owner/$repo/blob/$'
     | '/$owner/$repo/branches/$'
+    | '/$owner/$repo/chat/$chatId'
     | '/$owner/$repo/commit/$sha'
     | '/$owner/$repo/commits/$'
     | '/$owner/$repo/compare/$'
@@ -615,6 +634,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/secrets'
     | '/$owner/$repo/tree/$'
     | '/$owner/$repo/branches/'
+    | '/$owner/$repo/chat/'
     | '/$owner/$repo/ci/'
     | '/$owner/$repo/commits/'
     | '/$owner/$repo/compare/'
@@ -653,6 +673,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/blame/$'
     | '/$owner/$repo/blob/$'
     | '/$owner/$repo/branches/$'
+    | '/$owner/$repo/chat/$chatId'
     | '/$owner/$repo/commit/$sha'
     | '/$owner/$repo/commits/$'
     | '/$owner/$repo/compare/$'
@@ -673,6 +694,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/secrets'
     | '/$owner/$repo/tree/$'
     | '/$owner/$repo/branches'
+    | '/$owner/$repo/chat'
     | '/$owner/$repo/ci'
     | '/$owner/$repo/commits'
     | '/$owner/$repo/compare'
@@ -714,6 +736,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/blame/$'
     | '/$owner/$repo/blob/$'
     | '/$owner/$repo/branches/$'
+    | '/$owner/$repo/chat/$chatId'
     | '/$owner/$repo/commit/$sha'
     | '/$owner/$repo/commits/$'
     | '/$owner/$repo/compare/$'
@@ -735,6 +758,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/secrets'
     | '/$owner/$repo/tree/$'
     | '/$owner/$repo/branches/'
+    | '/$owner/$repo/chat/'
     | '/$owner/$repo/ci/'
     | '/$owner/$repo/commits/'
     | '/$owner/$repo/compare/'
@@ -928,6 +952,20 @@ declare module '@tanstack/react-router' {
       path: '/branches/$'
       fullPath: '/$owner/$repo/branches/$'
       preLoaderRoute: typeof OwnerRepoBranchesSplatRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/chat/': {
+      id: '/$owner/$repo/chat/'
+      path: '/chat'
+      fullPath: '/$owner/$repo/chat/'
+      preLoaderRoute: typeof OwnerRepoChatIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/chat/$chatId': {
+      id: '/$owner/$repo/chat/$chatId'
+      path: '/chat/$chatId'
+      fullPath: '/$owner/$repo/chat/$chatId'
+      preLoaderRoute: typeof OwnerRepoChatChatIdRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/$owner/$repo/ci/': {
@@ -1278,6 +1316,7 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoBlameSplatRoute: typeof OwnerRepoBlameSplatRoute
   OwnerRepoBlobSplatRoute: typeof OwnerRepoBlobSplatRoute
   OwnerRepoBranchesSplatRoute: typeof OwnerRepoBranchesSplatRoute
+  OwnerRepoChatChatIdRoute: typeof OwnerRepoChatChatIdRoute
   OwnerRepoCommitShaRoute: typeof OwnerRepoCommitShaRoute
   OwnerRepoCommitsSplatRoute: typeof OwnerRepoCommitsSplatRoute
   OwnerRepoCompareSplatRoute: typeof OwnerRepoCompareSplatRoute
@@ -1289,6 +1328,7 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoPullsStartRoute: typeof OwnerRepoPullsStartRoute
   OwnerRepoTreeSplatRoute: typeof OwnerRepoTreeSplatRoute
   OwnerRepoBranchesIndexRoute: typeof OwnerRepoBranchesIndexRoute
+  OwnerRepoChatIndexRoute: typeof OwnerRepoChatIndexRoute
   OwnerRepoCiIndexRoute: typeof OwnerRepoCiIndexRoute
   OwnerRepoCommitsIndexRoute: typeof OwnerRepoCommitsIndexRoute
   OwnerRepoCompareIndexRoute: typeof OwnerRepoCompareIndexRoute
@@ -1310,6 +1350,7 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoBlameSplatRoute: OwnerRepoBlameSplatRoute,
   OwnerRepoBlobSplatRoute: OwnerRepoBlobSplatRoute,
   OwnerRepoBranchesSplatRoute: OwnerRepoBranchesSplatRoute,
+  OwnerRepoChatChatIdRoute: OwnerRepoChatChatIdRoute,
   OwnerRepoCommitShaRoute: OwnerRepoCommitShaRoute,
   OwnerRepoCommitsSplatRoute: OwnerRepoCommitsSplatRoute,
   OwnerRepoCompareSplatRoute: OwnerRepoCompareSplatRoute,
@@ -1322,6 +1363,7 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoPullsStartRoute: OwnerRepoPullsStartRoute,
   OwnerRepoTreeSplatRoute: OwnerRepoTreeSplatRoute,
   OwnerRepoBranchesIndexRoute: OwnerRepoBranchesIndexRoute,
+  OwnerRepoChatIndexRoute: OwnerRepoChatIndexRoute,
   OwnerRepoCiIndexRoute: OwnerRepoCiIndexRoute,
   OwnerRepoCommitsIndexRoute: OwnerRepoCommitsIndexRoute,
   OwnerRepoCompareIndexRoute: OwnerRepoCompareIndexRoute,

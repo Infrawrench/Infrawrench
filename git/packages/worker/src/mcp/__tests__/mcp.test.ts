@@ -198,13 +198,46 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "report_finding",
       "start_work",
       "upload_media",
+      "list_branch_pages",
+      "propose_branch",
+      "update_branch_page",
+      "set_draft",
+      "close_branch_page",
+      "reopen_branch_page",
+      "list_branch_comments",
+      "comment_on_branch",
+      "list_review_threads",
+      "reply_to_thread",
+      "resolve_thread",
+      "list_reviews",
+      "submit_review",
+      "discard_pending_review",
+      "dismiss_review",
+      "mark_version_reviewed",
+      "dismiss_finding",
+      "reopen_finding",
+      "override_findings",
+      "list_review_runs",
+      "request_review_run",
+      "send_instruction",
+      "withdraw_instruction",
+      "get_mergeability",
+      "merge_branch",
+      "update_branch_from_base",
+      "restore_branch",
+      "delete_branch",
+      "list_t3_environments",
+      "list_t3_models",
+      "list_t3_threads",
+      "set_branch_agent",
+      "disconnect_branch_agent",
     ]);
     for (const tool of tools) {
-      expect(tool.name).toMatch(/^[a-z][a-z_]*$/);
+      expect(tool.name).toMatch(/^[a-z][a-z0-9_]*$/);
       expect(tool.description!.length).toBeGreaterThan(80);
       expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
       expect(tool.outputSchema).toMatchObject({ type: "object" });
-      expect(tool.annotations).toMatchObject({ destructiveHint: false, openWorldHint: false });
+      expect(tool.annotations).toMatchObject({ openWorldHint: false });
       expect(JSON.stringify(tool)).not.toMatch(/pull/i);
     }
     const readOnly = tools.filter((tool) => tool.annotations?.readOnlyHint).map((t) => t.name);
@@ -215,6 +248,25 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "get_version_diff",
       "list_instructions",
       "list_findings",
+      "list_branch_pages",
+      "list_branch_comments",
+      "list_review_threads",
+      "list_reviews",
+      "list_review_runs",
+      "get_mergeability",
+      "list_t3_environments",
+      "list_t3_models",
+      "list_t3_threads",
+    ]);
+    // What cannot simply be put back says so, and nothing else does.
+    const destructive = tools
+      .filter((tool) => tool.annotations?.destructiveHint)
+      .map((t) => t.name);
+    expect(destructive).toEqual([
+      "discard_pending_review",
+      "merge_branch",
+      "update_branch_from_base",
+      "delete_branch",
     ]);
     // An agent may say whether a reader needs the code, and need not.
     const properties = (schema: unknown): Record<string, any> =>
@@ -923,6 +975,495 @@ describe("the tools", () => {
       issue: 7,
       agent: { kind: "mcp", displayName: "test-agent" },
     });
+  });
+
+  /**
+   * A table entry that keeps what it was sent (`METHOD path?query` and the
+   * JSON body) and answers `answer`.
+   */
+  const recorder = () => {
+    const log: Array<{ line: string; body: unknown }> = [];
+    const answering =
+      (answer: unknown = { ok: true }) =>
+      async (request: Request) => {
+        const url = new URL(request.url);
+        const text = await request.text();
+        log.push({
+          line: `${request.method} ${url.pathname}${url.search}`,
+          body: text === "" ? undefined : JSON.parse(text),
+        });
+        return answer;
+      };
+    return { log, answering };
+  };
+
+  /** A branch page as `branches.get` answers it, with what the page tools read from it. */
+  const FULL_PAGE = {
+    ...PAGE,
+    state: "open",
+    draft: false,
+    baseRef: "main",
+    headOid: "a".repeat(40),
+    headRefExists: true,
+    crossRepository: false,
+    mergeability: { defaultMethod: "squash" },
+    viewer: { pendingReviewId: null },
+  };
+
+  it("edits, drafts, closes and reopens a branch page, and lists a repository's pages", async () => {
+    const { log, answering } = recorder();
+    const edited = { ...FULL_PAGE, title: "Rate limits", draft: true, state: "closed" };
+    const { call } = await setup({
+      [`GET ${PAGE_PATH}`]: FULL_PAGE,
+      [`GET ${REPO}/branch-pages`]: answering({ items: [PAGE], nextCursor: null, counts: {} }),
+      [`POST ${REPO}/branch-pages`]: answering(FULL_PAGE),
+      [`PATCH ${PAGE_PATH}`]: answering(edited),
+      [`PUT ${PAGE_PATH}/draft`]: answering(edited),
+      [`POST ${REPO}/issues/7/comments`]: answering({ id: "c1", body: "Superseded" }),
+      [`POST ${PAGE_PATH}/close`]: answering(edited),
+      [`POST ${PAGE_PATH}/reopen`]: answering(FULL_PAGE),
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    expect(
+      (await call("list_branch_pages", { repository: "acme/infra", state: "all", draft: true }))
+        .structuredContent,
+    ).toMatchObject({ items: [PAGE] });
+    await call("propose_branch", {
+      repository: "acme/infra",
+      head: "feature",
+      head_repository: "bob/infra",
+      description: "From the fork",
+      draft: true,
+    });
+    const updated = await call("update_branch_page", {
+      ...base,
+      title: "Rate limits",
+      description: "Now with a test",
+      labels: ["api"],
+      milestone: null,
+    });
+    expect(updated.structuredContent).toMatchObject({
+      url: `${ORIGIN}/acme/infra/branches/feature`,
+      page: { title: "Rate limits", draft: true },
+    });
+    // The page's fields an agent acts on, and not the mergeability block.
+    expect((updated.structuredContent as any).page.mergeability).toBeUndefined();
+    await call("set_draft", { ...base, draft: true });
+    await call("close_branch_page", { ...base, comment: "Superseded" });
+    await call("reopen_branch_page", base);
+    expect(log).toEqual([
+      { line: `GET ${REPO}/branch-pages?state=all&draft=true`, body: undefined },
+      {
+        line: `POST ${REPO}/branch-pages`,
+        body: { head: "feature", headRepository: "bob/infra", body: "From the fork", draft: true },
+      },
+      {
+        line: `PATCH ${PAGE_PATH}`,
+        body: { title: "Rate limits", body: "Now with a test", labels: ["api"], milestone: null },
+      },
+      { line: `PUT ${PAGE_PATH}/draft`, body: { draft: true } },
+      // The reason is in the conversation before the page closes.
+      { line: `POST ${REPO}/issues/7/comments`, body: { body: "Superseded" } },
+      { line: `POST ${PAGE_PATH}/close`, body: undefined },
+      { line: `POST ${PAGE_PATH}/reopen`, body: undefined },
+    ]);
+  });
+
+  it("comments on the page or on lines, replies, resolves and lists threads and reviews", async () => {
+    const { log, answering } = recorder();
+    const threads = [
+      { id: "t1", resolved: false, comments: [] },
+      { id: "t2", resolved: true, comments: [] },
+    ];
+    const { call } = await setup({
+      [`GET ${PAGE_PATH}`]: FULL_PAGE,
+      [`POST ${REPO}/issues/7/comments`]: answering({ id: "c1" }),
+      [`GET ${REPO}/issues/7/comments`]: answering({ items: [{ id: "c1" }], nextCursor: null }),
+      [`POST ${PAGE_PATH}/comments`]: answering({ thread: { id: "t1" }, comment: { id: "c2" } }),
+      [`GET ${PAGE_PATH}/threads`]: answering({ threads }),
+      [`GET ${PAGE_PATH}/reviews`]: answering({ reviews: [{ id: "r1", state: "approved" }] }),
+      [`PUT ${REPO}/review-threads/t1/resolve`]: answering({ id: "t1", resolved: true }),
+      [`DELETE ${REPO}/review-threads/t1/resolve`]: answering({ id: "t1", resolved: false }),
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    expect(
+      (await call("comment_on_branch", { ...base, body: "Looks right overall" })).structuredContent,
+    ).toEqual({ comment: { id: "c1" } });
+    expect(
+      (
+        await call("comment_on_branch", {
+          ...base,
+          body: "Off by one",
+          path: "src/limit.ts",
+          line: 14,
+          start_line: 12,
+          pending: true,
+        })
+      ).structuredContent,
+    ).toEqual({ comment: { id: "c2" }, thread: { id: "t1" } });
+    await call("reply_to_thread", { ...base, thread_id: "t1", body: "Fixed in version 3" });
+    expect((await call("list_review_threads", base)).structuredContent).toEqual({
+      branch: "feature",
+      threads: [threads[0]],
+    });
+    expect(
+      (await call("list_review_threads", { ...base, status: "all" })).structuredContent,
+    ).toEqual({ branch: "feature", threads });
+    expect((await call("list_reviews", base)).structuredContent).toEqual({
+      branch: "feature",
+      reviews: [{ id: "r1", state: "approved" }],
+    });
+    await call("list_branch_comments", { ...base, limit: 5 });
+    await call("resolve_thread", { repository: "acme/infra", thread_id: "t1" });
+    await call("resolve_thread", { repository: "acme/infra", thread_id: "t1", resolved: false });
+    expect(log).toEqual([
+      { line: `POST ${REPO}/issues/7/comments`, body: { body: "Looks right overall" } },
+      {
+        line: `POST ${PAGE_PATH}/comments`,
+        body: {
+          body: "Off by one",
+          path: "src/limit.ts",
+          line: 14,
+          side: "RIGHT",
+          startLine: 12,
+          startSide: "RIGHT",
+          pending: true,
+        },
+      },
+      {
+        line: `POST ${PAGE_PATH}/comments`,
+        body: { body: "Fixed in version 3", inReplyTo: "t1" },
+      },
+      { line: `GET ${PAGE_PATH}/threads`, body: undefined },
+      { line: `GET ${PAGE_PATH}/threads`, body: undefined },
+      { line: `GET ${PAGE_PATH}/reviews`, body: undefined },
+      { line: `GET ${REPO}/issues/7/comments?limit=5`, body: undefined },
+      { line: `PUT ${REPO}/review-threads/t1/resolve`, body: undefined },
+      { line: `DELETE ${REPO}/review-threads/t1/resolve`, body: undefined },
+    ]);
+  });
+
+  it("submit_review submits at once, or adds to the pending review and submits that", async () => {
+    const { log, answering } = recorder();
+    const review = { id: "r9", state: "changes_requested" };
+    const comment = { path: "src/a.ts", line: 3, side: "LEFT", body: "Removed by mistake?" };
+    const sent = { path: "src/a.ts", line: 3, side: "LEFT", body: "Removed by mistake?" };
+    const fresh = await setup({
+      [`GET ${PAGE_PATH}`]: FULL_PAGE,
+      [`POST ${PAGE_PATH}/reviews`]: answering(review),
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    expect(
+      (
+        await fresh.call("submit_review", {
+          ...base,
+          verdict: "request_changes",
+          body: "Two problems",
+          comments: [comment],
+          commit_oid: "b".repeat(40),
+        })
+      ).structuredContent,
+    ).toEqual({ review });
+    const pending = await setup({
+      [`GET ${PAGE_PATH}`]: { ...FULL_PAGE, viewer: { pendingReviewId: "r9" } },
+      [`POST ${PAGE_PATH}/reviews`]: answering({ id: "r9", state: "pending" }),
+      [`POST ${PAGE_PATH}/reviews/r9/submit`]: answering(review),
+      [`DELETE ${PAGE_PATH}/reviews/r9`]: answering({ ok: true }),
+      [`PUT ${PAGE_PATH}/reviews/r2/dismiss`]: answering({ id: "r2", state: "dismissed" }),
+      [`PUT ${PAGE_PATH}/versions/latest/reviewed`]: answering({ version: 3, reviewedAt: "x" }),
+    });
+    await pending.call("submit_review", { ...base, verdict: "approve", comments: [comment] });
+    expect((await pending.call("discard_pending_review", base)).structuredContent).toEqual({
+      discarded: "r9",
+    });
+    await pending.call("dismiss_review", { ...base, review_id: "r2", reason: "Code changed" });
+    await pending.call("mark_version_reviewed", base);
+    expect(log).toEqual([
+      {
+        line: `POST ${PAGE_PATH}/reviews`,
+        body: {
+          event: "request_changes",
+          body: "Two problems",
+          commitOid: "b".repeat(40),
+          comments: [sent],
+        },
+      },
+      // With a review in progress, its comments join it and it is what is submitted.
+      { line: `POST ${PAGE_PATH}/reviews`, body: { comments: [sent] } },
+      { line: `POST ${PAGE_PATH}/reviews/r9/submit`, body: { event: "approve" } },
+      { line: `DELETE ${PAGE_PATH}/reviews/r9`, body: undefined },
+      { line: `PUT ${PAGE_PATH}/reviews/r2/dismiss`, body: { reason: "Code changed" } },
+      { line: `PUT ${PAGE_PATH}/versions/latest/reviewed`, body: undefined },
+    ]);
+  });
+
+  it("reads mergeability, merges, updates, restores and deletes the branch", async () => {
+    const { log, answering } = recorder();
+    const { call } = await setup({
+      [`GET ${PAGE_PATH}`]: FULL_PAGE,
+      [`GET ${PAGE_PATH}/mergeability`]: answering({
+        state: "clean",
+        blockers: [],
+        canMerge: true,
+        allowedMethods: ["squash"],
+      }),
+      [`POST ${PAGE_PATH}/merge`]: answering({
+        merged: true,
+        commitOid: "c".repeat(40),
+        method: "squash",
+        branchDeleted: false,
+      }),
+      [`POST ${PAGE_PATH}/update`]: answering({ headOid: "d".repeat(40) }),
+      [`POST ${PAGE_PATH}/restore`]: answering({ ref: "refs/heads/feature", oid: "a".repeat(40) }),
+      [`DELETE ${REPO}/branches`]: answering({ ok: true }),
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    expect((await call("get_mergeability", base)).structuredContent).toMatchObject({
+      state: "clean",
+      canMerge: true,
+    });
+    const merged = await call("merge_branch", { ...base, expected_head_oid: "a".repeat(40) });
+    expect(merged.structuredContent).toMatchObject({ merged: true, method: "squash" });
+    await call("merge_branch", {
+      ...base,
+      method: "merge",
+      commit_title: "Merge rate limits",
+      delete_branch: true,
+      bypass: true,
+    });
+    expect(
+      (await call("update_branch_from_base", { ...base, method: "rebase" })).structuredContent,
+    ).toMatchObject({ headOid: "d".repeat(40) });
+    await call("restore_branch", base);
+    expect((await call("delete_branch", base)).structuredContent).toEqual({ deleted: "feature" });
+    expect(log).toEqual([
+      { line: `GET ${PAGE_PATH}/mergeability`, body: undefined },
+      // The repository's default method when none is given.
+      {
+        line: `POST ${PAGE_PATH}/merge`,
+        body: { method: "squash", expectedHeadOid: "a".repeat(40) },
+      },
+      {
+        line: `POST ${PAGE_PATH}/merge`,
+        body: {
+          method: "merge",
+          commitTitle: "Merge rate limits",
+          deleteBranch: true,
+          bypass: true,
+        },
+      },
+      { line: `POST ${PAGE_PATH}/update`, body: { method: "rebase" } },
+      { line: `POST ${PAGE_PATH}/restore`, body: undefined },
+      // The branch is deleted only where it still is what the page read.
+      {
+        line: `DELETE ${REPO}/branches?name=feature&expectedOid=${"a".repeat(40)}`,
+        body: undefined,
+      },
+    ]);
+  });
+
+  it("handles findings, review runs and instructions as a reviewer does", async () => {
+    const { log, answering } = recorder();
+    const { call } = await setup({
+      [`GET ${PAGE_PATH}`]: FULL_PAGE,
+      [`PUT ${PAGE_PATH}/findings/f1/dismiss`]: answering({ id: "f1", status: "dismissed" }),
+      [`PUT ${PAGE_PATH}/findings/f1/reopen`]: answering({ id: "f1", status: "open" }),
+      [`POST ${PAGE_PATH}/findings/override`]: answering({ id: "o1" }),
+      [`GET ${PAGE_PATH}/review-runs`]: answering({ runs: [{ id: "run1", status: "done" }] }),
+      [`POST ${PAGE_PATH}/review-runs`]: answering({ id: "run2", status: "queued" }),
+      [`POST ${PAGE_PATH}/instructions`]: answering({ id: "i1", status: "queued" }),
+      [`PUT ${PAGE_PATH}/instructions/i1/dismiss`]: answering({ id: "i1", status: "dismissed" }),
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    expect(
+      (await call("dismiss_finding", { ...base, finding_id: "f1", reason: "Not reachable" }))
+        .structuredContent,
+    ).toEqual({ finding: { id: "f1", status: "dismissed" } });
+    await call("reopen_finding", { ...base, finding_id: "f1" });
+    await call("override_findings", { ...base, reason: "Hotfix", finding_ids: ["f2"] });
+    expect((await call("list_review_runs", base)).structuredContent).toEqual({
+      branch: "feature",
+      runs: [{ id: "run1", status: "done" }],
+    });
+    expect(
+      (await call("request_review_run", { ...base, version: 2, reviewers: ["security"] }))
+        .structuredContent,
+    ).toEqual({ run: { id: "run2", status: "queued" } });
+    await call("send_instruction", { ...base, body: "Add a test for the limit" });
+    await call("send_instruction", { ...base, source: "finding", finding_id: "f2" });
+    await call("send_instruction", {
+      ...base,
+      source: "review_comment",
+      review_comment_id: "c2",
+      body: "As discussed",
+    });
+    await call("withdraw_instruction", { ...base, instruction_id: "i1" });
+    expect(log).toEqual([
+      { line: `PUT ${PAGE_PATH}/findings/f1/dismiss`, body: { reason: "Not reachable" } },
+      { line: `PUT ${PAGE_PATH}/findings/f1/reopen`, body: undefined },
+      {
+        line: `POST ${PAGE_PATH}/findings/override`,
+        body: { reason: "Hotfix", findingIds: ["f2"] },
+      },
+      { line: `GET ${PAGE_PATH}/review-runs`, body: undefined },
+      {
+        line: `POST ${PAGE_PATH}/review-runs`,
+        body: { version: 2, reviewerKinds: ["security"] },
+      },
+      {
+        line: `POST ${PAGE_PATH}/instructions`,
+        body: { source: "text", body: "Add a test for the limit" },
+      },
+      { line: `POST ${PAGE_PATH}/instructions`, body: { source: "finding", findingId: "f2" } },
+      {
+        line: `POST ${PAGE_PATH}/instructions`,
+        body: { source: "review_comment", body: "As discussed", reviewCommentId: "c2" },
+      },
+      { line: `PUT ${PAGE_PATH}/instructions/i1/dismiss`, body: undefined },
+    ]);
+  });
+
+  it("lists T3 Code environments and models, and hands a branch to a thread or to itself", async () => {
+    const { log, answering } = recorder();
+    const model = {
+      provider_id: "claude",
+      model: "opus",
+      reasoning: { option_id: "e", level: "high" },
+    };
+    const asked = {
+      providerId: "claude",
+      model: "opus",
+      reasoning: { optionId: "e", level: "high" },
+    };
+    const { call } = await setup({
+      [`GET ${PAGE_PATH}`]: FULL_PAGE,
+      [`GET /api/t3/environments`]: answering({
+        environments: [{ id: "env1", label: "Laptop", status: "connected", scopes: ["x"] }],
+      }),
+      [`GET /api/t3/environments/env1/models`]: answering({ providers: [], default: null }),
+      [`GET /api/t3/environments/env1/threads`]: answering({ threads: [{ id: "th1" }] }),
+      [`PUT ${PAGE_PATH}/agent`]: answering({ agent: { kind: "t3" } }),
+      [`DELETE ${PAGE_PATH}/agent`]: answering({ ok: true }),
+      [`POST ${REPO}/work`]: answering({
+        page: { key: "work/x", title: "X" },
+        branch: "work/x",
+        agent: { kind: "t3" },
+      }),
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    // An environment's scopes and tokens' state stay out of what the model reads.
+    expect((await call("list_t3_environments", {})).structuredContent).toEqual({
+      environments: [{ id: "env1", label: "Laptop", status: "connected" }],
+    });
+    await call("list_t3_models", { environment_id: "env1", repository: "acme/infra" });
+    await call("list_t3_threads", { environment_id: "env1", q: "rate" });
+    const handed = await call("set_branch_agent", {
+      ...base,
+      t3_environment_id: "env1",
+      t3_model: model,
+    });
+    expect((handed.structuredContent as any).next).toContain("T3 Code thread is starting");
+    await call("set_branch_agent", { ...base, t3_environment_id: "env1", t3_thread_id: "th1" });
+    await call("set_branch_agent", { ...base, session: "s1" });
+    await call("disconnect_branch_agent", base);
+    const started = await call("start_work", {
+      repository: "acme/infra",
+      ask: "Do X",
+      t3_environment_id: "env1",
+      t3_model: { provider_id: "codex", model: "gpt" },
+    });
+    expect((started.structuredContent as any).next).not.toContain("git switch");
+    expect(log).toEqual([
+      { line: "GET /api/t3/environments", body: undefined },
+      { line: "GET /api/t3/environments/env1/models?owner=acme&repo=infra", body: undefined },
+      { line: "GET /api/t3/environments/env1/threads?q=rate", body: undefined },
+      {
+        line: `PUT ${PAGE_PATH}/agent`,
+        body: { kind: "t3", displayName: "T3 Code", t3EnvironmentId: "env1", t3Model: asked },
+      },
+      // A thread that already runs is named, and keeps its own model.
+      {
+        line: `PUT ${PAGE_PATH}/agent`,
+        body: {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: "env1",
+          externalRefs: { threadId: "th1" },
+        },
+      },
+      {
+        line: `PUT ${PAGE_PATH}/agent`,
+        body: { kind: "mcp", displayName: "test-agent", externalRefs: { session: "s1" } },
+      },
+      { line: `DELETE ${PAGE_PATH}/agent`, body: undefined },
+      {
+        line: `POST ${REPO}/work`,
+        body: {
+          ask: "Do X",
+          agent: {
+            kind: "t3",
+            displayName: "T3 Code",
+            t3EnvironmentId: "env1",
+            t3Model: { providerId: "codex", model: "gpt" },
+          },
+        },
+      },
+    ]);
+  });
+
+  it("refuses what cannot work before the forge is asked, and says why the forge refused", async () => {
+    const { log, answering } = recorder();
+    const { call, sent } = await setup({
+      [`GET ${PAGE_PATH}`]: { ...FULL_PAGE, crossRepository: true },
+      [`GET /api/t3/environments`]: () =>
+        Response.json(
+          { error: "Credentials are managed from a signed-in browser, not with a token" },
+          { status: 403 },
+        ),
+      [`POST ${PAGE_PATH}/merge`]: () =>
+        Response.json(
+          { error: "Required checks have not passed", code: "checks_required" },
+          { status: 422 },
+        ),
+      [`POST ${PAGE_PATH}/reviews`]: answering({}),
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ["update_branch_page", base, "at least one of"],
+      ["comment_on_branch", { ...base, body: "x", path: "a.ts" }, "both `path` and `line`"],
+      ["send_instruction", base, "needs `body`"],
+      ["send_instruction", { ...base, source: "finding" }, "needs `finding_id`"],
+      ["set_branch_agent", { ...base, t3_thread_id: "th1" }, "need `t3_environment_id`"],
+      [
+        "start_work",
+        { repository: "acme/infra", ask: "x", t3_model: { provider_id: "a", model: "b" } },
+        "needs `t3_environment_id`",
+      ],
+    ];
+    for (const [name, args, expected] of cases) {
+      const result = await call(name, args);
+      expect([name, result.isError]).toEqual([name, true]);
+      expect(textOf(result)).toContain(expected);
+    }
+    // None of those reached the forge.
+    expect(sent()).toEqual([]);
+
+    const forged: Array<[string, Record<string, unknown>, string]> = [
+      ["list_t3_environments", {}, "signed in to the forge in a browser"],
+      ["merge_branch", base, "(checks_required)"],
+      ["discard_pending_review", base, "no pending review"],
+      ["delete_branch", base, "it is in a fork"],
+    ];
+    for (const [name, args, expected] of forged) {
+      const result = await call(name, args);
+      expect([name, result.isError]).toEqual([name, true]);
+      expect(textOf(result)).toContain(expected);
+    }
+    expect(log).toEqual([]);
+    expect(sent().filter((line) => line !== `GET ${PAGE_PATH}`)).toEqual([
+      "GET /api/t3/environments",
+      `POST ${PAGE_PATH}/merge`,
+    ]);
   });
 
   it("says so when a part of the forge is not built on this server", async () => {

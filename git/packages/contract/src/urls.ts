@@ -88,6 +88,20 @@ export const signInPath = (returnTo?: string): string =>
 export const repositoryPath = ({ owner, repo }: RepoRef): string =>
   `/${segment(owner)}/${segment(repo)}`;
 
+/** A chat's page in the UI: `/owner/repo/chat`, or one chat's with its id. */
+export const chatPagePath = (ref: RepoRef, chatId?: string): string =>
+  `${repositoryPath(ref)}/chat${chatId === undefined ? "" : `/${segment(chatId)}`}`;
+
+/**
+ * `POST` here runs one turn of a chat and streams it back as NDJSON
+ * (`ChatTurnEvent`). It sits under `/api` so it travels with the API (the
+ * dev server's proxy, the rate budgets), but the worker routes it before the
+ * JSON API (`http/router.ts`, `chat/route.ts`), since an answer that streams
+ * for minutes is not an `HttpApi` endpoint.
+ */
+export const chatTurnPath = (ref: RepoRef, chatId: string): string =>
+  `/api/repos/${segment(ref.owner)}/${segment(ref.repo)}/chats/${segment(chatId)}/turn`;
+
 /** `https://git.infrawrench.com/owner/repo.git` */
 export const httpCloneUrl = (ref: RepoRef, origin: string = SITE_ORIGIN): string =>
   `${origin}${repositoryPath(ref)}.git`;

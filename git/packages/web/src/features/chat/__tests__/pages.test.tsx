@@ -1,0 +1,198 @@
+/**
+ * The Chat tab against the dev mock through the real router: the tab and the
+ * reader's chats, a call waiting for approval and approving it, a new chat
+ * whose first message streams into its own page, and the line a signed-out
+ * reader gets.
+ */
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { RouterProvider, createMemoryHistory, createRouter } from "@tanstack/react-router";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ApiError, setTransport, type Transport } from "../../../api/client";
+import { queryClient } from "../../../api/queries";
+import { mockChatTurn } from "../../../mock/chats-data";
+import { setScenario } from "../../../mock/db";
+import { routeTree } from "../../../routeTree.gen";
+import { setChatTurnTransport } from "../turn";
+
+/** The dev mock's handlers as a transport, without its artificial delay. */
+function mockTransport(): Transport {
+  const handlers = import.meta.glob<{ default: Record<string, Record<string, unknown>> }>(
+    "../../../mock/handlers/*.ts",
+    { eager: true },
+  );
+  const table = new Map<string, (request: unknown) => unknown>();
+  for (const module of Object.values(handlers)) {
+    for (const [group, endpoints] of Object.entries(module.default)) {
+      for (const [endpoint, handler] of Object.entries(endpoints ?? {})) {
+        table.set(`${group}.${endpoint}`, handler as (request: unknown) => unknown);
+      }
+    }
+  }
+  return async ({ group, endpoint, request }) => {
+    const handler = table.get(`${group}.${endpoint}`);
+    if (handler === undefined) throw new ApiError(501, `No mock handler for ${group}.${endpoint}`);
+    const answer = await handler(request);
+    return answer === undefined ? undefined : structuredClone(answer);
+  };
+}
+
+vi.setConfig({ testTimeout: 20_000 });
+
+beforeAll(() => {
+  window.scrollTo = () => {};
+  class NoLayoutObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() {
+      return [];
+    }
+  }
+  vi.stubGlobal("ResizeObserver", NoLayoutObserver);
+  vi.stubGlobal("IntersectionObserver", NoLayoutObserver);
+  setTransport(mockTransport());
+  setChatTurnTransport(mockChatTurn);
+});
+
+function open(path: string) {
+  const router = createRouter({
+    routeTree,
+    history: createMemoryHistory({ initialEntries: [path] }),
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return router;
+}
+
+afterEach(() => {
+  cleanup();
+  queryClient.clear();
+  setScenario("signed-in");
+});
+
+const wait = { timeout: 8000 };
+
+describe("the Chat tab", () => {
+  it("lists the reader's chats and waits on a call for approval", async () => {
+    open("/acme/infra/chat/chat_0002");
+    const chats = await screen.findByRole("navigation", { name: "Chats" }, wait);
+    expect(
+      within(chats).getByRole("link", { name: /Where do the peering routes live/ }),
+    ).toBeTruthy();
+    expect(
+      within(chats)
+        .getByRole("link", { name: /Raise the backup retention/ })
+        .getAttribute("aria-current"),
+    ).toBe("page");
+    expect(screen.getByRole("link", { name: "Chat" }).getAttribute("href")).toBe(
+      "/acme/infra/chat",
+    );
+
+    const card = await screen.findByRole("region", { name: "Approve Start a branch" }, wait);
+    expect(within(card).getByText(/"branch": "chat\/backup-retention"/)).toBeTruthy();
+    // A dot on its row in the list, and a badge with a Stop button over the conversation.
+    expect(within(chats).getByText("Container running")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop container" })).toBeTruthy();
+    expect(screen.getByRole("log", { name: "Messages" }).getAttribute("aria-live")).toBe("polite");
+
+    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+    expect(await screen.findByText(/The branch has its page now/, {}, wait)).toBeTruthy();
+    await waitFor(
+      () => expect(screen.queryByRole("region", { name: "Approve Start a branch" })).toBeNull(),
+      wait,
+    );
+  });
+
+  it("creates a chat from its first message and streams the answer into its page", async () => {
+    const router = open("/acme/infra/chat");
+    const field = await screen.findByRole("textbox", { name: "Message" }, wait);
+    // The branch the chat reads is picked in the composer, beside the model.
+    const composer = field.closest("form");
+    expect(composer).not.toBeNull();
+    expect(
+      within(composer as HTMLElement).getByRole("button", { name: /^Switch branch: / }),
+    ).toBeTruthy();
+    fireEvent.change(field, { target: { value: "Open a branch that adds flow logs" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+
+    await waitFor(
+      () => expect(router.state.location.pathname).toMatch(/^\/acme\/infra\/chat\/chat_\d+$/),
+      wait,
+    );
+    const log = await screen.findByRole("log", { name: "Messages" }, wait);
+    expect(within(log).getByText("Open a branch that adds flow logs")).toBeTruthy();
+    expect(
+      await within(log).findByText(/Let me look at the repository first/, {}, wait),
+    ).toBeTruthy();
+    expect(
+      await screen.findByRole("region", { name: "Approve Start a branch" }, wait),
+    ).toBeTruthy();
+    expect(within(log).getByText("Read a file")).toBeTruthy();
+  });
+
+  it("shows a running command's output as it prints, with the row closed", async () => {
+    open("/acme/infra/chat");
+    const field = await screen.findByRole("textbox", { name: "Message" }, wait);
+    fireEvent.change(field, { target: { value: "Run the tests" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+
+    const tail = await screen.findByLabelText("Latest output", {}, wait);
+    await waitFor(
+      () => expect(within(tail).getByText("Initializing modules...")).toBeTruthy(),
+      wait,
+    );
+    // The command shows as itself, not as the JSON it was given.
+    const log = screen.getByRole("log", { name: "Messages" });
+    expect(
+      within(log).getByText("terraform init -backend=false && terraform validate"),
+    ).toBeTruthy();
+    // Done: the tail goes, and the call reads as finished.
+    await waitFor(() => expect(screen.queryByLabelText("Latest output")).toBeNull(), wait);
+    expect(await within(log).findByText(/Ask me to open a branch/, {}, wait)).toBeTruthy();
+  });
+
+  it("sends the model and effort picked under the field with the message", async () => {
+    const sent: unknown[] = [];
+    setChatTurnTransport((repo, chatId, request, signal) => {
+      sent.push(request);
+      return mockChatTurn(repo, chatId, request, signal);
+    });
+    try {
+      open("/acme/infra/chat");
+      const field = await screen.findByRole("textbox", { name: "Message" }, wait);
+      fireEvent.click(screen.getByRole("button", { name: /Model: Claude Opus 5\.5/ }));
+      const models = screen.getByRole("listbox", { name: "Model" });
+      // Names only: no vendor marks in the picker, just the tick on the one chosen.
+      expect(models.querySelectorAll("img")).toHaveLength(0);
+      expect(models.querySelectorAll("svg")).toHaveLength(1);
+      fireEvent.click(within(models).getByRole("option", { name: /Claude Sonnet 5\.5/ }));
+      fireEvent.click(screen.getByRole("button", { name: /Effort: Medium/ }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Low" }));
+      expect(screen.getByRole("button", { name: /Model: Claude Sonnet 5\.5/ })).toBeTruthy();
+
+      fireEvent.change(field, { target: { value: "Where are the flow logs?" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      await waitFor(() => expect(sent).toHaveLength(1), wait);
+      expect(sent[0]).toEqual({
+        model: "claude-sonnet-5-5",
+        effort: "low",
+        message: "Where are the flow logs?",
+      });
+    } finally {
+      setChatTurnTransport(mockChatTurn);
+      window.localStorage.clear();
+    }
+  });
+
+  it("asks a signed-out reader to sign in", async () => {
+    setScenario("signed-out");
+    open("/acme/edge-router/chat");
+    const line = await screen.findByText("Sign in to chat with this repository", {}, wait);
+    expect(within(line.parentElement!).getByRole("link", { name: "Sign in" })).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+  });
+});
