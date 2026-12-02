@@ -2,8 +2,13 @@
 import type { ChatTurnEvent } from "@infrawrench/git-contract";
 import { describe, expect, it } from "vitest";
 import {
+  LIVE_OUTPUT_CHARS,
   applyEvent,
+  commandOf,
   formatCost,
+  formatElapsed,
+  lastLines,
+  terminalText,
   itemsForRequest,
   pendingApproval,
   prettyInput,
@@ -94,6 +99,70 @@ describe("a turn's items", () => {
 
   it("does not offer a read-only call for approval", () => {
     expect(pendingApproval([{ ...pending, acts: false }])).toBeNull();
+  });
+});
+
+describe("a command's live output", () => {
+  const started: ChatTurnEvent = {
+    type: "tool",
+    id: "t1",
+    name: "run_command",
+    title: "Run a command",
+    input: '{"command":"pnpm i","timeout_seconds":300}',
+    acts: false,
+  };
+
+  it("grows as the command prints, and stays when it ends", () => {
+    const items = run(
+      [],
+      [
+        started,
+        { type: "tool_output", id: "t1", chunk: "Progress: resolved 1\n" },
+        { type: "tool_output", id: "t1", chunk: "Done\n" },
+        { type: "tool_result", id: "t1", state: "ok", summary: "exit code 0\nDone" },
+      ],
+    );
+    expect(items[0]).toMatchObject({
+      state: "ok",
+      output: "Progress: resolved 1\nDone\n",
+      summary: "exit code 0\nDone",
+    });
+  });
+
+  it("keeps only the end of a long output", () => {
+    const items = run(
+      [],
+      [
+        started,
+        { type: "tool_output", id: "t1", chunk: "a".repeat(LIVE_OUTPUT_CHARS) },
+        { type: "tool_output", id: "t1", chunk: "end" },
+      ],
+    );
+    const output = (items[0] as { output: string }).output;
+    expect(output).toHaveLength(LIVE_OUTPUT_CHARS);
+    expect(output.endsWith("aend")).toBe(true);
+  });
+
+  it("ignores output for a call it has not seen", () => {
+    expect(run([], [{ type: "tool_output", id: "nope", chunk: "x" }])).toEqual([]);
+  });
+
+  it("reads the command out of the call's input", () => {
+    expect(commandOf({ input: '{"command":"ls -la"}' })).toBe("ls -la");
+    expect(commandOf({ input: '{"path":"a"}' })).toBeNull();
+    expect(commandOf({ input: '{"command":"ls…' })).toBeNull();
+  });
+
+  it("shows terminal output as plain lines", () => {
+    expect(terminalText("\x1b[32mok\x1b[0m\r\nProgress 1\rProgress 2\rProgress 3\n")).toBe(
+      "ok\nProgress 3\n",
+    );
+    expect(lastLines("a\nb\nc\n\n", 2)).toEqual(["b", "c"]);
+  });
+
+  it("writes how long a call has run", () => {
+    expect(formatElapsed(9_400)).toBe("9s");
+    expect(formatElapsed(125_000)).toBe("2m 05s");
   });
 });
 

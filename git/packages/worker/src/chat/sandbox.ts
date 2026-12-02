@@ -15,7 +15,7 @@ import type { DurableObjectNamespace } from "@cloudflare/workers-types/index";
 import { repoClient } from "../repo/do/client";
 import type { Env } from "../env";
 import type { ContainerLimits } from "./policy";
-import type { ChatSandboxDO, CommandResult } from "./sandbox-do";
+import type { ChatSandboxDO, CommandResult, OutputListener } from "./sandbox-do";
 import { type ChatRow, clearContainer, containerCounts, markContainer } from "./store";
 
 /** Containers one chat may start in its life. */
@@ -114,7 +114,13 @@ export const sandboxFor = (deps: SandboxDeps) => {
       return { endsAt: new Date(deadline) };
     },
 
-    async run(chat: ChatRow, command: string, seconds: number): Promise<CommandResult> {
+    /** Runs `command`, handing its output to `onOutput` as it is printed. */
+    async run(
+      chat: ChatRow,
+      command: string,
+      seconds: number,
+      onOutput?: OutputListener,
+    ): Promise<CommandResult> {
       if (!live(chat)) {
         throw new SandboxRefusal("This chat has no container running. Call start_container first.");
       }
@@ -122,7 +128,7 @@ export const sandboxFor = (deps: SandboxDeps) => {
         (chat.sandboxStartedAt!.getTime() + limits.lifetimeMs - now()) / 1000,
       );
       const bounded = Math.max(1, Math.min(seconds, limits.commandMaxSeconds, left));
-      const result = await stub(chat.id).run(command, bounded, limits.outputChars);
+      const result = await stub(chat.id).run(command, bounded, limits.outputChars, onOutput);
       if (result.exitCode === -1 && result.bytes === 0 && result.output === "") {
         // The object's container is gone (stopped for idleness, or its deadline).
         await clearContainer(chat.id);

@@ -147,6 +147,29 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
     await deps.append([message]);
   };
 
+  /**
+   * Runs a call, passing what it prints to the browser while it runs and
+   * then how it went. Answers the result's content and whether it failed.
+   */
+  const runWatched = async (
+    tool: ChatTool,
+    call: GitChatToolCall,
+  ): Promise<[content: string, isError: boolean]> => {
+    const answer = await runChatTool(tool, call.input, {
+      ...deps.toolContext,
+      progress: (chunk) => deps.emit({ type: "tool_output", id: call.toolUseId, chunk }),
+    });
+    deps.emit({
+      type: "tool_result",
+      id: call.toolUseId,
+      state: answer.isError ? "error" : "ok",
+      summary: answer.isError
+        ? answer.content.slice(0, 300)
+        : (tool.summarize?.(answer.content) ?? answer.content.slice(0, 300)),
+    });
+    return [answer.content, answer.isError];
+  };
+
   /** Runs one call the model made, telling the browser as it goes. */
   const runCall = async (call: GitChatToolCall): Promise<ToolResult> => {
     const tool = byName.get(call.name);
@@ -159,14 +182,7 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
       input: describeInput(call.input),
       acts: tool.acts,
     });
-    const answer = await runChatTool(tool, call.input, deps.toolContext);
-    deps.emit({
-      type: "tool_result",
-      id: call.toolUseId,
-      state: answer.isError ? "error" : "ok",
-      summary: answer.content.slice(0, 300),
-    });
-    return result(call.toolUseId, answer.content, answer.isError);
+    return result(call.toolUseId, ...(await runWatched(tool, call)));
   };
 
   /**
@@ -213,14 +229,7 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
         input: describeInput(pending.input),
         acts: true,
       });
-      const answer = await runChatTool(tool, pending.input, deps.toolContext);
-      deps.emit({
-        type: "tool_result",
-        id: pending.toolUseId,
-        state: answer.isError ? "error" : "ok",
-        summary: answer.content.slice(0, 300),
-      });
-      done.push(result(pending.toolUseId, answer.content, answer.isError));
+      done.push(result(pending.toolUseId, ...(await runWatched(tool, pending))));
     } else {
       done.push(result(pending.toolUseId, `There is no tool called ${pending.name}.`, true));
     }

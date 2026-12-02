@@ -160,6 +160,12 @@ export type ChatTurnEvent =
       readonly acts: boolean;
     }
   | {
+      /** What a running call printed since the last piece (a command's output), for watching it. */
+      readonly type: "tool_output";
+      readonly id: string;
+      readonly chunk: string;
+    }
+  | {
       readonly type: "tool_result";
       readonly id: string;
       readonly state: "ok" | "error" | "declined";

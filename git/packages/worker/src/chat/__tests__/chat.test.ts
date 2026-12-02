@@ -23,7 +23,7 @@ import {
 } from "../policy";
 import { parseTurnInput, parseTurnOptions } from "../route";
 import { workspacePath } from "../sandbox";
-import { type ChatTool, TOOL_BROKE, chatTools } from "../tools";
+import { COMMAND_SUMMARY_LINES, type ChatTool, TOOL_BROKE, chatTools } from "../tools";
 import { chatItems, titleFrom } from "../views";
 
 // ---------------------------------------------------------------------------
@@ -290,6 +290,39 @@ describe("runTurn", () => {
     expect(h.asked).toHaveLength(1);
   });
 
+  it("streams what a call prints while it runs, then its own summary of the answer", async () => {
+    const h = harness([
+      answer([call("t1", "run_command", { command: "pnpm i" })], "tool_use"),
+      answer([text("Installed.")]),
+    ]);
+    const command: ChatTool = {
+      ...tool("run_command", false, h.ran),
+      async run(_input, cx) {
+        cx.progress?.("Progress: resolved 1\n");
+        cx.progress?.("Done\n");
+        return "exit code 0\nmany\nlines\nDone";
+      },
+      summarize: (content) => `summary of ${content.split("\n").length} lines`,
+    };
+    await runTurn({ kind: "message", text: "Install" }, { ...h.deps, tools: [command] });
+    const forCall = h.events.filter((event) => "id" in event && event.id === "t1");
+    expect(forCall.map((event) => event.type)).toEqual([
+      "tool",
+      "tool_output",
+      "tool_output",
+      "tool_result",
+    ]);
+    expect(forCall[1]).toEqual({ type: "tool_output", id: "t1", chunk: "Progress: resolved 1\n" });
+    expect(forCall[3]).toMatchObject({ state: "ok", summary: "summary of 4 lines" });
+    // The model gets the whole answer, not the person's summary.
+    expect(h.asked[1]?.messages.at(-1)).toEqual({
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "t1", content: "exit code 0\nmany\nlines\nDone" },
+      ],
+    });
+  });
+
   it("does not run a call from an answer that was cut off", async () => {
     const h = harness([answer([call("t1", "read_file")], "max_tokens")]);
     const out = await runTurn({ kind: "message", text: "go" }, h.deps);
@@ -404,6 +437,34 @@ describe("chatItems", () => {
     expect(JSON.stringify(items)).not.toContain("secret plan");
     expect(items[2]).toMatchObject({ state: "ok", summary: "1\n2\n3\n4\n5\n6" });
     expect(items[3]).toMatchObject({ state: "pending", acts: true });
+  });
+
+  it("shows a command by its exit code and the end of its output", () => {
+    const output = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`).join("\n");
+    const items = chatItems(
+      [
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "t1", name: "run_command", input: { command: "ls" } }],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "t1",
+              content: `exit code 2\n(the first 900 bytes of output are left out)\n${output}`,
+            },
+          ],
+        },
+      ],
+      null,
+    );
+    const summary = (items[0] as { summary: string }).summary.split("\n");
+    expect(summary[0]).toBe("exit code 2");
+    expect(summary.slice(1)).toEqual(
+      Array.from({ length: COMMAND_SUMMARY_LINES }, (_, index) => `line ${index + 21}`),
+    );
   });
 
   it("marks a declined call", () => {

@@ -74,6 +74,11 @@ describe("reading a turn", () => {
     expect(parseTurnEvent("{not json")).toBeNull();
     expect(parseTurnEvent('{"type":"thinking","text":"..."}')).toBeNull();
     expect(parseTurnEvent("42")).toBeNull();
+    expect(parseTurnEvent('{"type":"tool_output","id":"t1","chunk":"ok\\n"}')).toEqual({
+      type: "tool_output",
+      id: "t1",
+      chunk: "ok\n",
+    });
     expect(parseTurnEvent('{"type":"container","running":true}')).toEqual({
       type: "container",
       running: true,

@@ -31,6 +31,12 @@ const summaryOf = (text: string): string => {
   return lines.length > 400 ? `${lines.slice(0, 399)}…` : lines;
 };
 
+/** A tool's own summary of a good answer where it has one (a command's is its end). */
+const summaryFor = (name: string, state: string, text: string): string => {
+  const summarize = state === "ok" ? TOOL_INFO.get(name)?.summarize : undefined;
+  return summarize ? summarize(text) : summaryOf(text);
+};
+
 type Block = { readonly type?: unknown } & Record<string, unknown>;
 
 export const chatItems = (
@@ -71,11 +77,8 @@ export const chatItems = (
         if (item?.kind !== "tool") continue;
         const text = textOf(block["content"]);
         const declined = text.startsWith(DECLINED) || text.startsWith(NOT_RUN);
-        items[at!] = {
-          ...item,
-          state: declined ? "declined" : block["is_error"] === true ? "error" : "ok",
-          summary: summaryOf(text),
-        };
+        const state = declined ? "declined" : block["is_error"] === true ? "error" : "ok";
+        items[at!] = { ...item, state, summary: summaryFor(item.name, state, text) };
       }
     }
   }
@@ -85,10 +88,11 @@ export const chatItems = (
     const at = tools.get(String(block["tool_use_id"]));
     const item = at === undefined ? undefined : items[at];
     if (item?.kind !== "tool") continue;
+    const state = block["is_error"] === true ? "error" : "ok";
     items[at!] = {
       ...item,
-      state: block["is_error"] === true ? "error" : "ok",
-      summary: summaryOf(textOf(block["content"])),
+      state,
+      summary: summaryFor(item.name, state, textOf(block["content"])),
     };
   }
   return items;

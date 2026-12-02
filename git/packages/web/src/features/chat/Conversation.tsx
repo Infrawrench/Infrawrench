@@ -19,7 +19,17 @@ import { InlineError, QueryView } from "../../components/states";
 import { paths, type RepoRef } from "../../lib/paths";
 import { usePageTitle } from "../../lib/title";
 import { Composer, FILL_PAGE } from "./Composer";
-import { formatCost, pendingApproval, prettyInput, type ToolView, type ViewItem } from "./items";
+import {
+  commandOf,
+  formatCost,
+  formatElapsed,
+  lastLines,
+  pendingApproval,
+  prettyInput,
+  terminalText,
+  type ToolView,
+  type ViewItem,
+} from "./items";
 import { chatRequest, forgetTurn, startTurn, stopTurn, useLiveTurn } from "./live";
 import { useChatChoice } from "./ModelPicker";
 
@@ -113,7 +123,7 @@ function ChatView({
             />
           ),
         )}
-        {live.running && items.at(-1)?.kind !== "assistant" ? (
+        {live.running && answering(items.at(-1)) ? (
           <p role="status" className="flex items-center gap-2 text-xs text-on-surface-muted">
             <Spinner size={12} />
             <span className="animate-pulse">Answering</span>
@@ -339,6 +349,15 @@ function ItemView({ item, repo }: { item: ViewItem; repo: RepoRef }) {
   }
 }
 
+/**
+ * Whether to show that the model is working after `last`: not while it is
+ * writing (the text grows) or a call runs (the call shows its own progress).
+ */
+function answering(last: ViewItem | undefined): boolean {
+  if (last?.kind === "assistant") return false;
+  return !(last?.kind === "tool" && last.state === "running");
+}
+
 const STATE_LABEL: Record<ToolView["state"], string> = {
   running: "Running",
   ok: "Done",
@@ -362,10 +381,24 @@ function ToolStateIcon({ state }: { state: ToolView["state"] }) {
   }
 }
 
-/** One call: a line with its state, opening to what it was asked and what it answered. */
+/** Lines of a running command's output shown while its row is closed. */
+const TAIL_LINES = 6;
+
+/**
+ * One call: a line with its state, opening to what it was asked and what it
+ * answered. A running command shows the end of its output under the line as
+ * it prints, open or not, and how long it has run.
+ */
 function ToolRow({ tool }: { tool: ToolView }) {
   const [open, setOpen] = useState(false);
   const answer = tool.summary ?? null;
+  const command = commandOf(tool);
+  const running = tool.state === "running";
+  const output = tool.output === undefined ? null : terminalText(tool.output);
+  const watching = running && command !== null;
+  // A command that ran but failed is still a call that went well: its exit code says otherwise.
+  const exit = command !== null && answer !== null ? /^exit code (-?\d+)/.exec(answer) : null;
+  const failedExit = exit !== null && exit[1] !== "0" ? exit[1]! : null;
   return (
     <div className="rounded-lg border border-border bg-surface-raised text-xs shadow-[var(--shadow-tile)]">
       <button
@@ -381,8 +414,12 @@ function ToolRow({ tool }: { tool: ToolView }) {
         <span className="sr-only">{STATE_LABEL[tool.state]}:</span>
         <span className="shrink-0 font-medium text-on-surface">{tool.title}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-on-surface-muted">
-          {inputLine(tool.input)}
+          {command ?? inputLine(tool.input)}
         </span>
+        {running ? <Elapsed /> : null}
+        {failedExit !== null ? (
+          <span className="shrink-0 font-mono text-[11px] text-danger">exit {failedExit}</span>
+        ) : null}
         <ToolStateIcon state={tool.state} />
         <Icon
           name="chevronRight"
@@ -390,15 +427,28 @@ function ToolRow({ tool }: { tool: ToolView }) {
           className={`shrink-0 text-on-surface-muted transition-transform ${open ? "rotate-90" : ""}`}
         />
       </button>
+      {watching && !open ? <OutputTail output={output} /> : null}
       {tool.state === "error" && answer !== null && !open ? (
         <p className="border-t border-border px-2.5 py-1.5 text-[11px] text-danger">{answer}</p>
       ) : null}
       {open ? (
         <div className="space-y-2 border-t border-border p-2">
-          <pre className="code-surface max-h-48 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap text-on-surface">
-            {prettyInput(tool.input)}
-          </pre>
-          {answer !== null ? (
+          {command !== null ? (
+            <pre className="code-surface max-h-48 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap text-on-surface">
+              <span className="text-on-surface-muted select-none">$ </span>
+              {command}
+            </pre>
+          ) : (
+            <pre className="code-surface max-h-48 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap text-on-surface">
+              {prettyInput(tool.input)}
+            </pre>
+          )}
+          {output !== null ? <FollowingOutput output={output} running={running} /> : null}
+          {answer !== null && output !== null && tool.state === "ok" ? (
+            <p className="px-0.5 font-mono text-[11px] text-on-surface-muted">
+              {answer.split("\n")[0]}
+            </p>
+          ) : answer !== null ? (
             <pre
               className={`code-surface max-h-64 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap ${
                 tool.state === "error" ? "text-danger" : "text-on-surface"
@@ -406,10 +456,81 @@ function ToolRow({ tool }: { tool: ToolView }) {
             >
               {answer}
             </pre>
+          ) : watching && output === null ? (
+            <OutputTail output={null} />
           ) : null}
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** How long the call has run, counted from when the page first saw it. */
+function Elapsed() {
+  const [started] = useState(() => Date.now());
+  const [now, setNow] = useState(started);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <span className="shrink-0 font-mono text-[11px] text-on-surface-muted tabular-nums">
+      {formatElapsed(now - started)}
+    </span>
+  );
+}
+
+/** The last lines a running command printed, under its closed row. */
+function OutputTail({ output }: { output: string | null }) {
+  const lines = output === null ? [] : lastLines(output, TAIL_LINES);
+  return (
+    <div
+      aria-live="off"
+      aria-label="Latest output"
+      className="code-surface mx-2 mb-2 overflow-hidden rounded bg-surface-sunken px-2 py-1.5 font-mono text-[11px] leading-4"
+    >
+      {lines.length === 0 ? (
+        <span className="animate-pulse text-on-surface-muted">Waiting for output…</span>
+      ) : (
+        lines.map((line, index) => (
+          <div
+            key={index}
+            className={`truncate whitespace-pre ${
+              index === lines.length - 1 ? "text-on-surface" : "text-on-surface-muted"
+            }`}
+          >
+            {line === "" ? "\u00a0" : line}
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+/** A command's whole live output, kept scrolled to its end while it runs unless the reader scrolls up. */
+function FollowingOutput({ output, running }: { output: string; running: boolean }) {
+  const box = useRef<HTMLPreElement>(null);
+  const following = useRef(true);
+  useEffect(() => {
+    const element = box.current;
+    if (element && following.current) element.scrollTop = element.scrollHeight;
+  }, [output]);
+  return (
+    <pre
+      ref={box}
+      aria-label={running ? "Output so far" : "Output"}
+      onScroll={(event) => {
+        const element = event.currentTarget;
+        following.current = element.scrollTop + element.clientHeight >= element.scrollHeight - 16;
+      }}
+      className="code-surface max-h-72 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap text-on-surface"
+    >
+      {output === "" ? (
+        <span className="animate-pulse text-on-surface-muted">Waiting for output…</span>
+      ) : (
+        output
+      )}
+    </pre>
   );
 }
 

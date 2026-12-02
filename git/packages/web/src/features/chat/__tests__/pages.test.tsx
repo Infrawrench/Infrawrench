@@ -134,6 +134,27 @@ describe("the Chat tab", () => {
     expect(within(log).getByText("Read a file")).toBeTruthy();
   });
 
+  it("shows a running command's output as it prints, with the row closed", async () => {
+    open("/acme/infra/chat");
+    const field = await screen.findByRole("textbox", { name: "Message" }, wait);
+    fireEvent.change(field, { target: { value: "Run the tests" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+
+    const tail = await screen.findByLabelText("Latest output", {}, wait);
+    await waitFor(
+      () => expect(within(tail).getByText("Initializing modules...")).toBeTruthy(),
+      wait,
+    );
+    // The command shows as itself, not as the JSON it was given.
+    const log = screen.getByRole("log", { name: "Messages" });
+    expect(
+      within(log).getByText("terraform init -backend=false && terraform validate"),
+    ).toBeTruthy();
+    // Done: the tail goes, and the call reads as finished.
+    await waitFor(() => expect(screen.queryByLabelText("Latest output")).toBeNull(), wait);
+    expect(await within(log).findByText(/Ask me to open a branch/, {}, wait)).toBeTruthy();
+  });
+
   it("sends the model and effort picked under the field with the message", async () => {
     const sent: unknown[] = [];
     setChatTurnTransport((repo, chatId, request, signal) => {

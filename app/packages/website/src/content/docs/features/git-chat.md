@@ -66,6 +66,10 @@ The container has no credentials and no Git history. Nothing done in it reaches 
 | Longest command                        | 5 minutes                  |
 | Output kept per command                | The last 20,000 characters |
 
+While a command runs, its row in the chat shows how long it has been running and the last lines it printed, as they are printed, even with the row closed. Open the row for the command and everything it has printed so far. Once it ends, the row shows its exit code (in red when the command failed) and the end of its output, which is what Claude reads too.
+
+<insert [A chat with a Run a command row in progress: the command on the row, a running timer, and the last six lines of its output beneath it while the row is closed] here>
+
 The chat shows when its container runs, with **Stop** beside it. Removing a chat stops its container.
 
 ## Limits

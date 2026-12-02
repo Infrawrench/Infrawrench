@@ -12,8 +12,18 @@ import type {
 
 type ToolItem = Extract<ChatItem, { kind: "tool" }>;
 
-/** A tool call; `running` is one the turn being read has started and not finished. */
-export type ToolView = Omit<ToolItem, "state"> & { readonly state: ChatToolState | "running" };
+/**
+ * A tool call; `running` is one the turn being read has started and not
+ * finished. `output` is what it printed while the turn streamed (a
+ * command's output), its end only; a chat read from the server has none.
+ */
+export type ToolView = Omit<ToolItem, "state"> & {
+  readonly state: ChatToolState | "running";
+  readonly output?: string;
+};
+
+/** The most of a call's live output the page keeps: the end of it. */
+export const LIVE_OUTPUT_CHARS = 64_000;
 
 export type ViewItem = Exclude<ChatItem, ToolItem> | ToolView;
 
@@ -70,6 +80,13 @@ export function applyEvent(items: ReadonlyArray<ViewItem>, event: ChatTurnEvent)
       };
       return updateTool(items, event.id, () => started) ?? [...items, started];
     }
+    case "tool_output":
+      return (
+        updateTool(items, event.id, (tool) => ({
+          ...tool,
+          output: ((tool.output ?? "") + event.chunk).slice(-LIVE_OUTPUT_CHARS),
+        })) ?? [...items]
+      );
     case "tool_result":
       return (
         updateTool(items, event.id, (tool) => ({
@@ -112,6 +129,54 @@ export function prettyInput(input: string): string {
   } catch {
     return input;
   }
+}
+
+/** The command a call ran, when it ran one. */
+export function commandOf(tool: Pick<ToolView, "input">): string | null {
+  try {
+    const value = JSON.parse(tool.input) as unknown;
+    if (value !== null && typeof value === "object" && "command" in value) {
+      const command = (value as { command?: unknown }).command;
+      return typeof command === "string" ? command : null;
+    }
+  } catch {
+    // Cut off: a long input is shortened, and is not JSON any more.
+  }
+  return null;
+}
+
+// Colour and cursor codes: ESC [ ... letter, and ESC ] ... BEL (titles).
+// eslint-disable-next-line no-control-regex
+const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+
+/**
+ * Terminal output as plain lines: colour codes dropped, and a line a
+ * progress bar redrew with carriage returns shown as it was drawn last.
+ */
+export function terminalText(output: string): string {
+  return output
+    .replace(ESCAPES, "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => {
+      const drawn = line.split("\r").filter((each) => each !== "");
+      return drawn.at(-1) ?? "";
+    })
+    .join("\n");
+}
+
+/** The last `count` lines of some output that are not blank. */
+export function lastLines(output: string, count: number): string[] {
+  const lines = output.split("\n");
+  while (lines.length > 0 && lines.at(-1)!.trim() === "") lines.pop();
+  return lines.slice(-count);
+}
+
+/** `9s`, `2m 05s`: how long a call has run. */
+export function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 /** `$0.04`, from millionths of a dollar; under a cent shows as `<$0.01`. */

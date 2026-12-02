@@ -42,6 +42,8 @@ export interface ChatToolContext {
   readonly limits: ChatLimits;
   /** Tells the browser the container started or stopped. */
   containerChanged(running: boolean): void;
+  /** Shows the person what the call is doing while it runs (a command's output). */
+  readonly progress?: (piece: string) => void;
 }
 
 export interface ChatTool {
@@ -52,6 +54,8 @@ export interface ChatTool {
   /** Changes something on the forge: the person approves it first. */
   readonly acts: boolean;
   run(input: Readonly<Record<string, unknown>>, cx: ChatToolContext): Promise<string>;
+  /** What the person is shown of an answer, when its first lines are not the point. */
+  summarize?(content: string): string;
 }
 
 /** The MCP tools a chat does not get: they are for an agent writing code on a branch. */
@@ -370,6 +374,21 @@ const startContainer: ChatTool = {
   },
 };
 
+/** Lines of a command's output the person is shown once it is done: its end, where the result is. */
+export const COMMAND_SUMMARY_LINES = 20;
+const COMMAND_SUMMARY_CHARS = 2_000;
+
+/** A command's answer for the person: the exit code, then the end of the output. */
+export const commandSummary = (content: string): string => {
+  const [status = "", ...rest] = content.split("\n");
+  const lines = rest
+    .filter((line) => !line.startsWith("(the first "))
+    .slice(-COMMAND_SUMMARY_LINES);
+  let tail = lines.join("\n").trimEnd();
+  if (tail.length > COMMAND_SUMMARY_CHARS) tail = `…${tail.slice(-COMMAND_SUMMARY_CHARS + 1)}`;
+  return tail === "" ? status : `${status}\n${tail}`;
+};
+
 const runCommand: ChatTool = {
   name: "run_command",
   title: "Run a command",
@@ -395,7 +414,7 @@ const runCommand: ChatTool = {
     const seconds = int(input, "timeout_seconds") ?? cx.limits.container.commandDefaultSeconds;
     let result;
     try {
-      result = await refused(() => sandbox.run(cx.chat(), command, seconds));
+      result = await refused(() => sandbox.run(cx.chat(), command, seconds, cx.progress));
     } catch (error) {
       if (error instanceof ToolFailure && !sandbox.live(await cx.refreshChat()))
         cx.containerChanged(false);
@@ -407,6 +426,7 @@ const runCommand: ChatTool = {
         : "";
     return `exit code ${result.exitCode}${result.timedOut ? " (stopped: it ran out of time)" : ""}\n${cut}${result.output}`;
   },
+  summarize: commandSummary,
 };
 
 const writeFile: ChatTool = {

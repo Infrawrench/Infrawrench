@@ -234,14 +234,31 @@ function script(chat: ChatRecord, request: ChatTurnRequest): ChatTurnEvent[] {
       id: runId,
       name: "run_command",
       title: "Run a command",
-      input: '{"command":"terraform validate"}',
+      input: '{"command":"terraform init -backend=false && terraform validate"}',
       acts: false,
     });
+    for (const chunk of [
+      "Initializing modules...\n",
+      "- network in modules/network\n",
+      "Initializing provider plugins...\n",
+      '- Finding hashicorp/aws versions matching "~> 5.0"...\n',
+      "- Installing hashicorp/aws v5.80.0...\n",
+      "- Installed hashicorp/aws v5.80.0 (signed by HashiCorp)\n",
+      "\nTerraform has been successfully initialized!\n",
+      "Success! The configuration is valid.\n",
+    ]) {
+      // Empty pieces stand for time passing: the mock sends one event a step.
+      for (let pause = 0; pause < 6; pause += 1) {
+        events.push({ type: "tool_output", id: runId, chunk: "" });
+      }
+      events.push({ type: "tool_output", id: runId, chunk });
+    }
     events.push({
       type: "tool_result",
       id: runId,
       state: "ok",
-      summary: "Success! The configuration is valid.",
+      summary:
+        "exit code 0\nTerraform has been successfully initialized!\nSuccess! The configuration is valid.",
     });
   }
   say(

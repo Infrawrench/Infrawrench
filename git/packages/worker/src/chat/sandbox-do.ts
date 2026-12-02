@@ -10,9 +10,10 @@
  * stream. What it enforces itself is time: every container has a hard end
  * (`deadline`, an alarm that destroys it, whatever it is doing) and stops
  * sooner when nothing asks it anything (`setInactivityTimeout`). Each command
- * runs under `timeout`, which kills what it started, and only the end of its
- * output comes back, so a command that prints gigabytes cannot fill the
- * object's memory.
+ * runs under `timeout`, which kills what it started. Its output is read as it
+ * is printed: the end of it is kept for the answer, and what arrives is
+ * passed on in bounded pieces for the person to watch, so a command that
+ * prints gigabytes fills neither the object's memory nor the page.
  *
  * Nothing secret goes in: no token, no credential, no environment of the
  * Worker's. The code arrives as the archive the person could download, so a
@@ -25,6 +26,7 @@ import type {
   ReadableStream as WorkerReadableStream,
 } from "@cloudflare/workers-types/index";
 import type { Env } from "../env";
+import { type OutputListener, readOutput } from "./output";
 
 /** Where the code is, and where commands start. */
 export const WORKSPACE = "/workspace";
@@ -47,6 +49,8 @@ export interface PrepareOptions {
   readonly instance: string;
 }
 
+export type { OutputListener };
+
 export interface CommandResult {
   readonly exitCode: number;
   /** Standard output and error together, the end of it. */
@@ -58,19 +62,11 @@ export interface CommandResult {
 }
 
 /**
- * Runs `$1` under `timeout` with its output in a file, then prints the end of
- * that file and, on standard error, the exit code and the output's size. The
- * command travels as an argument, never spliced into the script.
+ * Runs `$1` under `timeout`, standard error into standard output. The
+ * command travels as an argument, never spliced into the script; its exit
+ * code is the process's.
  */
-const RUN_SCRIPT = [
-  "out=$(mktemp)",
-  'timeout --kill-after=5 "$2" bash -lc "$1" >"$out" 2>&1 </dev/null',
-  "code=$?",
-  'size=$(wc -c <"$out")',
-  'tail -c "$3" "$out"',
-  'rm -f "$out"',
-  'printf "%s %s" "$code" "$size" >&2',
-].join("\n");
+const RUN_SCRIPT = 'timeout --kill-after=5 "$2" bash -lc "$1" 2>&1 </dev/null';
 
 const decoder = new TextDecoder();
 
@@ -140,27 +136,43 @@ export class ChatSandboxDO extends DurableObject<Env> {
     return { ok: true, message: "ready" };
   }
 
-  /** One command, in {@link WORKSPACE}, with `bash -lc`. */
-  async run(command: string, seconds: number, outputChars: number): Promise<CommandResult> {
+  /**
+   * One command, in {@link WORKSPACE}, with `bash -lc`. Its output goes to
+   * `onOutput` as it is printed (an RPC stub of the caller's function), and
+   * the end of it comes back with the exit code.
+   */
+  async run(
+    command: string,
+    seconds: number,
+    outputChars: number,
+    onOutput?: OutputListener,
+  ): Promise<CommandResult> {
     const container = this.container;
     if (!container.running) {
       return { exitCode: -1, output: "", bytes: 0, timedOut: false };
     }
     const process = await container.exec(
-      ["bash", "-c", RUN_SCRIPT, "iw", command, String(seconds), String(outputChars)],
+      ["bash", "-c", RUN_SCRIPT, "iw", command, String(seconds)],
       {
         cwd: WORKSPACE,
+        stdout: "pipe",
+        stderr: "ignore",
         // `timeout` ends it first; this is for a container that stopped answering.
         signal: AbortSignal.timeout((seconds + 30) * 1000) as never,
       },
     );
-    const result = await process.output();
-    const [code = "-1", size = "0"] = decoder.decode(result.stderr).trim().split(/\s+/).slice(-2);
-    const exitCode = Number(code);
+    const { output, bytes } = process.stdout
+      ? await readOutput(
+          process.stdout as unknown as ReadableStream<Uint8Array>,
+          outputChars,
+          onOutput,
+        )
+      : { output: "", bytes: 0 };
+    const exitCode = await process.exitCode;
     return {
       exitCode: Number.isFinite(exitCode) ? exitCode : -1,
-      output: decoder.decode(result.stdout),
-      bytes: Number(size) || 0,
+      output,
+      bytes,
       timedOut: exitCode === 124 || exitCode === 137,
     };
   }
