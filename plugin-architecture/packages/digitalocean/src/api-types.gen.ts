@@ -7605,6 +7605,7 @@ export interface components {
         parameters_region: string;
         "parameters_region-2": string;
         "parameters_region-4": components["schemas"]["region_slug"];
+        parameters_snapshot_id: number | string;
         parameters_sort: "created_at" | "updated_at" | "ip" | "id" | "droplet_id";
         parameters_sort_direction: "asc" | "desc";
         parameters_x_dangerous: boolean;
@@ -7619,7 +7620,6 @@ export interface components {
         registry_name: string;
         registry_read_write: boolean;
         reserved_ip: string;
-        snapshot_id: number | string;
         snapshot_resource_type: "droplet" | "volume";
         ssh_key_identifier: components["schemas"]["ssh_key_id"] | components["schemas"]["ssh_key_fingerprint"];
         start_date: string;
@@ -10520,7 +10520,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                snapshot_id: components["parameters"]["snapshot_id"];
+                snapshot_id: components["parameters"]["parameters_snapshot_id"];
             };
             cookie?: never;
         };
