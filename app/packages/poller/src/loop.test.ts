@@ -99,10 +99,12 @@ vi.mock("@infrawrench/server-core/trials/pass", () => ({
 // engine's own suite drives them (`server-core/src/hosting/__tests__`).
 vi.mock("@infrawrench/server-core/hosting/passes", () => ({
   HOSTING_DEPLOY_LOOP_MS: 2_000,
+  HOSTING_CRON_LOOP_MS: 15_000,
   HOSTING_UPKEEP_INTERVAL_MS: 60_000,
   HOSTING_BILLING_INTERVAL_MS: 3_600_000,
   HOSTING_REAPER_INTERVAL_MS: 21_600_000,
   runHostingDeployPass: () => Promise.resolve(),
+  runHostingCronPass: () => Promise.resolve(),
   runHostingRouterPass: () => Promise.resolve(),
   runHostingUpkeepPass: () => Promise.resolve(),
   runHostingBillingPass: () => Promise.resolve(),

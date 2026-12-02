@@ -161,14 +161,25 @@ Secrets come from the environment only:
 The protocol in the hosting plan ("Protocol: control plane to VM fleet"),
 JSON, `Authorization: Bearer <IWH_FLEET_TOKEN>` on every route:
 
-| Route                                                | Answer                                                                                                                                                                    |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /v1/sites`                                      | `{ sites: [{ id, label, country, lat, lon, metro, workersPlacement, origin }] }`                                                                                          |
-| `PUT /v1/services/:service/releases/:release`        | 202 `{ state }`; idempotent for the same spec, 409 for another                                                                                                            |
-| `GET /v1/services/:service/releases/:release`        | `{ state, message, snapshotId, instances }`                                                                                                                               |
-| `POST /v1/services/:service/releases/:release/scale` | 204                                                                                                                                                                       |
-| `DELETE /v1/services/:service/releases/:release`     | 202 `{ state }`; body `{ drainSeconds }` optional                                                                                                                         |
-| `GET /v1/services`                                   | `{ releases: [{ service, release, site, state }] }`, every site; 502 if a site cannot be asked, since the control plane's reaper must not read a partial list as complete |
+| Route                                                   | Answer                                                                                                                                                                                                                          |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /v1/sites`                                         | `{ sites: [{ id, label, country, lat, lon, metro, workersPlacement, origin }] }`                                                                                                                                                |
+| `PUT /v1/services/:service/releases/:release`           | 202 `{ state }`; idempotent for the same spec, 409 for another                                                                                                                                                                  |
+| `GET /v1/services/:service/releases/:release`           | `{ state, message, snapshotId, instances }`                                                                                                                                                                                     |
+| `POST /v1/services/:service/releases/:release/scale`    | 204                                                                                                                                                                                                                             |
+| `DELETE /v1/services/:service/releases/:release`        | 202 `{ state }`; body `{ drainSeconds }` optional                                                                                                                                                                               |
+| `GET /v1/services`                                      | `{ releases: [{ service, release, site, state }] }`, every site; 502 if a site cannot be asked, since the control plane's reaper must not read a partial list as complete                                                       |
+| `POST /v1/services/:service/releases/:release/runs`     | body `{ runId, command, timeoutSeconds }`; 202 with the run's status when it starts, 200 when `runId` was seen (nothing starts); a run asked for while another of the service is going is recorded `skipped` and starts nothing |
+| `GET /v1/services/:service/releases/:release/runs/:run` | `{ runId, state, exitCode, message, startedAt, finishedAt }`; `state` is `running`, `succeeded`, `failed`, `timedOut` or `skipped`                                                                                              |
+
+A spec with `job: true` is a scheduled job (a cron service): the agent
+fetches its image and marks it ready without booting or snapshotting
+anything, the proxy never sends it a request, and each run boots one
+machine from the image that runs `command` (or the release's `start`) to its
+end or `timeoutSeconds`. A run's output goes to the logs and its machine's
+usage to the release's report, like an instance's. Run ids are the
+idempotency key and are kept with the release's record, so a restart never
+runs one twice; a run that was going when the agent stopped is `failed`.
 
 A release spec may carry `releaseId` (the control plane's release UUID): it
 is what usage and logs are reported under. Without it the release name is

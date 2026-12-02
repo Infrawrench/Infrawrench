@@ -6049,7 +6049,7 @@ Every judgement the control plane, router, CLI, mobile and forge share is a pure
 - **Claims** follow `claimDueAccounts` (`claimDueReleases`, `FOR UPDATE SKIP LOCKED`, the token is Postgres' own text of `claimed_until`), and every write is guarded by it, so a cancelled or taken-over release writes nothing.
 - **Every step finds its own earlier work**: the build by its run id; an upload by its `hosting_deployments` row, recorded **before** the provider call under an id digested from release, service and placement (which is also what lets prune and the reaper clean up an interrupted upload); a target by its handle, saved as soon as `deployVersion` returns. A redelivered push is the same deploy.
 - **What a release deploys** (`desired.ts`): the project's rows overlaid by the commit's `app.yml`, kept in the release's `planInput` alone. A deploy never changes the rows, so a preview branch cannot reconfigure production; `infrawrench config apply` is how a document changes them.
-- **Passes** (all `gateway`; each part logs its own failure): `hosting-deploy` on its own 2 s loop, `hosting-router` every tick (publishing, and refreshing router credentials 15 minutes before expiry), `hosting-upkeep` 60 s (domains, databases, pruning, teardown), `hosting-billing` hourly, `hosting-reaper` 6 h.
+- **Passes** (all `gateway`; each part logs its own failure): `hosting-deploy` on its own 2 s loop, `hosting-router` every tick (publishing, and refreshing router credentials 15 minutes before expiry), `hosting-upkeep` 60 s (domains, databases, pruning, teardown), `hosting-billing` hourly, `hosting-reaper` 6 h, and `hosting-cron` on its own 15 s loop (below).
 
 ### Flip paths and skew protection
 
@@ -6132,9 +6132,12 @@ Database nodes (`databases.ts`) are read from plugin metadata, never a list of p
 - **Mobile** (`features/hosting/`): read-only lists (`hostingOutline`) with rollback and promote as the only writes; see the mobile omissions above.
 - **Terraform** (six resources, three data sources): only a project has a single GET, so the rest read the project detail with a synthesised 404. Production belongs to the project resource; `infrawrench_hosting_environment` is previews only. `infrawrench_hosting_routes` holds a whole table and omits route ids (fresh on every replace). Deploys, releases and databases are not managed, and `canvas` is ignored so the app's layout survives.
 
+- **Cron services are one-shot runs on our VMs only.** Their release goes to the fleet with `job: true` (image fetched and verified, nothing booted or snapshotted, no traffic). The `hosting-cron` pass (`server-core/src/hosting/cron.ts`, its own 15 s loop) fires production environments' live cron services with client-core's `hosting/cron.ts`, the parser `app.yml` and the store also use, so a schedule the API accepts always runs. It fires the most recent due UTC minute within the last two, never one before the release went live, with a run id derived from environment, service, release and minute: `POST /v1/services/:service/releases/:release/runs` is idempotent on that id, so overlapping ticks or two gateways start it once, and the agent keeps seen ids on the release's record across restarts. One run per service at a time; an overlapping one answers 2xx with state `skipped` (409 already means "release not ready"). Previews never run cron jobs, and the plan refuses a cron service placed anywhere but our VMs.
+- **No health check means "listens or stays up".** An empty `healthCheckPath` (null on the wire) is valid for any release: the guest (`iwh-guest` `health::wait_unchecked`) calls it ready as soon as its port accepts a connection or once it has stayed up 10 s, and fails it only if the process exits. That is what a background worker, which never listens, needs; before it, a VM service without a health check could not deploy.
+- **VM log lines carry the service's name.** `ReleaseSpec.serviceName` (optional, for older servers) is stamped on every line the agent writes, because the Logs tab filters by service name.
+
 ### Known gaps
 
-- `cron` services are never scheduled.
 - Moving a provisioned database to the team's account is not automated.
 - No plugin offers preview database branching.
 - Workers placement hints never name a region.

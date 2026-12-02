@@ -1,8 +1,10 @@
 import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
-import { T, useGT, useLocale } from "gt-react";
+import { T, Var, useGT, useLocale } from "gt-react";
 import {
   HOSTING_SERVICE_SHAPES,
   hostingPlacementKey,
+  nextHostingCronRun,
+  validateHostingCronSchedule,
   type HostingBuildConfig,
   type HostingHealthCheck,
   type HostingLocation,
@@ -120,6 +122,36 @@ function Field({ label, id, children }: { label: string; id: string; children: R
       </label>
       {children}
     </div>
+  );
+}
+
+/** A cron schedule's next run in UTC, or that it does not parse. */
+function ScheduleHint({ schedule, locale }: { schedule: string; locale: string }) {
+  const text = schedule.trim().replace(/\s+/g, " ");
+  const problem = text ? validateHostingCronSchedule(text) : null;
+  const next = useMemo(
+    () => (text && !problem ? nextHostingCronRun(text, new Date()) : null),
+    [text, problem],
+  );
+  if (problem) {
+    return (
+      <p className="mt-1 text-xs text-danger">
+        <T>Not a five-field cron schedule.</T>
+      </p>
+    );
+  }
+  if (!next) return null;
+  const when = new Intl.DateTimeFormat(locale, {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "UTC",
+  }).format(next);
+  return (
+    <p className="mt-1 text-xs text-on-surface-faint">
+      <T>
+        Next run <Var>{when}</Var> UTC
+      </T>
+    </p>
   );
 }
 
@@ -375,7 +407,7 @@ export function ServiceSettingsTab({
           ) : null}
           {draft.shape === "cron" ? (
             <div className="sm:col-span-3">
-              <Field label={gt("Schedule")} id={ids.schedule}>
+              <Field label={gt("Schedule (UTC)")} id={ids.schedule}>
                 <input
                   id={ids.schedule}
                   className={`${INPUT} font-mono`}
@@ -385,6 +417,7 @@ export function ServiceSettingsTab({
                   placeholder="0 * * * *"
                 />
               </Field>
+              <ScheduleHint schedule={draft.schedule} locale={locale} />
             </div>
           ) : null}
         </div>

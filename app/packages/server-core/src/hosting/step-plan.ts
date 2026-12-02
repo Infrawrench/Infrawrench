@@ -15,6 +15,7 @@ import {
   hostingPlanRefused,
   hostingRuntimeForArtifact,
   compileHostingRouteTable,
+  hostingCronPlacementProblem,
   resolveHostingLocation,
   summarizeHostingPlan,
   validateHostingRoutes,
@@ -227,6 +228,15 @@ export async function planStep({ release, now }: StepContext): Promise<StepOutco
         subject: pair.service.name,
         message: `${pair.placementKey} does not take a ${pair.kind} (it takes ${accepts.join(", ") || "nothing"}).`,
       });
+    }
+    if (pair.service.shape === "cron") {
+      const problem = hostingCronPlacementProblem({
+        serviceName: pair.service.name,
+        placementKind: pair.placement.kind,
+        runtime: pair.runtime,
+      });
+      if (problem)
+        issues.push({ severity: "refusal", subject: pair.service.name, message: problem });
     }
     if (pair.placement.kind === "infrawrench" && pair.runtime === "vm" && !fleetConfigured()) {
       issues.push({

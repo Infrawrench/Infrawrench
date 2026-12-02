@@ -3,6 +3,10 @@
  * `HOSTING_FLEET_URL` with `HOSTING_FLEET_TOKEN`. The protocol is the plan's
  * ("Protocol: control plane to VM fleet"); `:service` is always
  * `hostingDeployName`, `:release` the release id.
+ *
+ * A cron service's release is a `job`: the fleet keeps its image and boots
+ * nothing until the `hosting-cron` pass starts a run (`startRun`), which runs
+ * the command to completion on a machine of its own.
  */
 import type { HostingRegionCandidate, HostingScaling } from "@infrawrench/client-core";
 import { fleetConfig } from "./config.js";
@@ -44,6 +48,29 @@ export interface FleetReleaseSpec {
   environmentId: string;
   organizationId: string;
   serviceId: string;
+  /** Stamped on the release's log lines, which the Logs tab filters by. */
+  serviceName: string;
+  /** A cron service: never booted at deploy, never routed to; run by `startRun`. */
+  job?: boolean;
+}
+
+export type FleetRunState = "running" | "succeeded" | "failed" | "timedOut" | "skipped";
+
+export interface FleetRunRequest {
+  /** The idempotency key: a run id the fleet has seen answers that run. */
+  runId: string;
+  /** Null runs the release's start command. */
+  command: string | null;
+  timeoutSeconds: number;
+}
+
+export interface FleetRunStatus {
+  runId: string;
+  state: FleetRunState | (string & {});
+  exitCode: number | null;
+  message: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
 }
 
 export interface Fleet {
@@ -54,6 +81,14 @@ export interface Fleet {
   scale(service: string, release: string, scaling: HostingScaling): Promise<void>;
   deleteRelease(service: string, release: string, drainSeconds?: number): Promise<void>;
   releases(): Promise<{ service: string; release: string; site: string; state: string }[]>;
+  /**
+   * Start a run of a job release, or answer the run `runId` names when the
+   * fleet has seen it. A run refused because another of the service's is
+   * still going comes back `skipped`.
+   */
+  startRun(service: string, release: string, run: FleetRunRequest): Promise<FleetRunStatus>;
+  /** Null when the fleet has no such run. */
+  run(service: string, release: string, runId: string): Promise<FleetRunStatus | null>;
 }
 
 const path = (service: string, release: string) =>
@@ -61,6 +96,19 @@ const path = (service: string, release: string) =>
 
 const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/** A run's status as the fleet answered it, leniently: a newer fleet may add states. */
+export function parseFleetRunStatus(raw: unknown, runId: string): FleetRunStatus {
+  const o = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  return {
+    runId: str(o["runId"]) ?? runId,
+    state: str(o["state"]) ?? "running",
+    exitCode: num(o["exitCode"]),
+    message: str(o["message"]),
+    startedAt: str(o["startedAt"]),
+    finishedAt: str(o["finishedAt"]),
+  };
+}
 
 /** A site of `GET /v1/sites`, or null for one missing what a placement needs. */
 export function parseFleetSite(raw: unknown): FleetSite | null {
@@ -153,6 +201,23 @@ export function fleet(fetcher?: Fetcher): Fleet {
         });
       } catch (err) {
         if (err instanceof HostingUpstreamError && err.status === 404) return;
+        throw err;
+      }
+    },
+    async startRun(service, release, run) {
+      return parseFleetRunStatus(
+        await request<unknown>(`${path(service, release)}/runs`, "POST", run),
+        run.runId,
+      );
+    },
+    async run(service, release, runId) {
+      try {
+        return parseFleetRunStatus(
+          await request<unknown>(`${path(service, release)}/runs/${encodeURIComponent(runId)}`),
+          runId,
+        );
+      } catch (err) {
+        if (err instanceof HostingUpstreamError && err.status === 404) return null;
         throw err;
       }
     },

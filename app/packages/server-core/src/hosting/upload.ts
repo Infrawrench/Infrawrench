@@ -507,6 +507,9 @@ export function liveUploaders(deps: { router?: RouterAdmin } = {}): Uploaders {
           environmentId: scope.environment.id,
           organizationId: release.organizationId,
           serviceId: pair.service.id,
+          serviceName: pair.service.name,
+          // A cron service boots nothing here; the `hosting-cron` pass runs it.
+          ...(pair.service.shape === "cron" ? { job: true } : {}),
         });
         return { kind: "pending", handle, message: "booting" };
       }

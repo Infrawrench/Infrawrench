@@ -4,6 +4,11 @@
 //! One lock guards the whole table; nothing slow (a VMM call, a guest
 //! conversation, a download) ever runs under it. Work that is slow runs on
 //! a thread of its own and comes back to the table to record its result.
+//!
+//! A job release (a cron service) holds no instances: its image is kept, and
+//! each run (`run`) boots one machine of its own that runs the command to
+//! the end or its timeout. Its output goes to the logs and its machine's
+//! usage to the release's, like an instance's.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,7 +17,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use iwh_proto::control::{
-    ImageRef, ReleaseSpec, ReleaseState, ReleaseStatus, ReleaseSummary, Scaling, ScalingPolicy,
+    ImageRef, ReleaseSpec, ReleaseState, ReleaseStatus, ReleaseSummary, RunRequest, RunState,
+    RunStatus, Scaling, ScalingPolicy,
 };
 use iwh_proto::guest::{AppConfig, GuestMessage, HostMessage, Stream};
 use iwh_proto::ingest::{IngestLog, InstanceReport, LogLevel, LogLine, LogSource};
@@ -35,6 +41,15 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 const LOG_LIMIT: usize = 5_000;
 /// Memory a VMM needs beyond its guest's, in the instance's cgroup limit.
 const VMM_OVERHEAD_MB: u64 = 128;
+/// Runs remembered per release (finished ones are forgotten oldest first).
+const RUN_HISTORY: usize = 100;
+/// The longest a run may be given.
+pub const MAX_RUN_TIMEOUT_SECONDS: u32 = 86_400;
+/// The longest a run's command line may be.
+const MAX_RUN_COMMAND: usize = 16 * 1024;
+/// How often a run's thread looks up from its guest (timeout, shutdown,
+/// metering).
+const RUN_POLL: Duration = Duration::from_secs(1);
 
 pub struct Options {
     pub site: String,
@@ -68,6 +83,9 @@ pub enum FleetError {
     Conflict(String),
     #[error("no such release")]
     NotFound,
+    /// The release is here; the run is not.
+    #[error("no such run")]
+    NoSuchRun,
     #[error("{0}")]
     Unavailable(String),
 }
@@ -107,17 +125,58 @@ impl Instance {
     }
 
     fn sample(&mut self, now: Instant, epoch: Instant) {
-        let reading =
-            self.resources.cgroup.as_deref().and_then(|cg| {
-                crate::billing::read_cgroup(cg, now.saturating_duration_since(epoch))
-            });
-        match reading {
-            Some(sample) => self.meter.observe(sample),
-            None => self
-                .meter
-                .observe_alive(now.saturating_duration_since(self.last_sample)),
+        sample_meter(
+            &mut self.meter,
+            self.resources.cgroup.as_deref(),
+            &mut self.last_sample,
+            now,
+            epoch,
+        );
+    }
+}
+
+/// Read a machine's cgroup into its meter; without a reading, time alive.
+fn sample_meter(
+    meter: &mut Meter,
+    cgroup: Option<&Path>,
+    last_sample: &mut Instant,
+    now: Instant,
+    epoch: Instant,
+) {
+    let reading =
+        cgroup.and_then(|cg| crate::billing::read_cgroup(cg, now.saturating_duration_since(epoch)));
+    match reading {
+        Some(sample) => meter.observe(sample),
+        None => meter.observe_alive(now.saturating_duration_since(*last_sample)),
+    }
+    *last_sample = now;
+}
+
+/// How a run ended: its state, exit code and why.
+type RunOutcome = (RunState, Option<i32>, Option<String>);
+
+fn run_failed(message: impl Into<String>) -> RunOutcome {
+    (RunState::Failed, None, Some(message.into()))
+}
+
+fn running_runs(record: &Record) -> u32 {
+    record
+        .runs
+        .iter()
+        .filter(|r| r.state == RunState::Running)
+        .count() as u32
+}
+
+/// Add a run, forgetting the oldest finished ones beyond [`RUN_HISTORY`].
+fn push_run(record: &mut Record, run: RunStatus) {
+    record.runs.push(run);
+    while record.runs.len() > RUN_HISTORY {
+        match record.runs.iter().position(|r| r.state.finished()) {
+            Some(i) => {
+                record.runs.remove(i);
+            }
+            None => break,
         }
-        self.last_sample = now;
     }
 }
 
@@ -261,6 +320,17 @@ impl Fleet {
             let mut table = lock(&self.table);
             for mut record in records {
                 let key = record.key();
+                let mut interrupted = false;
+                for run in record.runs.iter_mut().filter(|r| !r.state.finished()) {
+                    // Its machine died with the agent.
+                    run.state = RunState::Failed;
+                    run.message = Some("the host agent restarted during the run".into());
+                    run.finished_at = Some(rfc3339_ms(now_ms()));
+                    interrupted = true;
+                }
+                if interrupted {
+                    self.persist(&record);
+                }
                 match lifecycle::on_restart(record.state) {
                     Resume::Reboot => {
                         record.state = ReleaseState::Booting;
@@ -344,6 +414,7 @@ impl Fleet {
                     created_ms: now,
                     updated_ms: now,
                     drain_until_ms: None,
+                    runs: Vec::new(),
                 };
                 self.persist(&record);
                 table.releases.insert(key.clone(), Release::new(record));
@@ -439,6 +510,284 @@ impl Fleet {
     }
 
     // ------------------------------------------------------------------
+    // Runs
+    // ------------------------------------------------------------------
+
+    /// Start a run of `key`, or answer the run `request.runId` names when
+    /// this host has seen it (the flag is false then, and nothing starts).
+    /// While another run of the same service is going, the run is recorded
+    /// `skipped` and starts nothing, so a slow job never piles up.
+    pub fn run(
+        self: &Arc<Self>,
+        key: &ReleaseKey,
+        request: RunRequest,
+    ) -> Result<(RunStatus, bool), FleetError> {
+        validate_run(&request)?;
+        let mut table = lock(&self.table);
+        if let Some(seen) = table.releases.get(key).and_then(|r| {
+            r.record
+                .runs
+                .iter()
+                .find(|run| run.run_id == request.run_id)
+        }) {
+            return Ok((seen.clone(), false));
+        }
+        let going = table
+            .releases
+            .iter()
+            .filter(|(k, _)| k.service == key.service)
+            .flat_map(|(_, r)| r.record.runs.iter())
+            .find(|run| run.state == RunState::Running)
+            .map(|run| run.run_id.clone());
+        let release = table.releases.get_mut(key).ok_or(FleetError::NotFound)?;
+        if release.record.state != ReleaseState::Ready {
+            return Err(FleetError::Conflict(format!(
+                "the release is {}; a run starts only on a ready release",
+                release.record.state.as_str()
+            )));
+        }
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(FleetError::Unavailable("this host is shutting down".into()));
+        }
+        let at = rfc3339_ms(now_ms());
+        let status = match going {
+            Some(other) => RunStatus {
+                run_id: request.run_id.clone(),
+                state: RunState::Skipped,
+                exit_code: None,
+                message: Some(format!("run {other} of this service was still going")),
+                started_at: at.clone(),
+                finished_at: Some(at),
+            },
+            None => RunStatus {
+                run_id: request.run_id.clone(),
+                state: RunState::Running,
+                exit_code: None,
+                message: None,
+                started_at: at,
+                finished_at: None,
+            },
+        };
+        push_run(&mut release.record, status.clone());
+        record_updated(&mut release.record);
+        let record = release.record.clone();
+        drop(table);
+        self.persist(&record);
+        if status.state == RunState::Running {
+            self.log(
+                &record,
+                LogLevel::Info,
+                LogSource::Deploy,
+                &format!("run {}: starting", status.run_id),
+            );
+            let fleet = self.clone();
+            let key = key.clone();
+            let run_id = status.run_id.clone();
+            let timeout = Duration::from_secs(u64::from(request.timeout_seconds));
+            std::thread::spawn(move || fleet.run_job(key, run_id, request.command, timeout));
+        } else {
+            self.log(
+                &record,
+                LogLevel::Warn,
+                LogSource::Deploy,
+                &format!(
+                    "run {}: skipped, {}",
+                    status.run_id,
+                    status.message.as_deref().unwrap_or("")
+                ),
+            );
+        }
+        Ok((status, true))
+    }
+
+    pub fn run_status(&self, key: &ReleaseKey, run_id: &str) -> Result<RunStatus, FleetError> {
+        let table = lock(&self.table);
+        let release = table.releases.get(key).ok_or(FleetError::NotFound)?;
+        release
+            .record
+            .runs
+            .iter()
+            .find(|r| r.run_id == run_id)
+            .cloned()
+            .ok_or(FleetError::NoSuchRun)
+    }
+
+    fn run_job(
+        self: Arc<Self>,
+        key: ReleaseKey,
+        run_id: String,
+        command: Option<String>,
+        timeout: Duration,
+    ) {
+        let (state, exit_code, message) = self.run_machine(&key, command, timeout);
+        let mut table = lock(&self.table);
+        let Some(release) = table.releases.get_mut(&key) else {
+            return;
+        };
+        let Some(run) = release.record.runs.iter_mut().find(|r| r.run_id == run_id) else {
+            return;
+        };
+        run.state = state;
+        run.exit_code = exit_code;
+        run.message = message.clone();
+        run.finished_at = Some(rfc3339_ms(now_ms()));
+        record_updated(&mut release.record);
+        let record = release.record.clone();
+        drop(table);
+        self.persist(&record);
+        let level = if state == RunState::Succeeded {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+        let why = message.map(|m| format!(": {m}")).unwrap_or_default();
+        self.log(
+            &record,
+            level,
+            LogSource::Deploy,
+            &format!("run {run_id}: {}{why}", state.as_str()),
+        );
+        self.changed.notify_all();
+    }
+
+    /// Boot one machine from the release's image, run the command in it to
+    /// its end or the timeout, meter it into the release's usage, stop it.
+    fn run_machine(
+        &self,
+        key: &ReleaseKey,
+        command: Option<String>,
+        timeout: Duration,
+    ) -> RunOutcome {
+        let Some(record) = self.record_of(key) else {
+            return run_failed("the release is gone");
+        };
+        let image = match (self.fetch)(&record.spec.image) {
+            Ok(image) => image,
+            Err(e) => return run_failed(format!("fetching the image: {e}")),
+        };
+        let id = format!("run-{}", random_id());
+        let resources = match self.prepare(&id, &record.spec.scaling) {
+            Ok(resources) => resources,
+            Err(e) => return run_failed(e),
+        };
+        let outcome = self.run_in_machine(key, &record, &image, &resources, command, timeout);
+        self.release_resources(&resources);
+        outcome
+    }
+
+    fn run_in_machine(
+        &self,
+        key: &ReleaseKey,
+        record: &Record,
+        image: &Path,
+        resources: &Resources,
+        command: Option<String>,
+        timeout: Duration,
+    ) -> RunOutcome {
+        let deadline = Instant::now() + timeout;
+        let spec = self.machine_spec(record, image);
+        let machine = match self
+            .vmm
+            .boot(&resources.workdir, &placement(resources), &spec)
+        {
+            Ok(machine) => machine,
+            Err(e) => return run_failed(format!("booting: {e}")),
+        };
+        let mut meter = Meter::default();
+        let mut last_sample = Instant::now();
+        self.bill_run(key, &mut meter, resources, &mut last_sample);
+        let outcome = (|| -> Result<RunOutcome, RunOutcome> {
+            let connect = (Instant::now() + self.opts.boot_connect_timeout).min(deadline);
+            let (mut control, _hello) = Control::connect(&machine.vsock_socket(), connect)
+                .map_err(|e| run_failed(format!("the guest agent did not answer: {e}")))?;
+            let mut config = app_config(&record.spec);
+            if command.is_some() {
+                config.start = command;
+            }
+            control
+                .send(&HostMessage::Run(config))
+                .map_err(|e| run_failed(format!("starting the run: {e}")))?;
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err((
+                        RunState::TimedOut,
+                        None,
+                        Some(format!("stopped after {} s", timeout.as_secs())),
+                    ));
+                }
+                if self.draining.load(Ordering::SeqCst) {
+                    return Err(run_failed("the host is shutting down"));
+                }
+                if self
+                    .record_of(key)
+                    .is_none_or(|r| r.state == ReleaseState::Gone)
+                {
+                    return Err(run_failed("the release was removed"));
+                }
+                if now.saturating_duration_since(last_sample) >= SAMPLE_EVERY {
+                    self.bill_run(key, &mut meter, resources, &mut last_sample);
+                }
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .clamp(Duration::from_millis(1), RUN_POLL);
+                match control.next(Some(wait)) {
+                    Ok(GuestMessage::Exited { code, signal }) => {
+                        return Ok(match (code, signal) {
+                            (Some(0), _) => (RunState::Succeeded, Some(0), None),
+                            (code, Some(signal)) => (
+                                RunState::Failed,
+                                code,
+                                Some(format!("ended by signal {signal}")),
+                            ),
+                            (Some(code), None) => (
+                                RunState::Failed,
+                                Some(code),
+                                Some(format!("exited with code {code}")),
+                            ),
+                            (None, None) => run_failed("the command ended without a status"),
+                        });
+                    }
+                    Ok(GuestMessage::Failed { message }) => return Err(run_failed(message)),
+                    Ok(m @ GuestMessage::Log { .. }) => self.forward_log(record, &m),
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(e) => return Err(run_failed(format!("the machine stopped: {e}"))),
+                }
+            }
+        })();
+        self.bill_run(key, &mut meter, resources, &mut last_sample);
+        let _ = machine.destroy();
+        outcome.unwrap_or_else(|stopped| stopped)
+    }
+
+    /// Read a run's machine and add what it used to its release's usage,
+    /// which the next report bills like an instance's.
+    fn bill_run(
+        &self,
+        key: &ReleaseKey,
+        meter: &mut Meter,
+        resources: &Resources,
+        last_sample: &mut Instant,
+    ) {
+        sample_meter(
+            meter,
+            resources.cgroup.as_deref(),
+            last_sample,
+            Instant::now(),
+            self.epoch,
+        );
+        let usage = meter.take();
+        if let Some(release) = lock(&self.table).releases.get_mut(key) {
+            release.usage.add(usage);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // The proxy's side
     // ------------------------------------------------------------------
 
@@ -454,7 +803,7 @@ impl Fleet {
             let Some(release) = table.releases.get_mut(key) else {
                 return Err(AcquireError::NotFound);
             };
-            if !lifecycle::serves(release.record.state) {
+            if !lifecycle::serves(release.record.state) || release.record.spec.job {
                 if queued {
                     release.waiting = release.waiting.saturating_sub(1);
                 }
@@ -536,7 +885,12 @@ impl Fleet {
     // ------------------------------------------------------------------
 
     fn boot_release(self: Arc<Self>, key: ReleaseKey) {
-        let result = self.boot_and_snapshot(&key);
+        let job = self.record_of(&key).is_some_and(|r| r.spec.job);
+        let result = if job {
+            self.prepare_job(&key).map(|()| None)
+        } else {
+            self.boot_and_snapshot(&key).map(Some)
+        };
         let mut table = lock(&self.table);
         let Some(release) = table.releases.get_mut(&key) else {
             return;
@@ -545,9 +899,14 @@ impl Fleet {
         let record = &mut release.record;
         match result {
             Ok(snapshot_id) => {
-                if let Ok(state) = lifecycle::apply(record.state, &Event::SnapshotSaved) {
+                let event = if snapshot_id.is_some() {
+                    Event::SnapshotSaved
+                } else {
+                    Event::Prepared
+                };
+                if let Ok(state) = lifecycle::apply(record.state, &event) {
                     record.state = state;
-                    record.snapshot_id = Some(snapshot_id);
+                    record.snapshot_id = snapshot_id;
                     record.message = None;
                     record.generation = 0;
                 }
@@ -586,6 +945,27 @@ impl Fleet {
             Some(r) => Err(format!("stopped: the release is now {}", r.state.as_str())),
             None => Err("stopped: the release is gone".into()),
         }
+    }
+
+    /// A job release: fetch its image, so a run does not wait for it and a
+    /// bad image fails the deploy rather than the first run.
+    fn prepare_job(&self, key: &ReleaseKey) -> Result<(), String> {
+        let record = self.record_of(key).ok_or("the release is gone")?;
+        self.log(
+            &record,
+            LogLevel::Info,
+            LogSource::Deploy,
+            "fetching the image",
+        );
+        (self.fetch)(&record.spec.image)?;
+        self.still(key, ReleaseState::Booting)?;
+        self.log(
+            &record,
+            LogLevel::Info,
+            LogSource::Deploy,
+            "ready; a scheduled job runs only when it is due",
+        );
+        Ok(())
     }
 
     /// Boot once, start the app, pass its health check, save memory and
@@ -983,6 +1363,8 @@ impl Fleet {
                     }
                 }
                 match release.record.state {
+                    // A job's machines are its runs', which end on their own.
+                    ReleaseState::Ready if release.record.spec.job => {}
                     ReleaseState::Ready => {
                         let n = scaling::to_start(
                             release.instances.len() as u32,
@@ -1007,7 +1389,8 @@ impl Fleet {
                         }
                     }
                     ReleaseState::Draining => {
-                        let busy = release.instances.iter().any(|i| i.in_flight > 0);
+                        let busy = release.instances.iter().any(|i| i.in_flight > 0)
+                            || running_runs(&release.record) > 0;
                         let overdue = release.record.drain_until_ms.is_none_or(|t| now_wall >= t);
                         if (!busy || overdue) && release.starting == 0 && !release.booting {
                             for mut instance in release.instances.drain(..) {
@@ -1070,7 +1453,8 @@ impl Fleet {
                 instance.sample(now, self.epoch);
                 usage.add(instance.meter.take());
             }
-            if usage == Usage::default() && release.instances.is_empty() {
+            let running = running_runs(&release.record);
+            if usage == Usage::default() && release.instances.is_empty() && running == 0 {
                 continue;
             }
             let record = &release.record;
@@ -1081,7 +1465,7 @@ impl Fleet {
                 release_id: record.release_id().to_owned(),
                 service_id: record.spec.service_id.clone(),
                 site: record.spec.site.clone(),
-                instances: release.instances.len() as u32,
+                instances: release.instances.len() as u32 + running,
                 cpu_ms: usage.cpu_ms(),
                 memory_gb_seconds: usage.memory_gb_seconds(reserved),
                 at: at.clone(),
@@ -1206,7 +1590,7 @@ impl Fleet {
             line: LogLine {
                 at: rfc3339_ms(at_ms),
                 release_id: Some(record.release_id().to_owned()),
-                service_name: None,
+                service_name: record.spec.service_name.clone(),
                 placement_key: None,
                 level,
                 source,
@@ -1269,13 +1653,42 @@ pub fn validate_scaling(scaling: &Scaling) -> Result<(), FleetError> {
     Ok(())
 }
 
+pub fn validate_run(request: &RunRequest) -> Result<(), FleetError> {
+    let bad = |m: String| Err(FleetError::BadRequest(m));
+    if !store::valid_name(&request.run_id) {
+        return bad(
+            "runId must be 1 to 128 of A-Z, a-z, 0-9, '.', '_' and '-', not starting with a dot"
+                .into(),
+        );
+    }
+    if request.timeout_seconds == 0 || request.timeout_seconds > MAX_RUN_TIMEOUT_SECONDS {
+        return bad(format!(
+            "timeoutSeconds must be 1 to {MAX_RUN_TIMEOUT_SECONDS}"
+        ));
+    }
+    if let Some(command) = &request.command
+        && (command.trim().is_empty() || command.len() > MAX_RUN_COMMAND || command.contains('\0'))
+    {
+        return bad(format!(
+            "command must be 1 to {MAX_RUN_COMMAND} bytes, without NUL"
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_spec(spec: &ReleaseSpec) -> Result<(), FleetError> {
     validate_scaling(&spec.scaling)?;
     let bad = |m: &str| Err(FleetError::BadRequest(m.to_owned()));
     if spec.port == 0 {
         return bad("port must be 1 to 65535");
     }
-    if !spec.health_check_path.starts_with('/') || spec.health_check_path.len() > 2048 {
+    // Empty means no health check: a job is never checked, and any other
+    // release is ready once its port listens or it has stayed up a while
+    // (`iwh-guest`'s `health::wait_unchecked`), which is what a background
+    // worker that never listens needs.
+    if !spec.health_check_path.is_empty()
+        && (!spec.health_check_path.starts_with('/') || spec.health_check_path.len() > 2048)
+    {
         return bad("healthCheckPath must start with /");
     }
     if spec.health_timeout_seconds == 0 || spec.health_timeout_seconds > 600 {

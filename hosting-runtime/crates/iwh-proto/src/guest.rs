@@ -68,6 +68,9 @@ pub enum HostMessage {
     /// Start the app (once per boot) and report [`GuestMessage::Ready`] when
     /// its health check passes.
     Start(AppConfig),
+    /// Run the app once as a job (once per boot): no health check and no
+    /// proxied requests; [`GuestMessage::Exited`] says how it ended.
+    Run(AppConfig),
     /// Apply a restore identity, run the restore hooks, then answer
     /// [`GuestMessage::Restored`].
     Restore(RestoreIdentity),

@@ -24289,5 +24289,16 @@
   "4f25ede0c4466daf": "Facultatif. L'endroit où Hosting envoie l'image de chaque version pour que le cluster la récupère : l'un des registres pour lesquels le cluster dispose déjà d'un secret de pull. Les identifiants de ce secret doivent être autorisés à pousser.",
   "38e5ade2a29ad00d": "Applications déployées depuis vos dépôts, sur notre infrastructure de calcul ou dans vos comptes.",
   "2630e7b58f5f271b": "Continuer",
-  "a3aaa38e1ada4742": "Hosting nécessite le mode cloud : connectez-vous pour synchroniser."
+  "a3aaa38e1ada4742": "Hosting nécessite le mode cloud : connectez-vous pour synchroniser.",
+  "9f4669d6fbf4456d": "Planification (UTC)",
+  "d659fd156f5a1dfe": "Ce n’est pas une planification cron à cinq champs.",
+  "fd9f6e46cac807cd": [
+    "Prochaine exécution : ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " UTC"
+  ]
 }

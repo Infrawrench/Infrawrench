@@ -1,7 +1,9 @@
 //! The whole host path on any OS: a release is booted and snapshotted on
 //! the fake VMM with the real guest agent behind its vsock socket, then a
 //! request through the proxy restores an instance from the snapshot and
-//! reaches the app; usage is metered, a delete drains it to gone.
+//! reaches the app; usage is metered, a delete drains it to gone. A job
+//! release boots nothing until a run asks, and each run is a machine of its
+//! own that runs to its end or its timeout.
 #![allow(clippy::unwrap_used)]
 
 use std::io::{Read, Write};
@@ -10,13 +12,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
-use iwh_agent::fleet::{Fleet, Options};
+use iwh_agent::fleet::{AcquireError, Fleet, FleetError, Options};
 use iwh_agent::network::Runner;
 use iwh_agent::proxy::Proxy;
 use iwh_agent::store::ReleaseKey;
 use iwh_guest::platform::NullPlatform;
 use iwh_guest::server::Guest;
-use iwh_proto::control::{ImageRef, ReleaseSpec, ReleaseState, Scaling, ScalingPolicy};
+use iwh_proto::control::{
+    ImageRef, ReleaseSpec, ReleaseState, RunRequest, RunState, Scaling, ScalingPolicy,
+};
 use iwh_vmm::cloud_hypervisor::CloudHypervisor;
 use iwh_vmm::fake::{FakeLauncher, GuestFactory, temp_dir};
 use iwh_vmm::{Launcher, MemoryRestore};
@@ -72,7 +76,9 @@ fn spec(port: u16) -> ReleaseSpec {
         environment_id: "8d0f5c62-2f43-4a8e-9a55-1f0b6a3c1e01".into(),
         organization_id: "org".into(),
         service_id: "svc".into(),
+        service_name: Some("web".into()),
         release_id: Some("5b7c1c0e-8f0e-4b8a-9f43-0c7b8f0d2a11".into()),
+        job: false,
     }
 }
 
@@ -201,5 +207,160 @@ fn boot_snapshot_restore_on_demand_then_drain() {
     });
     assert!(request("router-secret").starts_with("HTTP/1.1 503"));
     fleet.shutdown(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn options(dir: &std::path::Path) -> Options {
+    Options {
+        site: "lhr-1".into(),
+        data_dir: dir.join("data"),
+        kernel: dir.join("vmlinux"),
+        base_image: dir.join("base.erofs"),
+        memory_restore: MemoryRestore::CopyOnWrite,
+        idle: Duration::from_secs(300),
+        cold_start_timeout: Duration::from_secs(15),
+        boot_connect_timeout: Duration::from_secs(5),
+        network: None,
+        cgroup_root: None,
+        default_drain: Duration::from_secs(1),
+    }
+}
+
+#[test]
+fn a_job_release_runs_once_per_id_and_one_at_a_time() {
+    let dir = temp_dir("job");
+    let image = dir.join("image.img");
+    std::fs::write(&image, b"x").unwrap();
+
+    // Every machine is a fresh boot with a guest of its own.
+    let factory: GuestFactory = Arc::new(|_, _| {
+        let guest = Guest::new(
+            Box::new(NullPlatform),
+            "/".into(),
+            Arc::new(AtomicU32::new(0)),
+        );
+        Arc::new(move |stream, port| guest.handle(Box::new(stream), port))
+    });
+    let launcher = Arc::new(FakeLauncher::new().with_guest(factory));
+    let vmm = Arc::new(CloudHypervisor::new(launcher.clone() as Arc<dyn Launcher>));
+    let fetch_image = image.clone();
+    let fleet = Fleet::new(
+        options(&dir),
+        vmm.clone(),
+        Arc::new(NoRunner),
+        Box::new(move |_| Ok(fetch_image.clone())),
+    )
+    .unwrap();
+
+    let key = ReleaseKey::new("iw-shop-main-nightly", "r1").unwrap();
+    let job = ReleaseSpec {
+        start: Some("echo the default command".into()),
+        health_check_path: String::new(),
+        job: true,
+        ..spec(8080)
+    };
+    fleet.put(key.clone(), job).unwrap();
+    wait_for("ready", || {
+        fleet.status(&key).unwrap().state == ReleaseState::Ready
+    });
+    let status = fleet.status(&key).unwrap();
+    assert_eq!((status.snapshot_id, status.instances), (None, 0));
+    assert!(launcher.calls().is_empty(), "a job boots nothing at deploy");
+    assert!(matches!(fleet.acquire(&key), Err(AcquireError::NotReady)));
+
+    let run = |id: &str, command: &str, timeout_seconds: u32| {
+        fleet.run(
+            &key,
+            RunRequest {
+                run_id: id.into(),
+                command: Some(command.into()),
+                timeout_seconds,
+            },
+        )
+    };
+    let finished = |id: &str| {
+        wait_for(id, || {
+            fleet.run_status(&key, id).unwrap().state != RunState::Running
+        });
+        fleet.run_status(&key, id).unwrap()
+    };
+
+    let (first, started) = run("m1", "echo hello from the job; sleep 1", 60).unwrap();
+    assert!(started);
+    assert_eq!(first.state, RunState::Running);
+    // Another run of the service while the first goes is skipped.
+    let (second, started) = run("m2", "echo never", 60).unwrap();
+    assert!(started);
+    assert_eq!(second.state, RunState::Skipped);
+    // The same id again starts nothing.
+    let (again, started) = run("m1", "echo never", 60).unwrap();
+    assert!(!started);
+    assert_eq!(again.run_id, "m1");
+
+    let done = finished("m1");
+    assert_eq!((done.state, done.exit_code), (RunState::Succeeded, Some(0)));
+    assert!(done.finished_at.is_some());
+    let lines = fleet.take_logs(1000);
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.line.service_name.as_deref() == Some("web")),
+        "every line names its service, which the Logs tab filters by"
+    );
+    let logs: Vec<String> = lines.into_iter().map(|l| l.line.message).collect();
+    assert!(logs.iter().any(|l| l == "hello from the job"), "{logs:?}");
+    assert!(!logs.iter().any(|l| l == "never"), "{logs:?}");
+
+    run("m3", "exit 4", 60).unwrap();
+    let failed = finished("m3");
+    assert_eq!(
+        (failed.state, failed.exit_code),
+        (RunState::Failed, Some(4))
+    );
+
+    run("m4", "sleep 5", 1).unwrap();
+    assert_eq!(finished("m4").state, RunState::TimedOut);
+
+    // Each run was a machine, billed to the release like an instance.
+    let usage = fleet.take_usage();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].release_id, "5b7c1c0e-8f0e-4b8a-9f43-0c7b8f0d2a11");
+
+    assert_eq!(
+        fleet.run_status(&key, "unknown").unwrap_err(),
+        FleetError::NoSuchRun
+    );
+    assert!(matches!(
+        run("bad id", "true", 60),
+        Err(FleetError::BadRequest(_))
+    ));
+    assert!(matches!(
+        run("m5", "true", 0),
+        Err(FleetError::BadRequest(_))
+    ));
+
+    // Run ids survive a restart: a seen id is answered, never run again.
+    fleet.shutdown(Duration::from_secs(1));
+    let restarted = Fleet::new(
+        options(&dir),
+        vmm,
+        Arc::new(NoRunner),
+        Box::new(move |_| Ok(image.clone())),
+    )
+    .unwrap();
+    restarted.resume();
+    let (seen, started) = restarted
+        .run(
+            &key,
+            RunRequest {
+                run_id: "m3".into(),
+                command: None,
+                timeout_seconds: 60,
+            },
+        )
+        .unwrap();
+    assert!(!started);
+    assert_eq!(seen.exit_code, Some(4));
+    restarted.shutdown(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(&dir);
 }

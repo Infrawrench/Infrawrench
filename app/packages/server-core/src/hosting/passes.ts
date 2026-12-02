@@ -10,8 +10,11 @@
  * - `runHostingBillingPass`: telemetry retention, database metering, usage
  *   reports to Stripe (hourly).
  * - `runHostingReaperPass`: what carries our tags and no row (every 6 hours).
+ * - `runHostingCronPass`: starts cron services' due runs on the fleet (on a
+ *   loop of its own, several times a minute).
  */
 import { runBillingPass } from "./billing.js";
+import { HOSTING_CRON_LOOP_MS, runCronPass } from "./cron.js";
 import { runDatabasePass } from "./databases.js";
 import { runDeployPass } from "./deploy-pass.js";
 import { runDomainPass } from "./domains.js";
@@ -25,6 +28,7 @@ export const HOSTING_DEPLOY_LOOP_MS = 2_000;
 export const HOSTING_UPKEEP_INTERVAL_MS = 60_000;
 export const HOSTING_BILLING_INTERVAL_MS = 3_600_000;
 export const HOSTING_REAPER_INTERVAL_MS = 6 * 3_600_000;
+export { HOSTING_CRON_LOOP_MS };
 
 async function part(label: string, body: () => Promise<unknown>): Promise<void> {
   try {
@@ -36,6 +40,10 @@ async function part(label: string, body: () => Promise<unknown>): Promise<void> 
 
 export async function runHostingDeployPass(): Promise<void> {
   await part("deploy pass", () => runDeployPass());
+}
+
+export async function runHostingCronPass(): Promise<void> {
+  await part("cron pass", () => runCronPass());
 }
 
 export async function runHostingRouterPass(): Promise<void> {

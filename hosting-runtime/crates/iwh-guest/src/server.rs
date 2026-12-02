@@ -58,6 +58,8 @@ struct State {
     generation: u64,
     config: Option<AppConfig>,
     pid: Option<u32>,
+    /// Started by [`HostMessage::Run`]: a job, which takes no requests.
+    job: bool,
 }
 
 struct Inner {
@@ -98,6 +100,7 @@ impl Guest {
                     generation: 0,
                     config: None,
                     pid: None,
+                    job: false,
                 }),
                 outbox: Mutex::new(VecDeque::new()),
                 wake: Condvar::new(),
@@ -221,14 +224,17 @@ impl Guest {
 
     fn on_message(&self, message: HostMessage) {
         match message {
-            HostMessage::Start(config) => self.start(config),
+            HostMessage::Start(config) => self.start(config, false),
+            HostMessage::Run(config) => self.start(config, true),
             HostMessage::Restore(identity) => self.restore(&identity),
             HostMessage::Stop { grace_seconds } => self.stop(grace_seconds),
             HostMessage::Ping => self.push(GuestMessage::Pong),
         }
     }
 
-    fn start(&self, config: AppConfig) {
+    /// Start the app; a `job` is not health checked and only its exit is
+    /// reported.
+    fn start(&self, config: AppConfig, job: bool) {
         let mut state = lock(&self.inner.state);
         if state.config.is_some() {
             // Already started (a host that reconnected): say where it is.
@@ -260,6 +266,7 @@ impl Guest {
             Err(e) => {
                 state.phase = GuestPhase::Exited;
                 state.config = Some(config);
+                state.job = job;
                 drop(state);
                 self.push(GuestMessage::Failed {
                     message: format!("could not start the app: {e}"),
@@ -272,6 +279,7 @@ impl Guest {
         state.pid = Some(pid);
         state.phase = GuestPhase::Starting;
         state.config = Some(config.clone());
+        state.job = job;
         drop(state);
 
         let waiter = self.clone();
@@ -290,11 +298,24 @@ impl Guest {
             waiter.push(GuestMessage::Exited { code, signal });
         });
 
+        if job {
+            return;
+        }
         let checker = self.clone();
         std::thread::spawn(move || {
             let deadline = started + Duration::from_secs(u64::from(config.health_timeout_seconds));
             let exited = || checker.phase() == GuestPhase::Exited;
-            if crate::health::wait(config.port, &config.health_check_path, deadline, &exited) {
+            let healthy = if config.health_check_path.is_empty() {
+                crate::health::wait_unchecked(
+                    config.port,
+                    started,
+                    crate::health::UNCHECKED_GRACE,
+                    &exited,
+                )
+            } else {
+                crate::health::wait(config.port, &config.health_check_path, deadline, &exited)
+            };
+            if healthy {
                 let mut state = lock(&checker.inner.state);
                 if state.phase == GuestPhase::Starting {
                     state.phase = GuestPhase::Ready;
@@ -362,7 +383,7 @@ impl Guest {
         let port = {
             let state = lock(&self.inner.state);
             match (&state.config, state.phase) {
-                (Some(c), GuestPhase::Starting | GuestPhase::Ready) => c.port,
+                (Some(c), GuestPhase::Starting | GuestPhase::Ready) if !state.job => c.port,
                 _ => return,
             }
         };
@@ -552,6 +573,51 @@ mod tests {
             next_not_log(&mut reader),
             GuestMessage::Exited { .. }
         ));
+    }
+
+    #[test]
+    fn a_run_reports_its_output_and_exit_without_a_health_check() {
+        let guest = Guest::new(
+            Box::new(NullPlatform),
+            "/".into(),
+            Arc::new(AtomicU32::new(0)),
+        );
+        let mut host = connect(&guest, CONTROL_PORT);
+        let mut reader = io::BufReader::new(host.try_clone().unwrap());
+        let _hello = next(&mut reader);
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = AppConfig {
+            start: Some("echo working; exit 3".into()),
+            port: closed,
+            env: Default::default(),
+            health_check_path: String::new(),
+            health_timeout_seconds: 1,
+        };
+        host.write_all(&encode(&HostMessage::Run(config))).unwrap();
+        let mut lines = Vec::new();
+        let exited = loop {
+            match next(&mut reader) {
+                GuestMessage::Log { line, .. } => lines.push(line),
+                other => break other,
+            }
+        };
+        assert_eq!(
+            exited,
+            GuestMessage::Exited {
+                code: Some(3),
+                signal: None
+            }
+        );
+        assert_eq!(lines, ["working"]);
+        // A job takes no requests, even while it runs.
+        let mut proxy = connect(&guest, PROXY_PORT);
+        let mut rest = Vec::new();
+        proxy.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
     }
 
     #[test]

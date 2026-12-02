@@ -13,8 +13,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use iwh_proto::control::{
-    DeleteRequest, ReleaseSpec, ReleaseState, ReleaseStatus, ScaleRequest, ScalingPolicy,
-    ServicesResponse, SitesResponse,
+    DeleteRequest, ReleaseSpec, ReleaseState, ReleaseStatus, RunRequest, RunState, RunStatus,
+    ScaleRequest, ScalingPolicy, ServicesResponse, SitesResponse,
 };
 use iwh_proto::ingest::IngestBatch;
 use serde::Serialize;
@@ -79,6 +79,12 @@ fn control_bodies_round_trip() {
 
     let services: ServicesResponse = round_trip("services.json");
     assert_eq!(services.releases[1].state, ReleaseState::Draining);
+
+    let run: RunRequest = round_trip("run-request.json");
+    assert_eq!((run.command, run.timeout_seconds), (None, 3600));
+
+    let status: RunStatus = round_trip("run-status.json");
+    assert_eq!(status.state, RunState::TimedOut);
 }
 
 #[test]

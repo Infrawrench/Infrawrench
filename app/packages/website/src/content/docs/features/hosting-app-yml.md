@@ -105,24 +105,26 @@ A location's name is matched without regard to case, accents, spaces or dashes, 
 
 A service's name is lowercase letters, digits and single dashes, at most 40 characters.
 
-| Key           | Takes                                                                                    | Default                                                                                          |
-| ------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `build`       | The directory it builds from, relative to the repository's root                          | `.`                                                                                              |
-| `shape`       | `request`, `always-on`, `worker`, `cron` or `static`                                     | `request`                                                                                        |
-| `command`     | The build command                                                                        | `npm run build` when `package.json` has a build script                                           |
-| `start`       | The command that starts it                                                               | The image's own                                                                                  |
-| `outputDir`   | Where the build writes static files, for static sites                                    | The first of `dist`, `build`, `out`, `public`, `.output/public` and `_site` with an `index.html` |
-| `dockerfile`  | A Dockerfile, relative to `build`                                                        | `Dockerfile` when there is one                                                                   |
-| `port`        | The port it listens on, 1 to 65535                                                       | `8080`                                                                                           |
-| `healthCheck` | A path starting with `/` that answers 2xx when the service is ready                      | None                                                                                             |
-| `schedule`    | A five-field cron expression; required for `shape: cron` and refused for any other shape | None                                                                                             |
-| `scaling`     | See below                                                                                | The shape's default                                                                              |
-| `on`          | Where it runs (see [`on` and `fallback`](#on-and-fallback))                              | Infrawrench                                                                                      |
-| `location`    | A metro or area for this service alone                                                   | The environment's                                                                                |
-| `migrate`     | The expand migration: a command run before the release uploads                           | None                                                                                             |
-| `contract`    | The contract migration: a command held while an older release can still be served        | None                                                                                             |
+| Key           | Takes                                                                                           | Default                                                                                          |
+| ------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `build`       | The directory it builds from, relative to the repository's root                                 | `.`                                                                                              |
+| `shape`       | `request`, `always-on`, `worker`, `cron` or `static`                                            | `request`                                                                                        |
+| `command`     | The build command                                                                               | `npm run build` when `package.json` has a build script                                           |
+| `start`       | The command that starts it                                                                      | The image's own                                                                                  |
+| `outputDir`   | Where the build writes static files, for static sites                                           | The first of `dist`, `build`, `out`, `public`, `.output/public` and `_site` with an `index.html` |
+| `dockerfile`  | A Dockerfile, relative to `build`                                                               | `Dockerfile` when there is one                                                                   |
+| `port`        | The port it listens on, 1 to 65535                                                              | `8080`                                                                                           |
+| `healthCheck` | A path starting with `/` that answers 2xx or 3xx when the service is ready                      | None                                                                                             |
+| `schedule`    | A five-field cron expression in UTC; required for `shape: cron` and refused for any other shape | None                                                                                             |
+| `scaling`     | See below                                                                                       | The shape's default                                                                              |
+| `on`          | Where it runs (see [`on` and `fallback`](#on-and-fallback))                                     | Infrawrench                                                                                      |
+| `location`    | A metro or area for this service alone                                                          | The environment's                                                                                |
+| `migrate`     | The expand migration: a command run before the release uploads                                  | None                                                                                             |
+| `contract`    | The contract migration: a command held while an older release can still be served               | None                                                                                             |
 
-Paths may not be absolute or contain `..`. On Infrawrench's VMs the app also finds its port in the `PORT` variable, which is why you cannot set `PORT` yourself. A health check gets 60 seconds to answer by default; change that in the service's **Settings**.
+Paths may not be absolute or contain `..`. On Infrawrench's VMs the app also finds its port in the `PORT` variable, which is why you cannot set `PORT` yourself. A health check gets 60 seconds to answer by default; change that in the service's **Settings**. Without one, a service on Infrawrench's VMs counts as ready as soon as its port accepts a connection, or once it has stayed up for 10 seconds (a background worker never listens).
+
+A cron job's `start` is what each run executes. It runs only in production, only on Infrawrench's VMs, one run at a time and for at most an hour; [Cron jobs](./hosting.md#cron-jobs) has the rest.
 
 `migrate` and `contract` run as CI jobs in the service's build directory, with the service's variables in the environment, so a command reads `$DATABASE_URL` like the app does. They may not contain `${{` or control characters. How they fit around a release is on [Releases and rollback](./hosting-releases.md#schema-migrations).
 

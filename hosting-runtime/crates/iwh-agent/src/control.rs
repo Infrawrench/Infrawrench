@@ -12,6 +12,11 @@
 //! `GET /v1/services` answers 502 when any site cannot be asked: the control
 //! plane's reaper deletes releases it does not know, and an incomplete list
 //! must not look like a complete one.
+//!
+//! Runs follow their release: a `POST .../runs` or a `GET .../runs/:run` for
+//! a release this host does not hold is asked of the other sites the same
+//! way. A run of a release this host holds but whose id it has not seen is a
+//! 404 answered here.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -19,7 +24,7 @@ use std::time::Duration;
 
 use iwh_proto::control::{
     Accepted, DeleteRequest, ErrorBody, ReleaseSpec, ReleaseState, ReleaseStatus, ReleaseSummary,
-    ScaleRequest, Scaling, ServicesResponse, Site, SitesResponse,
+    RunRequest, RunStatus, ScaleRequest, Scaling, ServicesResponse, Site, SitesResponse,
 };
 
 use crate::auth::bearer_ok;
@@ -44,6 +49,9 @@ pub trait Releases: Send + Sync {
         drain_seconds: Option<u32>,
     ) -> Result<ReleaseState, FleetError>;
     fn list(&self) -> Vec<ReleaseSummary>;
+    /// Start a run, or answer the one its id names (flag: started now).
+    fn run(&self, key: &ReleaseKey, request: RunRequest) -> Result<(RunStatus, bool), FleetError>;
+    fn run_status(&self, key: &ReleaseKey, run_id: &str) -> Result<RunStatus, FleetError>;
 }
 
 impl Releases for Arc<Fleet> {
@@ -68,6 +76,12 @@ impl Releases for Arc<Fleet> {
     }
     fn list(&self) -> Vec<ReleaseSummary> {
         Fleet::list(self)
+    }
+    fn run(&self, key: &ReleaseKey, request: RunRequest) -> Result<(RunStatus, bool), FleetError> {
+        Fleet::run(self, key, request)
+    }
+    fn run_status(&self, key: &ReleaseKey, run_id: &str) -> Result<RunStatus, FleetError> {
+        Fleet::run_status(self, key, run_id)
     }
 }
 
@@ -100,7 +114,7 @@ impl Answer {
         let status = match e {
             FleetError::BadRequest(_) => 400,
             FleetError::Conflict(_) => 409,
-            FleetError::NotFound => 404,
+            FleetError::NotFound | FleetError::NoSuchRun => 404,
             FleetError::Unavailable(_) => 503,
         };
         Self::error(status, e.to_string())
@@ -119,6 +133,8 @@ enum Route {
     Services,
     Release(ReleaseKey),
     Scale(ReleaseKey),
+    Runs(ReleaseKey),
+    Run(ReleaseKey, String),
 }
 
 fn route(path: &str) -> Option<Result<Route, ()>> {
@@ -133,6 +149,25 @@ fn route(path: &str) -> Option<Result<Route, ()>> {
         }
         ["", "v1", "services", service, "releases", release, "scale"] => {
             key(service, release).map(Route::Scale)
+        }
+        ["", "v1", "services", service, "releases", release, "runs"] => {
+            key(service, release).map(Route::Runs)
+        }
+        [
+            "",
+            "v1",
+            "services",
+            service,
+            "releases",
+            release,
+            "runs",
+            run,
+        ] => {
+            if crate::store::valid_name(run) {
+                key(service, release).map(|k| Route::Run(k, (*run).to_owned()))
+            } else {
+                Err(())
+            }
         }
         _ => return None,
     })
@@ -158,7 +193,7 @@ impl<R: Releases> ControlApi<R> {
         }
         let route = match route(path) {
             None => return Answer::error(404, "not found"),
-            Some(Err(())) => return Answer::error(400, "invalid service or release name"),
+            Some(Err(())) => return Answer::error(400, "invalid service, release or run name"),
             Some(Ok(route)) => route,
         };
         let result = match (method, route) {
@@ -197,6 +232,18 @@ impl<R: Releases> ControlApi<R> {
                     Err(e) => Answer::from_fleet(e),
                 })
             }
+            ("POST", Route::Runs(key)) => {
+                parse::<RunRequest>(body).map(|req| match self.local.run(&key, req) {
+                    Ok((status, started)) => Answer::json(if started { 202 } else { 200 }, &status),
+                    Err(FleetError::NotFound) => self.find(method, path, from_peer, Some(body)),
+                    Err(e) => Answer::from_fleet(e),
+                })
+            }
+            ("GET", Route::Run(key, run_id)) => Ok(match self.local.run_status(&key, &run_id) {
+                Ok(status) => Answer::json(200, &status),
+                Err(FleetError::NotFound) => self.find(method, path, from_peer, None),
+                Err(e) => Answer::from_fleet(e),
+            }),
             _ => Ok(Answer::error(405, "method not allowed")),
         };
         result.unwrap_or_else(|answer| answer)
@@ -359,9 +406,13 @@ mod tests {
     use super::*;
     use crate::http::fake::FakeHttp;
     use crate::store::tests::spec;
+    use iwh_proto::control::RunState;
 
     #[derive(Default)]
-    struct Table(Mutex<BTreeMap<ReleaseKey, (ReleaseSpec, ReleaseState)>>);
+    struct Table(
+        Mutex<BTreeMap<ReleaseKey, (ReleaseSpec, ReleaseState)>>,
+        Mutex<BTreeMap<(ReleaseKey, String), RunStatus>>,
+    );
 
     impl Releases for Table {
         fn site(&self) -> &str {
@@ -412,6 +463,45 @@ mod tests {
                     state: *state,
                 })
                 .collect()
+        }
+        fn run(
+            &self,
+            key: &ReleaseKey,
+            request: RunRequest,
+        ) -> Result<(RunStatus, bool), FleetError> {
+            if !self.0.lock().unwrap().contains_key(key) {
+                return Err(FleetError::NotFound);
+            }
+            let mut runs = self.1.lock().unwrap();
+            let id = (key.clone(), request.run_id.clone());
+            if let Some(seen) = runs.get(&id) {
+                return Ok((seen.clone(), false));
+            }
+            let status = RunStatus {
+                run_id: request.run_id.clone(),
+                state: if request.run_id.starts_with("busy") {
+                    RunState::Skipped
+                } else {
+                    RunState::Running
+                },
+                exit_code: None,
+                message: None,
+                started_at: "2026-12-02T15:00:00.000Z".into(),
+                finished_at: None,
+            };
+            runs.insert(id, status.clone());
+            Ok((status, true))
+        }
+        fn run_status(&self, key: &ReleaseKey, run_id: &str) -> Result<RunStatus, FleetError> {
+            if !self.0.lock().unwrap().contains_key(key) {
+                return Err(FleetError::NotFound);
+            }
+            self.1
+                .lock()
+                .unwrap()
+                .get(&(key.clone(), run_id.to_owned()))
+                .cloned()
+                .ok_or(FleetError::NoSuchRun)
         }
     }
 
@@ -575,6 +665,69 @@ mod tests {
             down.dispatch("GET", "/v1/services", AUTH, false, b"")
                 .status,
             502
+        );
+    }
+
+    #[test]
+    fn runs_are_idempotent_by_id_and_follow_their_release() {
+        let (api, peers) = api(FakeHttp::new(|method, _, _| {
+            match method {
+            "POST" => Ok((
+                202,
+                b"{\"runId\":\"m2\",\"state\":\"running\",\"exitCode\":null,\"message\":null,\"startedAt\":\"x\",\"finishedAt\":null}".to_vec(),
+            )),
+            _ => Ok((404, Vec::new())),
+        }
+        }));
+        let put = serde_json::to_vec(&spec("lhr-1")).unwrap();
+        let release = "/v1/services/iw-shop-main-nightly/releases/r1";
+        assert_eq!(api.dispatch("PUT", release, AUTH, false, &put).status, 202);
+        let runs = format!("{release}/runs");
+        let run =
+            |id: &str| format!("{{\"runId\":\"{id}\",\"command\":null,\"timeoutSeconds\":60}}");
+
+        let first = api.dispatch("POST", &runs, AUTH, false, run("m1").as_bytes());
+        assert_eq!(first.status, 202);
+        assert_eq!(body::<RunStatus>(&first).state, RunState::Running);
+        // The same id again starts nothing and answers the same run.
+        let again = api.dispatch("POST", &runs, AUTH, false, run("m1").as_bytes());
+        assert_eq!(again.status, 200);
+        assert_eq!(body::<RunStatus>(&again).run_id, "m1");
+        // A run refused for another still going is recorded skipped (a 409
+        // would read as a refusal of the request, which it is not).
+        let busy = api.dispatch("POST", &runs, AUTH, false, run("busy-m2").as_bytes());
+        assert_eq!(busy.status, 202);
+        assert_eq!(body::<RunStatus>(&busy).state, RunState::Skipped);
+
+        assert_eq!(
+            api.dispatch("GET", &format!("{runs}/m1"), AUTH, false, b"")
+                .status,
+            200
+        );
+        // An unknown run of a release held here is not asked of other sites.
+        assert_eq!(
+            api.dispatch("GET", &format!("{runs}/nope"), AUTH, false, b"")
+                .status,
+            404
+        );
+        assert!(peers.sent().is_empty());
+        assert_eq!(
+            api.dispatch("GET", &format!("{runs}/.hidden"), AUTH, false, b"")
+                .status,
+            400
+        );
+        assert_eq!(api.dispatch("POST", &runs, AUTH, false, b"{}").status, 400);
+        assert_eq!(api.dispatch("POST", &runs, None, false, b"").status, 401);
+
+        // A release held elsewhere: the run is asked of the other site.
+        let elsewhere = "/v1/services/iw-shop-main-nightly/releases/r2/runs";
+        let answer = api.dispatch("POST", elsewhere, AUTH, false, run("m2").as_bytes());
+        assert_eq!(answer.status, 202);
+        assert_eq!(peers.sent().len(), 1);
+        assert_eq!(
+            api.dispatch("POST", elsewhere, AUTH, true, run("m2").as_bytes())
+                .status,
+            404
         );
     }
 }

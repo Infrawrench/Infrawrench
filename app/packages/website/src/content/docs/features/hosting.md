@@ -44,6 +44,18 @@ Production is served at `https://<project>.<hosting domain>` and a preview at `h
 
 Background workers and cron jobs answer no HTTP, so no route can point at one. Every default starts at 50 concurrent requests per instance, 512 MiB of memory and half a vCPU.
 
+### Cron jobs
+
+A cron job runs its start command on its schedule, each run on a fresh machine booted from the release's image:
+
+- **Schedules are in UTC.** Five fields (minute, hour, day of month, month, day of week) with `*`, lists, ranges, steps and three-letter month and weekday names: `0 3 * * *` is 03:00 UTC every day, `*/15 9-17 * * MON-FRI` every quarter hour in working hours. The service's **Settings** show the next run.
+- **Production only.** Runs come from the production environment's live release. A preview builds and deploys a cron job but never runs it.
+- **Infrawrench's VMs only.** A cron job placed in a connected account, or one whose build makes a Worker, refuses the plan. Give it a Dockerfile, or build it as a Node or Python app.
+- **One run at a time.** When a run is due while the last one is still going, the new one is skipped, not queued.
+- **An hour at most.** A run still going after 60 minutes is stopped and marked timed out.
+- **A missed minute is skipped**, as cron skips it: a run that could not start within two minutes of its minute (during an outage, say) waits for the next one. After a deploy, the new release never runs a minute the previous one already had.
+- **Logs and usage as any instance.** A run's output reaches the logs as **App output**, each run's start and end as **Deploy** lines, and its CPU time and memory are metered and billed like a fluid instance's ([Logs and usage](./hosting-domains-logs-and-usage.md)).
+
 ## Where code runs
 
 A service's placement is either **Infrawrench** or one of your connected accounts. You choose one of those; Infrawrench works out the rest from what the build produced:

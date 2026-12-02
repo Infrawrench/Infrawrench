@@ -24468,5 +24468,16 @@
   "bac615294b1d25f4": "Registro de Hosting",
   "56612d76202c0a88": "Deployment de Kubernetes",
   "4f25ede0c4466daf": "Opcional. Dónde Hosting sube la imagen de cada versión para que el clúster la descargue: uno de los registros para los que el clúster ya tiene un secreto de pull. Las credenciales del secreto deben permitir subir imágenes.",
-  "38e5ade2a29ad00d": "Aplicaciones desplegadas desde sus repositorios, en nuestro cómputo o en sus cuentas."
+  "38e5ade2a29ad00d": "Aplicaciones desplegadas desde sus repositorios, en nuestro cómputo o en sus cuentas.",
+  "9f4669d6fbf4456d": "Programación (UTC)",
+  "d659fd156f5a1dfe": "No es una programación cron de cinco campos.",
+  "fd9f6e46cac807cd": [
+    "Próxima ejecución: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " UTC"
+  ]
 }

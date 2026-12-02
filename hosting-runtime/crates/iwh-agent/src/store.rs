@@ -10,7 +10,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use iwh_proto::control::{ReleaseSpec, ReleaseState, Scaling};
+use iwh_proto::control::{ReleaseSpec, ReleaseState, RunStatus, Scaling};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -66,6 +66,10 @@ pub struct Record {
     pub created_ms: u64,
     pub updated_ms: u64,
     pub drain_until_ms: Option<u64>,
+    /// A job release's recent runs, oldest first: kept on disk so a run id
+    /// stays answered (and is never started twice) across a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<RunStatus>,
 }
 
 impl Record {
@@ -217,7 +221,9 @@ pub(crate) mod tests {
             environment_id: "env".into(),
             organization_id: "org".into(),
             service_id: "svc".into(),
+            service_name: Some("web".into()),
             release_id: None,
+            job: false,
         }
     }
 
@@ -258,6 +264,7 @@ pub(crate) mod tests {
             created_ms: 1,
             updated_ms: 2,
             drain_until_ms: None,
+            runs: Vec::new(),
         };
         store.save(&record).unwrap();
         let again = Store::open(&dir).unwrap();

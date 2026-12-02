@@ -14,6 +14,15 @@
 //!                                                  gone
 //! ```
 //!
+//! A job release (a cron service) skips the boot: once its image is on the
+//! host it goes straight from booting to ready, and each run boots a machine
+//! of its own (`Fleet::run`).
+//!
+//! ```text
+//!            PUT               image fetched
+//!   (none) ───────► booting ─────────────────► ready
+//! ```
+//!
 //! The record is on disk, so a restarted agent resumes: a boot that was in
 //! flight starts over (the machine died with the agent), a ready release
 //! brings back its minimum instances, a drain finishes.
@@ -26,6 +35,8 @@ pub enum Event {
     Accepted,
     HealthPassed,
     SnapshotSaved,
+    /// A job release's image is on the host; it has nothing to boot.
+    Prepared,
     Failed(String),
     DrainRequested,
     Drained,
@@ -47,6 +58,7 @@ pub fn apply(from: ReleaseState, event: &Event) -> Result<ReleaseState, Invalid>
         (state, Event::Accepted) => state,
         (Booting, Event::HealthPassed) => Snapshotting,
         (Snapshotting, Event::SnapshotSaved) => Ready,
+        (Booting, Event::Prepared) => Ready,
         (Booting | Snapshotting, Event::Failed(_)) => Failed,
         (Booting | Snapshotting | Ready | Failed | Draining, Event::DrainRequested) => Draining,
         (Gone, Event::DrainRequested) => Gone,
@@ -99,6 +111,8 @@ mod tests {
         assert_eq!(s, Ready);
         let s = apply(s, &Event::DrainRequested).unwrap();
         assert_eq!(apply(s, &Event::Drained).unwrap(), Gone);
+        assert_eq!(apply(Booting, &Event::Prepared).unwrap(), Ready);
+        assert!(apply(Snapshotting, &Event::Prepared).is_err());
     }
 
     #[test]

@@ -1,0 +1,8 @@
+{
+  "runId": "cron-202612021500-1x3k9ab",
+  "state": "timedOut",
+  "exitCode": null,
+  "message": "stopped after 3600 s",
+  "startedAt": "2026-12-02T15:00:04.120Z",
+  "finishedAt": "2026-12-02T16:00:04.130Z"
+}

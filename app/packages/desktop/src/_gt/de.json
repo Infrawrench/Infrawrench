@@ -24288,5 +24288,16 @@
   "4f25ede0c4466daf": "Optional. Wohin Hosting das Image jedes Release pusht, damit der Cluster es abruft: eine der Registrys, für die der Cluster bereits ein Pull-Secret hat. Die Anmeldedaten des Secrets müssen Pushen erlauben.",
   "38e5ade2a29ad00d": "Apps, die aus Ihren Repositorys deployt werden, auf unserer Rechenleistung oder in Ihren Konten.",
   "2630e7b58f5f271b": "Weiter",
-  "a3aaa38e1ada4742": "Hosting erfordert den Cloud-Modus: Melden Sie sich zur Synchronisierung an."
+  "a3aaa38e1ada4742": "Hosting erfordert den Cloud-Modus: Melden Sie sich zur Synchronisierung an.",
+  "9f4669d6fbf4456d": "Zeitplan (UTC)",
+  "d659fd156f5a1dfe": "Kein Cron-Zeitplan mit fünf Feldern.",
+  "fd9f6e46cac807cd": [
+    "Nächste Ausführung ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " UTC"
+  ]
 }

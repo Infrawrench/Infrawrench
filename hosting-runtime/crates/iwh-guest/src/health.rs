@@ -36,6 +36,36 @@ pub fn check(port: u16, path: &str, timeout: Duration) -> bool {
     status(&head[..read]).is_some_and(|s| (200..400).contains(&s))
 }
 
+/// How long an app with no health check must stay up before it counts as
+/// ready when nothing listens on its port (a background worker).
+pub const UNCHECKED_GRACE: Duration = Duration::from_secs(10);
+
+/// Whether something accepts connections on the app's port.
+pub fn listening(port: u16, timeout: Duration) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), timeout).is_ok()
+}
+
+/// For an app with no health check: ready as soon as its port accepts a
+/// connection, or once it has stayed up for `grace` (it may never listen).
+/// False only when `stop` says the app is gone first; there is no deadline,
+/// because nothing here can fail but the app exiting.
+pub fn wait_unchecked(
+    port: u16,
+    started: Instant,
+    grace: Duration,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    loop {
+        if stop() {
+            return false;
+        }
+        if listening(port, Duration::from_millis(500)) || started.elapsed() >= grace {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Retry until healthy or `deadline`. True when healthy.
 pub fn wait(port: u16, path: &str, deadline: Instant, stop: &dyn Fn() -> bool) -> bool {
     loop {
@@ -87,6 +117,40 @@ mod tests {
         assert_eq!(status(b"HTTP/1.0 503 Busy\r\n"), Some(503));
         assert_eq!(status(b"SSH-2.0\r\n"), None);
         assert_eq!(normalise_path("health z\r\n"), "/healthz");
+    }
+
+    #[test]
+    fn unchecked_apps_are_ready_when_listening_or_after_the_grace() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let started = Instant::now();
+        assert!(wait_unchecked(
+            open,
+            started,
+            Duration::from_secs(60),
+            &|| false
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let started = Instant::now();
+        assert!(wait_unchecked(
+            closed,
+            started,
+            Duration::from_millis(200),
+            &|| false
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(!wait_unchecked(
+            closed,
+            Instant::now(),
+            Duration::from_secs(60),
+            &|| true
+        ));
     }
 
     #[test]

@@ -7,6 +7,7 @@ import { and, count, eq } from "drizzle-orm";
 import {
   HOSTING_SERVICE_SHAPES,
   defaultHostingScaling,
+  validateHostingCronSchedule,
   validateHostingScaling,
   validateHostingServiceName,
   type HostingBuildConfig,
@@ -49,16 +50,19 @@ export interface HostingServiceInput {
   location?: HostingLocation | null;
 }
 
-const CRON_FIELD = /^[0-9*,/\-A-Za-z?LW#]+$/;
-
-/** A five-field cron expression, in shape (the deploy checks what it means). */
+/**
+ * A five-field cron expression in UTC, read by the parser the `hosting-cron`
+ * pass and `app.yml` use, so a schedule saved here always runs.
+ */
 function checkSchedule(schedule: string | null): string | null {
   if (schedule === null) return null;
   const trimmed = schedule.trim().replace(/\s+/g, " ");
   if (!trimmed) return null;
-  const fields = trimmed.split(" ");
-  if (fields.length !== 5 || !fields.every((f) => CRON_FIELD.test(f))) {
-    throw badRequest("Schedule must be a five-field cron expression, like `0 3 * * *`");
+  const problem = validateHostingCronSchedule(trimmed);
+  if (problem) {
+    throw badRequest(
+      `Schedule must be a five-field cron expression in UTC, like \`0 3 * * *\`: ${problem}`,
+    );
   }
   return trimmed;
 }

@@ -27,10 +27,12 @@ import { runGitCommitEmailPass } from "@infrawrench/server-core/git/commit-email
 import { runGitTerraformPass } from "@infrawrench/server-core/git-terraform/pass";
 import {
   HOSTING_BILLING_INTERVAL_MS,
+  HOSTING_CRON_LOOP_MS,
   HOSTING_DEPLOY_LOOP_MS,
   HOSTING_REAPER_INTERVAL_MS,
   HOSTING_UPKEEP_INTERVAL_MS,
   runHostingBillingPass,
+  runHostingCronPass,
   runHostingDeployPass,
   runHostingReaperPass,
   runHostingRouterPass,
@@ -605,6 +607,16 @@ export const PASSES: readonly Pass[] = [
     runtime: "gateway",
     ownLoopMs: HOSTING_DEPLOY_LOOP_MS,
     run: guarded("[hosting] deploy tick failed:", () => runHostingDeployPass()),
+  },
+  // Cron services' runs. A loop of its own, several ticks a minute, so a
+  // slow shared tick never skips a minute; each run's id is derived from
+  // its minute, so any number of gateways start it once.
+  {
+    kind: "periodic",
+    name: "hosting-cron",
+    runtime: "gateway",
+    ownLoopMs: HOSTING_CRON_LOOP_MS,
+    run: guarded("[hosting] cron tick failed:", () => runHostingCronPass()),
   },
   {
     kind: "periodic",
