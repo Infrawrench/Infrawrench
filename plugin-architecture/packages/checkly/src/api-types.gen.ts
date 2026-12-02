@@ -5290,6 +5290,7 @@ export interface components {
             name: string;
             pauseAllChecks?: boolean;
             projectBindings?: components["schemas"]["ProjectBindingsV1"];
+            repeatCron?: string | null;
             /** Format: date */
             repeatEndsAt?: string | null;
             repeatInterval?: number | null;
@@ -5342,6 +5343,8 @@ export interface components {
             name: string;
             /** @default false */
             pauseAllChecks?: boolean;
+            /** @default null */
+            repeatCron?: string | null;
             /** Format: date */
             repeatEndsAt?: string | null;
             /** @default null */
@@ -5405,6 +5408,8 @@ export interface components {
             name?: string;
             /** @default false */
             pauseAllChecks?: boolean;
+            /** @default null */
+            repeatCron?: string | null;
             /** Format: date */
             repeatEndsAt?: string | null;
             /** @default null */
