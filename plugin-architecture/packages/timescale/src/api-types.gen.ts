@@ -1098,6 +1098,10 @@ export interface components {
             /** @enum {string} */
             status: "creating" | "active" | "resizing" | "deleting" | "error";
         };
+        ReadReplicaSetActionResponse: components["schemas"]["ReadReplicaSet"] & {
+            /** @deprecated */
+            message?: string;
+        };
         ReadReplicaSetCreate: {
             cpu_millis: number;
             iops?: number;
@@ -1151,6 +1155,10 @@ export interface components {
             vpc_endpoint?: components["schemas"]["VPCEndpoint"];
             /** @deprecated */
             vpcEndpoint?: components["schemas"]["VPCEndpoint"];
+        };
+        ServiceActionResponse: components["schemas"]["Service"] & {
+            /** @deprecated */
+            message?: string;
         };
         ServiceAllowListInput: {
             allow_list_id: string;
@@ -1227,6 +1235,10 @@ export interface components {
             region_code: string;
             status: components["schemas"]["VPCStatus"];
         };
+        VPCActionResponse: components["schemas"]["VPC"] & {
+            /** @deprecated */
+            message?: string;
+        };
         VPCCreate: {
             /** Format: cidr */
             cidr: string;
@@ -1251,16 +1263,6 @@ export interface components {
             };
             content: {
                 "application/json": components["schemas"]["Error"];
-            };
-        };
-        SuccessMessage: {
-            headers: {
-                [name: string]: unknown;
-            };
-            content: {
-                "application/json": {
-                    message?: string;
-                };
             };
         };
     };
@@ -1576,7 +1578,7 @@ export interface operations {
     };
     attachServiceToAllowList: attachServiceToAllowList_6e6e22e3;
     attachServiceToExporter: attachServiceToExporter_923251a6;
-    attachServiceToVPC: attachServiceToVPC_70e845d5;
+    attachServiceToVPC: attachServiceToVPC_8ab3eb1e;
     getBackupRegions: {
         parameters: {
             query?: never;
@@ -1718,10 +1720,10 @@ export interface operations {
     };
     detachServiceFromAllowList: attachServiceToAllowList_6e6e22e3;
     detachServiceFromExporter: attachServiceToExporter_923251a6;
-    detachServiceFromVPC: attachServiceToVPC_70e845d5;
-    disablePooler: disablePooler_d2155797;
+    detachServiceFromVPC: attachServiceToVPC_8ab3eb1e;
+    disablePooler: disablePooler_1c7a347d;
     enableDataTiering: getService_efb27b47;
-    enablePooler: disablePooler_d2155797;
+    enablePooler: disablePooler_1c7a347d;
     forkService: {
         parameters: {
             query?: never;
@@ -1876,8 +1878,8 @@ export interface operations {
             };
         };
     };
-    disableReplicaPooler: disableReplicaPooler_2acd4692;
-    enableReplicaPooler: disableReplicaPooler_2acd4692;
+    disableReplicaPooler: disableReplicaPooler_efe02bf6;
+    enableReplicaPooler: disableReplicaPooler_efe02bf6;
     resizeReplicaSet: {
         parameters: {
             query?: never;
@@ -1895,7 +1897,14 @@ export interface operations {
             };
         };
         responses: {
-            202: components["responses"]["SuccessMessage"];
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadReplicaSetActionResponse"];
+                };
+            };
         };
     };
     setReplicaEnvironment: {
@@ -1915,7 +1924,14 @@ export interface operations {
             };
         };
         responses: {
-            200: components["responses"]["SuccessMessage"];
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadReplicaSetActionResponse"];
+                };
+            };
         };
     };
     resizeService: {
@@ -1960,7 +1976,14 @@ export interface operations {
             };
         };
         responses: {
-            200: components["responses"]["SuccessMessage"];
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceActionResponse"];
+                };
+            };
         };
     };
     setHAReplica: {
@@ -2166,7 +2189,14 @@ export interface operations {
             };
         };
         responses: {
-            200: components["responses"]["SuccessMessage"];
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VPCActionResponse"];
+                };
+            };
         };
     };
 }
@@ -2222,7 +2252,7 @@ type attachServiceToExporter_923251a6 = {
         };
     };
 };
-type attachServiceToVPC_70e845d5 = {
+type attachServiceToVPC_8ab3eb1e = {
     parameters: {
         query?: never;
         header?: never;
@@ -2238,10 +2268,17 @@ type attachServiceToVPC_70e845d5 = {
         };
     };
     responses: {
-        202: components["responses"]["SuccessMessage"];
+        202: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ServiceActionResponse"];
+            };
+        };
     };
 };
-type disablePooler_d2155797 = {
+type disablePooler_1c7a347d = {
     parameters: {
         query?: never;
         header?: never;
@@ -2253,10 +2290,17 @@ type disablePooler_d2155797 = {
     };
     requestBody?: never;
     responses: {
-        200: components["responses"]["SuccessMessage"];
+        200: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ServiceActionResponse"];
+            };
+        };
     };
 };
-type disableReplicaPooler_2acd4692 = {
+type disableReplicaPooler_efe02bf6 = {
     parameters: {
         query?: never;
         header?: never;
@@ -2269,7 +2313,14 @@ type disableReplicaPooler_2acd4692 = {
     };
     requestBody?: never;
     responses: {
-        200: components["responses"]["SuccessMessage"];
+        200: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ReadReplicaSetActionResponse"];
+            };
+        };
     };
 };
 type getService_efb27b47 = {
