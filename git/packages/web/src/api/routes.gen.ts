@@ -214,6 +214,13 @@ export const API_ROUTES = {
     get: ["GET", "/api/repos/:owner/:repo/hooks"],
     update: ["PUT", "/api/repos/:owner/:repo/hooks"],
   },
+  githubLink: {
+    get: ["GET", "/api/repos/:owner/:repo/github"],
+    create: ["PUT", "/api/repos/:owner/:repo/github"],
+    update: ["PATCH", "/api/repos/:owner/:repo/github"],
+    delete: ["DELETE", "/api/repos/:owner/:repo/github"],
+    sync: ["POST", "/api/repos/:owner/:repo/github/sync"],
+  },
   secrets: {
     access: ["GET", "/api/repos/:owner/:repo/secrets/access"],
     key: ["GET", "/api/repos/:owner/:repo/secrets/key"],
@@ -267,6 +274,12 @@ export const API_ROUTES = {
     sendCommitEmailCode: ["POST", "/api/user/commit-emails/:emailId/send"],
     verifyCommitEmail: ["POST", "/api/user/commit-emails/:emailId/verify"],
     removeCommitEmail: ["DELETE", "/api/user/commit-emails/:emailId"],
+  },
+  githubAccount: {
+    get: ["GET", "/api/user/github"],
+    connect: ["POST", "/api/user/github/connect"],
+    disconnect: ["DELETE", "/api/user/github"],
+    repositories: ["GET", "/api/user/github/repositories"],
   },
   statuses: {
     forRef: ["GET", "/api/repos/:owner/:repo/statuses"],

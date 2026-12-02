@@ -14,4 +14,5 @@ export {
 export * from "./serve";
 export * from "./http";
 export * from "./send-pack";
+export * from "./fetch-pack";
 export * from "./memory-backend";

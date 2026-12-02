@@ -30,6 +30,15 @@ export interface MirrorPlanOptions {
   readonly exclude: readonly string[];
   /** Overwrite and delete on the target. Off: only create and fast-forward. */
   readonly force: boolean;
+  /**
+   * With `force` off, refs that may still be overwritten and refs that may
+   * still be deleted, each with the value the target had when that was
+   * decided: a linked GitHub repository's run names exactly the ones this
+   * repository changed that way (`github/refs.ts`). A ref the target has
+   * moved since is left alone, so nothing pushed there in between is lost.
+   */
+  readonly overwrite?: Readonly<Record<string, ObjectId>>;
+  readonly remove?: Readonly<Record<string, ObjectId>>;
   /** A branch that would bring more commits than this goes in parts of about this many. */
   readonly stepCommits: number;
   readonly maxTagsPerPush: number;
@@ -106,9 +115,16 @@ export async function planMirror(
 
   const skipped: Array<{ ref: string; reason: string }> = [];
   const deletes: string[] = [];
-  for (const [name] of remote) {
+  const overwrite = new Map(Object.entries(options.overwrite ?? {}));
+  const remove = new Map(Object.entries(options.remove ?? {}));
+  const MOVED = "moved on the target since this run looked, so it is left alone";
+  for (const [name, oid] of remote) {
     if (!carried(name) || localNames.has(name)) continue;
-    if (options.force) deletes.push(name);
+    if (!options.force && remove.has(name) && remove.get(name) !== oid) {
+      skipped.push({ ref: name, reason: MOVED });
+      continue;
+    }
+    if (options.force || remove.has(name)) deletes.push(name);
     else skipped.push({ ref: name, reason: "only on the target, and the mirror does not delete" });
   }
   deletes.sort();
@@ -140,7 +156,16 @@ export async function planMirror(
       skipped.push({ ref: ref.name, reason: "its object is missing here" });
       continue;
     }
-    if (there !== undefined && !options.force) {
+    if (
+      there !== undefined &&
+      !options.force &&
+      overwrite.has(ref.name) &&
+      overwrite.get(ref.name) !== there
+    ) {
+      skipped.push({ ref: ref.name, reason: MOVED });
+      continue;
+    }
+    if (there !== undefined && !options.force && !overwrite.has(ref.name)) {
       const thereCommit = input.has(there) ? await peelWant(graph.reader, there) : null;
       const forward =
         !isTag &&

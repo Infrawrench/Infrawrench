@@ -14,7 +14,7 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 
 import { db } from "../db/client.js";
-import { ciGitRepositories, gitPushMirrors } from "../db/schema.js";
+import { ciGitRepositories, gitGithubLinks, gitPushMirrors } from "../db/schema.js";
 import { gitOwnerKey } from "./source.js";
 
 /** A repository of the forge, as its Worker names it to CI. */
@@ -193,11 +193,13 @@ export function githubMirrorAddresses(repoFullName: string): string[] {
 
 /**
  * Whether a GitHub repository is kept by a push mirror of one of the
- * organization's forge repositories that runs CI. Its pushes then come from
- * the forge, where CI already ran on the same commit, so the GitHub copy
- * starts nothing: no run per push or pull request and no schedules. Switching
- * the forge repository's CI off (or removing the mirror) lets GitHub run it
- * again with the next event.
+ * organization's forge repositories that runs CI, or linked to one by the
+ * forge's GitHub sync with its code kept in step (`git_github_links`). Its
+ * pushes then come from the forge, or reach the forge within seconds, and
+ * CI runs on the same commit there, so the GitHub copy starts nothing: no run
+ * per push or pull request and no schedules. Switching the forge
+ * repository's CI off (or removing the mirror, or the link) lets GitHub run
+ * it again with the next event.
  */
 export async function isMirrorOfForgeCi(
   organizationId: string,
@@ -221,5 +223,25 @@ export async function isMirrorOfForgeCi(
       ),
     )
     .limit(1);
-  return row !== undefined;
+  if (row !== undefined) return true;
+  const [linked] = await db
+    .select({ id: gitGithubLinks.id })
+    .from(gitGithubLinks)
+    .innerJoin(
+      ciGitRepositories,
+      and(
+        eq(ciGitRepositories.gitRepositoryId, gitGithubLinks.repositoryId),
+        eq(ciGitRepositories.organizationId, organizationId),
+        eq(ciGitRepositories.ciEnabled, true),
+      ),
+    )
+    .where(
+      and(
+        eq(gitGithubLinks.enabled, true),
+        eq(gitGithubLinks.syncCode, true),
+        sql`lower(${gitGithubLinks.githubOwner} || '/' || ${gitGithubLinks.githubName}) = ${repoFullName.toLowerCase()}`,
+      ),
+    )
+    .limit(1);
+  return linked !== undefined;
 }

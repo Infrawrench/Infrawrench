@@ -220,7 +220,7 @@ export const rateLimitWait = (
   return null;
 };
 
-const errorKind = (status: number): GitHubErrorKind => {
+export const errorKind = (status: number): GitHubErrorKind => {
   if (status === 401) return "unauthorized";
   if (status === 403) return "forbidden";
   if (status === 404) return "not_found";

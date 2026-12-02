@@ -55,6 +55,7 @@ import { branchDeleted, carryThreads, openBranchPage, recordVersions } from "./v
 import { describeError } from "../http/log";
 import { enqueueJob } from "../jobs/consumer";
 import { markMirrorsPending } from "../mirror/store";
+import { markLinkPending } from "../github/links";
 
 const BRANCH = "refs/heads/";
 const ZERO = /^0+$/;
@@ -461,6 +462,16 @@ const mirrorPush = async (repositoryId: string, env: Env): Promise<void> => {
     } catch (error) {
       // The sweep sends it within two minutes.
       console.error(`[git] mirror ${mirrorId} could not be queued: ${describeError(error)}`);
+    }
+  }
+  // The linked GitHub repository (`github/`), the same way. A push the link's own run made
+  // asks for one more run, which finds both sides equal.
+  const linkId = await markLinkPending(repositoryId);
+  if (linkId !== null) {
+    try {
+      await enqueueJob(env, { type: "github-sync", linkId });
+    } catch (error) {
+      console.error(`[git] GitHub link ${linkId} could not be queued: ${describeError(error)}`);
     }
   }
 };

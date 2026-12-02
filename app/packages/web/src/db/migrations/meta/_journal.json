@@ -1597,6 +1597,13 @@
       "when": 1796448798201,
       "tag": "0227_git_repository_hooks",
       "breakpoints": true
+    },
+    {
+      "idx": 228,
+      "version": "7",
+      "when": 1796471039209,
+      "tag": "0228_git_github_sync",
+      "breakpoints": true
     }
   ]
 }

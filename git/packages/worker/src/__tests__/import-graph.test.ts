@@ -66,8 +66,11 @@ const GATEWAY_ONLY = fileURLToPath(
  * the code a hook tool's isolate runs (`hooks/sandbox.gen.ts`, the WASI host
  * and Prettier's runner as strings, which are only parsed as string
  * literals here), and the bound moved to 8 350 000.
+ * Two-way GitHub sync (`github/`, the fetch client in git-protocol and their
+ * contract) added about 173 kB of the forge's own code on top, measured at
+ * 8 444 737, and the bound moved to 8 550 000.
  */
-const MAX_BUNDLE_BYTES = 8_350_000;
+const MAX_BUNDLE_BYTES = 8_550_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [

@@ -19,6 +19,7 @@ describe("routeOf", () => {
     expect(routeOf("/auth/callback")).toEqual({ kind: "auth", action: "callback" });
     expect(routeOf("/auth/sign-out")).toEqual({ kind: "auth", action: "sign-out" });
     expect(routeOf("/auth/t3/callback")).toEqual({ kind: "auth", action: "t3-callback" });
+    expect(routeOf("/auth/github/callback")).toEqual({ kind: "auth", action: "github-callback" });
     expect(routeOf("/auth/anything-else")).toEqual({ kind: "not-found" });
     expect(routeOf("/acme/infra.git/info/refs")).toEqual({
       kind: "smart-http",
@@ -59,6 +60,9 @@ describe("routeOf", () => {
     expect(routeOf("/-/ci/secret-files")).toEqual({ kind: "ci-secret-files", action: "read" });
     expect(routeOf("/-/ci/secret-files/list")).toEqual({ kind: "ci-secret-files", action: "list" });
     expect(routeOf("/-/ci/secret-files/x")).toEqual({ kind: "not-found" });
+    expect(routeOf("/-/github/webhook")).toEqual({ kind: "github-webhook" });
+    expect(routeOf("/-/github/webhook/x")).toEqual({ kind: "not-found" });
+    expect(routeOf("/-/github")).toEqual({ kind: "not-found" });
     expect(routeOf("/-/ci")).toEqual({ kind: "not-found" });
     expect(routeOf("/-/anything")).toEqual({ kind: "not-found" });
   });
