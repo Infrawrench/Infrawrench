@@ -28,7 +28,11 @@ interface ExistingRow {
   first_seen_at: number;
 }
 
-/** Inserts a URL we have only heard of, so the refresh rotation reads it. */
+/**
+ * Inserts a URL we have only heard of, so the refresh rotation reads it. For
+ * one we have, MCPNow's earlier first sighting replaces ours: a server first
+ * met in an event took that event's time, which can be later.
+ */
 export async function ensureServer(
   db: D1Database,
   url: string,
@@ -43,7 +47,14 @@ export async function ensureServer(
     )
     .bind(id, url, host, ownerOf(host), firstSeenAt)
     .run();
-  return { id, created: (result.meta.changes ?? 0) > 0 };
+  const created = (result.meta.changes ?? 0) > 0;
+  if (!created) {
+    await db
+      .prepare("UPDATE servers SET first_seen_at = ? WHERE id = ? AND first_seen_at > ?")
+      .bind(firstSeenAt, id, firstSeenAt)
+      .run();
+  }
+  return { id, created };
 }
 
 const DOMAIN_IN_TEXT =

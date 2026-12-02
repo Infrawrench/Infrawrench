@@ -146,6 +146,42 @@ describe("ingest", () => {
     expect(mentions.map((m) => m.owner)).toEqual(["example.net"]);
   });
 
+  it("dates a server first met in an event by MCPNow's first sighting, not the probe", async () => {
+    const e = env();
+    const firstSeen = Date.parse("2026-11-30T03:00:00Z");
+    const looked: string[] = [];
+    const lookup = async (url: string) => {
+      looked.push(url);
+      return firstSeen;
+    };
+    await applyEvent(e.DB, ev(updatedEvent(5)), NOW, lookup);
+    const read = () =>
+      e.DB.prepare("SELECT first_seen_at FROM servers WHERE url = ?")
+        .bind(WEATHER)
+        .first<{ first_seen_at: number }>();
+    expect((await read())?.first_seen_at).toBe(firstSeen);
+    // A server we already have is not looked up again.
+    await applyEvent(e.DB, ev(updatedEvent(6)), NOW, lookup);
+    expect(looked).toEqual([WEATHER]);
+
+    // Without an answer the event's time stands, and the /servers walk
+    // later moves it back to MCPNow's earlier sighting.
+    const f = env();
+    await applyEvent(f.DB, ev(updatedEvent(5)), NOW, async () => null);
+    const eventTime = Date.parse("2026-11-30T10:00:01.000Z");
+    const readF = async () =>
+      (
+        await f.DB.prepare("SELECT first_seen_at FROM servers WHERE url = ?")
+          .bind(WEATHER)
+          .first<{ first_seen_at: number }>()
+      )?.first_seen_at;
+    expect(await readF()).toBe(eventTime);
+    expect((await ensureServer(f.DB, WEATHER, firstSeen)).created).toBe(false);
+    expect(await readF()).toBe(firstSeen);
+    await ensureServer(f.DB, WEATHER, eventTime + 1000);
+    expect(await readF()).toBe(firstSeen);
+  });
+
   it("ignores an older seq, applies a newer one, and keeps tools a sign-in now hides", async () => {
     const e = env();
     await applyEvent(e.DB, ev(updatedEvent(5)), NOW);

@@ -22,7 +22,7 @@
 //   within its 600 s window.
 
 import { SEARCH_INSTANCE, mcpnowOrigin, type Env } from "./env";
-import { applyProbe, applyStatus, ensureServer, runBatches } from "./ingest";
+import { applyProbe, applyStatus, ensureServer, runBatches, serverId } from "./ingest";
 import { syncIndex } from "./index-sync";
 import {
   EVENT_RETENTION_MS,
@@ -83,14 +83,41 @@ async function lease(db: D1Database, now: number, ms: number): Promise<boolean> 
   return (taken.meta.changes ?? 0) > 0;
 }
 
+/** When MCPNow first saw a URL; null when it cannot say. */
+export type FirstSeen = (url: string) => Promise<number | null>;
+
+export const firstSeenFrom =
+  (client: McpNowClient): FirstSeen =>
+  async (url) => {
+    try {
+      return (await client.server(url))?.firstSeenAt ?? null;
+    } catch {
+      return null;
+    }
+  };
+
 export async function applyEvent(
   db: D1Database,
   event: McpNowEvent,
   now: number,
+  firstSeen?: FirstSeen,
 ): Promise<boolean> {
   switch (event.kind) {
-    case "updated":
-      return await applyProbe(db, event.data, { seq: event.seq, firstSeenAt: event.time, now });
+    case "updated": {
+      // An event's time is when MCPNow probed the server, which with a queue
+      // behind it can be hours after MCPNow first saw the URL. A server new
+      // to us takes MCPNow's own first sighting, so it does not jump to the
+      // top of the newest list just for being probed late.
+      let firstSeenAt = event.time;
+      if (firstSeen) {
+        const known = await db
+          .prepare("SELECT 1 FROM servers WHERE id = ?")
+          .bind(await serverId(event.data.url))
+          .first();
+        if (!known) firstSeenAt = (await firstSeen(event.data.url)) ?? event.time;
+      }
+      return await applyProbe(db, event.data, { seq: event.seq, firstSeenAt, now });
+    }
     case "unreachable":
       return await applyStatus(db, event.url, "unreachable", event.seq, now);
     case "removed":
@@ -118,7 +145,12 @@ export async function storeDelivery(db: D1Database, event: McpNowEvent, body: st
   return stored;
 }
 
-export async function drainInbox(db: D1Database, now: number, limit = 50): Promise<number> {
+export async function drainInbox(
+  db: D1Database,
+  now: number,
+  limit = 50,
+  firstSeen?: FirstSeen,
+): Promise<number> {
   const { results } = await db
     .prepare("SELECT id, body FROM inbox WHERE applied_at IS NULL ORDER BY seq LIMIT ?")
     .bind(limit)
@@ -131,7 +163,7 @@ export async function drainInbox(db: D1Database, now: number, limit = 50): Promi
     } catch {
       event = null;
     }
-    if (event && (await applyEvent(db, event, now))) applied++;
+    if (event && (await applyEvent(db, event, now, firstSeen))) applied++;
     await db.prepare("UPDATE inbox SET applied_at = ? WHERE id = ?").bind(now, row.id).run();
   }
   await db
@@ -152,10 +184,11 @@ export async function catchUpEvents(db: D1Database, deps: Deps): Promise<number>
     await setState(db, "servers_walk_at", 0);
   let applied = 0;
   let seen = 0;
+  const firstSeen = firstSeenFrom(deps.client);
   while (seen < EVENTS_PER_TICK) {
     const page = await deps.client.events(cursor, Math.min(500, EVENTS_PER_TICK - seen));
     for (const event of page.events) {
-      if (await applyEvent(db, event, deps.now)) applied++;
+      if (await applyEvent(db, event, deps.now, firstSeen)) applied++;
       if ("seq" in event && event.seq !== null) cursor = Math.max(cursor, event.seq);
       seen++;
     }
@@ -337,7 +370,7 @@ export async function tick(
   };
   try {
     await step("registration", () => keepRegistered(env, deps));
-    await step("inbox", () => drainInbox(env.DB, deps.now));
+    await step("inbox", () => drainInbox(env.DB, deps.now, 50, firstSeenFrom(deps.client)));
     await step("events", () => catchUpEvents(env.DB, deps));
     await step("walk", () => walkServers(env.DB, deps));
     await step("refresh", () => refreshServers(env.DB, deps));
