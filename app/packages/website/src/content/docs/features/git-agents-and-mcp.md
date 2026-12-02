@@ -83,10 +83,10 @@ A desktop application is sent back to an address on your own computer, and the n
 
 A client asks for one or both of these:
 
-| Scope        | What it allows                                                                                 |
-| ------------ | ---------------------------------------------------------------------------------------------- |
-| `repo:read`  | Read the repositories you can read, with their branches, reviews and traces.                   |
-| `repo:write` | Push, record traces, answer instructions, report findings, comment and start work, all as you. |
+| Scope        | What it allows                                                                                                |
+| ------------ | ------------------------------------------------------------------------------------------------------------- |
+| `repo:read`  | Read the repositories you can read, with their branches, reviews and traces.                                  |
+| `repo:write` | Push, record traces, answer instructions, report findings, comment, review, merge and start work, all as you. |
 
 A connected application never does more than you can, and never administers a repository.
 
@@ -130,6 +130,59 @@ For Codex, set `bearer_token_env_var` on the server in `~/.codex/config.toml`. F
 | `upload_media`                | Uploads an image or a video and answers the Markdown that shows it.                                                       |
 
 Tools take a repository as `owner/name` and a branch by its name.
+
+### What a person does on a branch's page
+
+An agent can do everything the [branch page](./git-branches.md) offers, as you, within what you may do there.
+
+| Tool                      | What it does                                                                                                        |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `list_branch_pages`       | Lists a repository's branch pages, filtered by state, base, author, reviewer, label or words.                       |
+| `propose_branch`          | Opens a page for a branch that has none, such as a fork's branch proposed to the repository it came from.           |
+| `update_branch_page`      | Changes a page's title, description, base branch, labels, assignees or milestone.                                   |
+| `set_draft`               | Marks a page as a draft, or as ready for review.                                                                    |
+| `close_branch_page`       | Closes a page without merging, optionally with a comment saying why.                                                |
+| `reopen_branch_page`      | Reopens a closed page.                                                                                              |
+| `list_branch_comments`    | Reads the page's conversation.                                                                                      |
+| `comment_on_branch`       | Comments in the conversation or, given a file and lines, starts a review thread on them.                            |
+| `list_review_threads`     | Lists the review threads on the diff, unresolved ones by default.                                                   |
+| `reply_to_thread`         | Replies in a review thread.                                                                                         |
+| `resolve_thread`          | Resolves a review thread, or reopens it.                                                                            |
+| `list_reviews`            | Lists the submitted reviews and your pending one.                                                                   |
+| `submit_review`           | Submits a review with a verdict (`comment`, `approve`, `request_changes`) and, optionally, comments on lines.       |
+| `discard_pending_review`  | Discards your review in progress and the comments held in it.                                                       |
+| `dismiss_review`          | Dismisses someone's approval or request for changes, with a reason.                                                 |
+| `mark_version_reviewed`   | Marks the branch reviewed up to a version.                                                                          |
+| `dismiss_finding`         | Dismisses a finding, with a reason.                                                                                 |
+| `reopen_finding`          | Reopens a dismissed finding.                                                                                        |
+| `override_findings`       | Lets the page merge past open must-fix findings. Takes an administrator, so a token or connected client is refused. |
+| `list_review_runs`        | Lists the review agents' runs on the branch.                                                                        |
+| `request_review_run`      | Runs the review agents again on a version.                                                                          |
+| `send_instruction`        | Sends the agent that writes the branch an instruction: your words, a review thread, a finding, conflicts or checks. |
+| `withdraw_instruction`    | Withdraws an instruction that has not been answered.                                                                |
+| `get_mergeability`        | Says whether the page can merge now, and what blocks it.                                                            |
+| `merge_branch`            | Merges the page with a merge commit, a squash or a rebase.                                                          |
+| `update_branch_from_base` | Brings the branch up to date with its base, by a merge or a rebase.                                                 |
+| `restore_branch`          | Restores a merged or closed page's deleted branch.                                                                  |
+| `delete_branch`           | Deletes a merged or closed page's branch.                                                                           |
+
+`merge_branch`, `update_branch_from_base`, `delete_branch` and `discard_pending_review` are marked as destructive, so a client that asks before such a call asks before these.
+
+### Handing a branch to T3 Code
+
+An agent can hand work to a [T3 Code](./git-agents.md) thread on one of your own machines.
+
+| Tool                      | What it does                                                                                                   |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `list_t3_environments`    | Lists your T3 Code environments and whether each is connected.                                                 |
+| `list_t3_models`          | Lists the providers and models an environment can run, and its project's default for a repository.             |
+| `list_t3_threads`         | Lists an environment's threads, to name one that already runs.                                                 |
+| `set_branch_agent`        | Names a branch's agent: a new T3 Code thread (with a model of your choice), a thread that runs, or the caller. |
+| `disconnect_branch_agent` | Disconnects a branch's agent.                                                                                  |
+
+`start_work` takes `t3_environment_id` and `t3_model` too: the branch and its page are made, and a T3 Code thread on that machine does the work.
+
+The three listing tools answer only a connection signed in to git.infrawrench.com in a browser, because your T3 Code environments are managed there. An agent connected with a token or through OAuth is refused, and says so: hand the branch to T3 Code from its page, or from **Start work**, instead. See [Start work from an ask](./git-agents.md#start-work-from-an-ask).
 
 ## What an agent records
 

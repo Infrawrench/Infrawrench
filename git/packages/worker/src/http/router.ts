@@ -5,6 +5,7 @@
  *
  * | Path                                         | Route             |
  * | -------------------------------------------- | ----------------- |
+ * | `POST /api/repos/:owner/:repo/chats/:id/turn` | `chat-turn`     |
  * | `/api`, `/api/...`                           | `api`             |
  * | `/auth/sign-in`, `/callback`, `/sign-out`    | `auth`            |
  * | `/auth/t3/callback`                          | `auth`            |
@@ -58,6 +59,12 @@ export interface RepoPath {
 export type Route =
   | { readonly kind: "api" }
   | {
+      readonly kind: "chat-turn";
+      readonly owner: string;
+      readonly repo: string;
+      readonly chatId: string;
+    }
+  | {
       readonly kind: "auth";
       readonly action: "sign-in" | "callback" | "sign-out" | "t3-callback";
     }
@@ -93,7 +100,24 @@ const decode = (segment: string): string => {
 export const routeOf = (pathname: string): Route => {
   const segments = pathname.split("/").filter((segment) => segment !== "");
   const [first, second, third] = segments;
-  if (first === "api") return { kind: "api" };
+  if (first === "api") {
+    // A chat's turn streams for minutes, so it is not one of the JSON API's
+    // endpoints (`chat/route.ts`, contract `chatTurnPath`).
+    if (
+      segments.length === 7 &&
+      second === "repos" &&
+      segments[4] === "chats" &&
+      segments[6] === "turn"
+    ) {
+      return {
+        kind: "chat-turn",
+        owner: decode(third ?? ""),
+        repo: decode(segments[3] ?? ""),
+        chatId: decode(segments[5] ?? ""),
+      };
+    }
+    return { kind: "api" };
+  }
   // A namespace cannot be called `-` (client-core `git-names.ts`).
   if (first === "-") {
     if (pathname === IMAGE_PROXY_PATH) return { kind: "image-proxy" };
@@ -183,6 +207,8 @@ type Handler<R> = (request: Request, env: Env, ctx: Ctx, route: R) => Promise<Re
 export interface Routes {
   readonly api: Handler<Extract<Route, { kind: "api" }>>;
   readonly auth: Handler<Extract<Route, { kind: "auth" }>>;
+  /** `POST /api/repos/:owner/:repo/chats/:id/turn`: one turn of a chat, streamed (`chat/route.ts`). */
+  readonly chatTurn?: Handler<Extract<Route, { kind: "chat-turn" }>>;
   /**
    * INSERTION POINT (storage): `/<owner>/<repo>.git/info/refs`,
    * `git-upload-pack`, `git-receive-pack`. Resolve the repository and the
@@ -270,6 +296,10 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
   switch (route.kind) {
     case "api":
       return routes.api(request, env, ctx, route);
+    case "chat-turn":
+      return routes.chatTurn
+        ? routes.chatTurn(request, env, ctx, route)
+        : Promise.resolve(notReady("Chat"));
     case "auth":
       return routes.auth(request, env, ctx, route);
     case "smart-http":

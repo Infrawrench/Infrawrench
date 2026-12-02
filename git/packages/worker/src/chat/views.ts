@@ -1,0 +1,122 @@
+/**
+ * A chat as the person sees it: the stored conversation turned into
+ * `ChatItem`s. The model's thinking stays out, and a tool call is shown by
+ * what it was asked and the first lines of what it answered, never the whole
+ * answer (a file it read, a command's output).
+ */
+import type { Chat, ChatItem, ChatSummary } from "@infrawrench/git-contract";
+import type { GitChatPendingAction } from "@infrawrench/server-core/db/schema";
+import { DECLINED, NOT_RUN } from "./agent";
+import type { ChatRow } from "./store";
+import { chatTools, describeInput } from "./tools";
+
+const TOOL_INFO = new Map(chatTools(true).map((tool) => [tool.name, tool]));
+
+const textOf = (content: unknown): string => {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((block) =>
+        typeof block === "object" && block !== null && (block as { type?: unknown }).type === "text"
+          ? String((block as { text?: unknown }).text ?? "")
+          : "",
+      )
+      .join("\n");
+  }
+  return "";
+};
+
+const summaryOf = (text: string): string => {
+  const lines = text.split("\n").slice(0, 6).join("\n");
+  return lines.length > 400 ? `${lines.slice(0, 399)}…` : lines;
+};
+
+type Block = { readonly type?: unknown } & Record<string, unknown>;
+
+export const chatItems = (
+  messages: ReadonlyArray<{ readonly role: string; readonly content: unknown[] }>,
+  pending: GitChatPendingAction | null,
+): ChatItem[] => {
+  const items: ChatItem[] = [];
+  const tools = new Map<string, number>();
+  for (const message of messages) {
+    for (const raw of message.content) {
+      const block = raw as Block;
+      if (block.type === "text") {
+        const text = String(block["text"] ?? "");
+        if (text.trim() === "") continue;
+        const last = items[items.length - 1];
+        if (message.role === "assistant" && last?.kind === "assistant") {
+          items[items.length - 1] = { kind: "assistant", text: `${last.text}\n\n${text}` };
+        } else {
+          items.push({ kind: message.role === "user" ? "user" : "assistant", text });
+        }
+      } else if (block.type === "tool_use" && message.role === "assistant") {
+        const name = String(block["name"] ?? "");
+        const info = TOOL_INFO.get(name);
+        tools.set(String(block["id"]), items.length);
+        items.push({
+          kind: "tool",
+          id: String(block["id"]),
+          name,
+          title: info?.title ?? name,
+          input: describeInput(block["input"]),
+          state: "pending",
+          summary: null,
+          acts: info?.acts ?? false,
+        });
+      } else if (block.type === "tool_result" && message.role === "user") {
+        const at = tools.get(String(block["tool_use_id"]));
+        const item = at === undefined ? undefined : items[at];
+        if (item?.kind !== "tool") continue;
+        const text = textOf(block["content"]);
+        const declined = text.startsWith(DECLINED) || text.startsWith(NOT_RUN);
+        items[at!] = {
+          ...item,
+          state: declined ? "declined" : block["is_error"] === true ? "error" : "ok",
+          summary: summaryOf(text),
+        };
+      }
+    }
+  }
+  // Calls that ran while the chat waits on one are in `pending.done`, not yet stored.
+  for (const raw of pending?.done ?? []) {
+    const block = raw as Block;
+    const at = tools.get(String(block["tool_use_id"]));
+    const item = at === undefined ? undefined : items[at];
+    if (item?.kind !== "tool") continue;
+    items[at!] = {
+      ...item,
+      state: block["is_error"] === true ? "error" : "ok",
+      summary: summaryOf(textOf(block["content"])),
+    };
+  }
+  return items;
+};
+
+export const chatSummary = (row: ChatRow, containerLive: boolean): ChatSummary => ({
+  id: row.id,
+  title: row.title,
+  ref: row.ref,
+  status: row.status,
+  container: containerLive,
+  costMicros: row.costMicros,
+  createdAt: row.createdAt.toISOString(),
+  updatedAt: row.updatedAt.toISOString(),
+});
+
+export const chatView = (
+  row: ChatRow,
+  containerLive: boolean,
+  messages: ReadonlyArray<{ readonly role: string; readonly content: unknown[] }>,
+): Chat => ({
+  ...chatSummary(row, containerLive),
+  items: chatItems(messages, row.pendingAction ?? null),
+});
+
+/** A chat's title from the first thing said in it. */
+export const titleFrom = (text: string): string => {
+  const line = text.trim().split("\n")[0]?.trim() ?? "";
+  if (line === "") return "New chat";
+  return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+};

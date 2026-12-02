@@ -9,6 +9,7 @@ import type { Repository, TreeEntry, TreeListing } from "@infrawrench/git-contra
 import { ApiError } from "../../api/client";
 import { AppLink, useGo } from "../../components/AppLink";
 import { LanguageLabel } from "../../components/Badge";
+import { ButtonLink } from "../../components/Button";
 import { Icon, type IconName } from "../../components/icons";
 import { Page, Panel, PanelHeader, Table, Td, Th, Tr } from "../../components/Panel";
 import { RelativeTime } from "../../components/people";
@@ -120,7 +121,15 @@ export function TreePage({ refName, path }: { refName: string | null; path: stri
           <PathBreadcrumbs repo={repo} refName={listing.ref.name} path={path} />
         )}
         <div className="flex-1" />
-        {root ? <CloneMenu repository={repository} repo={repo} refName={listing.ref.name} /> : null}
+        {root ? (
+          <>
+            <ButtonLink href={paths.chat(repo)}>
+              <Icon name="messageSquare" />
+              Chat
+            </ButtonLink>
+            <CloneMenu repository={repository} repo={repo} refName={listing.ref.name} />
+          </>
+        ) : null}
       </div>
       {root ? (
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem]">

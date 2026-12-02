@@ -46,9 +46,13 @@ const GATEWAY_ONLY = fileURLToPath(
  * code and the bound moved with it. It reached 7 509 483 with secret files in
  * CI (about 30 kB: the internal CI route, its settings and server-core's
  * lending rules, which the Terraform path reaches) on top of handing failed
- * CI to agents (12 kB), and moved to 7 600 000.
+ * CI to agents (12 kB), and moved to 7 600 000. Chatting with a repository
+ * took it to 7 698 806: the chat itself (its turn route, tools, container
+ * object and API handlers) and the MCP server's branch-page tools it shares,
+ * about 150 kB of the forge's own text with their descriptions, and the
+ * bound moved to 7 800 000.
  */
-const MAX_BUNDLE_BYTES = 7_600_000;
+const MAX_BUNDLE_BYTES = 7_800_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [

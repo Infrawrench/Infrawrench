@@ -446,6 +446,14 @@ const glyphs = {
     </>
   ),
   messageCircle: <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />,
+  messageSquarePlus: (
+    <>
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+      <path d="M12 7v6" />
+      <path d="M9 10h6" />
+    </>
+  ),
+  square: <rect width="18" height="18" x="3" y="3" rx="2" />,
   paperclip: (
     <path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551" />
   ),

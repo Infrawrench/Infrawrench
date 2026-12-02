@@ -29,7 +29,7 @@
  * ({@link ensureGitStoragePrices}), and the connections of people who have
  * left the organisation their own namespace ran in (`workspace.ts`).
  */
-import { and, asc, eq, isNotNull, isNull, like, lt, ne, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, like, lt, ne, or, sql } from "drizzle-orm";
 import { GIT_FORGE_LIMITS } from "@infrawrench/client-core";
 
 import { customerOf, sendMeterEvent } from "../ci/billing.js";
@@ -214,11 +214,17 @@ export async function pruneGitStorageSamples(now: Date = new Date()): Promise<nu
  */
 export const GIT_REVIEW_USAGE_PREFIX = "git-review:";
 
+/**
+ * The same for a chat with a repository (`git/packages/worker/src/chat/policy.ts`,
+ * `chatUsageSource`): metered exactly as review agents are.
+ */
+export const GIT_CHAT_USAGE_PREFIX = "git-chat:";
+
 /** What `stripe_usage_record_id` holds for usage that is settled without a meter event. */
 export const GIT_REVIEW_NOT_BILLED = "not-billed";
 
 /**
- * Sends the review agents' usage to the AI meter (micro-dollars, the chat
+ * Sends the review agents' and chats' usage to the AI meter (micro-dollars, the chat
  * meter). Returns how many rows were settled. A complimentary organisation's
  * rows are settled unsent; one with no Stripe customer yet waits, and is
  * settled unsent once it is older than Stripe accepts.
@@ -237,7 +243,10 @@ export async function reportGitReviewUsage(limit: number, now: Date = new Date()
     .where(
       and(
         isNull(workflowAiUsage.stripeUsageRecordId),
-        like(workflowAiUsage.workflowId, `${GIT_REVIEW_USAGE_PREFIX}%`),
+        or(
+          like(workflowAiUsage.workflowId, `${GIT_REVIEW_USAGE_PREFIX}%`),
+          like(workflowAiUsage.workflowId, `${GIT_CHAT_USAGE_PREFIX}%`),
+        ),
       ),
     )
     .orderBy(asc(workflowAiUsage.createdAt))

@@ -1,0 +1,376 @@
+/**
+ * The dev mock's chats: each person's conversations with a repository, and
+ * a turn that streams NDJSON the way the worker's `chat/route.ts` does. The
+ * model is a script: some text, one read-only tool call, and for a message
+ * that mentions a branch, a `start_work` call waiting for approval.
+ */
+import type {
+  Chat,
+  ChatAvailability,
+  ChatItem,
+  ChatSummary,
+  ChatTurnEvent,
+  ChatTurnRequest,
+  RepoRef,
+} from "@infrawrench/git-contract";
+import type { ChatTurnTransport } from "../features/chat/turn";
+import { accessTo, currentUser, findRepository, repositories, type RepositoryRecord } from "./db";
+
+interface ChatRecord {
+  id: string;
+  userId: string;
+  repositoryId: string;
+  title: string;
+  ref: string;
+  status: Chat["status"];
+  container: boolean;
+  costMicros: number;
+  createdAt: string;
+  updatedAt: string;
+  items: ChatItem[];
+}
+
+const minutesAgo = (minutes: number): string =>
+  new Date(Date.now() - minutes * 60_000).toISOString();
+
+let nextId = 3;
+export const newChatId = (): string => `chat_${String(nextId++).padStart(4, "0")}`;
+
+const MARA = "user_mara";
+
+/** Chats seeded for `mara` on `acme/infra`, by repository name. */
+const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
+  {
+    id: "chat_0001",
+    repo: { owner: "acme", repo: "infra" },
+    userId: MARA,
+    title: "Where do the peering routes live?",
+    ref: "main",
+    status: "idle",
+    container: false,
+    costMicros: 41_200,
+    createdAt: minutesAgo(180),
+    updatedAt: minutesAgo(170),
+    items: [
+      { kind: "user", text: "Where do the VPC peering routes live?" },
+      {
+        kind: "tool",
+        id: "toolu_seed_1",
+        name: "search_code",
+        title: "Search the code",
+        input: '{"query":"aws_route"}',
+        state: "ok",
+        summary: "modules/network/main.tf:41\nmodules/network/main.tf:58",
+        acts: false,
+      },
+      {
+        kind: "assistant",
+        text: "The routes are in `modules/network/main.tf`: one `aws_route` per private route table, both added after the peering connection.",
+      },
+    ],
+  },
+  {
+    id: "chat_0002",
+    repo: { owner: "acme", repo: "infra" },
+    userId: MARA,
+    title: "Raise the backup retention",
+    ref: "main",
+    status: "awaiting_approval",
+    container: true,
+    costMicros: 96_800,
+    createdAt: minutesAgo(40),
+    updatedAt: minutesAgo(35),
+    items: [
+      { kind: "user", text: "Open a branch that raises the database backup retention to 14 days." },
+      {
+        kind: "assistant",
+        text: "The retention is `backup_retention_period = 7` in `modules/database/main.tf`. I will start a branch for the change.",
+      },
+      {
+        kind: "tool",
+        id: "toolu_seed_2",
+        name: "start_work",
+        title: "Start a branch",
+        input:
+          '{"branch":"chat/backup-retention","ask":"Raise the database backup retention to 14 days"}',
+        state: "pending",
+        summary: null,
+        acts: true,
+      },
+    ],
+  },
+];
+
+const chats: ChatRecord[] = [];
+let seeded = false;
+
+function all(): ChatRecord[] {
+  if (!seeded) {
+    seeded = true;
+    for (const { repo, ...seed } of seeds) {
+      const record = repositories.find(
+        (each) => each.owner.slug === repo.owner && each.name === repo.repo,
+      );
+      if (record !== undefined) chats.push({ ...seed, repositoryId: record.id });
+    }
+  }
+  return chats;
+}
+
+export const toChatSummary = (chat: ChatRecord): ChatSummary => ({
+  id: chat.id,
+  title: chat.title,
+  ref: chat.ref,
+  status: chat.status,
+  container: chat.container,
+  costMicros: chat.costMicros,
+  createdAt: chat.createdAt,
+  updatedAt: chat.updatedAt,
+});
+
+export const toChat = (chat: ChatRecord): Chat => ({
+  ...toChatSummary(chat),
+  items: chat.items.map((item) => ({ ...item })),
+});
+
+export function availabilityFor(repo: RepositoryRecord): ChatAvailability {
+  const writes = ["write", "admin"].includes(accessTo(repo));
+  return {
+    chat: true,
+    reason: null,
+    container: writes,
+    containerReason: writes ? null : "Running commands needs write access to the repository",
+  };
+}
+
+export function chatsOf(userId: string, repo: RepositoryRecord): ChatRecord[] {
+  return all()
+    .filter((chat) => chat.userId === userId && chat.repositoryId === repo.id)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export function findChat(
+  userId: string,
+  repo: RepositoryRecord,
+  chatId: string,
+): ChatRecord | null {
+  return chatsOf(userId, repo).find((chat) => chat.id === chatId) ?? null;
+}
+
+export function addChat(chat: ChatRecord): ChatRecord {
+  all().push(chat);
+  return chat;
+}
+
+export function removeChat(chat: ChatRecord): void {
+  const list = all();
+  const index = list.indexOf(chat);
+  if (index !== -1) list.splice(index, 1);
+}
+
+// ---- A turn ------------------------------------------------------------------
+
+const words = (text: string): string[] => text.match(/\S+\s*/g) ?? [text];
+
+/** What the scripted model does with a turn, as the events it streams. */
+function script(chat: ChatRecord, request: ChatTurnRequest): ChatTurnEvent[] {
+  const events: ChatTurnEvent[] = [];
+  const say = (text: string) => {
+    for (const delta of words(text)) events.push({ type: "text", delta });
+  };
+  if ("approve" in request) {
+    const tool = chat.items.find((item) => item.kind === "tool" && item.id === request.approve);
+    const title = tool?.kind === "tool" ? tool.title : "Start a branch";
+    const input = tool?.kind === "tool" ? tool.input : "{}";
+    events.push({
+      type: "tool",
+      id: request.approve,
+      name: "start_work",
+      title,
+      input,
+      acts: true,
+    });
+    events.push({
+      type: "tool_result",
+      id: request.approve,
+      state: "ok",
+      summary: "Opened the branch's page",
+    });
+    say("Done. The branch has its page now; an agent picks the ask up from there.");
+    return events;
+  }
+  if ("decline" in request) {
+    events.push({
+      type: "tool_result",
+      id: request.decline,
+      state: "declined",
+      summary: request.reason ?? "Declined",
+    });
+    say("Understood, I left the repository as it was.");
+    return events;
+  }
+  const message = request.message;
+  say("Let me look at the repository first.");
+  const readId = `toolu_${Math.random().toString(36).slice(2, 10)}`;
+  events.push({
+    type: "tool",
+    id: readId,
+    name: "read_file",
+    title: "Read a file",
+    input: '{"path":"modules/network/main.tf"}',
+    acts: false,
+  });
+  events.push({
+    type: "tool_result",
+    id: readId,
+    state: "ok",
+    summary: 'resource "aws_vpc" "main" {',
+  });
+  if (/\b(run|test|container)\b/i.test(message)) {
+    const runId = `toolu_${Math.random().toString(36).slice(2, 10)}`;
+    events.push({ type: "container", running: true });
+    events.push({
+      type: "tool",
+      id: runId,
+      name: "run_command",
+      title: "Run a command",
+      input: '{"command":"terraform validate"}',
+      acts: false,
+    });
+    events.push({
+      type: "tool_result",
+      id: runId,
+      state: "ok",
+      summary: "Success! The configuration is valid.",
+    });
+  }
+  say(
+    `\n\nThe network module defines **one VPC** with public and private subnets per zone. You asked:\n\n> ${message.split("\n")[0]}\n\n`,
+  );
+  if (/branch/i.test(message)) {
+    say("That needs a branch, so I will start one. It waits for your approval.");
+    events.push({
+      type: "approval",
+      id: `toolu_${Math.random().toString(36).slice(2, 10)}`,
+      name: "start_work",
+      title: "Start a branch",
+      input: JSON.stringify({ branch: "chat/network-change", ask: message.slice(0, 200) }),
+    });
+  } else {
+    say("Ask me to open a branch when you want the change made.");
+  }
+  return events;
+}
+
+/** The stored conversation after an event, as the worker keeps it. */
+function store(chat: ChatRecord, event: ChatTurnEvent): void {
+  const items = chat.items;
+  switch (event.type) {
+    case "text": {
+      const last = items.at(-1);
+      if (last?.kind === "assistant")
+        items[items.length - 1] = { ...last, text: last.text + event.delta };
+      else items.push({ kind: "assistant", text: event.delta });
+      return;
+    }
+    case "tool":
+    case "approval": {
+      const item: ChatItem = {
+        kind: "tool",
+        id: event.id,
+        name: event.name,
+        title: event.title,
+        input: event.input,
+        state: event.type === "approval" ? "pending" : "ok",
+        summary: null,
+        acts: event.type === "approval" ? true : event.acts,
+      };
+      const index = items.findIndex((each) => each.kind === "tool" && each.id === event.id);
+      if (index === -1) items.push(item);
+      else items[index] = item;
+      if (event.type === "approval") chat.status = "awaiting_approval";
+      return;
+    }
+    case "tool_result": {
+      const index = items.findIndex((each) => each.kind === "tool" && each.id === event.id);
+      const found = items[index];
+      if (found?.kind === "tool")
+        items[index] = { ...found, state: event.state, summary: event.summary };
+      return;
+    }
+    case "container":
+      chat.container = event.running;
+      return;
+    default:
+      return;
+  }
+}
+
+const json = (status: number, error: string, code?: string): Response =>
+  new Response(JSON.stringify({ error, ...(code === undefined ? {} : { code }) }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+const STEP_MS = 45;
+
+/** The worker's turn route, in the browser. */
+export const mockChatTurn: ChatTurnTransport = async (repo, chatId, request, signal) => {
+  const user = currentUser();
+  if (user === null) return json(401, "Sign in to chat");
+  let record: RepositoryRecord;
+  try {
+    record = findRepository(repo.owner, repo.repo);
+  } catch {
+    return json(404, "Not found");
+  }
+  const chat = findChat(user.id, record, chatId);
+  if (chat === null) return json(404, "No such chat");
+  if (chat.status === "running") {
+    return json(409, "This chat is answering in another window", "chat_busy");
+  }
+  if ("message" in request) {
+    chat.items.push({ kind: "user", text: request.message });
+    if (chat.items.length === 1) chat.title = request.message.split("\n")[0]!.slice(0, 80);
+  }
+  const events = script(chat, request);
+  chat.status = "running";
+  chat.updatedAt = new Date().toISOString();
+  const encoder = new TextEncoder();
+  let index = 0;
+  const finish = (status: Chat["status"]) => {
+    chat.status = status;
+    chat.costMicros += 12_400;
+    chat.updatedAt = new Date().toISOString();
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      await new Promise((resolve) => setTimeout(resolve, STEP_MS));
+      if (signal.aborted) {
+        if (chat.status === "running") finish("idle");
+        controller.error(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const event = events[index++];
+      if (event === undefined) {
+        const status = events.some((each) => each.type === "approval")
+          ? "awaiting_approval"
+          : "idle";
+        finish(status);
+        const done: ChatTurnEvent = { type: "done", status, costMicros: chat.costMicros };
+        // Split across two chunks, as a network may cut a line anywhere.
+        const line = encoder.encode(`${JSON.stringify(done)}\n`);
+        controller.enqueue(line.slice(0, 7));
+        controller.enqueue(line.slice(7));
+        controller.close();
+        return;
+      }
+      store(chat, event);
+      controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+    },
+    cancel() {
+      if (chat.status === "running") finish("idle");
+    },
+  });
+  return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+};

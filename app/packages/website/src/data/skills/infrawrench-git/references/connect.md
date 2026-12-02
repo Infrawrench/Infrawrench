@@ -93,3 +93,25 @@ A connection never does more than its user can, and never administers a reposito
 | `list_findings`               | What reviewers and CI jobs found on a branch.                                                             |
 | `report_finding`              | Report a reviewer's findings on a version.                                                                |
 | `start_work`                  | Create a branch and its page, as a draft, from an ask or an open issue (`issue`), before any code exists. |
+| `upload_media`                | Upload an image or a video and get the Markdown that shows it.                                            |
+
+What a person does on a branch's page, each as the user and within what they may do there:
+
+| Tool                                                                         | Use                                                                                                     |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `list_branch_pages`                                                          | A repository's branch pages, filtered by state, base, author, reviewer, label or words.                 |
+| `propose_branch`                                                             | Open a page for a branch that has none: a fork's branch, proposed to the repository it came from.       |
+| `update_branch_page`, `set_draft`, `close_branch_page`, `reopen_branch_page` | Edit the title, description, base, labels or assignees; mark draft or ready; close or reopen.           |
+| `list_branch_comments`, `comment_on_branch`                                  | Read the conversation; comment there or, with `path` and `line`, start a thread on lines of the diff.   |
+| `list_review_threads`, `reply_to_thread`, `resolve_thread`                   | Threads on the diff (unresolved by default); reply in one; resolve or reopen it.                        |
+| `list_reviews`, `submit_review`, `discard_pending_review`, `dismiss_review`  | Reviews; submit yours with a verdict (`comment`, `approve`, `request_changes`); discard or dismiss one. |
+| `mark_version_reviewed`                                                      | Mark the branch reviewed up to a version.                                                               |
+| `dismiss_finding`, `reopen_finding`, `override_findings`                     | Dismiss a finding with a reason, reopen it, or merge past open must-fix ones (an administrator's).      |
+| `list_review_runs`, `request_review_run`                                     | The review agents' runs; run them again on a version.                                                   |
+| `send_instruction`, `withdraw_instruction`                                   | Send the agent that writes the branch an instruction, or withdraw one.                                  |
+| `get_mergeability`, `merge_branch`                                           | Whether the page can merge and what blocks it; merge it. Merge only when asked to.                      |
+| `update_branch_from_base`, `restore_branch`, `delete_branch`                 | Bring the branch up to date with its base; restore or delete a merged or closed page's branch.          |
+| `list_t3_environments`, `list_t3_models`, `list_t3_threads`                  | The user's T3 Code environments, what each can run, and its threads. Refused over a token.              |
+| `set_branch_agent`, `disconnect_branch_agent`                                | Hand the branch to a new or running T3 Code thread, or to yourself; disconnect its agent.               |
+
+`start_work` also takes `t3_environment_id` and `t3_model`: a T3 Code thread on the user's machine then does the work, not you.

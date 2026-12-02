@@ -6198,5 +6198,6 @@ export * from "./starred-schema.js";
 export * from "./ci-schema.js";
 export * from "./git-schema.js";
 export * from "./git-review-schema.js";
+export * from "./git-chat-schema.js";
 export * from "./analytics-schema.js";
 export * from "./terraform-schema.js";

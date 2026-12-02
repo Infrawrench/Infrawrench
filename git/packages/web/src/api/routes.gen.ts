@@ -217,6 +217,14 @@ export const API_ROUTES = {
     removeCiLend: ["DELETE", "/api/repos/:owner/:repo/secrets/ci/:id"],
     purge: ["POST", "/api/repos/:owner/:repo/secrets/purge"],
   },
+  chats: {
+    list: ["GET", "/api/repos/:owner/:repo/chats"],
+    create: ["POST", "/api/repos/:owner/:repo/chats"],
+    get: ["GET", "/api/repos/:owner/:repo/chats/:chatId"],
+    update: ["PATCH", "/api/repos/:owner/:repo/chats/:chatId"],
+    remove: ["DELETE", "/api/repos/:owner/:repo/chats/:chatId"],
+    stopContainer: ["POST", "/api/repos/:owner/:repo/chats/:chatId/container/stop"],
+  },
   issueImports: {
     list: ["GET", "/api/repos/:owner/:repo/issue-imports"],
     create: ["POST", "/api/repos/:owner/:repo/issue-imports"],

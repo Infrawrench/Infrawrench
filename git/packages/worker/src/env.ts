@@ -97,6 +97,13 @@ export interface Env {
   readonly REPO: DurableObjectNamespace;
   /** One Durable Object per Terraform workspace (state lock and serial). Class `TerraformStateDO`. */
   readonly TERRAFORM_STATE: DurableObjectNamespace;
+  /**
+   * One Durable Object per chat, `idFromName(chatId)`, each owning a
+   * container a chat runs commands in (class `ChatSandboxDO`,
+   * `chat/sandbox-do.ts`). Absent under tests and where containers are not
+   * set up: a chat then has none, and says so.
+   */
+  readonly CHAT_SANDBOX?: DurableObjectNamespace;
   /** Producer for `infrawrench-git-events`. */
   readonly EVENTS: Queue<GitEvent>;
   /**

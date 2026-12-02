@@ -95,6 +95,10 @@ const routes: Routes = {
   ciSecretFiles: async (request, env, ctx, route) =>
     (await ci()).ciSecretFilesFetch(request, env, ctx, route),
 
+  // One turn of a chat with a repository, streamed; its tools call the API in this process (`chat/route.ts`).
+  chatTurn: async (request, env, ctx, route) =>
+    (await import("./chat/route")).chatTurnFetch(request, env, ctx, route),
+
   // The MCP server agents connect to. Its tools call the API above, in this process (`mcp/mount.ts`).
   mcp: async (request, env, ctx) => {
     const [{ mcpFetch }, handler] = await Promise.all([mcp(), api()]);
@@ -223,3 +227,6 @@ export { RepoDO } from "./repo/do/repo-do";
 
 // One Durable Object per Terraform workspace: the state's lock, its current version and its catalogue.
 export { TerraformStateDO } from "./terraform/state-do";
+
+// One Durable Object per chat, owning the container the chat runs commands in.
+export { ChatSandboxDO } from "./chat/sandbox-do";
