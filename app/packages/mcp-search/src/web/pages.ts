@@ -193,8 +193,8 @@ function result(hit: Hit, q: Query): Html {
       (t) =>
         html`<div class="toolline">
           <code>${highlight(t.name, q.terms)}</code>(${t.params.map(
-          (p, i) => html`${i ? ", " : ""}${highlight(p, q.terms)}`,
-        )})${t.description ? html` - ${highlight(clip(t.description, 140), q.terms)}` : ""}
+            (p, i) => html`${i ? ", " : ""}${highlight(p, q.terms)}`,
+          )})${t.description ? html` - ${highlight(clip(t.description, 140), q.terms)}` : ""}
         </div>`,
     )}
     <div class="small">
@@ -303,11 +303,11 @@ export function serverPage(s: ServerDetails, now: number): string {
         s.links.length
           ? html`<p class="small">
               ${s.links.map(
-          (l, i) =>
-            html`${i ? " - " : ""}<a href="${l.url}" rel="nofollow ugc noopener noreferrer"
-                >${l.label}</a
-              >`,
-        )}
+                (l, i) =>
+                  html`${i ? " - " : ""}<a href="${l.url}" rel="nofollow ugc noopener noreferrer"
+                      >${l.label}</a
+                    >`,
+              )}
             </p>`
           : ""
       }
@@ -334,32 +334,32 @@ export function serverPage(s: ServerDetails, now: number): string {
                     <th>Parameters</th>
                   </tr>
                   ${s.tools.map(
-              (t) =>
-                html`<tr id="tool-${t.name}">
-                  <td>
-                    <code>${t.name}</code
-                    >${t.title ? html`<br /><span class="muted">${t.title}</span>` : ""}${
-          t.readOnly ? html`<br /><span class="muted">read-only</span>` : ""
-        }${t.destructive ? html`<br /><span class="req">destructive</span>` : ""}
-                  </td>
-                  <td>${clip(t.description, 600)}</td>
-                  <td>
-                    ${
-          t.params.length
-            ? t.params.map(
-                (p) =>
-                  html`<div>
-                    <code>${p.path}</code
-                    >${p.required ? html`<span class="req" title="required">*</span>` : ""}${
+                    (t) =>
+                      html`<tr id="tool-${t.name}">
+                        <td>
+                          <code>${t.name}</code
+                          >${t.title ? html`<br /><span class="muted">${t.title}</span>` : ""}${
+                      t.readOnly ? html`<br /><span class="muted">read-only</span>` : ""
+                    }${t.destructive ? html`<br /><span class="req">destructive</span>` : ""}
+                        </td>
+                        <td>${clip(t.description, 600)}</td>
+                        <td>
+                          ${
+                      t.params.length
+                        ? t.params.map(
+                            (p) =>
+                              html`<div>
+                                <code>${p.path}</code
+                                >${p.required ? html`<span class="req" title="required">*</span>` : ""}${
                       p.type ? html` <span class="muted">${p.type}</span>` : ""
                     }${p.description ? html` - ${clip(p.description, 160)}` : ""}
-                  </div>`,
-              )
-            : html`<span class="muted">none</span>`
-        }
-                  </td>
-                </tr>`,
-            )}
+                              </div>`,
+                          )
+                        : html`<span class="muted">none</span>`
+                    }
+                        </td>
+                      </tr>`,
+                  )}
                 </table>
               </div>
               <p class="small"><span class="req">*</span> required</p>`
@@ -369,11 +369,12 @@ export function serverPage(s: ServerDetails, now: number): string {
           ? html`<h2 style="font-size:20px">Prompts (${s.prompts.length})</h2>
               <ul class="small">
                 ${s.prompts.map(
-            (p) =>
-              html`<li>
-                <code>${p.name}</code>${p.description ? html` - ${clip(p.description, 200)}` : ""}
-              </li>`,
-          )}
+                  (p) =>
+                    html`<li>
+                      <code>${p.name}</code
+                      >${p.description ? html` - ${clip(p.description, 200)}` : ""}
+                    </li>`,
+                )}
               </ul>`
           : ""
       }
@@ -382,14 +383,14 @@ export function serverPage(s: ServerDetails, now: number): string {
           ? html`<h2 style="font-size:20px">Resources (${s.resources.length})</h2>
               <ul class="small">
                 ${s.resources.map(
-            (r) =>
-              html`<li>
-                <code>${r.uri}</code
-                >${r.template ? " (template)" : ""}${r.name ? html` - ${r.name}` : ""}${
+                  (r) =>
+                    html`<li>
+                      <code>${r.uri}</code
+                      >${r.template ? " (template)" : ""}${r.name ? html` - ${r.name}` : ""}${
                   r.description ? html`: ${clip(r.description, 160)}` : ""
                 }
-              </li>`,
-          )}
+                    </li>`,
+                )}
               </ul>`
           : ""
       }

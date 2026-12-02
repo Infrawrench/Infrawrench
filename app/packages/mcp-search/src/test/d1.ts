@@ -1,51 +1,62 @@
-// A D1Database over Node's built-in SQLite, with the real migrations
-// applied, so tests run the Worker's SQL as D1 would. Only the methods this
-// package calls are implemented.
+// A D1Database over SQLite, with the real migrations applied, so tests run
+// the Worker's SQL as D1 would. Only the methods this package calls are
+// implemented.
+//
+// SQLite is sql.js (SQLite compiled to WebAssembly), not `node:sqlite`:
+// Infrawrench CI runs Vitest on Edge.js, whose `node:sqlite` has no native
+// binding behind it, so importing it fails the whole file there.
 
 import { readFileSync, readdirSync } from "node:fs";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types/index";
+import initSqlJs, { type Database, type SqlValue } from "sql.js";
 
 const MIGRATIONS = new URL("../../migrations/", import.meta.url);
+const SQL = await initSqlJs();
+
+function rows(db: Database, sql: string, params: SqlValue[]): Record<string, SqlValue>[] {
+  const stmt = db.prepare(sql);
+  try {
+    stmt.bind(params);
+    const out: Record<string, SqlValue>[] = [];
+    while (stmt.step()) out.push(stmt.getAsObject());
+    return out;
+  } finally {
+    stmt.free();
+  }
+}
 
 class Statement {
   constructor(
-    private readonly db: DatabaseSync,
+    private readonly db: Database,
     readonly sql: string,
-    readonly params: SQLInputValue[] = [],
+    readonly params: SqlValue[] = [],
   ) {}
   bind(...params: unknown[]) {
     return new Statement(
       this.db,
       this.sql,
-      params.map((p) => (p === undefined ? null : (p as SQLInputValue))),
+      params.map((p) => (p === undefined ? null : (p as SqlValue))),
     );
   }
-  private stmt() {
-    return this.db.prepare(this.sql);
-  }
   async first<T>(column?: string): Promise<T | null> {
-    const row = this.stmt().get(...this.params) as Record<string, unknown> | undefined;
+    const row = rows(this.db, this.sql, this.params)[0];
     if (!row) return null;
-    return (column ? row[column] : { ...row }) as T;
+    return (column ? row[column] : row) as T;
   }
   async all<T>() {
-    const rows = this.stmt().all(...this.params) as T[];
-    return { results: rows.map((r) => ({ ...r })), success: true, meta: {} };
+    return { results: rows(this.db, this.sql, this.params) as T[], success: true, meta: {} };
   }
   async run() {
-    const info = this.stmt().run(...this.params);
-    return { success: true, meta: { changes: Number(info.changes) }, results: [] };
+    this.db.run(this.sql, this.params);
+    return { success: true, meta: { changes: this.db.getRowsModified() }, results: [] };
   }
   async raw() {
-    return this.stmt()
-      .all(...this.params)
-      .map((r) => Object.values(r as object));
+    return rows(this.db, this.sql, this.params).map((r) => Object.values(r));
   }
 }
 
 export function testD1(): D1Database {
-  const db = new DatabaseSync(":memory:");
+  const db = new SQL.Database();
   db.exec("PRAGMA foreign_keys = ON");
   for (const file of readdirSync(MIGRATIONS).sort()) {
     if (file.endsWith(".sql")) db.exec(readFileSync(new URL(file, MIGRATIONS), "utf8"));
