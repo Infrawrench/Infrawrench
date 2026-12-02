@@ -1,7 +1,7 @@
 // Every route the Worker answers.
 
 import type { ExecutionContext } from "@cloudflare/workers-types/index";
-import { counts, getServer } from "./details";
+import { counts, getServer, newSince } from "./details";
 import { mcpnowOrigin, type Env } from "./env";
 import { aiCatalog, handleMcp, serverCard } from "./mcp/server";
 import { decodeEvent } from "./mcpnow/types";
@@ -126,8 +126,12 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
 
   switch (path) {
     case "/": {
-      const [stats, fresh] = await Promise.all([counts(env.DB), newest(env.DB)]);
-      return page(homePage({ ...stats, newest: fresh, now: Date.now(), share: homeShare(stats) }));
+      const [stats, fresh, cutoff] = await Promise.all([
+        counts(env.DB),
+        newest(env.DB),
+        newSince(env.DB, Date.now()),
+      ]);
+      return page(homePage({ ...stats, newest: fresh, newSince: cutoff, share: homeShare(stats) }));
     }
     case "/search": {
       const fromForm = advancedQuery(url.searchParams);
@@ -241,7 +245,7 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
       ? page(
           serverPage(
             details,
-            Date.now(),
+            await newSince(env.DB, Date.now()),
             share(
               `/server/${details.id}`,
               serverImagePath(details),

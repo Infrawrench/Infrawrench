@@ -5,7 +5,7 @@
 import type { ServerDetails } from "../details";
 import { slug } from "../details";
 import type { Query } from "../query";
-import { DAMPING, NEW_FOR_MS, PER_OWNER_PER_PAGE } from "../rank";
+import { DAMPING, PER_OWNER_PER_PAGE, isNew } from "../rank";
 import type { Hit, Results } from "../search";
 import { MAX_RESULTS, PAGE_SIZE } from "../search";
 import { globe, happyComputer, lamp, newBadge, underConstruction, wrenchBuddy } from "./clipart";
@@ -155,14 +155,15 @@ export function homePage(input: {
   servers: number;
   tools: number;
   newest: { id: string; name: string; host: string; firstSeenAt: number }[];
-  now: number;
+  /** First seen after this is new (`newSince`). */
+  newSince: number;
   share?: Share | undefined;
 }): string {
   const fresh = input.newest.map(
     (s) =>
       html`<li>
         <a href="/server/${s.id}">${s.name}</a> <span class="url">${s.host}</span>${
-          input.now - s.firstSeenAt < NEW_FOR_MS ? newBadge : ""
+          isNew(s.firstSeenAt, input.newSince) ? newBadge : ""
         }
       </li>`,
   );
@@ -306,7 +307,7 @@ function when(ms: number | null): string {
   return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
 }
 
-export function serverPage(s: ServerDetails, now: number, share?: Share): string {
+export function serverPage(s: ServerDetails, newSince: number, share?: Share): string {
   const state = serverState(s);
   const stateText =
     state === "down"
@@ -323,7 +324,7 @@ export function serverPage(s: ServerDetails, now: number, share?: Share): string
         ><span>${s.host}</span>
       </div>
       <h1 style="font-size:26px;margin:8px 0">
-        ${s.name}${now - s.firstSeenAt < NEW_FOR_MS ? newBadge : ""}
+        ${s.name}${isNew(s.firstSeenAt, newSince) ? newBadge : ""}
       </h1>
       ${s.description ? html`<p style="max-width:46em">${s.description}</p>` : ""}
       <p class="small">
@@ -569,11 +570,13 @@ export function aboutPage(input: {
           </li>
           <li>
             <b>Relevance first.</b> Quality only moves a result within 30% of how well it matches
-            your search.
+            your search, and your words appearing in a server's name, address or description count
+            for more than a match in meaning.
           </li>
           <li>
             <b>Room for newcomers.</b> Servers first seen in the last 14 days get a small boost and
-            the ${newBadge} badge, and no owner takes more than ${PER_OWNER_PER_PAGE} places on a
+            the ${newBadge} badge (the servers MCPNow listed in its own first two weeks are where it
+            started, not newcomers), and no owner takes more than ${PER_OWNER_PER_PAGE} places on a
             page of results.
           </li>
           <li>

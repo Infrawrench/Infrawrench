@@ -4,6 +4,7 @@
 import type { D1Database } from "@cloudflare/workers-types/index";
 import { displayName } from "./index-sync";
 import { serverId } from "./ingest";
+import { newCutoff } from "./rank";
 
 export interface ServerDetails {
   id: string;
@@ -172,6 +173,22 @@ export async function getServer(db: D1Database, idOrUrl: string): Promise<Server
     prompts: prompts.results,
     resources: resources.results.map((r) => ({ ...r, template: r.template === 1 })),
   };
+}
+
+const catalogueStarts = new WeakMap<D1Database, { value: number; readAt: number }>();
+
+/** The cutoff for "new" (`newCutoff`), reading the catalogue's start at most every ten minutes. */
+export async function newSince(db: D1Database, now: number): Promise<number> {
+  const cached = catalogueStarts.get(db);
+  let start = cached && now - cached.readAt < 10 * 60_000 ? cached.value : null;
+  if (start === null) {
+    const row = await db
+      .prepare("SELECT MIN(first_seen_at) AS start FROM servers")
+      .first<{ start: number | null }>();
+    start = row?.start ?? now;
+    catalogueStarts.set(db, { value: start, readAt: now });
+  }
+  return newCutoff(now, start);
 }
 
 export async function counts(db: D1Database) {

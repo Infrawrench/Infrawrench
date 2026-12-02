@@ -79,6 +79,14 @@ function line(text: string | null | undefined): string {
 }
 
 /** The documents a server should have in the index right now. */
+/** The distinct words inside hosts and names, split at dots, slashes, dashes and the like. */
+export function nameWords(names: readonly string[]): string {
+  const words = names
+    .flatMap((n) => n.toLowerCase().split(/[^a-z0-9]+/))
+    .filter((w) => w.length > 1 && !["www", "mcp", "api", "com", "io", "ai", "app"].includes(w));
+  return [...new Set(words)].join(" ");
+}
+
 export async function buildDocs(db: D1Database, serverId: string): Promise<Doc[] | null> {
   const server = await db
     .prepare("SELECT * FROM servers WHERE id = ?")
@@ -110,10 +118,14 @@ export async function buildDocs(db: D1Database, serverId: string): Promise<Doc[]
   const name = displayName(server);
   const base = { server: server.id, owner: server.owner };
 
+  const names = nameWords([server.host, server.name ?? "", server.title ?? ""]);
   const serverText = [
     `# ${name}`,
     `MCP server at ${server.url} (${server.host}).`,
     server.name && server.name !== name ? `Also known as ${server.name}.` : "",
+    // Addresses and reverse-DNS names are one token to the keyword index, so
+    // their parts are spelled out: "app.infrawrench.com" also matches "infrawrench".
+    names ? `Names: ${names}.` : "",
     line(server.description),
     line(server.instructions).slice(0, 2000),
     tools.length ? "## Tools" : "",

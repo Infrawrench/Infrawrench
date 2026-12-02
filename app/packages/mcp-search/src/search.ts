@@ -1,18 +1,24 @@
 // Runs a query. Free text goes to AI Search (hybrid: BM25 keyword plus
 // vector, so `create_issue` matches exactly and "file a bug" matches by
 // meaning); operators (`tool:`, `param:`, `site:`, ...) are exact filters
-// in D1. When AI Search is unavailable or finds nothing, a plain D1 text
-// match answers instead, so search never goes dark. FairRank then orders
-// the matches (rank.ts).
+// in D1. AI Search's scores sit close together for anything vaguely
+// related, so the query's words appearing literally in a server's name,
+// title, address or description (from D1) weigh more than its score: a
+// server named for the query comes first. When AI Search is unavailable or
+// finds nothing, a plain D1 text match answers instead, so search never
+// goes dark. FairRank then orders the matches (rank.ts).
 
 import type { D1Database } from "@cloudflare/workers-types/index";
 import type { Env } from "./env";
 import { displayName, searchInstance } from "./index-sync";
 import { hasFilters, type Query } from "./query";
-import { NEW_FOR_MS, isNew as isNewAt, order } from "./rank";
+import { newSince } from "./details";
+import { isNew as isNewAt, order } from "./rank";
 
 export const PAGE_SIZE = 10;
 export const MAX_RESULTS = 100;
+/** How much of a match's relevance is the query's words appearing literally (the rest is AI Search's score). */
+export const LITERAL_WEIGHT = 0.6;
 
 export interface MatchedTool {
   name: string;
@@ -69,7 +75,7 @@ const likeEscape = (v: string) => `%${v.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 async function filterCandidates(
   db: D1Database,
   q: Query,
-  now: number,
+  newCutoff: number,
 ): Promise<Set<string> | null> {
   if (!hasFilters(q) && q.exclude.length === 0) return null;
   const where: string[] = ["s.status NOT IN ('removed', 'unknown')"];
@@ -103,7 +109,7 @@ async function filterCandidates(
   }
   if (q.isNew) {
     where.push("s.first_seen_at > ?");
-    binds.push(now - NEW_FOR_MS);
+    binds.push(newCutoff);
   }
   if (q.isUp)
     where.push("s.status != 'unreachable' AND coalesce(s.check_status, 'up') IN ('up', 'auth')");
@@ -190,6 +196,49 @@ async function d1Search(db: D1Database, q: Query): Promise<Map<string, Scored>> 
   return scored;
 }
 
+/**
+ * How literally the query's words appear in each server, 0..1: a word in the
+ * name, title, address or description counts whole, one only in its tools or
+ * parameters counts half. Servers with none of the words are left out.
+ */
+async function literalScores(db: D1Database, q: Query): Promise<Map<string, number>> {
+  const words = [...new Set(q.terms.filter((t) => t.length > 1))].slice(0, 8);
+  if (words.length === 0) return new Map();
+  const { results } = await db
+    .prepare(
+      `SELECT id, lower(coalesce(title, '') || ' ' || coalesce(name, '') || ' ' || coalesce(description, '') || ' ' || url) AS head,
+         lower(search_text) AS body
+       FROM servers WHERE status NOT IN ('removed', 'unknown') AND (${words
+         .map(() => "search_text LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\'")
+         .join(" OR ")}) LIMIT 500`,
+    )
+    .bind(...words.flatMap((w) => [likeEscape(w), likeEscape(w)]))
+    .all<{ id: string; head: string; body: string }>();
+  const scores = new Map<string, number>();
+  for (const r of results) {
+    const sum = words.reduce(
+      (total, w) => total + (r.head.includes(w) ? 1 : r.body.includes(w) ? 0.5 : 0),
+      0,
+    );
+    if (sum > 0) scores.set(r.id, sum / words.length);
+  }
+  return scores;
+}
+
+/** AI Search's scores (scaled to the best) blended with the literal ones. */
+function blend(fromAi: Map<string, Scored>, literal: Map<string, number>): Map<string, Scored> {
+  const maxAi = Math.max(0.0001, ...[...fromAi.values()].map((s) => s.relevance));
+  const out = new Map<string, Scored>();
+  for (const id of new Set([...fromAi.keys(), ...literal.keys()])) {
+    const ai = (fromAi.get(id)?.relevance ?? 0) / maxAi;
+    out.set(id, {
+      relevance: (1 - LITERAL_WEIGHT) * ai + LITERAL_WEIGHT * (literal.get(id) ?? 0),
+      tools: fromAi.get(id)?.tools ?? new Set(),
+    });
+  }
+  return out;
+}
+
 async function loadServers(db: D1Database, ids: string[]): Promise<ServerRow[]> {
   const rows: ServerRow[] = [];
   for (let i = 0; i < ids.length; i += 90) {
@@ -265,14 +314,18 @@ export async function search(
   const now = options.now ?? Date.now();
   const pageSize = options.pageSize ?? PAGE_SIZE;
   const page = Math.max(0, Math.min(options.page ?? 0, Math.ceil(MAX_RESULTS / pageSize) - 1));
-  const candidates = await filterCandidates(env.DB, q, now);
+  const cutoff = await newSince(env.DB, now);
+  const candidates = await filterCandidates(env.DB, q, cutoff);
 
   let scored: Map<string, Scored>;
   let engine: Results["engine"];
   if (q.text) {
-    const fromAi = await aiSearch(env, q, candidates);
+    const [fromAi, literal] = await Promise.all([
+      aiSearch(env, q, candidates),
+      literalScores(env.DB, q),
+    ]);
     if (fromAi && fromAi.size > 0) {
-      scored = fromAi;
+      scored = blend(fromAi, literal);
       engine = "ai-search";
     } else {
       scored = await d1Search(env.DB, q);
@@ -303,12 +356,12 @@ export async function search(
     quality: row.quality,
     checkStatus: row.check_status,
     relevance: (scored.get(row.id)?.relevance ?? 0) / maxRelevance,
-    isNew: isNewAt(row.first_seen_at, now),
+    isNew: isNewAt(row.first_seen_at, cutoff),
     down:
       row.status === "unreachable" || row.check_status === "down" || row.check_status === "gone",
     tools: [],
   }));
-  const ordered = order(hits, now, pageSize).slice(0, MAX_RESULTS);
+  const ordered = order(hits, pageSize).slice(0, MAX_RESULTS);
   const pageHits = ordered.slice(page * pageSize, page * pageSize + pageSize);
   for (const hit of pageHits) {
     hit.tools = await matchedTools(env.DB, hit, q, scored.get(hit.id)?.tools ?? new Set());
