@@ -6181,6 +6181,7 @@ export * from "./migration-estimate-schema.js";
 export * from "./query-monitor-schema.js";
 export * from "./slo-schema.js";
 export * from "./heartbeat-schema.js";
+export * from "./hosting-schema.js";
 export * from "./service-schema.js";
 export * from "./cost-visibility-schema.js";
 export * from "./github-issues-schema.js";
