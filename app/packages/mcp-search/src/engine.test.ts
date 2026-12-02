@@ -22,7 +22,7 @@ import {
   walkServers,
   type Deps,
 } from "./scheduled";
-import { search } from "./search";
+import { newest, search } from "./search";
 import { testD1 } from "./test/d1";
 import { mapsProbe, probeData, statusEvent, updatedEvent } from "./test/fixtures";
 
@@ -222,6 +222,27 @@ describe("ingest", () => {
 });
 
 describe("keeping current with MCPNow", () => {
+  it("lists the newest servers one per owner", async () => {
+    const e = env();
+    const second = "https://second.weather.example.org/mcp";
+    await applyEvent(e.DB, ev(updatedEvent(1, mapsProbe())), NOW);
+    await applyEvent(e.DB, ev(updatedEvent(2)), NOW);
+    await applyEvent(e.DB, ev(updatedEvent(3, probeData({ url: second }))), NOW);
+    await e.DB.prepare("UPDATE servers SET first_seen_at = ? WHERE url = ?")
+      .bind(NOW - 3000, MAPS)
+      .run();
+    await e.DB.prepare("UPDATE servers SET first_seen_at = ? WHERE url = ?")
+      .bind(NOW - 2000, WEATHER)
+      .run();
+    await e.DB.prepare("UPDATE servers SET first_seen_at = ? WHERE url = ?")
+      .bind(NOW - 1000, second)
+      .run();
+    expect((await newest(e.DB)).map((s) => s.host)).toEqual([
+      "second.weather.example.org",
+      "mcp.maps.example.net",
+    ]);
+  });
+
   it("leaves events the inbox holds to the inbox, and applies each server's in order", async () => {
     const e = env();
     const weather1 = updatedEvent(1, probeData({ instructions: "first" }));

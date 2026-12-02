@@ -375,25 +375,32 @@ export async function lucky(env: Env, q: Query): Promise<Hit | null> {
   return hits[0] ?? null;
 }
 
-/** The newest servers, for the home page's What's New box. */
+/**
+ * The newest servers, for the home page's What's New box: one per owner, so
+ * a host that adds dozens of servers at once does not fill it.
+ */
 export async function newest(db: D1Database, limit = 6) {
   const { results } = await db
     .prepare(
-      `SELECT id, host, name, title, first_seen_at FROM servers
+      `SELECT id, host, owner, name, title, first_seen_at FROM servers
        WHERE status NOT IN ('removed', 'unknown') ORDER BY first_seen_at DESC LIMIT ?`,
     )
-    .bind(limit)
+    .bind(limit * 50)
     .all<{
       id: string;
       host: string;
+      owner: string;
       name: string | null;
       title: string | null;
       first_seen_at: number;
     }>();
-  return results.map((r) => ({
-    id: r.id,
-    name: displayName(r),
-    host: r.host,
-    firstSeenAt: r.first_seen_at,
-  }));
+  const owners = new Set<string>();
+  const picked = [];
+  for (const r of results) {
+    if (owners.has(r.owner)) continue;
+    owners.add(r.owner);
+    picked.push({ id: r.id, name: displayName(r), host: r.host, firstSeenAt: r.first_seen_at });
+    if (picked.length === limit) break;
+  }
+  return picked;
 }
