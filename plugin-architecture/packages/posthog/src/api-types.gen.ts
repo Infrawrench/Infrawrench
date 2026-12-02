@@ -1728,7 +1728,7 @@ export interface components {
             /** Format: date-time */
             readonly created_at: string;
             readonly created_by: components["schemas"]["UserBasic"];
-            deleted?: boolean | null;
+            deleted?: boolean;
             description?: string | null;
             /** Format: date-time */
             end_date?: string | null;
@@ -1924,7 +1924,7 @@ export interface components {
             /** Format: date-time */
             readonly created_at: string;
             readonly created_by: components["schemas"]["UserBasic"];
-            deleted?: boolean | null;
+            deleted?: boolean;
             description?: string | null;
             /** Format: date-time */
             end_date?: string | null;
@@ -2083,6 +2083,8 @@ export interface components {
             checks: components["schemas"]["ExperimentHealthCheckResult"][];
             findings: components["schemas"]["ExperimentHealthFinding"][];
             setup?: components["schemas"]["ExperimentHealthSetup"] | null;
+            /** Format: date-time */
+            stale_before?: string | null;
         };
         ExperimentHealthAnalysisSetup: {
             baseline_variant: string;
@@ -2105,6 +2107,8 @@ export interface components {
         /** @enum {string} */
         ExperimentHealthCheckKeyEnum: "flag_state" | "flag_shared" | "flag_history" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "flag_variants_mismatch" | "forced_variant_release_condition" | "new_flag_no_traffic" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filters" | "early_significance" | "metrics_not_matured" | "result_ready" | "stale_experiment" | "zero_exposures" | "test_account_filter_removes_exposures" | "srm" | "unserved_variant_exposures" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "events_billing_limit" | "feature_flags_billing_limit" | "exposure_rows_left_out";
         ExperimentHealthCheckResult: {
+            /** Format: date-time */
+            as_of: string;
             description: string;
             key: components["schemas"]["ExperimentHealthCheckKeyEnum"];
             name: string;
@@ -2552,6 +2556,8 @@ export interface components {
         /** @enum {string} */
         FeatureFlagCreationContextEnum: "feature_flags" | "experiments" | "surveys" | "early_access_features" | "web_experiments" | "product_tours";
         FeatureFlagExperimentSetMetadata: {
+            /** Format: uuid */
+            feature_flag_rule_id: string | null;
             id: number;
             is_running: boolean;
             name: string;
@@ -3737,7 +3743,7 @@ export interface components {
             /** Format: date-time */
             readonly created_at?: string;
             readonly created_by?: components["schemas"]["UserBasic"];
-            deleted?: boolean | null;
+            deleted?: boolean;
             description?: string | null;
             /** Format: date-time */
             end_date?: string | null;
