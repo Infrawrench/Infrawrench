@@ -1,7 +1,7 @@
 import type { AiSearchNamespace, ExecutionContext } from "@cloudflare/workers-types/index";
 import { describe, expect, it } from "vitest";
 import type { Env } from "./env";
-import { serverId } from "./ingest";
+import { ensureServer, serverId } from "./ingest";
 import { syncIndex } from "./index-sync";
 import { handleMcp } from "./mcp/server";
 import type { McpNowClient } from "./mcpnow/client";
@@ -320,7 +320,8 @@ describe("index and search", () => {
     expect(words.engine).toBe("ai-search");
     expect(words.hits[0]?.url).toBe(WEATHER);
     expect(words.hits[0]?.tools.map((t) => t.name)).toContain("get_forecast");
-    expect(words.hits[0]?.isNew).toBe(true);
+    // Both servers came with the catalogue itself, so neither is new.
+    expect(words.hits[0]?.isNew).toBe(false);
 
     const byTool = await search(e, parseQuery("tool:geocode"), { now: NOW });
     expect(byTool.engine).toBe("filters");
@@ -334,6 +335,34 @@ describe("index and search", () => {
     expect(
       (await search(e, parseQuery("site:example.net"), { now: NOW })).hits.map((h) => h.url),
     ).toEqual([MAPS]);
+  });
+
+  it("puts a server named for the query above AI Search's vaguer matches", async () => {
+    const { e } = await seeded();
+    const chunk = async (url: string, score: number) => ({
+      id: url,
+      type: "text",
+      score,
+      text: "",
+      item: { key: url, metadata: { server: await serverId(url), kind: "server", tool: "" } },
+    });
+    // AI Search scores the maps server a little higher for "weather"; the
+    // other one has the word in its own address.
+    const chunks = [await chunk(MAPS, 0.95), await chunk(WEATHER, 0.9)];
+    const instance = {
+      info: async () => ({ id: "mcp-search" }),
+      search: async () => ({ chunks }),
+    };
+    const e2 = {
+      ...e,
+      AI_SEARCH: {
+        get: () => instance,
+        create: async () => instance,
+      } as unknown as AiSearchNamespace,
+    };
+    const results = await search(e2, parseQuery("weather"), { now: NOW });
+    expect(results.engine).toBe("ai-search");
+    expect(results.hits.map((h) => h.url)).toEqual([WEATHER, MAPS]);
   });
 
   it("falls back to D1 when AI Search is missing or fails", async () => {
@@ -381,6 +410,8 @@ describe("the site", () => {
       ),
       NOW,
     );
+    // A server from the catalogue's first days, so the one above is a newcomer.
+    await ensureServer(e.DB, MAPS, NOW - 40 * 86_400_000);
     return e;
   }
   const get = (e: Env, path: string) =>

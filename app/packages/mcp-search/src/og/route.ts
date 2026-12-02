@@ -5,9 +5,9 @@
 // is no start-up work.
 
 import type { ExecutionContext, Cache } from "@cloudflare/workers-types/index";
-import { counts, getServer } from "../details";
+import { counts, getServer, newSince } from "../details";
 import type { Env } from "../env";
-import { NEW_FOR_MS } from "../rank";
+import { isNew } from "../rank";
 import { workerAssets } from "./assets";
 import { homeCard, searchCard, serverCard, type Node } from "./card";
 import { serverState } from "./paths";
@@ -42,7 +42,7 @@ async function cardFor(path: string, url: URL, env: Env): Promise<Node | null> {
       state: serverState(s),
       transport: s.transport,
       uptime: s.uptime,
-      isNew: Date.now() - s.firstSeenAt < NEW_FOR_MS,
+      isNew: isNew(s.firstSeenAt, await newSince(env.DB, Date.now())),
       tools: s.tools.map((t) => t.name),
     });
   }

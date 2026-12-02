@@ -7,7 +7,8 @@ import { ownerOf } from "./owner";
 import { extractParams } from "./params";
 import { checkServer, checkable, looksLikeJsonRpc } from "./probe";
 import { hasFilters, parseQuery } from "./query";
-import { order, ownerAuthority, quality, score } from "./rank";
+import { nameWords } from "./index-sync";
+import { isNew, newCutoff, order, ownerAuthority, quality, score } from "./rank";
 import { advancedQuery } from "./routes";
 import { probeData, updatedEvent } from "./test/fixtures";
 import { highlight, html } from "./web/html";
@@ -212,14 +213,12 @@ describe("FairRank", () => {
   });
 
   it("puts relevance first and lets quality only nudge", () => {
-    const now = 10 ** 13;
-    const old = now - 365 * 86_400_000;
     const strongMatch = {
       id: "a",
       owner: "a.com",
       relevance: 1,
       quality: 0,
-      firstSeenAt: old,
+      isNew: false,
       down: false,
     };
     const famousWeakMatch = {
@@ -227,21 +226,39 @@ describe("FairRank", () => {
       owner: "b.com",
       relevance: 0.6,
       quality: 1,
-      firstSeenAt: old,
+      isNew: false,
       down: false,
     };
-    expect(score(strongMatch, now)).toBeGreaterThan(score(famousWeakMatch, now));
+    expect(score(strongMatch)).toBeGreaterThan(score(famousWeakMatch));
+  });
+
+  it("spells out the words inside hosts and reverse-DNS names", () => {
+    expect(nameWords(["app.infrawrench.com", "com.infrawrench.app/infrawrench", ""])).toBe(
+      "infrawrench",
+    );
+    expect(nameWords(["mcp.weather-service.example.org"])).toBe("weather service example org");
+  });
+
+  it("counts nobody from the catalogue's first two weeks as new", () => {
+    const day = 86_400_000;
+    const now = 10 ** 13;
+    // MCPNow eight days old: everything it has is where it started.
+    const young = newCutoff(now, now - 8 * day);
+    expect(isNew(now - day, young)).toBe(false);
+    // Thirty days old: the last fortnight's arrivals are new, older ones not.
+    const settled = newCutoff(now, now - 30 * day);
+    expect(isNew(now - day, settled)).toBe(true);
+    expect(isNew(now - 15 * day, settled)).toBe(false);
   });
 
   it("limits an owner to two places a page", () => {
-    const now = 10 ** 13;
     const items = [
       ...Array.from({ length: 6 }, (_, i) => ({
         id: `big${i}`,
         owner: "big.com",
         relevance: 1 - i * 0.01,
         quality: 1,
-        firstSeenAt: 0,
+        isNew: false,
         down: false,
       })),
       {
@@ -249,11 +266,11 @@ describe("FairRank", () => {
         owner: "small.com",
         relevance: 0.5,
         quality: 0.5,
-        firstSeenAt: 0,
+        isNew: false,
         down: false,
       },
     ];
-    const ordered = order(items, now, 3).map((i) => i.id);
+    const ordered = order(items, 3).map((i) => i.id);
     expect(ordered.slice(0, 3)).toEqual(["big0", "big1", "small"]);
     expect(ordered).toHaveLength(7);
   });

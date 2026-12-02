@@ -18,7 +18,9 @@
 // 5. Relevance comes first. Quality only moves a result within 30% of its
 //    relevance, so a well-linked server never outranks a better match.
 // 6. Newcomers get a boost for their first two weeks (and the NEW badge),
-//    and no owner takes more than two places on a results page.
+//    and no owner takes more than two places on a results page. The servers
+//    MCPNow knew in the catalogue's own first two weeks are where it started,
+//    not newcomers, so none of them is new (`newCutoff`).
 // 7. Requiring sign-in is not a demerit: servers we cannot list the tools of
 //    score neutral on documentation, not zero.
 
@@ -121,14 +123,13 @@ export interface Rankable {
   owner: string;
   relevance: number;
   quality: number;
-  firstSeenAt: number;
+  isNew: boolean;
   down: boolean;
 }
 
 /** Final order: relevance first, quality within 30% of it, newcomers boosted. */
-export function score(item: Rankable, now: number): number {
-  const isNew = now - item.firstSeenAt < NEW_FOR_MS;
-  let s = item.relevance * (0.7 + 0.3 * item.quality) + (isNew ? NEW_BOOST : 0);
+export function score(item: Rankable): number {
+  let s = item.relevance * (0.7 + 0.3 * item.quality) + (item.isNew ? NEW_BOOST : 0);
   if (item.down) s *= 0.5;
   return s;
 }
@@ -137,10 +138,8 @@ export function score(item: Rankable, now: number): number {
  * Sorts by score, then keeps any one owner to `PER_OWNER_PER_PAGE` places per
  * page of `pageSize` by pushing its extras behind everyone else.
  */
-export function order<T extends Rankable>(items: T[], now: number, pageSize = 10): T[] {
-  const sorted = [...items].sort(
-    (a, b) => score(b, now) - score(a, now) || a.id.localeCompare(b.id),
-  );
+export function order<T extends Rankable>(items: T[], pageSize = 10): T[] {
+  const sorted = [...items].sort((a, b) => score(b) - score(a) || a.id.localeCompare(b.id));
   const result: T[] = [];
   let pending = sorted;
   while (pending.length > 0) {
@@ -168,4 +167,12 @@ export function order<T extends Rankable>(items: T[], now: number, pageSize = 10
   return result;
 }
 
-export const isNew = (firstSeenAt: number, now: number) => now - firstSeenAt < NEW_FOR_MS;
+/**
+ * A server first seen after this is new: within the last two weeks, and not
+ * in the catalogue's own first two weeks (`catalogueStart` is the earliest
+ * first sighting), which is MCPNow filling up rather than servers arriving.
+ */
+export const newCutoff = (now: number, catalogueStart: number) =>
+  Math.max(now - NEW_FOR_MS, catalogueStart + NEW_FOR_MS);
+
+export const isNew = (firstSeenAt: number, cutoff: number) => firstSeenAt > cutoff;

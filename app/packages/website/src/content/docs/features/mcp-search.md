@@ -33,12 +33,12 @@ A link to a server's page shows a preview card with its name, description, a few
 
 ## How results are ranked
 
-Results are ordered by relevance, then by **FairRank**, which is built so that size and marketing do not win:
+Results are ordered by relevance, then by **FairRank**, which is built so that size and marketing do not win. Your words appearing in a server's name, address or description count for more than a match in meaning, so searching for a product finds its own server first.
 
 - **Measured uptime counts most.** We check every server every few hours ourselves.
 - **Documentation counts.** Tools and parameters with descriptions score higher. Servers that need sign-in are not marked down for the tools that could not be listed.
 - **Links count per owner, not per page.** Authority is PageRank over owners (registrable domains): one vote between two owners however many servers or mentions they have, none for linking to yourself, and it is only a fifth of the score.
-- **New servers get a short boost** for 14 days.
+- **New servers get a short boost** for 14 days. Servers that were already listed when MCPNow started are not counted as new.
 - **No owner gets more than two results on a page.**
 
 The site's [About page](https://mcp-search.infrawrench.com/about) has the exact rules.
