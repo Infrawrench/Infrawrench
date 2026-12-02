@@ -1,0 +1,110 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // The dispatch Worker in front of every hosted site (README.md).
+  "name": "infrawrench-hosting-router",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-30",
+  "workers_dev": false,
+  "observability": { "enabled": true, "head_sampling_rate": 0.01 },
+
+  // Every host of the user-app zone comes here, custom hostnames included
+  // (Cloudflare for SaaS sends them through the zone's routes):
+  // https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/hostname-routing/
+  // The admin API is a custom domain of its own. Replace both placeholders
+  // before the first deploy (HOSTING_APP_DOMAIN and HOSTING_ROUTER_URL).
+  "routes": [
+    { "pattern": "*/*", "zone_name": "USER_APP_DOMAIN.example" },
+    { "pattern": "router-admin.PLATFORM_DOMAIN.example", "custom_domain": true },
+  ],
+
+  // Once a minute: the previous minute's usage and logs to the control plane.
+  "triggers": { "crons": ["* * * * *"] },
+
+  // https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/dynamic-dispatch/
+  // https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/outbound-workers/
+  "dispatch_namespaces": [
+    {
+      "binding": "DISPATCHER",
+      "namespace": "hosting",
+      "outbound": { "service": "infrawrench-hosting-outbound", "parameters": ["iw_context"] },
+    },
+  ],
+
+  "durable_objects": {
+    "bindings": [
+      { "name": "ENVIRONMENTS", "class_name": "EnvironmentRouter" },
+      { "name": "HOSTS", "class_name": "HostDirectory" },
+      { "name": "CREDENTIALS", "class_name": "CredentialStore" },
+    ],
+  },
+  // https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["EnvironmentRouter", "HostDirectory", "CredentialStore"],
+    },
+  ],
+
+  // The shared asset store (COMMON.md "Asset store layout").
+  "r2_buckets": [{ "binding": "ASSETS", "bucket_name": "infrawrench-hosting-assets" }],
+
+  // https://developers.cloudflare.com/analytics/analytics-engine/get-started/
+  "analytics_engine_datasets": [{ "binding": "USAGE", "dataset": "hosting_router" }],
+
+  "vars": {
+    // The admin API's hostname (HOSTING_ROUTER_URL's host).
+    "ADMIN_HOSTNAME": "router-admin.PLATFORM_DOMAIN.example",
+    // The control plane's base URL; usage goes to ${INGEST_URL}/api/hosting-ingest.
+    "INGEST_URL": "https://PLATFORM_DOMAIN.example",
+    // The Cloudflare account, for the Analytics Engine SQL API.
+    "ACCOUNT_ID": "CLOUDFLARE_ACCOUNT_ID",
+    // The dataset bound as USAGE, which the cron queries by name.
+    "DATASET": "hosting_router",
+  },
+
+  // Secrets (wrangler secret put, and again with --env staging):
+  //   ADMIN_TOKEN          the control plane's HOSTING_ROUTER_ADMIN_TOKEN
+  //   INGEST_TOKEN         the control plane's HOSTING_INGEST_TOKEN
+  //   CREDENTIALS_KEY      32 random bytes, base64: seals invoke credentials at rest
+  //   ANALYTICS_API_TOKEN  a Cloudflare API token with Account Analytics Read
+  //   FLEET_ROUTER_TOKEN   sent to the VM fleet as x-iw-router-token
+  // Optional var: FALLBACK_TIMEOUT_MS (default 30000).
+
+  "env": {
+    // The platform's own test bed: its own namespace, bucket, objects and
+    // dataset, so nothing a staging deploy does reaches a customer.
+    "staging": {
+      "name": "infrawrench-hosting-router-staging",
+      "routes": [
+        { "pattern": "*/*", "zone_name": "STAGING_USER_APP_DOMAIN.example" },
+        { "pattern": "router-admin.STAGING_PLATFORM_DOMAIN.example", "custom_domain": true },
+      ],
+      "triggers": { "crons": ["* * * * *"] },
+      "dispatch_namespaces": [
+        {
+          "binding": "DISPATCHER",
+          "namespace": "hosting-staging",
+          "outbound": {
+            "service": "infrawrench-hosting-outbound-staging",
+            "parameters": ["iw_context"],
+          },
+        },
+      ],
+      "durable_objects": {
+        "bindings": [
+          { "name": "ENVIRONMENTS", "class_name": "EnvironmentRouter" },
+          { "name": "HOSTS", "class_name": "HostDirectory" },
+          { "name": "CREDENTIALS", "class_name": "CredentialStore" },
+        ],
+      },
+      "r2_buckets": [{ "binding": "ASSETS", "bucket_name": "infrawrench-hosting-assets-staging" }],
+      "analytics_engine_datasets": [{ "binding": "USAGE", "dataset": "hosting_router_staging" }],
+      "vars": {
+        "ADMIN_HOSTNAME": "router-admin.STAGING_PLATFORM_DOMAIN.example",
+        "INGEST_URL": "https://STAGING_PLATFORM_DOMAIN.example",
+        "ACCOUNT_ID": "CLOUDFLARE_ACCOUNT_ID",
+        "DATASET": "hosting_router_staging",
+      },
+    },
+  },
+}

@@ -1,0 +1,88 @@
+# yaml-language-server: $schema=../../ci-runner/schema/ci.schema.json
+#
+# The hosting router's three Workers (app/packages/hosting-router): the
+# dispatch Worker, its tail Worker and its outbound Worker.
+#
+# A pull request that touches them tests the package and builds all three
+# the way a deploy would, uploading nothing (`wrangler deploy --dry-run`,
+# no credentials). Deploying is manual, from the CI tab on main: the router
+# serves every hosted site, and its wrangler.jsonc carries placeholders
+# (the user-app zone, the admin hostname, the account) that are filled in
+# before the first deploy (README.md "Deploying"). The Infrawrench CF
+# connection is lent to this repository's main branch only, so a manual run
+# on another branch fails before it starts; the job checks the branch too.
+#
+# A machine (`platform: linux`) runs both, as instances-deploy does: the
+# router imports @infrawrench/client-core through its built dist, and the
+# package's own Wrangler loads workerd for the dry run.
+name: Deploy hosting router
+
+on:
+  pull-request:
+    paths:
+      - app/packages/hosting-router/**
+      - app/packages/client-core/src/hosting/**
+      - pnpm-lock.yaml
+      - .infrawrench/ci/hosting-router-deploy.yml
+  manual: {}
+
+concurrency:
+  group: hosting-router-deploy-${{ commit.branch }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Test and build (dry run)
+    if: event == 'pull-request'
+    platform: linux
+    cache:
+      key: hosting-router-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+      restore-keys: ["hosting-router-pnpm-"]
+      paths: [/root/.cache/pnpm-store]
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    run: |
+      pnpm install --frozen-lockfile --store-dir /root/.cache/pnpm-store \
+        --filter . --filter "@infrawrench/hosting-router..."
+      pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
+      cd app/packages/hosting-router
+      pnpm test
+      for config in wrangler.outbound.jsonc wrangler.tail.jsonc wrangler.jsonc; do
+        for env in "" staging; do
+          pnpm exec wrangler deploy --dry-run --config "$config" --env "$env" --outdir "/tmp/dist/$config-$env"
+        done
+      done
+    cpus: 4
+    memory: 8GiB
+    timeout: 20m
+
+  deploy:
+    name: Deploy to Cloudflare
+    if: event == 'manual'
+    platform: linux
+    connections: [Infrawrench CF]
+    cache:
+      key: hosting-router-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+      restore-keys: ["hosting-router-pnpm-"]
+      paths: [/root/.cache/pnpm-store]
+    env:
+      BRANCH: ${{ commit.branch }}
+      WRANGLER_SEND_METRICS: "false"
+    run: |
+      if [ "$BRANCH" != main ]; then
+        echo "error: the hosting router deploys from main only (got $BRANCH)" >&2
+        exit 1
+      fi
+      pnpm install --frozen-lockfile --store-dir /root/.cache/pnpm-store \
+        --filter . --filter "@infrawrench/hosting-router..."
+      pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
+      cd app/packages/hosting-router
+      pnpm test
+      # The router's dispatch namespace binding names the outbound Worker, so
+      # it goes first; user Workers name the tail Worker at upload.
+      pnpm exec wrangler deploy --config wrangler.outbound.jsonc --env ""
+      pnpm exec wrangler deploy --config wrangler.tail.jsonc --env ""
+      pnpm exec wrangler deploy --config wrangler.jsonc --env ""
+    cpus: 4
+    memory: 8GiB
+    timeout: 20m

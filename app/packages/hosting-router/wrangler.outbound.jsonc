@@ -1,0 +1,41 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // The outbound Worker every user Worker's fetch passes through
+  // (src/outbound.ts). The router's dispatch namespace binding names it.
+  // https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/outbound-workers/
+  "name": "infrawrench-hosting-outbound",
+  "main": "src/outbound.ts",
+  "compatibility_date": "2026-10-30",
+  "workers_dev": false,
+
+  // Per script, per Cloudflare location: 1,000 requests a minute. The
+  // namespace id is any integer unique in the account.
+  // https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/
+  "ratelimits": [
+    { "name": "EGRESS_LIMIT", "namespace_id": "7301", "simple": { "limit": 1000, "period": 60 } },
+  ],
+  "analytics_engine_datasets": [{ "binding": "USAGE", "dataset": "hosting_router" }],
+
+  "vars": {
+    // Hostnames a site may not call (each with its subdomains): the platform's
+    // own domain, which covers the router's admin host. Not the user-app
+    // domain: sites calling each other is allowed.
+    "OWN_HOSTNAMES": "PLATFORM_DOMAIN.example",
+  },
+  // No secrets.
+
+  "env": {
+    "staging": {
+      "name": "infrawrench-hosting-outbound-staging",
+      "ratelimits": [
+        {
+          "name": "EGRESS_LIMIT",
+          "namespace_id": "7302",
+          "simple": { "limit": 1000, "period": 60 },
+        },
+      ],
+      "analytics_engine_datasets": [{ "binding": "USAGE", "dataset": "hosting_router_staging" }],
+      "vars": { "OWN_HOSTNAMES": "STAGING_PLATFORM_DOMAIN.example" },
+    },
+  },
+}

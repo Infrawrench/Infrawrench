@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "pnpm --filter @infrawrench/client-core build && wrangler deploy",
+    "deploy": "pnpm --filter @infrawrench/client-core build && wrangler deploy -c wrangler.outbound.jsonc --env '' && wrangler deploy -c wrangler.tail.jsonc --env '' && wrangler deploy -c wrangler.jsonc --env ''",
+    "deploy:staging": "pnpm --filter @infrawrench/client-core build && wrangler deploy -c wrangler.outbound.jsonc --env staging && wrangler deploy -c wrangler.tail.jsonc --env staging && wrangler deploy -c wrangler.jsonc --env staging",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // The tail Worker every user Worker names in `tail_consumers` (src/tail.ts):
+  // ships console output, exceptions and CPU time to Analytics Engine, where
+  // the router's minute cron picks them up.
+  // https://developers.cloudflare.com/workers/observability/logs/tail-workers/
+  "name": "infrawrench-hosting-tail",
+  "main": "src/tail.ts",
+  "compatibility_date": "2026-10-30",
+  "workers_dev": false,
+  "analytics_engine_datasets": [{ "binding": "USAGE", "dataset": "hosting_router" }],
+  // No secrets.
+
+  "env": {
+    "staging": {
+      "name": "infrawrench-hosting-tail-staging",
+      "analytics_engine_datasets": [{ "binding": "USAGE", "dataset": "hosting_router_staging" }],
+    },
+  },
+}
