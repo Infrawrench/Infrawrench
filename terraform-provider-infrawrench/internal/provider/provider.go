@@ -258,6 +258,14 @@ func (p *infrawrenchProvider) Resources(_ context.Context) []func() resource.Res
 		NewLinearIntegrationResource,
 		NewGithubIssueSettingsResource,
 		NewPrCheckRepositoryResource,
+
+		// Hosting.
+		NewHostingProjectResource,
+		NewHostingServiceResource,
+		NewHostingEnvironmentResource,
+		NewHostingRoutesResource,
+		NewHostingVariableResource,
+		NewHostingDomainResource,
 	}
 }
 
@@ -271,6 +279,9 @@ func (p *infrawrenchProvider) DataSources(_ context.Context) []func() datasource
 		NewSlackInstallationsDataSource,
 		NewMembersDataSource,
 		NewServiceDataSource,
+		NewHostingProjectDataSource,
+		NewHostingPlacementsDataSource,
+		NewHostingLocationsDataSource,
 	}
 }
 

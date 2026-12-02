@@ -4,7 +4,7 @@ description: Manage Infrawrench's own configuration as Terraform resources, incl
 sidebar_order: 7
 ---
 
-The Infrawrench Terraform provider lets you manage **Infrawrench's own configuration** in Terraform: cost allocation and reporting, monitoring, the service catalog, lifecycle governance, connected accounts and access control, and alert delivery. There are 86 resources and 8 data sources, and each one gets its own plan, drift detection and `terraform import`.
+The Infrawrench Terraform provider lets you manage **Infrawrench's own configuration** in Terraform: cost allocation and reporting, monitoring, the service catalog, lifecycle governance, connected accounts and access control, alert delivery, and Infrawrench Hosting projects. There are 92 resources and 11 data sources, and each one gets its own plan, drift detection and `terraform import`.
 
 Use it if your team already keeps infrastructure in Terraform and wants the rest of its platform setup to go through the same pull requests and reviews, with a plan that shows exactly what will change.
 
@@ -415,6 +415,14 @@ That covers [tag policy](./tag-policy-and-showback.md), [tag key settings](./tag
 
 Two resources import under something other than their own id. A [report notification](./cost-reports.md) belongs to its report, so it takes `<report-id>/<notification-id>`. A workflow schedule takes the id of its [workflow](./workflows.md).
 
+**Hosting objects** belong to their project. A hosting project imports by its id; a service, preview environment, variable or custom domain takes `<project-id>/<id>`, and an environment's routes take `<project-id>/<environment-id>`:
+
+```sh
+terraform import infrawrench_hosting_project.shop   <project-id>
+terraform import infrawrench_hosting_service.web    <project-id>/<service-id>
+terraform import infrawrench_hosting_routes.prod    <project-id>/<environment-id>
+```
+
 ### Secrets don't come back on import
 
 Some resources hold secrets that can never be read back. You can import them, but not recover the secret. After importing, put the secret back in your configuration. Where an empty credential means "keep the stored one", you can leave it out instead.
@@ -430,6 +438,7 @@ Some resources hold secrets that can never be read back. You can import them, bu
 | `infrawrench_event_subscription` | `signing_secret`, returned once   | `secret_hint`                        |
 | `infrawrench_jira_integration`   | `api_token`                       | `token_hint`                         |
 | `infrawrench_linear_integration` | `api_key`                         | `key_hint`                           |
+| `infrawrench_hosting_variable`   | `value` when `secret = true`      | `kind`, and whether one is set       |
 
 Since these values are never returned, Terraform can't detect drift on them.
 
@@ -557,18 +566,34 @@ Only use them with a state backend you'd trust with any other secret: encrypted,
 | `infrawrench_github_issue_settings`    | Filing findings as [GitHub issues](./github-issues.md): default repository, routes, labels, and the Terraform sources pull requests edit                     |
 | `infrawrench_pr_check_repository`      | [Pull request checks](./pr-checks.md) on one repository: on/off, the summary comment, the cost threshold and its conclusion, and the directories it looks in |
 
+### Hosting
+
+| Resource                          | Manages                                                                                                                    |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `infrawrench_hosting_project`     | A hosting project and its production environment: repository, production branch, location and skew window                  |
+| `infrawrench_hosting_service`     | A service in a project: shape, build, port, health check, cron schedule, placement and scaling                             |
+| `infrawrench_hosting_environment` | A preview environment that follows a branch, with its own location and skew window                                         |
+| `infrawrench_hosting_routes`      | The whole ordered route table of one environment: which host and path go to which services, with weights and fallbacks     |
+| `infrawrench_hosting_variable`    | An environment variable for a project, an environment or one service: plain, secret, or a reference to a database's output |
+| `infrawrench_hosting_domain`      | A custom hostname for an environment, with the DNS records to create for it and its verification status                    |
+
+The provider manages a project's configuration, not its deploys: pushing to the branch, the app and the [CLI](./cli.md) ship releases. Databases are set up in the app; a variable can point at one with `database_id` and `database_output`.
+
 ### Data sources
 
-| Data source                       | Reads                                                      |
-| --------------------------------- | ---------------------------------------------------------- |
-| `infrawrench_accounts`            | Connected accounts, for resolving account ids              |
-| `infrawrench_plugins`             | Available plugins, for resolving plugin ids                |
-| `infrawrench_cost_centres`        | Cost centres, including ones not managed by Terraform      |
-| `infrawrench_resources`           | Synced resources, for resolving a probe or schedule target |
-| `infrawrench_permissions`         | The permission catalogue roles and keys grant from         |
-| `infrawrench_slack_installations` | Connected Slack workspaces                                 |
-| `infrawrench_members`             | Current members and their login addresses, for alert email |
-| `infrawrench_service`             | One service by id or slug, with its current member count   |
+| Data source                       | Reads                                                                               |
+| --------------------------------- | ----------------------------------------------------------------------------------- |
+| `infrawrench_accounts`            | Connected accounts, for resolving account ids                                       |
+| `infrawrench_plugins`             | Available plugins, for resolving plugin ids                                         |
+| `infrawrench_cost_centres`        | Cost centres, including ones not managed by Terraform                               |
+| `infrawrench_resources`           | Synced resources, for resolving a probe or schedule target                          |
+| `infrawrench_permissions`         | The permission catalogue roles and keys grant from                                  |
+| `infrawrench_slack_installations` | Connected Slack workspaces                                                          |
+| `infrawrench_members`             | Current members and their login addresses, for alert email                          |
+| `infrawrench_service`             | One service by id or slug, with its current member count                            |
+| `infrawrench_hosting_project`     | One hosting project by id or slug, with its environments, services and domains      |
+| `infrawrench_hosting_placements`  | Where a hosting service can run, with each place's limits, regions and memory sizes |
+| `infrawrench_hosting_locations`   | The metros, areas and jurisdictions a hosting location can name                     |
 
 ## Good to know
 
@@ -585,11 +610,13 @@ Only use them with a state backend you'd trust with any other secret: encrypted,
 - The [alert email](./email-alerts.md) policy **goes back to `member-domains`** with no extra domains.
 - [Network flow collection](./network-costs.md) is **turned off**, because it runs queries your cloud provider bills to your account.
 
+**Destroying a hosting project takes everything with it.** Its environments, services, routes, variables and domains go with it, and its addresses stop serving. Databases Infrawrench provisioned for it are kept for seven days and then deleted; databases in your own accounts are detached, never deleted. Deleting a project or a preview environment needs `hosting:deploy`, not just `hosting:write`.
+
 **Some deletes are refused.** Saved filters and scenario models that something still uses can't be deleted, and the error names what's using them. The same goes for a role members still hold and a managed account with invoices against it. Repoint or reassign first.
 
 **Some things can't be changed in place.** A probe's linked resource, a schedule's resource and account, and a Slack channel's workspace can't be updated, so Terraform replaces the object instead. The plan says so. Read it before applying to a bastion: replacing one means a new enrollment token, and the agent has to be restarted with it.
 
-**Credentials are marked sensitive.** Export keys, account credentials, API keys, SSH private keys, bastion tokens and webhook URLs never show in plan output in plaintext. They are in state, though (see above).
+**Credentials are marked sensitive.** Export keys, account credentials, API keys, SSH private keys, bastion tokens, webhook URLs and hosting variable values never show in plan output in plaintext. They are in state, though (see above).
 
 **Billing rule amounts are in whole currency units.** Everything else in Infrawrench uses cents, but a fixed billing rule's `amount` is in dollars.
 

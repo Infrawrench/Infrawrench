@@ -15,8 +15,8 @@
 
 Manages **Infrawrench's own configuration** as code: cost allocation and
 reporting, monitoring, the service catalog, lifecycle governance, connected
-accounts and access control, and alert delivery. 86 resources and 8 data
-sources, each with its own plan, its own drift detection and a real
+accounts and access control, alert delivery, and Infrawrench Hosting projects.
+92 resources and 11 data sources, each with its own plan, its own drift detection and a real
 `terraform import`.
 
 It does **not** manage your cloud resources. Those belong to your cloud's own
@@ -251,29 +251,30 @@ permissions.
 
 ### Scopes
 
-| Objects                                                                                                                                             | Read                        | Write                                                                      |
-| --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | -------------------------------------------------------------------------- |
-| Budgets                                                                                                                                             | `budgets:read`              | `budgets:write`                                                            |
-| Cost centres, allocation rules, saved filters, reports, folders, canvases, alerts, annotations, scenario models, business metrics, managed accounts | `costs:read`                | `costs:write`                                                              |
-| Tag policy                                                                                                                                          | `resources:read`            | `org:settings:write`                                                       |
-| Billing rules, cost exports, report and canvas notifications, currency and exchange rates                                                           | `costs:read`                | `org:settings:write`                                                       |
-| Probes, SLOs, status pages, sleep schedules, log queries                                                                                            | `resources:read`            | `resources:write`                                                          |
-| Metric alerts                                                                                                                                       | `metric-alerts:read`        | `metric-alerts:write`                                                      |
-| Custom graphs                                                                                                                                       | `dashboards:read`           | `dashboards:write`                                                         |
-| Dashboard notifications                                                                                                                             | `dashboards:read`           | `org:settings:write`                                                       |
-| Network flow collection                                                                                                                             | `costs:read`                | `org:settings:write`                                                       |
-| Change freezes                                                                                                                                      | `freezes:read`              | `freezes:write`                                                            |
-| Accounts                                                                                                                                            | `accounts:read`             | `accounts:write` (credentials: `secrets:write`; delete: `accounts:delete`) |
-| Bastions                                                                                                                                            | `bastions:read`             | `bastions:write`                                                           |
-| SSH keys, SSH snippets                                                                                                                              | `ssh-keys:read`             | `ssh-keys:write`                                                           |
-| API keys                                                                                                                                            | `apikeys:read`              | `apikeys:write`                                                            |
-| Roles                                                                                                                                               | `team:read`                 | `team:role:write`                                                          |
-| Role default dashboards                                                                                                                             | `team:read`                 | `org:settings:write`                                                       |
-| Workflow schedules                                                                                                                                  | `workflows:read`            | `workflows:write`                                                          |
-| Session recording settings                                                                                                                          | `session-recordings:read`   | `session-recordings:write`                                                 |
-| Jira / Linear connections                                                                                                                           | `jira:read` / `linear:read` | `jira:write` / `linear:write`                                              |
-| GitHub issue settings                                                                                                                               | `github-issues:read`        | `org:settings:write`                                                       |
-| Alert routing, Slack channels, Teams webhooks, digest, drift / expiry / posture alert settings                                                      | `org:settings:write`        | `org:settings:write`                                                       |
+| Objects                                                                                                                                             | Read                        | Write                                                                           |
+| --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------- |
+| Budgets                                                                                                                                             | `budgets:read`              | `budgets:write`                                                                 |
+| Cost centres, allocation rules, saved filters, reports, folders, canvases, alerts, annotations, scenario models, business metrics, managed accounts | `costs:read`                | `costs:write`                                                                   |
+| Tag policy                                                                                                                                          | `resources:read`            | `org:settings:write`                                                            |
+| Billing rules, cost exports, report and canvas notifications, currency and exchange rates                                                           | `costs:read`                | `org:settings:write`                                                            |
+| Probes, SLOs, status pages, sleep schedules, log queries                                                                                            | `resources:read`            | `resources:write`                                                               |
+| Metric alerts                                                                                                                                       | `metric-alerts:read`        | `metric-alerts:write`                                                           |
+| Custom graphs                                                                                                                                       | `dashboards:read`           | `dashboards:write`                                                              |
+| Dashboard notifications                                                                                                                             | `dashboards:read`           | `org:settings:write`                                                            |
+| Network flow collection                                                                                                                             | `costs:read`                | `org:settings:write`                                                            |
+| Change freezes                                                                                                                                      | `freezes:read`              | `freezes:write`                                                                 |
+| Accounts                                                                                                                                            | `accounts:read`             | `accounts:write` (credentials: `secrets:write`; delete: `accounts:delete`)      |
+| Bastions                                                                                                                                            | `bastions:read`             | `bastions:write`                                                                |
+| SSH keys, SSH snippets                                                                                                                              | `ssh-keys:read`             | `ssh-keys:write`                                                                |
+| API keys                                                                                                                                            | `apikeys:read`              | `apikeys:write`                                                                 |
+| Roles                                                                                                                                               | `team:read`                 | `team:role:write`                                                               |
+| Role default dashboards                                                                                                                             | `team:read`                 | `org:settings:write`                                                            |
+| Workflow schedules                                                                                                                                  | `workflows:read`            | `workflows:write`                                                               |
+| Session recording settings                                                                                                                          | `session-recordings:read`   | `session-recordings:write`                                                      |
+| Jira / Linear connections                                                                                                                           | `jira:read` / `linear:read` | `jira:write` / `linear:write`                                                   |
+| GitHub issue settings                                                                                                                               | `github-issues:read`        | `org:settings:write`                                                            |
+| Alert routing, Slack channels, Teams webhooks, digest, drift / expiry / posture alert settings                                                      | `org:settings:write`        | `org:settings:write`                                                            |
+| Hosting projects, services, environments, routes, variables, domains                                                                                | `hosting:read`              | `hosting:write` (deleting a project or a preview environment: `hosting:deploy`) |
 
 Four shapes are worth noticing.
 
@@ -632,6 +633,22 @@ terraform import infrawrench_cost_canvas_notification.weekly <canvas-id>/<notifi
 terraform import infrawrench_workflow_schedule.nightly <workflow-id>
 ```
 
+**Hosting objects** live under their project, and only the project has a route
+of its own, so everything else imports under `<project-id>/<id>`. Routes are one
+table per environment and import by the environment:
+
+```sh
+terraform import infrawrench_hosting_project.shop     <project-id>
+terraform import infrawrench_hosting_service.web      <project-id>/<service-id>
+terraform import infrawrench_hosting_environment.qa   <project-id>/<environment-id>
+terraform import infrawrench_hosting_routes.prod      <project-id>/<environment-id>
+terraform import infrawrench_hosting_variable.api_key <project-id>/<variable-id>
+terraform import infrawrench_hosting_domain.www       <project-id>/<domain-id>
+```
+
+An imported secret `infrawrench_hosting_variable` has no `value` in state (see
+below), so the first plan after import sets it again from configuration.
+
 ### Secrets do not come back
 
 Several resources hold write-only material that no route returns. Importing them
@@ -650,6 +667,7 @@ stored one", leave it out.
 | `infrawrench_event_subscription` | `signing_secret`, returned once    | `secret_hint`                        |
 | `infrawrench_jira_integration`   | `api_token`                        | `token_hint`                         |
 | `infrawrench_linear_integration` | `api_key`                          | `key_hint`                           |
+| `infrawrench_hosting_variable`   | `value` when `secret = true`       | `kind`, and whether one is set       |
 
 The provider cannot detect drift on any of them. That is a property of the API
 rather than a shortcut here: the values are genuinely not returned, by design.
@@ -662,6 +680,10 @@ because the API returns it exactly once and never again. Use them only with a
 state backend you would put any other secret in — encrypted, access-controlled,
 not a local file in a repository — and prefer piping the value straight into the
 secret store that consumes it rather than into an output.
+
+`infrawrench_hosting_variable` is the other way round: a secret's `value` comes
+from configuration and is kept in state (as a sensitive attribute) because the
+server never returns it, so the same backend advice applies.
 
 ## Resources and data sources
 
@@ -782,18 +804,41 @@ secret store that consumes it rather than into an output.
 | `infrawrench_github_issue_settings`    | by org id     | Org singleton; destroy restores the defaults (filing off)       |
 | `infrawrench_pr_check_repository`      | by id         | One per repository; destroy turns its checks off                |
 
+### Hosting
+
+| Resource                          | Import                          | Notes                                                                                       |
+| --------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------- |
+| `infrawrench_hosting_project`     | by id                           | Owns its production environment (location, skew window); delete tears down what it deployed |
+| `infrawrench_hosting_service`     | by `<project_id>/<service_id>`  | Shape, build, health check, schedule, placement and scaling; renaming replaces              |
+| `infrawrench_hosting_environment` | by `<project_id>/<env_id>`      | Preview environments only; production belongs to the project                                |
+| `infrawrench_hosting_routes`      | by `<project_id>/<env_id>`      | The whole ordered table of one environment; destroy empties it                              |
+| `infrawrench_hosting_variable`    | by `<project_id>/<variable_id>` | Project-, environment- or service-scoped; secret values are write-only                      |
+| `infrawrench_hosting_domain`      | by `<project_id>/<domain_id>`   | Custom hostname; `dns_records` are the records to create; `status` follows verification     |
+
+Hosting is managed at the level of configuration, not deploys: a push to the
+branch, the app or the CLI ships a release, and this provider never does. The
+project carries its production environment because the server creates the two
+together and never deletes one without the other; a separate resource for it
+could only pretend to create or destroy it. Route ids are new on every replace,
+so state keeps the table, not the ids. Databases are not resources yet:
+provision them in the app and reference one from a variable with `database_id`
+and `database_output`.
+
 ### Data sources
 
-| Data source                       | Purpose                                              |
-| --------------------------------- | ---------------------------------------------------- |
-| `infrawrench_accounts`            | Resolve account ids for rule matches                 |
-| `infrawrench_plugins`             | Resolve valid plugin ids                             |
-| `infrawrench_cost_centres`        | Reference centres created outside Terraform          |
-| `infrawrench_resources`           | Resolve a synced resource id for a probe or schedule |
-| `infrawrench_permissions`         | The catalogue roles and API keys grant from          |
-| `infrawrench_slack_installations` | Resolve the workspace a channel belongs to           |
-| `infrawrench_members`             | Resolve member ids for alert email recipients        |
-| `infrawrench_service`             | One service by id or slug, with its member count     |
+| Data source                       | Purpose                                                                        |
+| --------------------------------- | ------------------------------------------------------------------------------ |
+| `infrawrench_accounts`            | Resolve account ids for rule matches                                           |
+| `infrawrench_plugins`             | Resolve valid plugin ids                                                       |
+| `infrawrench_cost_centres`        | Reference centres created outside Terraform                                    |
+| `infrawrench_resources`           | Resolve a synced resource id for a probe or schedule                           |
+| `infrawrench_permissions`         | The catalogue roles and API keys grant from                                    |
+| `infrawrench_slack_installations` | Resolve the workspace a channel belongs to                                     |
+| `infrawrench_members`             | Resolve member ids for alert email recipients                                  |
+| `infrawrench_service`             | One service by id or slug, with its member count                               |
+| `infrawrench_hosting_project`     | One hosting project by id or slug, with its environments, services and domains |
+| `infrawrench_hosting_placements`  | Where a hosting service can run, with limits, regions and memory sizes         |
+| `infrawrench_hosting_locations`   | The metros, areas and jurisdictions a hosting `location` can name              |
 
 ## Testing
 

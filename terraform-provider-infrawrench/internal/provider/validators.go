@@ -24,6 +24,7 @@ type (
 	validatorFloat64 = validator.Float64
 	validatorList    = validator.List
 	validatorSet     = validator.Set
+	validatorBool    = validator.Bool
 )
 
 // oneOfValidator is the enum check used throughout the schemas.

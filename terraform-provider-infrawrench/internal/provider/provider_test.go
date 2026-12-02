@@ -16,8 +16,8 @@ import (
 // is the reminder that adding a resource also means adding a row to the
 // README's table and to the docs page, neither of which any test can check.
 const (
-	wantResources   = 86
-	wantDataSources = 8
+	wantResources   = 92
+	wantDataSources = 11
 )
 
 // These are unit tests over the provider's wiring, not acceptance tests: nothing

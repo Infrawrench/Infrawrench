@@ -497,6 +497,43 @@ func specChecks() []specCheck {
 				"sshTunnel", "jumpHost", "kvBrowser",
 			},
 		},
+
+		// Infrawrench Hosting.
+		{schema: "HostingProject", value: HostingProject{}},
+		{schema: "HostingProjectCreate", value: HostingProjectCreate{}},
+		{
+			schema: "HostingProjectUpdate",
+			value:  HostingProjectUpdate{},
+			// canvas is where the app draws each node on the project's canvas,
+			// layout and nothing else. The key is optional and the provider never
+			// sends it, so a PATCH from Terraform keeps whatever layout people
+			// arranged in the app instead of fighting it on every apply.
+			ignored: []string{"canvas"},
+		},
+		{schema: "HostingProjectDetail", value: HostingProjectDetail{}},
+		{schema: "HostingProjectSummary", value: HostingProjectSummary{}},
+		{schema: "HostingProjectList", value: HostingProjectList{}},
+		{schema: "HostingService", value: HostingService{}},
+		{schema: "HostingServiceInput", value: HostingServiceInput{}},
+		{schema: "HostingScaling", value: HostingScaling{}},
+		{schema: "HostingBuildConfig", value: HostingBuildConfig{}},
+		{schema: "HostingHealthCheck", value: HostingHealthCheck{}},
+		{schema: "HostingEnvironment", value: HostingEnvironment{}},
+		{schema: "HostingEnvironmentCreate", value: HostingEnvironmentCreate{}},
+		{schema: "HostingEnvironmentUpdate", value: HostingEnvironmentUpdate{}},
+		{schema: "HostingRoute", value: HostingRoute{}},
+		{schema: "HostingRouteTarget", value: HostingRouteTarget{}},
+		{schema: "HostingTargetLimits", value: HostingTargetLimits{}},
+		{schema: "HostingRoutesReplace", value: HostingRoutesReplace{}},
+		{schema: "HostingVariable", value: HostingVariable{}},
+		{schema: "HostingVariableUpsert", value: HostingVariableUpsert{}},
+		{schema: "HostingDomain", value: HostingDomain{}},
+		{schema: "HostingDomainCreate", value: HostingDomainCreate{}},
+		{schema: "HostingRegion", value: HostingRegion{}},
+		{schema: "HostingPlacementOptions", value: HostingPlacementOptions{}},
+		{schema: "HostingMetro", value: HostingMetro{}},
+		{schema: "HostingArea", value: HostingArea{}},
+		{schema: "HostingLocations", value: HostingLocations{}},
 	}
 }
 
@@ -508,7 +545,8 @@ func specChecks() []specCheck {
 //
 // It was emptied by the 1.76.0 regeneration, which brought the paging-provider
 // schemas into the document, and again by 1.99.0, which brought in
-// NetworkFlowSettingsInput. Keeping the list and its test rather than
+// NetworkFlowSettingsInput, and once more by 1.137.0, which described the
+// Infrawrench Hosting schemas (wire_hosting.go). Keeping the list and its test rather than
 // deleting them is deliberate: the next object added ahead of a spec refresh
 // goes here, and the test then says out loud when the refresh catches up.
 var schemasKnownAbsent = []string{}
