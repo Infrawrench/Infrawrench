@@ -51,32 +51,31 @@ export async function deployTarget(
 }
 
 /**
- * A target's regions with their places. The deploy target declaration has
- * no region list today; a plugin that adds `regions` (the `RegionOption`s a
- * create form shows, with `place`) to a target gets distances and location
- * resolution here without a change to the host.
+ * A target's declared regions with their places (`DeployTargetKindDeclaration.regions`).
+ * Empty for a target that runs in one place its connection decides: such a
+ * target resolves to no region, and that is not a refusal (`targetHasRegions`).
  */
 export function targetRegions(target: DeployTargetKindDeclaration): HostingRegionCandidate[] {
-  const regions = (target as { regions?: unknown }).regions;
-  if (!Array.isArray(regions)) return [];
   const out: HostingRegionCandidate[] = [];
-  for (const region of regions as Record<string, unknown>[]) {
-    const id = typeof region["value"] === "string" ? region["value"] : region["id"];
-    const place = region["place"] as Record<string, unknown> | undefined;
-    if (typeof id !== "string" || !place) continue;
-    if (typeof place["lat"] !== "number" || typeof place["lon"] !== "number") continue;
+  for (const region of target.regions ?? []) {
+    const place = region.place;
+    if (!place) continue;
     out.push({
-      id,
-      label: typeof region["label"] === "string" ? region["label"] : id,
-      country: typeof place["country"] === "string" ? place["country"] : "",
-      lat: place["lat"],
-      lon: place["lon"],
-      metro: typeof place["metro"] === "string" ? place["metro"] : null,
-      workersPlacement:
-        typeof place["workersPlacement"] === "string" ? place["workersPlacement"] : null,
+      id: region.id,
+      label: region.label,
+      country: place.country,
+      lat: place.lat,
+      lon: place.lon,
+      metro: place.metro ?? null,
+      workersPlacement: place.workersPlacement ?? null,
     });
   }
   return out;
+}
+
+/** Whether a target says where it runs, so a placement on it needs a region. */
+export function targetHasRegions(target: DeployTargetKindDeclaration | null): boolean {
+  return (target?.regions?.length ?? 0) > 0;
 }
 
 /** The limits of a placement for a runtime of ours, or the target's declared limits. */

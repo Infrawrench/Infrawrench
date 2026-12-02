@@ -106,14 +106,29 @@ export function hostingSlug(name: string): string {
 
 /** Null when valid, otherwise why not. */
 export function validateHostingSlug(slug: string): string | null {
-  if (slug.length === 0) return "A name is required.";
-  if (slug.length > HOSTING_SLUG_MAX_LENGTH) {
+  const spelling = validateHostingServiceName(slug);
+  if (spelling) return spelling;
+  if (RESERVED_SLUGS.has(slug)) return `"${slug}" is reserved.`;
+  return null;
+}
+
+/**
+ * A service name: the slug's spelling (lowercase letters, digits and single
+ * dashes, at most 40), without the slug's reserved words. Those keep project
+ * hostnames free on the app domain, and a service is never a hostname of its
+ * own: it reaches the world only through a route, and its derived names
+ * (`hostingDeployName`, `hostingWorkerScriptName`) carry the project and a
+ * hash or a release id around it, so no service name collides with anything
+ * the platform keeps. `app.yml` and the API both ask this. Null when valid.
+ */
+export function validateHostingServiceName(name: string): string | null {
+  if (name.length === 0) return "A name is required.";
+  if (name.length > HOSTING_SLUG_MAX_LENGTH) {
     return `Use at most ${HOSTING_SLUG_MAX_LENGTH} characters.`;
   }
-  if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug)) {
+  if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) {
     return "Use lowercase letters, digits and single dashes, starting and ending with a letter or digit.";
   }
-  if (RESERVED_SLUGS.has(slug)) return `"${slug}" is reserved.`;
   return null;
 }
 

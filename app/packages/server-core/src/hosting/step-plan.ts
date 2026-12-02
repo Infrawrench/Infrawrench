@@ -54,6 +54,7 @@ import {
   oursRuntime,
   placementAccepts,
   placementLimits,
+  targetHasRegions,
   targetRegions,
 } from "./targets.js";
 import {
@@ -331,7 +332,12 @@ export async function planStep({ release, now }: StepContext): Promise<StepOutco
       for (const pair of group.pairs) {
         if (pair.placementKey !== placement.placementKey) continue;
         regions[hostingBackendKey(pair.service.id, pair.placementKey)] = placement.region;
-        if (pair.placement.kind === "account" && placement.region === null && !placement.refused) {
+        if (
+          pair.placement.kind === "account" &&
+          placement.region === null &&
+          !placement.refused &&
+          targetHasRegions(await deployTarget(pair.placement.pluginId, pair.placement.target))
+        ) {
           issues.push({
             severity: "refusal",
             subject: pair.service.name,

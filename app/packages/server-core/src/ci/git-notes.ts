@@ -82,6 +82,7 @@ import {
 import { prepareTraceEntries, type TraceEntryInput } from "../git-review/trace.js";
 import { insertTraceEntries } from "../git-review/trace-rows.js";
 import type { ProxyRun } from "./proxy.js";
+import { isHostingRun } from "./hosting-runs.js";
 import { gitBaseUrl } from "./source.js";
 
 type VersionRow = typeof gitBranchVersions.$inferSelect;
@@ -98,7 +99,9 @@ export type NotesRun = Pick<
   | "pullNumber"
   | "fromFork"
   | "terraformRunId"
->;
+> &
+  // A hosting build's or migration's (`hosting-runs.ts`) leaves no notes.
+  Partial<Pick<typeof ciRuns.$inferSelect, "dedupeKey">>;
 
 /** One job of a finished run, as far as its notes go. */
 export interface NotesJob {
@@ -277,7 +280,7 @@ async function versionOfCommit(
 /** What landing a run's notes did. */
 export interface NotesOutcome {
   /** Why nothing was written, when nothing could be. */
-  readonly skipped: "not-forge" | "no-page" | "no-version" | null;
+  readonly skipped: "not-forge" | "hosting" | "no-page" | "no-version" | null;
   readonly findings: number;
   readonly fixed: number;
   readonly carried: number;
@@ -300,6 +303,7 @@ const nothing = (skipped: NotesOutcome["skipped"]): NotesOutcome => ({
 /** Write a finished run's notes to its commit's branch page. Throws what the database throws. */
 export async function landCiNotes(run: NotesRun, jobs: readonly NotesJob[]): Promise<NotesOutcome> {
   if (!run.gitRepositoryId || run.terraformRunId) return nothing("not-forge");
+  if (isHostingRun(run)) return nothing("hosting");
   // Nothing ran and nothing was stood in for: no page to look up.
   const relevant = jobs.filter(
     (job) => job.cached || job.status === "passed" || job.status === "failed",
@@ -389,7 +393,7 @@ export async function landCiNotes(run: NotesRun, jobs: readonly NotesJob[]): Pro
  * ended whether or not its notes could be written.
  */
 export async function landRunNotes(run: NotesRun, report: ProxyRun): Promise<void> {
-  if (!run.gitRepositoryId || run.terraformRunId) return;
+  if (!run.gitRepositoryId || run.terraformRunId || isHostingRun(run)) return;
   try {
     const outcome = await landCiNotes(run, notesJobs(report));
     const wrote = outcome.findings + outcome.traceEntries + outcome.fixed + outcome.carried;

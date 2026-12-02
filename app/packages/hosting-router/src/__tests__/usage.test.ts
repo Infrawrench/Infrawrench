@@ -23,6 +23,9 @@ describe("usage queries", () => {
     expect(q.requests).toContain("quantileExactWeighted(0.95)(double2, _sample_interval)");
     expect(q.cpu).toContain("blob1 = 'cpu'");
     expect(q.egress).toContain("blob1 = 'egress'");
+    // What Workers fetch, refused requests left out.
+    expect(q.outbound).toContain("blob1 = 'outbound' AND double5 = 0");
+    expect(q.outbound).toContain("SUM(_sample_interval * double3) AS outboundBytes");
     expect(() => usageQueries(MINUTE, "x; DROP")).toThrow();
   });
 
@@ -47,6 +50,15 @@ describe("shaping the ingest batch", () => {
         },
       ],
       egress: [{ ...key, egressBytes: 500 }],
+      outbound: [
+        {
+          environmentId: E,
+          releaseId: R,
+          routeId: "",
+          placementKey: "infrawrench",
+          outboundBytes: "700",
+        },
+      ],
       cpu: [
         { ...key, cpuMs: 33.5 },
         { environmentId: E, releaseId: R, routeId: "", placementKey: "infrawrench", cpuMs: 2 },
@@ -68,6 +80,7 @@ describe("shaping the ingest batch", () => {
         p95Ms: 60,
         cpuMs: 33.5,
         egressBytes: 1500,
+        outboundBytes: 0,
       },
       {
         environmentId: E,
@@ -82,6 +95,7 @@ describe("shaping the ingest batch", () => {
         p95Ms: null,
         cpuMs: 2,
         egressBytes: 0,
+        outboundBytes: 700,
       },
     ]);
   });

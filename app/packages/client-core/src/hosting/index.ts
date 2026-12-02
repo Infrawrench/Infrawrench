@@ -1,7 +1,6 @@
 export * from "./types";
 export * from "./names";
 export * from "./locations";
-export * from "./app-config";
 export * from "./routing";
 export * from "./compile";
 export * from "./plan";
@@ -10,3 +9,5 @@ export * from "./limits";
 export * from "./metering";
 export * from "./display";
 export * from "./api";
+export * from "./mobile-helpers";
+export * from "./cli-helpers";

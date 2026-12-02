@@ -1,4 +1,5 @@
 /** Route table compilation and validation against each placement's declared limits. */
+import { hostingPathSpecificity } from "./routing";
 import { hostingPlacementKey } from "./types";
 import type {
   HostingBackend,
@@ -258,25 +259,21 @@ export function normalizeHostingWeights(weights: readonly number[]): number[] {
 }
 
 /**
- * Sort key for a path pattern, higher first: the literal part's length
- * counts double and an exact path gets one more, so `/api/x` beats `/api/*`
- * beats `/api` beats `/*`, and `/` beats `/*`.
- */
-function pathRank(path: string): number {
-  const exact = !path.endsWith("*");
-  const literal = exact ? path : path.slice(0, -1);
-  return literal.length * 2 + (exact ? 1 : 0);
-}
-
-/**
  * Most specific first: host-specific routes before host-less ones, then the
- * path's rank, then routes naming methods before routes taking every method,
- * then the route's `order`, then its key (so equal inputs sort the same).
+ * path's specificity, then routes naming methods before routes taking every
+ * method, then the route's `order`, then its key (so equal inputs sort the
+ * same).
+ *
+ * The first two keys are `matchHostingRoute`'s rank, from the same
+ * `hostingPathSpecificity`, and the matcher keeps the earlier of two equal
+ * routes, so the route it picks is always the first matching route of this
+ * order: what the table shows is what the router does. An exact path beats
+ * any prefix it overlaps (`/api` beats `/api/*` for `/api`).
  */
-function compareRoutes(a: HostingRoute, b: HostingRoute): number {
+export function compareHostingRoutes(a: HostingRoute, b: HostingRoute): number {
   const hosts = Number(b.host !== null) - Number(a.host !== null);
   if (hosts !== 0) return hosts;
-  const rank = pathRank(b.path) - pathRank(a.path);
+  const rank = hostingPathSpecificity(b.path) - hostingPathSpecificity(a.path);
   if (rank !== 0) return rank;
   const methods = Number(b.methods !== null) - Number(a.methods !== null);
   if (methods !== 0) return methods;
@@ -328,7 +325,7 @@ export function compileHostingRouteTable(input: {
   const names = new Map(input.services.map((s) => [s.id, s.name]));
   const routes: HostingCompiledRoute[] = [];
 
-  for (const route of [...input.routes].sort(compareRoutes)) {
+  for (const route of [...input.routes].sort(compareHostingRoutes)) {
     const subject = hostingRouteKey(route);
     const live: {
       serviceId: string;

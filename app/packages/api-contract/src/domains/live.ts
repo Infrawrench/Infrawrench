@@ -21,7 +21,7 @@ export const LiveTopicName = Schema.Literals(LIVE_TOPICS).annotate({
     "What to watch. `jit-requests` and `access-requests` need `access:read`, " +
     "`workflow-approvals` `workflows:read`, `change-freezes` `freezes:read`, " +
     "`account-resources` (with `accountId`) and `resource` (with `resourceId`) " +
-    "`resources:read`, and `ci-runs` `ci:read`.",
+    "`resources:read`, `ci-runs` `ci:read`, and `hosting` `hosting:read`.",
 });
 
 export const LiveTicketRequest = Schema.Struct({

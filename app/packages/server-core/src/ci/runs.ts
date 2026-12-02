@@ -102,6 +102,13 @@ import {
   tokenRefusal,
 } from "./source.js";
 import { gitCiHome } from "../git/workspace.js";
+import {
+  HOSTING_RUN_RETRY_REFUSAL,
+  hostingRunPlanRefusal,
+  hostingSecretsCode,
+  isHostingMigrationRun,
+  isHostingRun,
+} from "./hosting-runs.js";
 
 export type CiRunRow = typeof ciRuns.$inferSelect;
 
@@ -130,6 +137,8 @@ const GONE_REASON =
 /** Finished runs whose report the runners keep, with each job's output. */
 const FINISHED_WITH_REPORT: readonly CiRunStatus[] = ["passed", "failed", "cancelled"];
 const CANCELLED_BY_PERSON = "Cancelled from Infrawrench.";
+/** Why a hosting migration run waits: its secrets are read where plugin code runs. */
+const HOSTING_SECRETS_WAIT = "Waiting for the gateway to read the release's variables.";
 
 /**
  * A queued run's `next_attempt_at` has come, by the database's clock. A new
@@ -514,7 +523,15 @@ export async function dispatchRun(id: string): Promise<void> {
     .returning();
   if (!row) return;
 
-  if (!(await planAccess(row.organizationId)).paid) {
+  // A hosting build or migration is gated by hosting's plan, not CI's
+  // (`hosting-runs.ts`), and says nothing on the commit either way.
+  if (isHostingRun(row)) {
+    const refusal = await hostingRunPlanRefusal(row.organizationId);
+    if (refusal) {
+      await finish(row, "error", refusal);
+      return;
+    }
+  } else if (!(await planAccess(row.organizationId)).paid) {
     await finish(row, "error", "CI needs a paid plan.");
     await upsertCheck(row, {
       status: "completed",
@@ -550,6 +567,12 @@ export async function dispatchRun(id: string): Promise<void> {
   // the edge it waits for the gateway's pass, before spending a token on it.
   if (!row.fromFork && namesSomethingLent(row.access) && !pluginCodeAvailable()) {
     await deferToGateway(row);
+    return;
+  }
+  // A hosting migration's secrets are read through plugin code (a database's
+  // connection string), so it is sent from the gateway too.
+  if (isHostingMigrationRun(row) && !pluginCodeAvailable()) {
+    await deferToGateway(row, HOSTING_SECRETS_WAIT);
     return;
   }
 
@@ -621,6 +644,30 @@ export async function dispatchRun(id: string): Promise<void> {
     }
     body["secrets"] = terraform.secrets;
     linkedAccounts = terraform.linkedAccounts;
+  }
+
+  // A hosting migration's service variables, as run secrets (masked by the
+  // runner, never stored): read now, so only the request that runs has them.
+  // No other run is ever sent the engine's secrets.
+  if (isHostingMigrationRun(row)) {
+    const hostingDispatchSecrets = await hostingSecretsCode();
+    if (!hostingDispatchSecrets) {
+      await deferToGateway(row, HOSTING_SECRETS_WAIT);
+      return;
+    }
+    let secrets: Record<string, string> | null;
+    try {
+      secrets = await hostingDispatchSecrets(row);
+    } catch (err) {
+      await retryLater(
+        row,
+        `Could not read the release's variables: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+    if (secrets && Object.keys(secrets).length > 0) {
+      body["secrets"] = { ...((body["secrets"] as Record<string, string>) ?? {}), ...secrets };
+    }
   }
 
   // Connections, SSH keys, resources and environment files its jobs name,
@@ -849,13 +896,16 @@ async function skipRun(
 }
 
 /** Leaves a run for the gateway's `ci-cloud` pass, without counting an attempt. */
-async function deferToGateway(row: CiRunRow): Promise<void> {
+async function deferToGateway(
+  row: CiRunRow,
+  reason = "Waiting for the gateway to read what its jobs are lent.",
+): Promise<void> {
   await db
     .update(ciRuns)
     .set({
       attempts: sql`greatest(${ciRuns.attempts} - 1, 0)`,
       nextAttemptAt: dbNow,
-      statusReason: "Waiting for the gateway to read what its jobs are lent.",
+      statusReason: reason,
       updatedAt: new Date(),
     })
     .where(and(eq(ciRuns.id, row.id), eq(ciRuns.status, "queued")));
@@ -1390,7 +1440,12 @@ export async function cancelRun(organizationId: string, id: string): Promise<CiR
  * is: one waiting for approval is approved instead (a retry is never a way
  * around it), and a rejected one stays rejected.
  */
-export function retryRefusal(row: Pick<CiRunRow, "status">): string | null {
+export function retryRefusal(
+  row: Pick<CiRunRow, "status"> & Partial<Pick<CiRunRow, "dedupeKey">>,
+): string | null {
+  // The engine follows its own run by id: a retry would build what no
+  // release reads (`hosting-runs.ts`).
+  if (isHostingRun(row)) return HOSTING_RUN_RETRY_REFUSAL;
   if (CI_RETRYABLE_STATUSES.includes(row.status)) return null;
   switch (row.status) {
     case "awaiting_approval":

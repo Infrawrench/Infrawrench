@@ -32,6 +32,7 @@ import { db } from "../db/client.js";
 import { hostingReleases } from "../db/hosting-schema.js";
 import { GatewayOnlyError } from "../runtime/gateway-only.js";
 import * as push from "./push.js";
+import { engineStateOf } from "./state.js";
 import {
   badRequest,
   conflict,
@@ -166,13 +167,20 @@ export async function cancelRelease(
     )
     .returning();
   if (!row) throw conflict("The release changed; reload it.");
-  // Its build stops too; what it uploaded is removed by the prune pass.
-  if (release.buildRunId) {
-    try {
-      const { cancelRun } = await import("../ci/runs.js");
-      await cancelRun(actor.organizationId, release.buildRunId);
-    } catch {
-      // Already finished, or not cancellable: nothing to stop.
+  // Its build and its expand migrations stop too (each an ordinary CI run of
+  // this organization, `ci/hosting-runs.ts`); what it uploaded is removed by
+  // the prune pass.
+  const runIds = [release.buildRunId, engineStateOf(release.planInput)?.expandRunId].filter(
+    (id): id is string => typeof id === "string" && id.length > 0,
+  );
+  if (runIds.length > 0) {
+    const { cancelRun } = await import("../ci/runs.js");
+    for (const runId of runIds) {
+      try {
+        await cancelRun(actor.organizationId, runId);
+      } catch {
+        // Already finished, or not cancellable: nothing to stop.
+      }
     }
   }
   return toHostingRelease(row);
@@ -494,6 +502,8 @@ export async function ingestHostingBatch(batch: {
     p95Ms: number | null;
     cpuMs: number;
     egressBytes: number;
+    /** What the site's Workers fetched (router `outbound` points); billed as egress. */
+    outboundBytes?: number | undefined;
   }[];
   logs?: readonly { environmentId: string; line: HostingLogLine }[];
   instances?: readonly {

@@ -8,8 +8,21 @@
 // The outbound Worker gets `iw_context` (the parameter named in
 // wrangler.jsonc's `dispatch_namespaces[].outbound.parameters`):
 // https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/outbound-workers/
+//
+// A Worker built with static assets (Wrangler's `assets.directory`) has them
+// in the shared asset store under the release's prefix, named on the backend
+// (`assets`). A GET or HEAD is looked up there first, exactly as a `static`
+// backend looks (release prefix, then the project's shared prefix, then the
+// directory's `index.html` or `<path>.html`), and only a miss runs the
+// Worker, as Cloudflare's own asset routing does by default
+// (https://developers.cloudflare.com/workers/static-assets/routing/). With
+// `spa`, a document request that names no file gets the release's
+// `index.html` instead of the Worker; any other request still runs it, so an
+// API under the same route keeps working
+// (https://developers.cloudflare.com/workers/static-assets/routing/single-page-application/).
 
-import { BackendError, type BackendCall, type BackendDeps } from "./types";
+import { isDocument, serveStatic } from "./static";
+import { BackendError, isUpgrade, type BackendCall, type BackendDeps } from "./types";
 
 export const ROUTE_HEADER = "x-iw-route";
 
@@ -21,9 +34,39 @@ export interface OutboundContext {
   script: string;
 }
 
+/**
+ * The Worker's asset for this request, or null when it has none and the
+ * Worker should run. Reuses the static backend's lookup and answers (caching,
+ * conditional requests, ranges); a 404 from it means "no such file", which
+ * here means "ask the Worker".
+ */
+export async function workerAsset(call: BackendCall, deps: BackendDeps): Promise<Response | null> {
+  const backend = call.target.backend;
+  if (backend.kind !== "worker" || !backend.assets) return null;
+  const method = call.request.method.toUpperCase();
+  if ((method !== "GET" && method !== "HEAD") || isUpgrade(call.request)) return null;
+  const prefix = backend.assets.prefix;
+  const asStatic = (url: URL): BackendCall => ({
+    ...call,
+    url,
+    target: { ...call.target, backend: { kind: "static", prefix, spa: false } },
+  });
+  const found = await serveStatic(asStatic(call.url), deps);
+  if (found.status !== 404) return found;
+  await found.body?.cancel();
+  if (backend.assets.spa && isDocument(call.request)) {
+    const shell = await serveStatic(asStatic(new URL("/", call.url)), deps);
+    if (shell.status !== 404) return shell;
+    await shell.body?.cancel();
+  }
+  return null;
+}
+
 export async function callWorker(call: BackendCall, deps: BackendDeps): Promise<Response> {
   const backend = call.target.backend;
   if (backend.kind !== "worker") throw new Error("not a worker backend");
+  const asset = await workerAsset(call, deps);
+  if (asset) return asset;
   const context: OutboundContext = {
     organizationId: call.bundle.organizationId,
     environmentId: call.bundle.environmentId,

@@ -37,6 +37,11 @@
 // streaming, so a request is counted the moment its headers go out and a
 // client that hangs up loses only the bytes of its answer.
 //
+// `outbound` points (what a site's Workers fetch) are summed per environment
+// and release into `outboundBytes` (route "" and placement `infrawrench`,
+// since the outbound Worker knows neither), refused requests left out: they
+// moved no bytes past the outbound Worker.
+//
 // Request log lines are sampled: every 5xx, and at most
 // `REQUEST_LOG_PER_MINUTE` others per environment per minute (the isolate
 // keeps to it, and the minute's batch keeps to it across isolates). App log
@@ -139,7 +144,7 @@ function timeRange(minuteStart: number): string {
 }
 
 /**
- * The five queries for one minute. Analytics Engine SQL:
+ * The six queries for one minute. Analytics Engine SQL:
  * https://developers.cloudflare.com/analytics/analytics-engine/sql-reference/
  */
 export function usageQueries(minuteStart: number, dataset = DATASET): Record<string, string> {
@@ -160,6 +165,10 @@ export function usageQueries(minuteStart: number, dataset = DATASET): Record<str
     egress:
       `SELECT ${group}, SUM(_sample_interval * double3) AS egressBytes ` +
       `FROM ${dataset} WHERE blob1 = 'egress' AND ${w} ` +
+      `GROUP BY environmentId, releaseId, routeId, placementKey LIMIT 10000 FORMAT JSON`,
+    outbound:
+      `SELECT ${group}, SUM(_sample_interval * double3) AS outboundBytes ` +
+      `FROM ${dataset} WHERE blob1 = 'outbound' AND double5 = 0 AND ${w} ` +
       `GROUP BY environmentId, releaseId, routeId, placementKey LIMIT 10000 FORMAT JSON`,
     cpu:
       `SELECT ${group}, SUM(_sample_interval * double4) AS cpuMs ` +
@@ -216,6 +225,8 @@ export interface UsageRecord {
   p95Ms: number | null;
   cpuMs: number;
   egressBytes: number;
+  /** What the site's Workers fetched from the internet (sent and received). */
+  outboundBytes: number;
 }
 
 /** One `logs[]` record of the ingest batch. */
@@ -249,7 +260,14 @@ const LEVELS = new Set(["debug", "info", "warn", "error"]);
 /** Shapes the queries' rows into the batch the control plane ingests. */
 export function shapeIngestBatch(
   minuteStart: number,
-  rows: { requests: Row[]; egress?: Row[]; cpu: Row[]; requestLogs: Row[]; appLogs: Row[] },
+  rows: {
+    requests: Row[];
+    egress?: Row[];
+    outbound?: Row[];
+    cpu: Row[];
+    requestLogs: Row[];
+    appLogs: Row[];
+  },
 ): IngestBatch {
   const minute = new Date(minuteStart).toISOString();
   const usage = new Map<string, UsageRecord>();
@@ -268,6 +286,7 @@ export function shapeIngestBatch(
     p95Ms: null,
     cpuMs: 0,
     egressBytes: 0,
+    outboundBytes: 0,
   });
   for (const r of rows.requests) {
     if (str(r.environmentId) === "") continue;
@@ -285,6 +304,13 @@ export function shapeIngestBatch(
     const key = keyOf(r);
     const record = usage.get(key) ?? blank(r);
     record.egressBytes += Math.round(num(r.egressBytes));
+    usage.set(key, record);
+  }
+  for (const r of rows.outbound ?? []) {
+    if (str(r.environmentId) === "") continue;
+    const key = keyOf(r);
+    const record = usage.get(key) ?? blank(r);
+    record.outboundBytes += Math.round(num(r.outboundBytes));
     usage.set(key, record);
   }
   for (const r of rows.cpu) {
@@ -393,9 +419,10 @@ export async function reportMinute(input: {
   dataset?: string;
 }): Promise<{ usage: number; logs: number }> {
   const q = usageQueries(input.minuteStart, input.dataset);
-  const [requests, egress, cpu, requestLogs, appLogs] = await Promise.all([
+  const [requests, egress, outbound, cpu, requestLogs, appLogs] = await Promise.all([
     input.query(q.requests ?? ""),
     input.query(q.egress ?? ""),
+    input.query(q.outbound ?? ""),
     input.query(q.cpu ?? ""),
     input.query(q.requestLogs ?? ""),
     input.query(q.appLogs ?? ""),
@@ -403,6 +430,7 @@ export async function reportMinute(input: {
   const batch = shapeIngestBatch(input.minuteStart, {
     requests,
     egress,
+    outbound,
     cpu,
     requestLogs,
     appLogs,

@@ -19,6 +19,11 @@
       "types": "./dist/git-secret-files.d.ts",
       "import": "./dist/git-secret-files.js",
       "require": "./dist/git-secret-files.cjs"
+    },
+    "./hosting-app-config": {
+      "types": "./dist/hosting-app-config.d.ts",
+      "import": "./dist/hosting-app-config.js",
+      "require": "./dist/hosting-app-config.cjs"
     }
   },
   "main": "./dist/index.cjs",

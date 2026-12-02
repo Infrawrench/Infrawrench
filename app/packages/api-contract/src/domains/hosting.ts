@@ -1243,7 +1243,15 @@ export const HostingIngestBatch = Schema.Struct({
         p50Ms: Schema.NullOr(Num),
         p95Ms: Schema.NullOr(Num),
         cpuMs: Num,
+        /** Bytes of the responses the router sent to the internet. */
         egressBytes: Num,
+        /**
+         * Bytes of the requests the site's Workers made to the internet,
+         * through the outbound Worker (sent and received, by content length).
+         * Optional: a router from before it sends none. Billed on the
+         * `egress-bytes` meter with `egressBytes`.
+         */
+        outboundBytes: Schema.optionalKey(Num),
       }),
     ),
   ),

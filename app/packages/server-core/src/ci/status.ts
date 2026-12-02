@@ -28,6 +28,7 @@ import { ciRuns, gitCommitStatuses } from "../db/schema.js";
 import { sendFailedChecksToAgentsQuietly } from "../git/ci-failures-to-agent.js";
 import { markReadyWhereChecksPassQuietly } from "../git/ready-when-checks-pass.js";
 import { checkName, type CheckUpdate } from "./checks.js";
+import { isHostingRun } from "./hosting-runs.js";
 import {
   jobCheckFingerprint,
   jobCheckKey,
@@ -162,6 +163,11 @@ export interface RunStatusTarget {
    * never `Infrawrench CI / <event>` or a job's.
    */
   terraformRunId?: string | null | undefined;
+  /**
+   * A hosting build's or migration's (`hosting-runs.ts`): it writes no
+   * status at all, so a deploy's build never reads as the commit's CI.
+   */
+  dedupeKey?: string | null | undefined;
 }
 
 /** And what its jobs' statuses need. */
@@ -184,7 +190,7 @@ async function write(
   target: RunStatusTarget,
   status: Pick<GitCommitStatus, "context" | "state" | "description">,
 ): Promise<void> {
-  if (!target.gitRepositoryId) return;
+  if (!target.gitRepositoryId || isHostingRun(target)) return;
   await writer({
     repositoryId: target.gitRepositoryId,
     sha: target.sha,
@@ -197,6 +203,7 @@ async function write(
 /** Commit statuses on git.infrawrench.com. */
 export const gitStatusPublisher: StatusPublisher = {
   async run(target, update) {
+    if (isHostingRun(target)) return;
     if (target.terraformRunId) {
       try {
         // Loaded here: `terraform.ts` reads this module's writer.
@@ -219,7 +226,7 @@ export const gitStatusPublisher: StatusPublisher = {
   },
 
   async jobs(target, groups) {
-    if (target.terraformRunId) return;
+    if (target.terraformRunId || isHostingRun(target)) return;
     const next = { ...target.jobChecks };
     let changed = false;
     for (const group of groups.slice(0, MAX_JOB_CHECKS)) {
@@ -255,7 +262,7 @@ export const gitStatusPublisher: StatusPublisher = {
   },
 
   async abandonJobs(target, reason) {
-    if (target.terraformRunId) return;
+    if (target.terraformRunId || isHostingRun(target)) return;
     for (const [key, known] of Object.entries(target.jobChecks)) {
       if (known.sent.startsWith("completed") || !known.context) continue;
       try {

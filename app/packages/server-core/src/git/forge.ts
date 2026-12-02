@@ -10,7 +10,7 @@
  * client-core's `git-names.ts`, which both use, and whether a slug is taken
  * is the unique index's answer, never a check before the insert.
  */
-import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, notLike, sql } from "drizzle-orm";
 import {
   GIT_NAME_MAX_LENGTH,
   gitForgeUrl,
@@ -22,6 +22,7 @@ import {
   type GitForgeVisibility,
 } from "@infrawrench/client-core";
 
+import { HOSTING_BUILD_RUN_PREFIX, HOSTING_MIGRATION_RUN_PREFIX } from "../ci/hosting-runs.js";
 import { gitBaseUrl } from "../ci/source.js";
 import { db } from "../db/client.js";
 import { organizations } from "../db/core-schema.js";
@@ -226,6 +227,9 @@ export async function listGitForgeRepositories(
         // A branch page's run is on `pull/<n>`, so this leaves those out.
         eq(ciRuns.branch, gitRepositories.defaultBranch),
         ne(ciRuns.status, "skipped"),
+        // A hosting release's build or migration is not the repository's CI.
+        notLike(ciRuns.dedupeKey, `${HOSTING_BUILD_RUN_PREFIX}%`),
+        notLike(ciRuns.dedupeKey, `${HOSTING_MIGRATION_RUN_PREFIX}%`),
       ),
     )
     .orderBy(ciRuns.gitRepositoryId, desc(ciRuns.createdAt));

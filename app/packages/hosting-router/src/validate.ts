@@ -15,7 +15,7 @@ export const CREDENTIAL_KEY = /^[A-Za-z0-9._:-]{1,200}$/;
 export const MAX_BUNDLE_BYTES = 1_500_000;
 
 /** Invoke protocols the router implements. */
-export const INVOKE_PROTOCOLS = new Set(["aws-lambda"]);
+export const INVOKE_PROTOCOLS = new Set(["aws-lambda", "bearer-http"]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -42,10 +42,23 @@ function httpsOrigin(value: unknown): boolean {
 export function backendProblem(backend: unknown, projectId: string): string | null {
   if (!isRecord(backend)) return "a backend is not an object";
   switch (backend.kind) {
-    case "worker":
-      return typeof backend.script === "string" && /^[A-Za-z0-9_-]{1,63}$/.test(backend.script)
+    case "worker": {
+      if (typeof backend.script !== "string" || !/^[A-Za-z0-9_-]{1,63}$/.test(backend.script)) {
+        return "a worker backend's script is not a script name";
+      }
+      // Its assets, when it has any, are read like a static backend's: only
+      // from under this project's releases.
+      const assets = backend.assets;
+      if (assets === undefined || assets === null) return null;
+      return isRecord(assets) &&
+        typeof assets.prefix === "string" &&
+        assets.prefix.startsWith(`p/${projectId}/r/`) &&
+        assets.prefix.endsWith("/") &&
+        !assets.prefix.includes("..") &&
+        (assets.spa === undefined || typeof assets.spa === "boolean")
         ? null
-        : "a worker backend's script is not a script name";
+        : `a worker backend's assets are not under p/${projectId}/r/`;
+    }
     case "static":
       return typeof backend.prefix === "string" &&
         backend.prefix.startsWith(`p/${projectId}/r/`) &&
@@ -69,6 +82,7 @@ export function backendProblem(backend: unknown, projectId: string): string | nu
       if (typeof backend.protocol !== "string" || !INVOKE_PROTOCOLS.has(backend.protocol)) {
         return `the router does not implement invoke protocol ${String(backend.protocol)}`;
       }
+      if (backend.protocol === "bearer-http") return bearerProblem(backend);
       return httpsOrigin(backend.endpoint) &&
         typeof backend.region === "string" &&
         typeof backend.resource === "string" &&
@@ -80,6 +94,51 @@ export function backendProblem(backend: unknown, projectId: string): string | nu
     default:
       return `unknown backend kind ${String(backend.kind)}`;
   }
+}
+
+/** Header names a backend may set: a token, never a forwarding or router header. */
+const HEADER_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const RESERVED_HEADERS = new Set([
+  "host",
+  "connection",
+  "content-length",
+  "transfer-encoding",
+  "upgrade",
+  "cookie",
+  "traceparent",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+]);
+
+function settableHeader(name: unknown): boolean {
+  return (
+    typeof name === "string" &&
+    HEADER_NAME.test(name) &&
+    !RESERVED_HEADERS.has(name) &&
+    !name.startsWith("x-iw-") &&
+    !name.startsWith("cf-")
+  );
+}
+
+/** A `bearer-http` backend: an https origin, a credential key, and headers it may set. */
+function bearerProblem(backend: Record<string, unknown>): string | null {
+  if (!httpsOrigin(backend.endpoint)) return "a bearer-http backend needs an https endpoint";
+  if (typeof backend.credentialKey !== "string" || !CREDENTIAL_KEY.test(backend.credentialKey)) {
+    return "a bearer-http backend needs a credential key";
+  }
+  if (backend.tokenHeader !== undefined && !settableHeader(backend.tokenHeader)) {
+    return "a bearer-http backend's tokenHeader is not a header it may set";
+  }
+  if (backend.headers !== undefined) {
+    if (!isRecord(backend.headers)) return "a bearer-http backend's headers are not an object";
+    for (const [name, value] of Object.entries(backend.headers)) {
+      if (!settableHeader(name) || typeof value !== "string" || /[\r\n]/.test(value)) {
+        return `a bearer-http backend may not set the header ${name.slice(0, 64)}`;
+      }
+    }
+  }
+  return null;
 }
 
 function targetProblem(target: unknown, projectId: string): string | null {

@@ -47,20 +47,20 @@ Secure; SameSite=Lax`. Not `HttpOnly`, so a framework can read which release it 
 
 ### Backends
 
-| Kind     | How                                                                                                                                                                                                                                                                                                        |
-| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `worker` | `DISPATCHER.get(script, {}, { limits: { cpuMs, subRequests }, outbound: { iw_context } })` with the bundle's `workerLimits`. The request carries `x-iw-route` for the tail Worker. A missing script is 502.                                                                                                |
-| `static` | R2 `ASSETS`: the release prefix, then `p/<projectId>/shared/`, then `<path>/index.html` and `<path>.html` for a path without an extension, then (with `spa`) the release's `index.html` for a document, then the release's `404.html` (404) or the router's 404. Conditionals (304, 412) and ranges (206). |
-| `vm`     | `${origin}${path}${search}` with `x-iw-service`, `x-iw-release` and `x-iw-router-token` (`FLEET_ROUTER_TOKEN`).                                                                                                                                                                                            |
-| `http`   | `${origin}${path}${search}`; with a `hostHeader`, `https://<hostHeader><path>` with `cf.resolveOverride` naming the origin (see "Limits").                                                                                                                                                                 |
-| `invoke` | `aws-lambda`: Lambda's Invoke API signed with SigV4 (WebCrypto, `src/sigv4.ts`) under the credentials stored for `credentialKey`, sending an HTTP API payload 2.0 event and mapping back `statusCode`, `headers`, `multiValueHeaders`, `cookies`, `body` and `isBase64Encoded`.                            |
+| Kind     | How                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker` | `DISPATCHER.get(script, {}, { limits: { cpuMs, subRequests }, outbound: { iw_context } })` with the bundle's `workerLimits`. The request carries `x-iw-route` for the tail Worker. A missing script is 502.                                                                                                                                                                                                                                                                                              |
+| `static` | R2 `ASSETS`: the release prefix, then `p/<projectId>/shared/`, then `<path>/index.html` and `<path>.html` for a path without an extension, then (with `spa`) the release's `index.html` for a document, then the release's `404.html` (404) or the router's 404. Conditionals (304, 412) and ranges (206).                                                                                                                                                                                               |
+| `vm`     | `${origin}${path}${search}` with `x-iw-service`, `x-iw-release` and `x-iw-router-token` (`FLEET_ROUTER_TOKEN`).                                                                                                                                                                                                                                                                                                                                                                                          |
+| `http`   | `${origin}${path}${search}`; with a `hostHeader`, `https://<hostHeader><path>` with `cf.resolveOverride` naming the origin (see "Limits").                                                                                                                                                                                                                                                                                                                                                               |
+| `invoke` | `aws-lambda`: Lambda's Invoke API signed with SigV4 (WebCrypto, `src/sigv4.ts`) under the credentials stored for `credentialKey`, sending an HTTP API payload 2.0 event and mapping back `statusCode`, `headers`, `multiValueHeaders`, `cookies`, `body` and `isBase64Encoded`. `bearer-http`: a plain HTTPS request to `endpoint` with `Bearer <token>` (the token stored for `credentialKey`) in `tokenHeader` (default `authorization`) plus constant `headers`; streams and WebSockets pass through. |
 
 Caching for `static`: files from the shared prefix, and files whose name carries a hash (a run of 8
 or more letters and digits with at least one of each before the extension), are
 `public, max-age=31536000, immutable`; everything else, HTML included, is
 `public, max-age=0, must-revalidate` with its ETag.
 
-WebSockets pass through for `worker`, `vm` and `http`. `invoke` and `static` answer 426, as does a
+WebSockets pass through for `worker`, `vm`, `http` and `invoke` with `bearer-http`. `invoke` with `aws-lambda` and `static` answer 426, as does a
 route whose declared `limits.websockets` is false.
 
 ## Admin API
@@ -68,16 +68,16 @@ route whose declared `limits.websockets` is false.
 Only on `ADMIN_HOSTNAME`, only with `Authorization: Bearer <ADMIN_TOKEN>` (SHA-256 digests compared
 without stopping early). A user host never reaches it: the hostname is checked before anything else.
 
-| Method and path                                      | Body                                       | Answer                                                                            |
-| ---------------------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------- |
-| `PUT /__iw/admin/bundles/:environmentId`             | `HostingRouterBundle`                      | 204; its hosts point at it, hosts it dropped stop resolving                       |
-| `GET /__iw/admin/bundles/:environmentId`             | none                                       | 200 bundle, or 404                                                                |
-| `DELETE /__iw/admin/bundles/:environmentId`          | none                                       | 204; its hosts answer 404                                                         |
-| `PUT /__iw/admin/credentials/:credentialKey`         | `DeployRouterCredentials`                  | 204; sealed with AES-256-GCM under `CREDENTIALS_KEY` (the key as additional data) |
-| `DELETE /__iw/admin/credentials/:credentialKey`      | none                                       | 204                                                                               |
-| `POST /__iw/admin/assets/missing`                    | `{ "keys": string[] }` (at most 1000)      | `{ "missing": string[] }`                                                         |
-| `PUT /__iw/admin/assets/<key...>`                    | the file; `content-type`, `content-length` | 204                                                                               |
-| `DELETE /__iw/admin/assets?prefix=p/<projectId>/...` | none                                       | 204, every key under the prefix                                                   |
+| Method and path                                      | Body                                                              | Answer                                                                            |
+| ---------------------------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `PUT /__iw/admin/bundles/:environmentId`             | `HostingRouterBundle`                                             | 204; its hosts point at it, hosts it dropped stop resolving                       |
+| `GET /__iw/admin/bundles/:environmentId`             | none                                                              | 200 bundle, or 404                                                                |
+| `DELETE /__iw/admin/bundles/:environmentId`          | none                                                              | 204; its hosts answer 404                                                         |
+| `PUT /__iw/admin/credentials/:credentialKey`         | `DeployRouterCredentials` (keys, or `{ bearerToken, expiresAt }`) | 204; sealed with AES-256-GCM under `CREDENTIALS_KEY` (the key as additional data) |
+| `DELETE /__iw/admin/credentials/:credentialKey`      | none                                                              | 204                                                                               |
+| `POST /__iw/admin/assets/missing`                    | `{ "keys": string[] }` (at most 1000)                             | `{ "missing": string[] }`                                                         |
+| `PUT /__iw/admin/assets/<key...>`                    | the file; `content-type`, `content-length`                        | 204                                                                               |
+| `DELETE /__iw/admin/assets?prefix=p/<projectId>/...` | none                                                              | 204, every key under the prefix                                                   |
 
 A bundle is checked before it is stored: for this environment, version 1, a table for the current
 release, every backend usable (a static prefix under its own project, HTTPS origins with no path,

@@ -44,6 +44,7 @@ import {
 import { db } from "../db/client.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { hostingDatabases, hostingVariables } from "../db/hosting-schema.js";
+import { resources } from "../db/schema.js";
 import { upsertCreatedResource } from "../created-resource.js";
 import { loadPlugins, getPlugin } from "../plugin-loader.js";
 import { holdSecretWrites, setLiteralSecretState } from "../secret-states.js";
@@ -248,6 +249,42 @@ async function platformAccount(
   return account ? { organizationId: org, accountId: account.id } : null;
 }
 
+/**
+ * The id an attached database records: the resource row's own id
+ * (`{accountId}:{resourceTypeId}:{externalId}`), which is what the plugin
+ * client's `getResource` and `resolveOutput` take. The picker may send either
+ * that id or the provider's own (`externalId`), so both are looked up among the
+ * account's live resources of the type, and anything else is refused rather
+ * than recorded for the engine to fail on later.
+ */
+export async function attachedResource(
+  organizationId: string,
+  accountId: string,
+  input: Pick<HostingDatabaseCreateInput, "pluginId" | "resourceTypeId" | "resourceId">,
+): Promise<string> {
+  const picked = input.resourceId?.trim();
+  if (!picked) throw badRequest("Pick the database to attach.");
+  const rows = await db
+    .select({ id: resources.id })
+    .from(resources)
+    .where(
+      and(
+        eq(resources.organizationId, organizationId),
+        eq(resources.accountId, accountId),
+        eq(resources.pluginId, input.pluginId),
+        eq(resources.resourceTypeId, input.resourceTypeId),
+        isNull(resources.deletedAt),
+        or(eq(resources.id, picked), eq(resources.externalId, picked)),
+      ),
+    )
+    .limit(5);
+  // An exact row id wins; an external id has to name one resource.
+  const exact = rows.find((r) => r.id === picked);
+  if (exact) return exact.id;
+  if (rows.length === 1) return rows[0]!.id;
+  throw badRequest("That database is not one of this account's resources.");
+}
+
 export async function createDatabaseNode(
   actor: HostingActor,
   projectId: string,
@@ -301,9 +338,11 @@ export async function createDatabaseNode(
       throw badRequest("Pick one of your connected accounts for the database.");
     }
     accountId = input.accountId;
-    if (input.source === "attached" && !input.resourceId)
-      throw badRequest("Pick the database to attach.");
   }
+  const attachedResourceId =
+    input.source === "attached"
+      ? await attachedResource(actor.organizationId, accountId!, input)
+      : null;
 
   let row: HostingDatabaseRow;
   try {
@@ -321,7 +360,7 @@ export async function createDatabaseNode(
           accountId,
           provisioningAccountId,
           resourceTypeId: input.resourceTypeId,
-          resourceId: input.source === "attached" ? (input.resourceId ?? null) : null,
+          resourceId: attachedResourceId,
           region: null,
           previewStrategy: input.previewStrategy ?? "shared",
           status: "creating",

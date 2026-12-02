@@ -1,0 +1,9 @@
+{
+  "reads": [
+    {
+      "files": ["hosting-runtime/crates/iwh-proto/tests/fixtures/ingest-batch.json"],
+      "from": ["src/__tests__/hosting-ingest-fixture.test.ts"],
+      "why": "Decodes the VM fleet's ingest report fixture, which the Rust end writes, with HostingIngestBatch so the two ends cannot drift."
+    }
+  ]
+}

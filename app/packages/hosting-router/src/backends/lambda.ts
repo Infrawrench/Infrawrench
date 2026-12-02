@@ -14,7 +14,7 @@
 // without calling; responses are buffered, so there is no streaming and no
 // WebSocket (426).
 
-import type { RouterCredentials } from "../credentials";
+import { isBearerCredentials, type RouterCredentials } from "../credentials";
 import { signAwsRequest } from "../sigv4";
 import { BackendError, isUpgrade, type BackendCall, type BackendDeps } from "./types";
 
@@ -227,7 +227,7 @@ export async function callLambda(call: BackendCall, deps: BackendDeps): Promise<
     throw new BackendError(413, "the request body is too large");
 
   const credentials: RouterCredentials | null = await deps.credentials(backend.credentialKey);
-  if (credentials === null)
+  if (credentials === null || isBearerCredentials(credentials))
     throw new BackendError(503, "the function's credentials are not available");
 
   const now = deps.now();

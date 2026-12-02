@@ -62,6 +62,7 @@ import {
   type RouterAdmin,
 } from "./router-admin.js";
 import { releaseScope, updateRelease, type ReleaseScope } from "./scope.js";
+import { deployTarget, targetHasRegions } from "./targets.js";
 import { engineStateOf, type EngineState } from "./state.js";
 import { releasePairs, type ReleasePair } from "./step-plan.js";
 import type { StepContext, StepOutcome } from "./steps.js";
@@ -95,8 +96,15 @@ export function backendOf(
   if (row.status !== "ready") return null;
   const h = row.handle;
   switch (row.runtime) {
-    case "workers":
-      return typeof h["script"] === "string" ? { kind: "worker", script: h["script"] } : null;
+    case "workers": {
+      if (typeof h["script"] !== "string") return null;
+      // Its assets, uploaded to the release's prefix (`uploadAssets`): the
+      // router answers a request for one before running the Worker.
+      const prefix = h["assetsPrefix"];
+      return typeof prefix === "string"
+        ? { kind: "worker", script: h["script"], assets: { prefix, spa: h["assetsSpa"] === true } }
+        : { kind: "worker", script: h["script"] };
+    }
     case "static":
       return typeof h["prefix"] === "string"
         ? { kind: "static", prefix: h["prefix"], spa: h["spa"] === true }
@@ -112,6 +120,22 @@ export function backendOf(
       if (!invoke) return null;
       if (invoke.protocol === "http") {
         return { kind: "http", origin: invoke.origin, hostHeader: invoke.hostHeader };
+      }
+      if (invoke.protocol === "bearer-http") {
+        // An HTTPS origin with a token: nothing to sign, so no region or resource.
+        return typeof h["credentialKey"] === "string"
+          ? {
+              kind: "invoke",
+              protocol: invoke.protocol,
+              endpoint: invoke.endpoint,
+              region: "",
+              resource: "",
+              qualifier: null,
+              credentialKey: h["credentialKey"],
+              ...(invoke.headers ? { headers: invoke.headers } : {}),
+              ...(invoke.tokenHeader ? { tokenHeader: invoke.tokenHeader } : {}),
+            }
+          : null;
       }
       return typeof h["credentialKey"] === "string"
         ? {
@@ -375,6 +399,7 @@ export function liveUploaders(deps: { router?: RouterAdmin } = {}): Uploaders {
         main_module?: unknown;
         compatibility_date?: unknown;
         compatibility_flags?: unknown;
+        assets_spa?: unknown;
       };
       const modules: WorkerModule[] = files
         .filter((f) => f.path.startsWith("worker/"))
@@ -421,7 +446,19 @@ export function liveUploaders(deps: { router?: RouterAdmin } = {}): Uploaders {
           usesDatabase ? [{ workersPlacement: null, weight: 1 }] : [],
         ),
       });
-      return { kind: "ready", handle: { script, assets: assets.length > 0 } };
+      return {
+        kind: "ready",
+        handle: {
+          script,
+          assets: assets.length > 0,
+          ...(assets.length > 0
+            ? {
+                assetsPrefix: releaseAssetPrefix(scope.project.id, release.id),
+                assetsSpa: meta.assets_spa === true,
+              }
+            : {}),
+        },
+      };
     },
 
     async static({ release, scope, artifact }) {
@@ -485,7 +522,13 @@ export function liveUploaders(deps: { router?: RouterAdmin } = {}): Uploaders {
     async target({ release, scope, pair, artifact, row, region }) {
       if (pair.placement.kind !== "account")
         return { kind: "failed", message: "Not an account placement." };
-      if (!region) return { kind: "failed", message: "No region resolved for this placement." };
+      // A target that declares no regions runs where its connection decides.
+      if (
+        !region &&
+        targetHasRegions(await deployTarget(pair.placement.pluginId, pair.placement.target))
+      ) {
+        return { kind: "failed", message: "No region resolved for this placement." };
+      }
       const account = await accountClient(release.organizationId, pair.placement.accountId);
       const env = await serviceVariables(release, scope.environment, pair.service.id);
       const version = await requireMethod(
@@ -493,7 +536,7 @@ export function liveUploaders(deps: { router?: RouterAdmin } = {}): Uploaders {
         "deployVersion",
       )({
         target: pair.placement.target,
-        region,
+        region: region ?? "",
         name: hostingDeployName({
           projectSlug: scope.project.slug,
           environmentName: scope.environment.name,

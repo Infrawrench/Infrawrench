@@ -21,6 +21,7 @@ import {
   priceHostingUsage,
   setHostingStep,
   validateHostingScaling,
+  validateHostingServiceName,
   validateHostingSlug,
   validateHostingVariableName,
   type HostingRelease,
@@ -48,6 +49,17 @@ describe("names", () => {
     expect(validateHostingSlug("-a")).not.toBeNull();
     expect(validateHostingSlug("a".repeat(41))).not.toBeNull();
     expect(validateHostingSlug("api")).not.toBeNull();
+  });
+
+  it("validates service names as slugs without the reserved words", () => {
+    for (const name of ["web", "api", "www", "app", "admin", "static", "my-api-2"]) {
+      expect(validateHostingServiceName(name)).toBeNull();
+    }
+    for (const name of ["", "Web", "a--b", "-a", "a-", "a_b", "a.b", "a".repeat(41)]) {
+      expect(validateHostingServiceName(name)).not.toBeNull();
+      // The slug refuses whatever the service name refuses, with the same words.
+      expect(validateHostingSlug(name)).toBe(validateHostingServiceName(name));
+    }
   });
 
   it("validates variable names", () => {

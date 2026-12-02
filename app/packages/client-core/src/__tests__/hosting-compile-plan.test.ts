@@ -9,6 +9,7 @@ import {
   hostingPlanInputOf,
   hostingPlanRefused,
   hostingRouteKey,
+  matchHostingRoute,
   normalizeHostingWeights,
   summarizeHostingPlan,
   validateHostingPath,
@@ -301,8 +302,71 @@ describe("compileHostingRouteTable", () => {
       table.routes.map(
         (r) => `${r.host ?? ""}${r.path}${r.methods ? ` ${r.methods.join(",")}` : ""}`,
       ),
-    ).toEqual(["admin.example.com/*", "/api/live", "/api/* POST", "/api/*", "/api", "/", "/*"]);
+    ).toEqual(["admin.example.com/*", "/api/live", "/api", "/", "/api/* POST", "/api/*", "/*"]);
     expect(table).toMatchObject({ version: 1, environmentId: "e1", releaseId: "rel" });
+  });
+
+  it("orders the table so the router's choice is always the first route that matches", () => {
+    // Overlapping routes on every key the two rank by: host, exact against
+    // prefix (including `/api` against `/api/*`, which both answer `/api`),
+    // prefix length, methods and order.
+    const routes = [
+      route({ path: "/*", order: 0 }),
+      route({ path: "/*", order: 1 }),
+      route({ path: "/api/*" }),
+      route({ path: "/api/*", methods: ["POST"] }),
+      route({ path: "/api" }),
+      route({ path: "/api/" }),
+      route({ path: "/api/v1/*" }),
+      route({ path: "/api/v1/users" }),
+      route({ path: "/" }),
+      route({ path: "/api/*", host: "admin.example.com" }),
+      route({ path: "/*", host: "admin.example.com", methods: ["GET"] }),
+      route({ path: "/admin", host: "admin.example.com" }),
+    ];
+    const { table } = compileHostingRouteTable({
+      environmentId: "e1",
+      releaseId: "rel",
+      routes,
+      services: SERVICES,
+      backends,
+      limits: LIMITS,
+    });
+    expect(table.routes).toHaveLength(routes.length);
+    const hosts = ["example.com", "admin.example.com", "ADMIN.example.com:443"];
+    const paths = [
+      "/",
+      "/api",
+      "/api/",
+      "/api/x",
+      "/api/v1",
+      "/api/v1/",
+      "/api/v1/users",
+      "/admin",
+      "/x",
+    ];
+    let checked = 0;
+    for (const host of hosts) {
+      for (const path of paths) {
+        for (const method of ["GET", "POST", "delete"]) {
+          const request = { host, path, method };
+          const first = table.routes.find((r) => matchHostingRoute([r], request) !== null) ?? null;
+          expect(
+            matchHostingRoute(table.routes, request)?.id ?? null,
+            `${method} ${host}${path}`,
+          ).toBe(first?.id ?? null);
+          if (first) checked++;
+        }
+      }
+    }
+    expect(checked).toBe(hosts.length * paths.length * 3);
+    // An exact path beats the prefix that also answers it.
+    const api = matchHostingRoute(table.routes, {
+      host: "example.com",
+      path: "/api",
+      method: "POST",
+    });
+    expect(api?.path).toBe("/api");
   });
 
   it("normalises weights, drops targets with no backend, and compiles the fallback and limits", () => {

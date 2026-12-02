@@ -12,10 +12,13 @@ export default defineConfig({
   // hosts that tunnel accounts (server-core, the desktop main process) should load.
   // `git-secret-files` likewise: the CLI's Git filter and the forge read YAML
   // there, and nothing else should pull the parser in through the barrel.
+  // `hosting-app-config` (hosting's `app.yml`) for the same reason.
   entry: {
     index: "src/index.ts",
     "tunnel-form": "src/tunnel-form.ts",
     "git-secret-files": "src/git-secret-files.ts",
+    // `.infrawrench/app.yml` (hosting), read only by the deploy engine.
+    "hosting-app-config": "src/hosting-app-config.ts",
   },
   format: ["esm", "cjs"],
   dts: true,

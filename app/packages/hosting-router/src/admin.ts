@@ -18,6 +18,7 @@ import type { HostingRouterBundle } from "@infrawrench/client-core";
 import { authorised } from "./auth";
 import type { AssetBucket } from "./bindings";
 import {
+  credentialsOf,
   credentialsProblem,
   sealCredentials,
   type CredentialVault,
@@ -174,13 +175,11 @@ async function credentials(
   }
   const why = credentialsProblem(body);
   if (why !== null) return problem(400, why);
-  const v = body as Record<string, unknown>;
-  const sealed = await sealCredentials(deps.credentialsKey, credentialKey, {
-    accessKeyId: v.accessKeyId as string,
-    secretAccessKey: v.secretAccessKey as string,
-    sessionToken: (v.sessionToken as string | null) ?? null,
-    expiresAt: v.expiresAt as string,
-  });
+  const sealed = await sealCredentials(
+    deps.credentialsKey,
+    credentialKey,
+    credentialsOf(body as Record<string, unknown>),
+  );
   await deps.vault.put(credentialKey, sealed);
   deps.forgetCredentials(credentialKey);
   return new Response(null, { status: 204 });

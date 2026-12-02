@@ -5,7 +5,8 @@
  * of the release it promotes. See `./build` for the generated pipeline.
  */
 import { and, eq } from "drizzle-orm";
-import { HOSTING_APP_CONFIG_PATH, hostingPlacementKey } from "@infrawrench/client-core";
+import { hostingPlacementKey } from "@infrawrench/client-core";
+import { HOSTING_APP_CONFIG_PATH } from "@infrawrench/client-core/hosting-app-config";
 import { db } from "../db/client.js";
 import { hostingReleases } from "../db/hosting-schema.js";
 import {

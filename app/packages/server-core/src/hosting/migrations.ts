@@ -9,16 +9,16 @@
  * migration, in the service's build directory, with the service's
  * variables as `${{ secrets.<NAME> }}` (masked by the runner). The values
  * reach the runner through `hostingDispatchSecrets`, which CI's dispatch
- * has to call for a run whose dedupe key starts with `hosting-migrate:`
- * (named in the engine's report); until it does, a migration sees no
- * variables. `migrate:`/`contract:` are read from `app.yml` once
- * client-core's parser accepts them.
+ * calls for a run whose dedupe key starts with `hosting-migrate:`, and for
+ * no other (`ci/hosting-runs.ts`). The commands are each service's
+ * `migrate:` and `contract:` in `app.yml`.
  */
 import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { ciRuns } from "../db/ci-schema.js";
 import { hostingReleases } from "../db/hosting-schema.js";
 import { buildProgress, pipelineValueProblem, startBuildRun } from "./build.js";
+import { HOSTING_MIGRATION_RUN_PREFIX } from "../ci/hosting-runs.js";
 import { GIT_SOURCE_INSTALLATION_ID, gitOwnerKey } from "../ci/source.js";
 import type { DesiredService } from "./desired.js";
 import { releaseScope, updateRelease } from "./scope.js";
@@ -31,7 +31,7 @@ export const MIGRATION_POLL_MS = 15_000;
 
 /** The dedupe key of a release's migration run, by phase. */
 export const migrationDedupeKey = (releaseId: string, phase: "expand" | "contract"): string =>
-  `hosting-migrate:${phase}:${releaseId}`;
+  `${HOSTING_MIGRATION_RUN_PREFIX}${phase}:${releaseId}`;
 
 const SECRET_NAME = /^[A-Z_][A-Z0-9_]{0,99}$/;
 

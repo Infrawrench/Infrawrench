@@ -17,6 +17,8 @@ const configured = !!process.env["DATABASE_URL"];
 const suffix = randomUUID().slice(0, 8);
 const org = `test-org-hosting-${suffix}`;
 const actor = { organizationId: org, userId: null, displayName: "test" };
+const otherOrg = `test-org-hosting-other-${suffix}`;
+const owner = `acme-${suffix}`;
 const location = { kind: "area" as const, area: "western-europe", jurisdiction: null };
 const ours = { kind: "infrawrench" as const };
 
@@ -34,7 +36,18 @@ describe.skipIf(!configured)("the hosting store", () => {
     process.env["HOSTING_APP_DOMAIN"] ??= "apps.example.test";
     process.env["ENCRYPTION_MASTER_KEY"] ??= Buffer.alloc(32, 5).toString("base64");
     const { db, schema } = await modules();
-    await db.insert(schema.organizations).values({ id: org, displayName: "Hosting test" });
+    await db.insert(schema.organizations).values([
+      { id: org, displayName: "Hosting test" },
+      { id: otherOrg, displayName: "Hosting test (other)" },
+    ]);
+    // The forge namespace `acme-<suffix>` is this organisation's.
+    await db.insert(schema.gitNamespaces).values({
+      id: `ns-${suffix}`,
+      slug: owner,
+      slugLower: owner,
+      kind: "org",
+      organizationId: org,
+    });
   });
 
   afterAll(async () => {
@@ -43,6 +56,7 @@ describe.skipIf(!configured)("the hosting store", () => {
     const { eq } = await import("drizzle-orm");
     // Every hosting table cascades from the organisation.
     await db.delete(schema.organizations).where(eq(schema.organizations.id, org));
+    await db.delete(schema.organizations).where(eq(schema.organizations.id, otherOrg));
   });
 
   it("creates a project, its services, a preview and a checked route table", async () => {
@@ -52,7 +66,7 @@ describe.skipIf(!configured)("the hosting store", () => {
     const detail = await store.createHostingProject(actor, {
       name: "Shop",
       slug: `shop-${suffix}`,
-      repository: "acme/shop",
+      repository: `${owner}/shop`,
       location,
     });
     const projectId = detail.project.id;
@@ -172,5 +186,56 @@ describe.skipIf(!configured)("the hosting store", () => {
     }>;
     expect(rows.filter((r) => r.kind === "environment")).toHaveLength(2);
     expect(rows.filter((r) => r.kind === "domain")).toHaveLength(2);
+  });
+
+  it("deploys a repository only into the organisation that owns its namespace", async () => {
+    const { db, schema, store } = await modules();
+    const { eq } = await import("drizzle-orm");
+    const { enqueuePushDeploys } = await import("../../hosting/push");
+    const other = { organizationId: otherOrg, userId: null, displayName: "other" };
+
+    // Another organisation cannot claim this organisation's repository...
+    await expect(
+      store.createHostingProject(other, {
+        name: "Thief",
+        slug: `thief-${suffix}`,
+        repository: `${owner}/shop`,
+        location,
+      }),
+    ).rejects.toMatchObject({ kind: "bad-request" });
+    // ...nor a repository in a namespace nobody (or a person) owns.
+    await expect(
+      store.createHostingProject(actor, {
+        name: "Nowhere",
+        slug: `nowhere-${suffix}`,
+        repository: `nobody-${suffix}/shop`,
+        location,
+      }),
+    ).rejects.toMatchObject({ kind: "bad-request" });
+
+    // A row written past the store (an older project) still gets no pushes.
+    const stray = `stray-${suffix}`;
+    const own = await store.createHostingProject(other, { name: "Stray", slug: stray, location });
+    await db
+      .update(schema.hostingProjects)
+      .set({ repository: `${owner}/shop` })
+      .where(eq(schema.hostingProjects.id, own.project.id));
+    await enqueuePushDeploys({
+      repository: `${owner.toUpperCase()}/shop`,
+      branch: "main",
+      commitSha: "a".repeat(40),
+      commitMessage: null,
+      pusher: null,
+    });
+    const strayReleases = await db
+      .select()
+      .from(schema.hostingReleases)
+      .where(eq(schema.hostingReleases.projectId, own.project.id));
+    expect(strayReleases).toHaveLength(0);
+    const ownReleases = await db
+      .select()
+      .from(schema.hostingReleases)
+      .where(eq(schema.hostingReleases.organizationId, org));
+    expect(ownReleases.some((r) => r.commitSha === "a".repeat(40))).toBe(true);
   });
 });

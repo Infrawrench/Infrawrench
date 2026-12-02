@@ -8,7 +8,7 @@ import {
   HOSTING_SERVICE_SHAPES,
   defaultHostingScaling,
   validateHostingScaling,
-  HOSTING_SLUG_MAX_LENGTH,
+  validateHostingServiceName,
   type HostingBuildConfig,
   type HostingHealthCheck,
   type HostingLocation,
@@ -167,26 +167,16 @@ async function serviceValues(
   };
 }
 
-/** The slug's spelling (`validateHostingSlug`), without its reserved words. */
-const SERVICE_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
-
 /**
- * A service name follows the slug's spelling but not its reserved words:
- * those keep project hostnames free for the platform, and a service is never
- * a hostname of its own, so `api` and `www` are fine service names.
+ * A service name, by client-core's `validateHostingServiceName`: the rule
+ * `app.yml` is parsed by, so the API and the file agree on what a name is.
  */
-function checkServiceName(name: string | undefined): string {
+export function checkServiceName(name: string | undefined): string {
   if (name === undefined) throw badRequest("Name is required");
   const trimmed = name.trim();
   if (!trimmed) throw badRequest("Name is required");
-  if (trimmed.length > HOSTING_SLUG_MAX_LENGTH) {
-    throw badRequest(`Name: use at most ${HOSTING_SLUG_MAX_LENGTH} characters`);
-  }
-  if (!SERVICE_NAME.test(trimmed)) {
-    throw badRequest(
-      "Name: use lowercase letters, digits and single dashes, starting and ending with a letter or digit",
-    );
-  }
+  const problem = validateHostingServiceName(trimmed);
+  if (problem) throw badRequest(`Name: ${problem}`);
   return trimmed;
 }
 

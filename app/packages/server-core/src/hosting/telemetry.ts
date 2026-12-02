@@ -65,6 +65,14 @@ export function logLineId(
 
 const finite = (n: number) => (Number.isFinite(n) && n > 0 ? n : 0);
 
+/**
+ * A usage record's bytes to the internet: what the router answered with plus
+ * what the site's Workers fetched through the outbound Worker (`outboundBytes`,
+ * absent from a router that predates it). Both are the `egress-bytes` meter.
+ */
+const egressOf = (u: { egressBytes: number; outboundBytes?: number | undefined }) =>
+  finite(u.egressBytes) + finite(u.outboundBytes ?? 0);
+
 /** Usage rows merged by their key, so one insert never names a row twice (Postgres refuses that). */
 export function mergeUsage(
   usage: NonNullable<HostingBatch["usage"]>,
@@ -92,7 +100,7 @@ export function mergeUsage(
         p50Ms: u.p50Ms,
         p95Ms: u.p95Ms,
         cpuMs: finite(u.cpuMs),
-        egressBytes: finite(u.egressBytes),
+        egressBytes: egressOf(u),
       });
       continue;
     }
@@ -102,7 +110,7 @@ export function mergeUsage(
     prior.errors = (prior.errors ?? 0) + finite(u.errors);
     prior.durationMsTotal = (prior.durationMsTotal ?? 0) + finite(u.durationMsTotal);
     prior.cpuMs = (prior.cpuMs ?? 0) + finite(u.cpuMs);
-    prior.egressBytes = (prior.egressBytes ?? 0) + finite(u.egressBytes);
+    prior.egressBytes = (prior.egressBytes ?? 0) + egressOf(u);
     prior.p50Ms = max(prior.p50Ms, u.p50Ms);
     prior.p95Ms = max(prior.p95Ms, u.p95Ms);
     if (u.releaseId) prior.releaseId = u.releaseId;

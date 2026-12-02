@@ -18,6 +18,8 @@
  *     scaling: { policy: fluid, min: 0, max: 10, concurrency: 50, memory: 512, cpus: 0.5 }
  *     on: aws/prod            # a connected account by name, optionally /target; omitted: ours
  *     location: frankfurt
+ *     migrate: npm run db:migrate    # expand: run before the release uploads
+ *     contract: npm run db:contract  # held while an older release is pinned
  * routes:
  *   - path: /api/*
  *     host: shop.example.com
@@ -48,7 +50,11 @@ import {
 } from "./compile";
 import { findHostingLocationId } from "./locations";
 import { defaultHostingScaling } from "./limits";
-import { validateHostingSlug, validateHostingVariableName } from "./names";
+import {
+  validateHostingServiceName,
+  validateHostingSlug,
+  validateHostingVariableName,
+} from "./names";
 import { validateCronExpression } from "../cron";
 import {
   HOSTING_DATABASE_KINDS,
@@ -98,6 +104,8 @@ const SERVICE_KEYS = [
   "scaling",
   "on",
   "location",
+  "migrate",
+  "contract",
 ];
 const SCALING_KEYS = ["policy", "min", "max", "concurrency", "memory", "cpus"];
 const ROUTE_KEYS = [
@@ -348,6 +356,25 @@ function readScaling(
   return out;
 }
 
+/**
+ * A migration command. It runs in a generated CI pipeline, whose runner reads
+ * `${{ ... }}` as an expression, and is one line of a shell script.
+ */
+function readMigration(value: unknown, path: string, problems: Problems): string | null {
+  const text = readString(value, path, problems);
+  if (text === null) return null;
+  if (text.includes("${{")) {
+    problems.add(path, "A migration command may not contain ${{; read variables as $NAME.");
+    return null;
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(text)) {
+    problems.add(path, "A migration command may not contain control characters.");
+    return null;
+  }
+  return text;
+}
+
 function readService(value: unknown, path: string, problems: Problems): ServiceConfig {
   const empty: ServiceConfig = {
     build: null,
@@ -390,7 +417,7 @@ function readService(value: unknown, path: string, problems: Problems): ServiceC
   if (healthCheck !== null && !healthCheck.startsWith("/")) {
     problems.add(childPath(path, "healthCheck"), "A health check is a path starting with /.");
   }
-  return {
+  const service: ServiceConfig = {
     build: readRepoPath(value.build, childPath(path, "build"), problems),
     shape,
     command: readString(value.command, childPath(path, "command"), problems),
@@ -404,6 +431,12 @@ function readService(value: unknown, path: string, problems: Problems): ServiceC
     on: readPlacementRef(value.on, childPath(path, "on"), problems, true),
     location: readLocation(value.location, childPath(path, "location"), problems),
   };
+  // Present only when written, like a route's requirements.
+  const migrate = readMigration(value.migrate, childPath(path, "migrate"), problems);
+  if (migrate !== null) service.migrate = migrate;
+  const contract = readMigration(value.contract, childPath(path, "contract"), problems);
+  if (contract !== null) service.contract = contract;
+  return service;
 }
 
 function readMethods(value: unknown, path: string, problems: Problems): string[] | null {
@@ -564,7 +597,7 @@ export function parseHostingAppConfig(yaml: string): {
     if (entries.length === 0) problems.add("services", "At least one service is needed.");
     for (const [name, value] of entries) {
       const path = childPath("services", name);
-      const nameProblem = validateHostingSlug(name);
+      const nameProblem = validateHostingServiceName(name);
       if (nameProblem) problems.add(path, `Service name "${name}": ${nameProblem}`);
       services[name] = readService(value, path, problems);
       serviceNames.add(name);
@@ -687,6 +720,8 @@ export function serializeHostingAppConfig(config: HostingAppConfig): string {
       scaling: scaling && Object.keys(scaling).length > 0 ? scaling : null,
       on: service.on,
       location: service.location,
+      migrate: service.migrate,
+      contract: service.contract,
     });
   }
   const routes = config.routes.map((route) =>

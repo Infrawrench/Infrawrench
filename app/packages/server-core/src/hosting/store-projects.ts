@@ -37,6 +37,7 @@ import {
   hostingVariables,
 } from "../db/hosting-schema.js";
 import { beginProjectTeardown, type HostingActor } from "./engine.js";
+import { repositoryOwnerOrganization } from "./push.js";
 import {
   badRequest,
   checkLocation,
@@ -108,6 +109,23 @@ export function checkRepository(repository: string | null): string | null {
     );
   }
   return `${owner}/${name}`;
+}
+
+/**
+ * `checkRepository`, and the repository's namespace must be this
+ * organisation's on the forge: a project can never claim (and receive the
+ * pushes of) a repository another organisation or a person owns.
+ */
+export async function checkOwnRepository(
+  organizationId: string,
+  repository: string | null,
+): Promise<string | null> {
+  const checked = checkRepository(repository);
+  if (checked === null) return null;
+  if ((await repositoryOwnerOrganization(checked)) !== organizationId) {
+    throw badRequest("Repository must be in this organization's namespace on the forge");
+  }
+  return checked;
 }
 
 export function checkBranch(branch: string, what = "Branch"): string {
@@ -334,7 +352,7 @@ export async function createHostingProject(
   const slug = input.slug !== undefined ? input.slug.trim() : hostingSlug(name);
   const slugProblem = validateHostingSlug(slug);
   if (slugProblem) throw badRequest(slugProblem);
-  const repository = checkRepository(input.repository ?? null);
+  const repository = await checkOwnRepository(organizationId, input.repository ?? null);
   const productionBranch = checkBranch(input.productionBranch ?? "main", "Production branch");
   const location = checkLocation(input.location);
 
@@ -397,7 +415,9 @@ export async function updateHostingProject(
   const current = await requireProject(actor.organizationId, projectId);
   const patch: Partial<typeof hostingProjects.$inferInsert> = { updatedAt: new Date() };
   if (input.name !== undefined) patch.name = checkName(input.name, "Name");
-  if (input.repository !== undefined) patch.repository = checkRepository(input.repository);
+  if (input.repository !== undefined) {
+    patch.repository = await checkOwnRepository(actor.organizationId, input.repository);
+  }
   if (input.canvas !== undefined) patch.canvas = checkCanvas(input.canvas);
   const branch =
     input.productionBranch !== undefined

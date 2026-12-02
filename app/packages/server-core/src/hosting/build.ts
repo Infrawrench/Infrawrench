@@ -7,7 +7,8 @@
  *
  * - a Wrangler config (`wrangler.toml`, `.json`, `.jsonc`): `worker-bundle`,
  *   a `.tar.gz` of `wrangler deploy --dry-run --outdir` plus `iw-worker.json`
- *   (main module, compatibility date and flags) and the assets directory;
+ *   (main module, compatibility date and flags, and whether the assets are a
+ *   single-page app: `assets.not_found_handling`) and the assets directory;
  * - `shape: static`, or a build that leaves a static output directory and
  *   no server: `static-assets`, a `.tar.gz` of the output;
  * - a Dockerfile: `container-image`, `docker save` of the built image;
@@ -29,6 +30,7 @@ import { db } from "../db/client.js";
 import { ciRuns } from "../db/ci-schema.js";
 import type { HostingReleaseArtifact } from "../db/hosting-schema.js";
 import { downloadLink, type ProxyDownload } from "../ci/downloads.js";
+import { HOSTING_BUILD_RUN_PREFIX } from "../ci/hosting-runs.js";
 import { proxyJson, type ProxyRun } from "../ci/proxy.js";
 import { GIT_SOURCE_INSTALLATION_ID, gitOwnerKey } from "../ci/source.js";
 import type { DesiredService } from "./desired.js";
@@ -143,9 +145,10 @@ if (json !== null) {
   const str = (k) => { const m = new RegExp("^" + k + "\\s*=\\s*\"([^\"]*)\"", "m").exec(top); return m ? m[1] : undefined; };
   const flags = /^compatibility_flags\s*=\s*\[([^\]]*)\]/m.exec(top);
   const assets = /^\[assets\][^\[]*?directory\s*=\s*"([^"]*)"/m.exec(toml);
+  const notFound = /^\[assets\][^\[]*?not_found_handling\s*=\s*"([^"]*)"/m.exec(toml);
   cfg = { main: str("main"), compatibility_date: str("compatibility_date"),
     compatibility_flags: flags ? flags[1].split(",").map((s) => s.trim().replace(/^"|"$/g, "")).filter(Boolean) : [],
-    assets: assets ? { directory: assets[1] } : undefined };
+    assets: assets ? { directory: assets[1], not_found_handling: notFound ? notFound[1] : undefined } : undefined };
 }
 const files = fs.readdirSync(path.join(out, "worker"), { recursive: true }).map(String)
   .filter((f) => fs.statSync(path.join(out, "worker", f)).isFile());
@@ -156,6 +159,7 @@ fs.writeFileSync(path.join(out, "iw-worker.json"), JSON.stringify({
   main_module: main,
   compatibility_date: cfg.compatibility_date ?? new Date().toISOString().slice(0, 10),
   compatibility_flags: cfg.compatibility_flags ?? [],
+  assets_spa: Boolean(cfg.assets && cfg.assets.not_found_handling === "single-page-application"),
 }));
 if (cfg.assets && cfg.assets.directory) fs.cpSync(cfg.assets.directory, path.join(out, "assets"), { recursive: true });
 NODE
@@ -219,7 +223,9 @@ export function hostingBuildPipeline(input: {
     if (env["IW_PATH"]!.split("/").includes("..")) {
       problems.push(`${service.name}: the build path leaves the repository`);
     }
-    lines.push(`  ${service.name}:`);
+    // Quoted: a service may be called `null`, `true` or `1e3`, which YAML
+    // would read as something other than a job id.
+    lines.push(`  ${q(service.name)}:`);
     lines.push(`    name: ${q(`build ${service.name}`)}`);
     lines.push("    platform: linux");
     lines.push("    timeout: 30m");
@@ -267,8 +273,9 @@ export function hostingBuildRun(input: {
   };
 }
 
-/** Marks a CI run as a hosting build: `ci/status.ts` and git notes should skip these. */
-export const hostingBuildDedupeKey = (releaseId: string): string => `hosting:${releaseId}`;
+/** Marks a CI run as a hosting build: CI posts nothing on the commit for it (`ci/hosting-runs.ts`). */
+export const hostingBuildDedupeKey = (releaseId: string): string =>
+  `${HOSTING_BUILD_RUN_PREFIX}${releaseId}`;
 
 /**
  * Record the build run (once per release: the dedupe key) and send it.

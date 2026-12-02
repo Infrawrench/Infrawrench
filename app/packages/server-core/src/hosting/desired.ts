@@ -11,10 +11,10 @@
  * any, else the environment's rows; with none at all, `/*` goes to the first
  * service that serves requests.
  */
+import { parseHostingAppConfig } from "@infrawrench/client-core/hosting-app-config";
 import {
   defaultHostingScaling,
   hostingRouteKey,
-  parseHostingAppConfig,
   type HostingAppConfig,
   type HostingBuildConfig,
   type HostingHealthCheck,
@@ -39,7 +39,7 @@ export interface DesiredService {
   location: HostingLocation | null;
   /**
    * The service's expand migration, run once per release before upload
-   * (`migrate:` in `app.yml`, once client-core's parser takes it).
+   * (`migrate:` in the commit's `app.yml`; a project's rows carry none).
    */
   migrate: string | null;
   /** Its contract migration, held until no older release is pinned (`contract:`). */
@@ -95,13 +95,12 @@ function routeFromRow(row: HostingRouteRow): HostingRoute {
   };
 }
 
-/** `migrate:` or `contract:` from a service's spec, when the parser carries it. */
+/** `migrate:` or `contract:` from a service's spec (the parser trims and checks it). */
 function commandOf(
   spec: HostingAppConfig["services"][string],
   key: "migrate" | "contract",
 ): string | null {
-  const value = (spec as { migrate?: unknown; contract?: unknown })[key];
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+  return spec[key] ?? null;
 }
 
 /** A default route when nothing routes: `/*` to the first service that serves requests. */

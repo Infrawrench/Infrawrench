@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
-  defaultHostingScaling,
   hostingAppConfigFromProject,
   parseHostingAppConfig,
   serializeHostingAppConfig,
+} from "../hosting-app-config";
+import {
+  defaultHostingScaling,
   type HostingDatabase,
   type HostingEnvironment,
   type HostingProject,
@@ -43,6 +45,8 @@ services:
     scaling: { policy: persistent, min: 1, max: 4, concurrency: 80, memory: 1Gi, cpus: 1 }
     on: aws/prod
     location: frankfurt
+    migrate: pnpm db:migrate
+    contract: pnpm db:contract
   nightly:
     build: jobs
     shape: cron
@@ -156,8 +160,13 @@ describe("parseHostingAppConfig", () => {
       },
       on: "aws/prod",
       location: "frankfurt",
+      migrate: "pnpm db:migrate",
+      contract: "pnpm db:contract",
     });
     expect(config?.services.nightly?.schedule).toBe("0 3 * * *");
+    // Absent, not null: a service without migrations has neither key.
+    expect(config?.services.nightly).not.toHaveProperty("migrate");
+    expect(config?.services.nightly).not.toHaveProperty("contract");
     expect(config?.routes[0]).toEqual({
       path: "/api/*",
       host: "shop.example.com",
@@ -278,6 +287,28 @@ databases:
     ]) {
       expect(paths, path).toContain(path);
     }
+  });
+
+  it("refuses a migration command the generated pipeline could not carry", () => {
+    expect(problemPaths("services:\n  web:\n    migrate: 'echo ${{ secrets.X }}'\n")).toEqual([
+      "services.web.migrate",
+    ]);
+    expect(problemPaths('services:\n  web:\n    contract: "a\\u0007b"\n')).toEqual([
+      "services.web.contract",
+    ]);
+    expect(problemPaths("services:\n  web:\n    migrate: [a]\n")).toEqual(["services.web.migrate"]);
+    expect(problemPaths("services:\n  web:\n    contract: ''\n")).toEqual([
+      "services.web.contract",
+    ]);
+  });
+
+  it("names services by the service rule, which keeps no reserved words", () => {
+    expect(parseHostingAppConfig("services:\n  api: {}\n  www: {}\n").problems).toEqual([]);
+    expect(problemPaths("services:\n  Web: {}\n")).toEqual(["services.Web"]);
+    // Databases keep the slug's reserved words.
+    expect(problemPaths("services:\n  web: {}\ndatabases:\n  api: { kind: postgres }\n")).toEqual([
+      "databases.api",
+    ]);
   });
 
   it("requires at least one service", () => {

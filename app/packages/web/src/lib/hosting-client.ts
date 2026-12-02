@@ -185,14 +185,13 @@ export function createWebHostingClient(orgId: string): HostingClient {
         await apiGet<
           Array<{
             id: string;
-            externalId: string | null;
             displayName: string;
             resourceTypeId: string;
           }>
         >(`/api/org/${org}/accounts/${encodeURIComponent(accountId)}/resources`)
       ).map((r) => ({
-        // The provider's own id is what a hosting database records.
-        id: r.externalId ?? r.id,
+        // The resource's own id, which the plugin client reads it by.
+        id: r.id,
         displayName: r.displayName,
         resourceTypeId: r.resourceTypeId,
       })),

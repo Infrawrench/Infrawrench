@@ -1,4 +1,5 @@
-// Short-lived credentials for `invoke` backends, sealed at rest.
+// Short-lived credentials for `invoke` backends, sealed at rest: keys an
+// `aws-lambda` backend signs with, or the token a `bearer-http` backend sends.
 //
 // The admin API seals a `DeployRouterCredentials` with AES-256-GCM under
 // `CREDENTIALS_KEY` (32 random bytes, base64) before it reaches the
@@ -7,12 +8,31 @@
 // `v1.<iv>.<ciphertext>`. An isolate keeps an opened credential at most 60 s
 // and never past 60 s before it expires.
 
-export interface RouterCredentials {
+/** Keys an `aws-lambda` backend signs with. */
+export interface SigningCredentials {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken: string | null;
   /** ISO 8601. */
   expiresAt: string;
+  bearerToken?: never;
+}
+
+/** The token a `bearer-http` backend sends as it is. */
+export interface BearerCredentials {
+  bearerToken: string;
+  /** ISO 8601. */
+  expiresAt: string;
+  accessKeyId?: never;
+  secretAccessKey?: never;
+  sessionToken?: never;
+}
+
+/** A `DeployRouterCredentials` (plugin-base): keys or a bearer token. */
+export type RouterCredentials = SigningCredentials | BearerCredentials;
+
+export function isBearerCredentials(value: RouterCredentials): value is BearerCredentials {
+  return typeof value.bearerToken === "string";
 }
 
 /** A WebCrypto key (named this way: the package's types have no DOM `SecretKey`). */
@@ -92,6 +112,16 @@ export async function openCredentials(
 export function credentialsProblem(value: unknown): string | null {
   if (typeof value !== "object" || value === null) return "not an object";
   const v = value as Record<string, unknown>;
+  if (v.bearerToken !== undefined) {
+    if (typeof v.bearerToken !== "string" || v.bearerToken === "") return "bearerToken is empty";
+    if (v.accessKeyId !== undefined || v.secretAccessKey !== undefined) {
+      return "credentials are either keys or a bearer token, not both";
+    }
+    if (typeof v.expiresAt !== "string" || Number.isNaN(Date.parse(v.expiresAt))) {
+      return "expiresAt is not a date";
+    }
+    return null;
+  }
   if (typeof v.accessKeyId !== "string" || v.accessKeyId === "") return "accessKeyId is missing";
   if (typeof v.secretAccessKey !== "string" || v.secretAccessKey === "") {
     return "secretAccessKey is missing";
@@ -103,6 +133,22 @@ export function credentialsProblem(value: unknown): string | null {
     return "expiresAt is not a date";
   }
   return null;
+}
+
+/**
+ * The credentials in a body that passed {@link credentialsProblem}, with
+ * nothing else it carried.
+ */
+export function credentialsOf(v: Record<string, unknown>): RouterCredentials {
+  if (typeof v.bearerToken === "string") {
+    return { bearerToken: v.bearerToken, expiresAt: v.expiresAt as string };
+  }
+  return {
+    accessKeyId: v.accessKeyId as string,
+    secretAccessKey: v.secretAccessKey as string,
+    sessionToken: (v.sessionToken as string | null) ?? null,
+    expiresAt: v.expiresAt as string,
+  };
 }
 
 /** Where sealed values live (the credential Durable Objects). */

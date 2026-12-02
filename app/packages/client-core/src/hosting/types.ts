@@ -495,14 +495,30 @@ export interface HostingDeployPlan {
 /** How the router reaches one backend. Everything the Worker needs and nothing secret. */
 export type HostingBackend =
   /** A user Worker in our dispatch namespace (one script per release). */
-  | { kind: "worker"; script: string }
+  | {
+      kind: "worker";
+      script: string;
+      /**
+       * The Worker's static assets in the shared asset store, when its build
+       * had any: a GET or HEAD that names one is answered from the store (the
+       * release prefix, then the project's shared prefix) and everything else
+       * runs the Worker. `spa`: a document request that names no file gets
+       * the release's `index.html` (Wrangler's `single-page-application`).
+       */
+      assets?: { prefix: string; spa?: boolean } | null;
+    }
   /** Hashed and static assets of a release, from the shared asset store. */
   | { kind: "static"; prefix: string; spa: boolean }
   /** Our VM fleet, through the site's tunnel hostname. */
   | { kind: "vm"; origin: string; service: string; release: string }
   /** A plugin's target the router calls over HTTPS (Cloud Run, Fly, their Workers). */
   | { kind: "http"; origin: string; hostHeader: string | null }
-  /** A plugin's target the router invokes with signed requests (Lambda). */
+  /**
+   * A plugin's target the router invokes with short-lived credentials: signed
+   * requests (`aws-lambda`), or a bearer token on an HTTPS origin
+   * (`bearer-http`, where `endpoint` is the origin and `region`, `resource`
+   * and `qualifier` are empty).
+   */
   | {
       kind: "invoke";
       /** The plugin's invoke protocol, e.g. `aws-lambda`. The router implements each it knows. */
@@ -513,6 +529,10 @@ export type HostingBackend =
       qualifier: string | null;
       /** Key under which the control plane publishes short-lived credentials. */
       credentialKey: string;
+      /** `bearer-http`: constant headers added to every request. Nothing secret. */
+      headers?: Readonly<Record<string, string>>;
+      /** `bearer-http`: the header the token goes in, lowercase; `authorization` when absent. */
+      tokenHeader?: string;
     };
 
 export interface HostingCompiledTarget {
@@ -607,6 +627,16 @@ export interface HostingAppConfig {
         scaling: Partial<HostingScaling> | null;
         on: string | null;
         location: string | null;
+        /**
+         * `migrate:`: the expand migration, a command run in the service's
+         * build directory before the release uploads (additive changes only).
+         */
+        migrate?: string | null;
+        /**
+         * `contract:`: the contract migration (removing what older releases
+         * still read), held while any older release is pinned.
+         */
+        contract?: string | null;
       }
     >
   >;

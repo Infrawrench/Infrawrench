@@ -19,6 +19,7 @@ import {
 } from "@infrawrench/client-core";
 import { db } from "../db/client.js";
 import { isUniqueViolation } from "../db/errors.js";
+import { gitNamespaces } from "../db/git-schema.js";
 import {
   hostingDomains,
   hostingEnvironments,
@@ -311,6 +312,26 @@ export function pushAction(input: {
 const MAX_BRANCH_LENGTH = 200;
 
 /**
+ * The Infrawrench organisation that owns a forge repository's namespace
+ * (`owner` of `owner/name`), or null when the namespace is a person's or does
+ * not exist. Hosting only ever deploys a repository into the organisation
+ * that owns it.
+ */
+export async function repositoryOwnerOrganization(
+  repository: string,
+  tx: HostingTx = db,
+): Promise<string | null> {
+  const owner = repository.split("/")[0]?.toLowerCase();
+  if (!owner) return null;
+  const [row] = await tx
+    .select({ organizationId: gitNamespaces.organizationId })
+    .from(gitNamespaces)
+    .where(and(eq(gitNamespaces.slugLower, owner), eq(gitNamespaces.kind, "org")))
+    .limit(1);
+  return row?.organizationId ?? null;
+}
+
+/**
  * A push to a forge repository, from the forge's event handling. Runs inside
  * the forge's Worker too, so it only reads and writes rows: it records
  * `building` releases (and creates or removes a preview environment) and the
@@ -328,11 +349,16 @@ export async function enqueuePushDeploys(input: {
   if (!branch || branch.length > MAX_BRANCH_LENGTH) return;
   const commitSha = input.commitSha?.toLowerCase() ?? null;
   if (commitSha !== null && !SHA.test(commitSha)) return;
+  // Only the organisation that owns the repository's namespace deploys it: a
+  // project anywhere else naming the same `owner/name` gets nothing.
+  const owner = await repositoryOwnerOrganization(input.repository);
+  if (owner === null) return;
   const projects = await db
     .select()
     .from(hostingProjects)
     .where(
       and(
+        eq(hostingProjects.organizationId, owner),
         sql`lower(${hostingProjects.repository}) = ${input.repository.toLowerCase()}`,
         isNull(hostingProjects.deletingAt),
       ),

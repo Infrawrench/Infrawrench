@@ -18,6 +18,7 @@ const {
   checkLocation,
   checkName,
   checkRepository,
+  checkServiceName,
   locationFromId,
   openHostingSecret,
   sealHostingSecret,
@@ -80,6 +81,23 @@ describe("input checks", () => {
     expect(checkName("  Shop ", "Name")).toBe("Shop");
     expect(refusal(() => checkName("", "Name"))).toBe("bad-request: Name is required");
     expect(refusal(() => checkName("x".repeat(101), "Name"))).toMatch(/longer than 100/);
+  });
+});
+
+describe("service names", () => {
+  it("agree with app.yml's rule (client-core's validateHostingServiceName)", async () => {
+    const { validateHostingServiceName } = await import("@infrawrench/client-core");
+    for (const name of ["web", "api", "www", "static", "my-api-2"]) {
+      expect(validateHostingServiceName(name)).toBeNull();
+      expect(checkServiceName(`  ${name} `)).toBe(name);
+    }
+    for (const name of ["Web", "a--b", "-a", "a_b", "a".repeat(41)]) {
+      const problem = validateHostingServiceName(name);
+      expect(problem).not.toBeNull();
+      expect(refusal(() => checkServiceName(name))).toBe(`bad-request: Name: ${problem}`);
+    }
+    expect(refusal(() => checkServiceName(undefined))).toBe("bad-request: Name is required");
+    expect(refusal(() => checkServiceName("  "))).toBe("bad-request: Name is required");
   });
 });
 

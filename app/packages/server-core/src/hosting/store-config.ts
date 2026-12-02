@@ -11,11 +11,13 @@
  */
 import { asc, eq } from "drizzle-orm";
 import {
-  defaultHostingScaling,
   hostingAppConfigFromProject,
-  hostingRouteKey,
   parseHostingAppConfig,
   serializeHostingAppConfig,
+} from "@infrawrench/client-core/hosting-app-config";
+import {
+  defaultHostingScaling,
+  hostingRouteKey,
   type HostingAppConfig,
   type HostingConfigProblem,
   type HostingDatabaseSource,

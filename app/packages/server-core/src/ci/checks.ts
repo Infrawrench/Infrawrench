@@ -11,6 +11,7 @@ import { orgAppUrl } from "../app-url.js";
 import { db } from "../db/client.js";
 import { ciRuns } from "../db/schema.js";
 import { githubInstallationFetch } from "../github/app.js";
+import { isHostingRun } from "./hosting-runs.js";
 import { isGitSource } from "./source.js";
 
 /**
@@ -48,6 +49,8 @@ interface CheckTarget {
   gitRepositoryId?: string | null | undefined;
   /** Set for a Terraform workspace's run (`terraform.ts`), whose status is the workspace's. */
   terraformRunId?: string | null | undefined;
+  /** A hosting build's or migration's (`hosting-runs.ts`) says nothing on its commit. */
+  dedupeKey?: string | null | undefined;
   repoFullName: string;
   sha: string;
   checkRunId: number | null;
@@ -137,6 +140,8 @@ export async function noteOnCheck(
  * (`status.ts`).
  */
 export async function upsertCheck(run: CheckTarget, update: CheckUpdate): Promise<void> {
+  // A hosting release's build is not the repository's CI: no check, no status.
+  if (isHostingRun(run)) return;
   if (isGitSource(run)) {
     // Loaded here: `status.ts` reads this module's names.
     const { gitStatusPublisher } = await import("./status.js");

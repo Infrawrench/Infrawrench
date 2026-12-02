@@ -25,6 +25,7 @@ import { db } from "../db/client.js";
 import { ciRuns } from "../db/schema.js";
 import { githubInstallationFetch } from "../github/app.js";
 import { eventLabel, fitCheckText, githubError } from "./checks.js";
+import { isHostingRun } from "./hosting-runs.js";
 import { isGitSource } from "./source.js";
 
 /** What the runner reports of a running run (`GET /v1/runs/{id}`'s `progress`). */
@@ -248,6 +249,8 @@ export interface JobCheckTarget {
   sha: string;
   event: CiEvent;
   jobChecks: Record<string, { id: number; sent: string; context?: string }>;
+  /** A hosting build's or migration's (`hosting-runs.ts`) jobs say nothing on its commit. */
+  dedupeKey?: string | null | undefined;
 }
 
 /**
@@ -255,6 +258,7 @@ export interface JobCheckTarget {
  * with `reason`: nothing will report on those jobs again.
  */
 export async function abandonJobChecks(run: JobCheckTarget, reason: string): Promise<void> {
+  if (isHostingRun(run)) return;
   if (isGitSource(run)) {
     const { gitStatusPublisher } = await import("./status.js");
     await gitStatusPublisher.abandonJobs(run, reason);
@@ -289,6 +293,7 @@ export async function syncJobChecks(
   run: JobCheckTarget,
   groups: readonly JobGroup[],
 ): Promise<void> {
+  if (isHostingRun(run)) return;
   if (isGitSource(run)) {
     // Loaded here: `status.ts` reads this module's names.
     const { gitStatusPublisher } = await import("./status.js");

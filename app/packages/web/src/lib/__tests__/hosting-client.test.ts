@@ -119,13 +119,13 @@ describe("createWebHostingClient", () => {
     expect(apiDelete).toHaveBeenCalledWith(`${BASE}/projects/p/environments/e/domains/dom`);
   });
 
-  it("lists account resources by the provider's id", async () => {
+  it("lists account resources by their row id, which the engine reads them by", async () => {
     apiGet.mockResolvedValue([
       { id: "row1", externalId: "db-123", displayName: "orders", resourceTypeId: "rds" },
       { id: "row2", externalId: null, displayName: "cache", resourceTypeId: "redis" },
     ]);
     expect(await client.listAccountResources!("acc")).toEqual([
-      { id: "db-123", displayName: "orders", resourceTypeId: "rds" },
+      { id: "row1", displayName: "orders", resourceTypeId: "rds" },
       { id: "row2", displayName: "cache", resourceTypeId: "redis" },
     ]);
     expect(apiGet).toHaveBeenCalledWith("/api/org/org1/accounts/acc/resources");

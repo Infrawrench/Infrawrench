@@ -177,6 +177,22 @@ describe("ingest", () => {
     expect((rows[0]!.minute as Date).toISOString()).toBe("2026-12-01T11:59:00.000Z");
   });
 
+  it("bills what a site's Workers fetched as egress, and takes a router that sends none", () => {
+    const rows = mergeUsage(
+      [
+        { ...usage({}), outboundBytes: 700 },
+        { ...usage({ minute: "2026-12-01T11:59:40.000Z" }), outboundBytes: 50 },
+        usage({ environmentId: "env2" }),
+      ],
+      new Map([
+        ["env", "org"],
+        ["env2", "org"],
+      ]),
+    );
+    expect(rows.find((r) => r.environmentId === "env")!.egressBytes).toBe(100 + 700 + 100 + 50);
+    expect(rows.find((r) => r.environmentId === "env2")!.egressBytes).toBe(100);
+  });
+
   it("files a request that matched no route under the empty route id", () => {
     const rows = mergeUsage([usage({ routeId: null })], new Map([["env", "org"]]));
     expect(rows[0]!.routeId).toBe("");
@@ -498,6 +514,21 @@ describe("the upload step", () => {
     expect(
       backendOf({ runtime: "workers", status: "uploading", handle: { script: "x" } }),
     ).toBeNull();
+    // A Worker with assets: the router reads them from the release's prefix first.
+    expect(
+      backendOf({
+        runtime: "workers",
+        status: "ready",
+        handle: { script: "x", assets: true, assetsPrefix: "p/p1/r/r1/", assetsSpa: true },
+      }),
+    ).toEqual({ kind: "worker", script: "x", assets: { prefix: "p/p1/r/r1/", spa: true } });
+    expect(
+      backendOf({
+        runtime: "workers",
+        status: "ready",
+        handle: { script: "x", assets: true, assetsPrefix: "p/p1/r/r1/" },
+      }),
+    ).toEqual({ kind: "worker", script: "x", assets: { prefix: "p/p1/r/r1/", spa: false } });
     expect(
       backendOf({
         runtime: "target",

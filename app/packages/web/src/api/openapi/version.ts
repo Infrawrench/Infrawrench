@@ -639,4 +639,12 @@
 // (they used to record what would never run). Turning an account off,
 // cancelling, rejecting and deleting a value are unchanged. Additive: a new
 // declared error on five endpoints.
-export const API_VERSION = "1.136.0";
+// 1.137.0: Infrawrench Hosting. `/api/org/:orgId/hosting/...`: locations,
+// placements, usage, projects (with `app.yml` export and apply), services,
+// environments (location resolution, routes, variables, domains, deploy,
+// canary, revoking pins), databases, releases (apply, cancel, rollback,
+// promote), logs, metrics and route costs, gated by the new `hosting:read`,
+// `hosting:write` and `hosting:deploy` permissions. The live topic `hosting`;
+// the workspace tab kinds `hosting` and `project` (`TabTarget.projectId`,
+// `TabTarget.environmentId`). Additive.
+export const API_VERSION = "1.137.0";
