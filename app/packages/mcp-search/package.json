@@ -12,6 +12,10 @@
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
+  "dependencies": {
+    "@resvg/resvg-wasm": "2.4.1",
+    "satori": "0.32.0"
+  },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260808.1",
     "@types/node": "^22.20.1",

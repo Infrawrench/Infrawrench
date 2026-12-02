@@ -9,6 +9,7 @@ import { mcpnowKeys, verifyDelivery, type KeySource } from "./mcpnow/verify";
 import { isEmpty, parseQuery } from "./query";
 import { MAX_RESULTS, PAGE_SIZE, lucky, newest, search } from "./search";
 import { drainInbox, getState, storeDelivery } from "./scheduled";
+import { homeImagePath, searchImagePath, serverImagePath } from "./og/paths";
 import { favicon } from "./web/clipart";
 import {
   aboutPage,
@@ -17,6 +18,7 @@ import {
   notFoundPage,
   resultsPage,
   serverPage,
+  type Share,
 } from "./web/pages";
 
 /** Bigger than any delivery MCPNow sends (its results are trimmed near 400 KB). */
@@ -109,6 +111,14 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
   const base = env.PUBLIC_URL.replace(/\/$/, "");
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
+  const share = (pagePath: string, image: string, imageAlt: string): Share => ({
+    url: `${base}${pagePath}`,
+    image: `${base}${image}`,
+    imageAlt,
+  });
+  const homeShare = (stats: { servers: number; tools: number }) =>
+    share("/", homeImagePath(stats), "MCP Search, the search engine for MCP servers");
+
   if (path === "/mcpnow-webhook") return await webhook(request, env, ctx);
   if (path === "/mcp") return await handleMcp(request, env);
   if (request.method !== "GET" && request.method !== "HEAD")
@@ -117,7 +127,7 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
   switch (path) {
     case "/": {
       const [stats, fresh] = await Promise.all([counts(env.DB), newest(env.DB)]);
-      return page(homePage({ ...stats, newest: fresh, now: Date.now() }));
+      return page(homePage({ ...stats, newest: fresh, now: Date.now(), share: homeShare(stats) }));
     }
     case "/search": {
       const fromForm = advancedQuery(url.searchParams);
@@ -140,7 +150,19 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
       const pageNo = Math.floor(start / PAGE_SIZE);
       const started = Date.now();
       const results = await search(env, q, { page: pageNo });
-      return page(resultsPage(q, results, pageNo, Date.now() - started));
+      return page(
+        resultsPage(
+          q,
+          results,
+          pageNo,
+          Date.now() - started,
+          share(
+            `/search?q=${encodeURIComponent(q.raw)}`,
+            searchImagePath(q.raw),
+            `MCP Search results for ${q.raw}`,
+          ),
+        ),
+      );
     }
     case "/api/search": {
       const q = parseQuery(url.searchParams.get("q") ?? "");
@@ -161,8 +183,14 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
         { "cache-control": "public, max-age=60" },
       );
     }
-    case "/advanced":
-      return page(advancedPage(), 200, "public, max-age=3600");
+    case "/advanced": {
+      const stats = await counts(env.DB);
+      return page(
+        advancedPage({ ...homeShare(stats), url: `${base}/advanced` }),
+        200,
+        "public, max-age=3600",
+      );
+    }
     case "/about": {
       const raw = await getState(env.DB, "registration");
       let registration: string | null = null;
@@ -175,7 +203,16 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
           registration = null;
         }
       }
-      return page(aboutPage({ registration, mcpUrl: `${base}/mcp` }), 200, "public, max-age=300");
+      const stats = await counts(env.DB);
+      return page(
+        aboutPage({
+          registration,
+          mcpUrl: `${base}/mcp`,
+          share: { ...homeShare(stats), url: `${base}/about` },
+        }),
+        200,
+        "public, max-age=300",
+      );
     }
     case "/mcp/server-card":
       return json(serverCard(base), 200, { "cache-control": "public, max-age=3600" });
@@ -193,11 +230,27 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
     default:
       break;
   }
+  if (path.startsWith("/og/")) {
+    const { ogImage } = await import("./og/route");
+    return await ogImage(request, env, ctx);
+  }
   const server = /^\/server\/([0-9a-f]{16})$/.exec(path);
   if (server?.[1]) {
     const details = await getServer(env.DB, server[1]);
     return details
-      ? page(serverPage(details, Date.now()), 200, "public, max-age=300")
+      ? page(
+          serverPage(
+            details,
+            Date.now(),
+            share(
+              `/server/${details.id}`,
+              serverImagePath(details),
+              `${details.name}, an MCP server at ${details.host}`,
+            ),
+          ),
+          200,
+          "public, max-age=300",
+        )
       : page(notFoundPage(), 404);
   }
   return page(notFoundPage(), 404);

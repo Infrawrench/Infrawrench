@@ -12,6 +12,10 @@
   "routes": [{ "pattern": "mcp-search.infrawrench.com", "custom_domain": true }],
   "observability": { "enabled": true },
 
+  // The link preview renderer's fonts are bytes in the upload (src/og/assets.ts);
+  // a `.wasm` file is already a compiled module by wrangler's own rule.
+  "rules": [{ "type": "Data", "globs": ["**/*.woff"] }],
+
   // Once a minute: drain webhook deliveries, catch up on MCPNow's event log,
   // walk its history daily, re-read and re-check servers in rotation, keep
   // AI Search in step and recompute FairRank (src/scheduled.ts).

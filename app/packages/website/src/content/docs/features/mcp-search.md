@@ -29,6 +29,8 @@ Narrow a search with operators, alone or mixed with words:
 
 Every server has a page with its status and measured uptime, endpoint, a ready-to-paste `claude mcp add` line, its provider's links, every tool with every parameter (type, whether it is required, description), its prompts, resources and the instructions it gives agents. Everything on it is what the server itself sent; read it as the server's own claims.
 
+A link to a server's page shows a preview card with its name, description, a few of its tools and whether it answered our last check. Links to the home page and to a search show cards too.
+
 ## How results are ranked
 
 Results are ordered by relevance, then by **FairRank**, which is built so that size and marketing do not win:

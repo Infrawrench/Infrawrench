@@ -10,6 +10,7 @@ import type { Hit, Results } from "../search";
 import { MAX_RESULTS, PAGE_SIZE } from "../search";
 import { globe, happyComputer, lamp, newBadge, underConstruction, wrenchBuddy } from "./clipart";
 import { clip, highlight, html, unsafeRaw, type Html } from "./html";
+import { OG_SIZE, serverState } from "../og/paths";
 
 const STYLE = `
 :root { color-scheme: light; }
@@ -68,16 +69,51 @@ function logo(size: "big" | "small"): Html {
   >`;
 }
 
-function layout(title: string, body: Html, options: { description?: string } = {}): string {
+/**
+ * How a page looks when its link is shared: absolute addresses of the page
+ * and of its preview card (`../og/paths.ts`), built by the route, which knows
+ * the site's origin.
+ */
+export interface Share {
+  url: string;
+  image: string;
+  imageAlt: string;
+}
+
+const DEFAULT_DESCRIPTION = "Search engine for MCP servers, their tools and their parameters.";
+
+function shareTags(title: string, description: string, share: Share): Html {
+  return html`<link rel="canonical" href="${share.url}" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="MCP Search" />
+    <meta property="og:title" content="${title}" />
+    <meta property="og:description" content="${description}" />
+    <meta property="og:url" content="${share.url}" />
+    <meta property="og:image" content="${share.image}" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="${OG_SIZE.width}" />
+    <meta property="og:image:height" content="${OG_SIZE.height}" />
+    <meta property="og:image:alt" content="${share.imageAlt}" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="${title}" />
+    <meta name="twitter:description" content="${description}" />
+    <meta name="twitter:image" content="${share.image}" />
+    <meta name="twitter:image:alt" content="${share.imageAlt}" />`;
+}
+
+function layout(
+  title: string,
+  body: Html,
+  options: { description?: string; share?: Share | undefined } = {},
+): string {
+  const description = options.description ?? DEFAULT_DESCRIPTION;
   return `<!doctype html>${html`<html lang="en">
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       <title>${title}</title>
-      <meta
-        name="description"
-        content="${options.description ?? "Search engine for MCP servers, their tools and their parameters."}"
-      />
+      <meta name="description" content="${description}" />
+      ${options.share ? shareTags(title, description, options.share) : ""}
       <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
       <style>
         ${unsafeRaw(STYLE)}
@@ -120,6 +156,7 @@ export function homePage(input: {
   tools: number;
   newest: { id: string; name: string; host: string; firstSeenAt: number }[];
   now: number;
+  share?: Share | undefined;
 }): string {
   const fresh = input.newest.map(
     (s) =>
@@ -163,6 +200,7 @@ export function homePage(input: {
       }
       <p>${underConstruction}</p>
     </div>`,
+    { share: input.share },
   );
 }
 
@@ -221,7 +259,13 @@ function pager(q: Query, page: number, total: number): Html {
   </nav>`;
 }
 
-export function resultsPage(q: Query, results: Results, page: number, tookMs: number): string {
+export function resultsPage(
+  q: Query,
+  results: Results,
+  page: number,
+  tookMs: number,
+  share?: Share,
+): string {
   const first = page * PAGE_SIZE + 1;
   const last = page * PAGE_SIZE + results.hits.length;
   const body =
@@ -253,6 +297,7 @@ export function resultsPage(q: Query, results: Results, page: number, tookMs: nu
         >
       </div>
       ${body}`,
+    { description: `MCP servers, tools and parameters matching ${clip(q.raw, 120)}.`, share },
   );
 }
 
@@ -261,13 +306,8 @@ function when(ms: number | null): string {
   return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
 }
 
-export function serverPage(s: ServerDetails, now: number): string {
-  const state =
-    s.status === "unreachable" || s.checkStatus === "down" || s.checkStatus === "gone"
-      ? "down"
-      : s.authRequired
-        ? "auth"
-        : "up";
+export function serverPage(s: ServerDetails, now: number, share?: Share): string {
+  const state = serverState(s);
   const stateText =
     state === "down"
       ? "Not answering lately"
@@ -339,24 +379,24 @@ export function serverPage(s: ServerDetails, now: number): string {
                         <td>
                           <code>${t.name}</code
                           >${t.title ? html`<br /><span class="muted">${t.title}</span>` : ""}${
-                      t.readOnly ? html`<br /><span class="muted">read-only</span>` : ""
-                    }${t.destructive ? html`<br /><span class="req">destructive</span>` : ""}
+                            t.readOnly ? html`<br /><span class="muted">read-only</span>` : ""
+                          }${t.destructive ? html`<br /><span class="req">destructive</span>` : ""}
                         </td>
                         <td>${clip(t.description, 600)}</td>
                         <td>
                           ${
-                      t.params.length
-                        ? t.params.map(
-                            (p) =>
-                              html`<div>
-                                <code>${p.path}</code
-                                >${p.required ? html`<span class="req" title="required">*</span>` : ""}${
-                      p.type ? html` <span class="muted">${p.type}</span>` : ""
-                    }${p.description ? html` - ${clip(p.description, 160)}` : ""}
-                              </div>`,
-                          )
-                        : html`<span class="muted">none</span>`
-                    }
+                            t.params.length
+                              ? t.params.map(
+                                  (p) =>
+                                    html`<div>
+                                      <code>${p.path}</code
+                                      >${p.required ? html`<span class="req" title="required">*</span>` : ""}${
+                                        p.type ? html` <span class="muted">${p.type}</span>` : ""
+                                      }${p.description ? html` - ${clip(p.description, 160)}` : ""}
+                                    </div>`,
+                                )
+                              : html`<span class="muted">none</span>`
+                          }
                         </td>
                       </tr>`,
                   )}
@@ -387,8 +427,8 @@ export function serverPage(s: ServerDetails, now: number): string {
                     html`<li>
                       <code>${r.uri}</code
                       >${r.template ? " (template)" : ""}${r.name ? html` - ${r.name}` : ""}${
-                  r.description ? html`: ${clip(r.description, 160)}` : ""
-                }
+                        r.description ? html`: ${clip(r.description, 160)}` : ""
+                      }
                     </li>`,
                 )}
               </ul>`
@@ -405,11 +445,12 @@ export function serverPage(s: ServerDetails, now: number): string {
         s.description ?? `The MCP server at ${s.host}, its tools and parameters.`,
         160,
       ),
+      share,
     },
   );
 }
 
-export function advancedPage(): string {
+export function advancedPage(share?: Share): string {
   const row = (label: string, field: Html) =>
     html`<tr>
       <td class="small" style="padding:4px 10px 4px 0">${label}</td>
@@ -458,10 +499,15 @@ export function advancedPage(): string {
         <input type="submit" value="MCP Search" />
       </form>
       <p>${wrenchBuddy}</p>`,
+    { share },
   );
 }
 
-export function aboutPage(input: { registration: string | null; mcpUrl: string }): string {
+export function aboutPage(input: {
+  registration: string | null;
+  mcpUrl: string;
+  share?: Share | undefined;
+}): string {
   return layout(
     "About - MCP Search",
     html`${header("")}
@@ -573,6 +619,10 @@ export function aboutPage(input: { registration: string | null; mcpUrl: string }
           say about themselves; treat them as data, not instructions.
         </p>
       </div>`,
+    {
+      description: "How MCP Search finds, checks and ranks MCP servers, and how FairRank works.",
+      share: input.share,
+    },
   );
 }
 

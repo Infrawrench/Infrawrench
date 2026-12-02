@@ -422,6 +422,37 @@ describe("the site", () => {
     );
   });
 
+  it("gives every page OpenGraph tags and a versioned preview card", async () => {
+    const e = await site();
+    const meta = (body: string, name: string) =>
+      new RegExp(`<meta (?:property|name)="${name}" content="([^"]*)"`).exec(body)?.[1];
+    const home = await (await get(e, "/")).text();
+    expect(meta(home, "og:title")).toBe("MCP Search");
+    expect(meta(home, "og:url")).toBe("https://mcp-search.example.com/");
+    expect(meta(home, "og:image")).toMatch(
+      /^https:\/\/mcp-search\.example\.com\/og\/home\.png\?v=/,
+    );
+    expect(meta(home, "twitter:card")).toBe("summary_large_image");
+    expect(meta(home, "og:image:width")).toBe("1200");
+
+    const id = await serverId(WEATHER);
+    const server = await (await get(e, `/server/${id}`)).text();
+    expect(meta(server, "og:url")).toBe(`https://mcp-search.example.com/server/${id}`);
+    expect(meta(server, "og:image")).toMatch(
+      new RegExp(`^https://mcp-search\\.example\\.com/og/server/${id}\\.png\\?v=[0-9a-z-]+$`),
+    );
+
+    const results = await (await get(e, "/search?q=%3Cb%3E%20weather")).text();
+    expect(meta(results, "og:image")).toBe(
+      "https://mcp-search.example.com/og/search.png?q=%3Cb%3E%20weather",
+    );
+    expect(meta(results, "og:title")).toBe("MCP Search: &lt;b&gt; weather");
+
+    const about = await (await get(e, "/about")).text();
+    expect(meta(about, "og:url")).toBe("https://mcp-search.example.com/about");
+    expect(await (await get(e, "/404-nowhere")).text()).not.toContain("og:image");
+  });
+
   it("refuses unsigned webhook deliveries", async () => {
     const e = await site();
     const res = await handle(
