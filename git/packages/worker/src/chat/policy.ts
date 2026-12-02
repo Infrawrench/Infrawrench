@@ -17,14 +17,15 @@
  * organisation is who answers for that.
  */
 import { isAnthropicConfigured } from "@infrawrench/server-core/anthropic-client";
+import { DEFAULT_CHAT_MODEL } from "@infrawrench/git-contract";
 import type { Principal } from "../auth/principal";
 import { type RepoAccess, hasAccess } from "../auth/access";
 import { type RepositoryWithOwner, runsInOrganization } from "../db/repositories";
 import { personalWorkspaceOrganization } from "./store";
 import type { Env } from "../env";
 
-/** The model a chat talks to. */
-export const CHAT_MODEL = "claude-opus-5-5";
+/** The model a turn talks to when it names none (the person picks one per message). */
+export const CHAT_MODEL = DEFAULT_CHAT_MODEL;
 
 export interface ChatLimits {
   /** A turn still holding the lease this long after it took it is taken to be dead. */

@@ -8,6 +8,18 @@ Every repository on [git.infrawrench.com](./git-getting-started.md) has a **Chat
 
 <insert [The Chat tab of a repository on git.infrawrench.com: the list of chats on the left, a conversation on the right with a question, Claude's answer citing two files, a few collapsed tool calls (List a directory, Read a file), and the message box at the bottom] here>
 
+## Model and effort
+
+Under the message box you pick the model that answers and how hard it thinks before it does. The choice goes with each message you send, so you can ask a quick question with a faster model and switch back for a careful one in the same chat; it is remembered in your browser for the next chat.
+
+| Model             | For                                     |
+| ----------------- | --------------------------------------- |
+| Claude Opus 5.5   | The default: the most careful reader    |
+| Claude Sonnet 5.5 | Faster, for everyday questions          |
+| Claude Haiku 5.5  | Fastest and cheapest, for quick lookups |
+
+Effort runs from **Low** to **Max** and starts at **Medium**. Higher effort thinks longer and costs more per message; the chat's cost beside its title counts every message at the price of the model that answered it.
+
 ## Who can chat
 
 You have to be signed in. A chat runs on an organisation's AI allowance, the same pool as review agents and AI Chat in the Infrawrench app:

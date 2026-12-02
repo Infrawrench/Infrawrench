@@ -12,15 +12,16 @@ import { Badge } from "../../components/Badge";
 import { Button } from "../../components/Button";
 import { ConfirmDialog } from "../../components/controls";
 import { Input } from "../../components/forms";
-import { Icon, Spinner } from "../../components/icons";
+import { Icon, type IconName, Spinner } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { Menu } from "../../components/Menu";
 import { InlineError, QueryView } from "../../components/states";
 import { paths, type RepoRef } from "../../lib/paths";
 import { usePageTitle } from "../../lib/title";
-import { Composer } from "./Composer";
+import { Composer, FILL_PAGE } from "./Composer";
 import { formatCost, pendingApproval, prettyInput, type ToolView, type ViewItem } from "./items";
 import { chatRequest, forgetTurn, startTurn, stopTurn, useLiveTurn } from "./live";
+import { useChatChoice } from "./ModelPicker";
 
 export function Conversation({
   repo,
@@ -62,8 +63,10 @@ function ChatView({
   const costMicros = live.costMicros ?? chat.costMicros;
   usePageTitle(chat.title, "Chat", `${repo.owner}/${repo.repo}`);
 
+  const choice = useChatChoice();
+  // An approval goes on with the model and effort chosen now, as a message does.
   const send = (request: Parameters<typeof startTurn>[2]) =>
-    startTurn(repo, chat.id, request, items);
+    startTurn(repo, chat.id, { ...choice.options, ...request }, items);
 
   // Stay at the newest line while the answer grows, unless the reader scrolled up.
   const end = useRef<HTMLDivElement>(null);
@@ -81,11 +84,16 @@ function ChatView({
   }, [items]);
 
   return (
-    <div className="mx-auto flex max-w-3xl flex-col gap-4">
+    <div className={`${FILL_PAGE} mx-auto flex w-full max-w-[46rem] flex-col gap-4`}>
       <ChatHeader repo={repo} chat={chat} costMicros={costMicros} container={container} />
-      <div role="log" aria-live="polite" aria-label="Messages" className="space-y-4">
+      <div
+        role="log"
+        aria-live="polite"
+        aria-label="Messages"
+        className="flex min-h-40 flex-1 flex-col gap-4 pt-2"
+      >
         {items.length === 0 && !live.running ? (
-          <p className="text-xs text-on-surface-muted">No messages yet</p>
+          <p className="py-16 text-center text-sm text-on-surface-muted">No messages yet</p>
         ) : null}
         {items.map((item, index) =>
           item.kind === "tool" && item === pending ? (
@@ -108,7 +116,7 @@ function ChatView({
         {live.running && items.at(-1)?.kind !== "assistant" ? (
           <p role="status" className="flex items-center gap-2 text-xs text-on-surface-muted">
             <Spinner size={12} />
-            Answering
+            <span className="animate-pulse">Answering</span>
           </p>
         ) : null}
         {elsewhere ? (
@@ -120,9 +128,9 @@ function ChatView({
         {live.error === null ? null : (
           <p
             role="alert"
-            className="flex items-start gap-2 rounded-md border border-danger/40 px-3 py-2 text-xs text-danger"
+            className="flex items-start gap-2 rounded-md bg-danger/10 px-2.5 py-1.5 text-xs text-danger"
           >
-            <Icon name="alertCircle" className="mt-px" />
+            <Icon name="alertCircle" size={13} className="mt-px shrink-0" />
             {live.error}
           </p>
         )}
@@ -132,11 +140,11 @@ function ChatView({
         <Composer
           running={live.running}
           disabled={elsewhere}
-          onSend={(message) => send({ message })}
+          onSend={(message, options) => send({ ...options, message })}
           onStop={() => stopTurn(chat.id)}
         />
       ) : (
-        <p className="text-xs text-on-surface-muted">
+        <p className="pb-4 text-xs text-on-surface-muted">
           {availability.reason ?? "Chat is not available here"}
         </p>
       )}
@@ -319,15 +327,13 @@ function ItemView({ item, repo }: { item: ViewItem; repo: RepoRef }) {
   switch (item.kind) {
     case "user":
       return (
-        <div className="flex justify-end">
-          <div className="max-w-[85%] rounded-md border border-border bg-surface px-3 py-2 text-xs whitespace-pre-wrap text-on-surface">
-            <span className="sr-only">You: </span>
-            {item.text}
-          </div>
+        <div className="max-w-[80%] self-end rounded-2xl rounded-br-md bg-surface-sunken px-3.5 py-2 text-sm whitespace-pre-wrap text-on-surface">
+          <span className="sr-only">You: </span>
+          {item.text}
         </div>
       );
     case "assistant":
-      return <Markdown source={item.text} references={repo} className="text-xs" />;
+      return <Markdown source={item.text} references={repo} className="text-sm" />;
     case "tool":
       return <ToolRow tool={item} />;
   }
@@ -356,22 +362,79 @@ function ToolStateIcon({ state }: { state: ToolView["state"] }) {
   }
 }
 
+/** One call: a line with its state, opening to what it was asked and what it answered. */
 function ToolRow({ tool }: { tool: ToolView }) {
+  const [open, setOpen] = useState(false);
+  const answer = tool.summary ?? null;
   return (
-    <div className="space-y-0.5">
-      <div className="flex min-w-0 items-center gap-2 text-xs" title={tool.summary ?? undefined}>
-        <ToolStateIcon state={tool.state} />
-        <span className="sr-only">{STATE_LABEL[tool.state]}:</span>
-        <span className="shrink-0 text-on-surface-secondary">{tool.title}</span>
-        <span className="min-w-0 truncate font-mono text-[11px] text-on-surface-muted">
-          {tool.input}
+    <div className="rounded-lg border border-border bg-surface-raised text-xs shadow-[var(--shadow-tile)]">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        title={answer ?? undefined}
+        className="flex h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left hover:bg-surface-sunken"
+      >
+        <span className="flex size-5 shrink-0 items-center justify-center rounded bg-surface-sunken text-on-surface-muted">
+          <Icon name={toolIcon(tool.name)} size={12} />
         </span>
-      </div>
-      {tool.state === "error" && tool.summary !== null ? (
-        <p className="pl-5 text-[11px] text-danger">{tool.summary}</p>
+        <span className="sr-only">{STATE_LABEL[tool.state]}:</span>
+        <span className="shrink-0 font-medium text-on-surface">{tool.title}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-on-surface-muted">
+          {inputLine(tool.input)}
+        </span>
+        <ToolStateIcon state={tool.state} />
+        <Icon
+          name="chevronRight"
+          size={12}
+          className={`shrink-0 text-on-surface-muted transition-transform ${open ? "rotate-90" : ""}`}
+        />
+      </button>
+      {tool.state === "error" && answer !== null && !open ? (
+        <p className="border-t border-border px-2.5 py-1.5 text-[11px] text-danger">{answer}</p>
+      ) : null}
+      {open ? (
+        <div className="space-y-2 border-t border-border p-2">
+          <pre className="code-surface max-h-48 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap text-on-surface">
+            {prettyInput(tool.input)}
+          </pre>
+          {answer !== null ? (
+            <pre
+              className={`code-surface max-h-64 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap ${
+                tool.state === "error" ? "text-danger" : "text-on-surface"
+              }`}
+            >
+              {answer}
+            </pre>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
+}
+
+/** The input's first string, for the line: a path, a query, a command. */
+function inputLine(input: string): string {
+  try {
+    const value = JSON.parse(input) as unknown;
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      for (const field of Object.values(value)) if (typeof field === "string") return field;
+      return "";
+    }
+  } catch {
+    // Cut off (a long input is shortened): show it as it is.
+  }
+  return input === "{}" ? "" : input;
+}
+
+function toolIcon(name: string): IconName {
+  if (/container|command|write_file/.test(name)) return "terminal";
+  if (/search|grep|find/.test(name)) return "search";
+  if (/branch|pull|merge/.test(name)) return "gitBranch";
+  if (/commit|history|log|blame/.test(name)) return "history";
+  if (/issue/.test(name)) return "circleDot";
+  if (/file|tree|read/.test(name)) return "file";
+  return "code";
 }
 
 function ApprovalCard({
@@ -399,18 +462,20 @@ function ApprovalCard({
   return (
     <section
       aria-label={`Approve ${tool.title}`}
-      className="space-y-2 rounded-md border border-warning/50 bg-surface p-3"
+      className="rounded-lg border border-warning/60 bg-warning/5 text-xs"
     >
-      <div className="flex items-center gap-2 text-xs">
-        <Icon name="clock" size={12} className="text-warning" />
-        <span className="font-medium text-on-surface">{tool.title}</span>
+      <div className="flex items-center gap-2 px-2.5 py-2">
+        <Icon name="shield" size={14} className="shrink-0 text-warning" />
+        <span className="min-w-0 flex-1 text-on-surface">
+          Wants to <span className="font-medium">{tool.title.toLowerCase()}</span>
+        </span>
       </div>
-      <pre className="code-surface max-h-80 overflow-auto rounded border border-border px-3 py-2 font-mono text-[11px] whitespace-pre-wrap text-on-surface">
+      <pre className="code-surface mx-2.5 mb-2 max-h-80 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap text-on-surface">
         {prettyInput(tool.input)}
       </pre>
       {declining ? (
         <form
-          className="flex flex-wrap items-center gap-2"
+          className="flex flex-wrap items-center gap-2 border-t border-border px-2.5 py-2"
           onSubmit={(event) => {
             event.preventDefault();
             void run("decline", () => onDecline(reason.trim()));
@@ -432,16 +497,18 @@ function ApprovalCard({
           </Button>
         </form>
       ) : (
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 border-t border-border px-2.5 py-2">
           <Button
             size="sm"
             variant="primary"
             busy={busy === "approve"}
             onClick={() => void run("approve", onApprove)}
           >
+            <Icon name="check" size={12} />
             Approve
           </Button>
           <Button size="sm" disabled={busy !== null} onClick={() => setDeclining(true)}>
+            <Icon name="x" size={12} />
             Decline
           </Button>
         </div>

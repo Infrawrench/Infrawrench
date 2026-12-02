@@ -13,6 +13,12 @@ const glyphs = {
       <path d="M12 16h.01" />
     </>
   ),
+  arrowUp: (
+    <>
+      <path d="m5 12 7-7 7 7" />
+      <path d="M12 19V5" />
+    </>
+  ),
   arrowRight: (
     <>
       <path d="M5 12h14" />

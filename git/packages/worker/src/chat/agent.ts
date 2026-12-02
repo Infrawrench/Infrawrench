@@ -21,7 +21,7 @@ import type {
   GitChatStatus,
   GitChatToolCall,
 } from "@infrawrench/server-core/db/schema";
-import type { ChatTurnEvent } from "@infrawrench/git-contract";
+import type { ChatEffort, ChatTurnEvent } from "@infrawrench/git-contract";
 import { describeModelError } from "../review/model";
 import type { ChatLimits } from "./policy";
 import {
@@ -70,6 +70,8 @@ export interface StoredMessage {
 export interface TurnDeps {
   readonly model: ChatModel;
   readonly modelId: string;
+  /** How hard the model thinks (`output_config.effort`). */
+  readonly effort: ChatEffort;
   readonly system: string;
   readonly tools: readonly ChatTool[];
   readonly toolContext: ChatToolContext;
@@ -273,7 +275,7 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
         {
           model: deps.modelId,
           max_tokens: deps.limits.maxOutputTokensPerStep,
-          output_config: { effort: "medium" },
+          output_config: { effort: deps.effort },
           system: [{ type: "text", text: deps.system, cache_control: { type: "ephemeral" } }],
           tools,
           cache_control: { type: "ephemeral" },

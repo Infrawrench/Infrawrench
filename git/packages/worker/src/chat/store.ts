@@ -237,11 +237,14 @@ export const containerCounts = async (
   const [row] = await db
     .select({
       running:
-        sql<number>`count(*) filter (where ${gitChats.sandboxCommit} is not null and ${gitChats.sandboxStartedAt} > ${runningSince})`.mapWith(
+        sql<number>`count(*) filter (where ${and(isNotNull(gitChats.sandboxCommit), gt(gitChats.sandboxStartedAt, runningSince))})`.mapWith(
           Number,
         ),
+      // The comparisons go through `gt`, so the column encodes the dates: a
+      // bare `Date` in a `sql` template reaches postgres-js unencoded and the
+      // query throws.
       today:
-        sql<number>`count(*) filter (where ${gitChats.sandboxStartedAt} > ${daySince})`.mapWith(
+        sql<number>`count(*) filter (where ${gt(gitChats.sandboxStartedAt, daySince)})`.mapWith(
           Number,
         ),
     })

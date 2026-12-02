@@ -13,7 +13,7 @@ import type { Principal } from "../../auth/principal";
 import type { ChatModel } from "../../chat/agent";
 import { CHAT_NEEDS_ORGANISATION, chatUsageSource } from "../../chat/policy";
 import { chatTurnFetch } from "../../chat/route";
-import { claimTurn } from "../../chat/store";
+import { claimTurn, clearContainer, containerCounts, markContainer } from "../../chat/store";
 import { db } from "../../db/client";
 import { type Person, type World, configured, makeWorld } from "./world";
 
@@ -295,5 +295,22 @@ describe.skipIf(!configured)("chats, against a real Postgres", () => {
       .set({ runningSince: new Date(Date.now() - 120_000) })
       .where(eq(gitChats.id, id));
     expect(await claimTurn(key, 60_000)).not.toBeNull();
+  });
+
+  it("counts a person's containers running now and started in the last day", async () => {
+    const made = (await world.call("POST", `${repo}/chats`, { as: alice, body: {} })).body
+      .id as string;
+    const now = Date.now();
+    const counts = () =>
+      containerCounts(alice.id, new Date(now - 30 * 60_000), new Date(now - 24 * 60 * 60_000));
+    expect(await counts()).toEqual({ running: 0, today: 0 });
+    await markContainer(made, "a".repeat(40), new Date(now - 60_000));
+    expect(await counts()).toEqual({ running: 1, today: 1 });
+    // Stopped: no longer running, still started today.
+    await clearContainer(made);
+    expect(await counts()).toEqual({ running: 0, today: 1 });
+    // Started two hours ago and still marked: past its life, so not running.
+    await markContainer(made, "b".repeat(40), new Date(now - 2 * 60 * 60_000));
+    expect(await counts()).toEqual({ running: 0, today: 1 });
   });
 });

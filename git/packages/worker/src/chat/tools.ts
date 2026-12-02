@@ -22,6 +22,7 @@
  */
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Principal } from "../auth/principal";
+import { describeError } from "../http/log";
 import { type ApiCall, ToolFailure, expectOk } from "../mcp/api";
 import { TOOLS, type ToolDefinition } from "../mcp/tools";
 import type { ChatLimits } from "./policy";
@@ -504,7 +505,15 @@ export const describeInput = (input: unknown, max = 600): string => {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };
 
-/** Runs a tool, answering what the model is shown. Never throws for a refusal. */
+/** What the model is shown when a tool broke on the server's side. */
+export const TOOL_BROKE =
+  "This tool failed on the server's side; it is a fault of the forge, not of the call. Tell the person, and go on without it.";
+
+/**
+ * Runs a tool, answering what the model is shown. Never throws: a refusal is
+ * its message, and anything else is logged and answered as {@link TOOL_BROKE},
+ * so one broken tool does not end the turn with the call shown as pending.
+ */
 export const runChatTool = async (
   tool: ChatTool,
   input: Readonly<Record<string, unknown>>,
@@ -522,6 +531,7 @@ export const runChatTool = async (
     };
   } catch (error) {
     if (error instanceof ToolFailure) return { content: error.message, isError: true };
-    throw error;
+    console.error(`[git] chat tool ${tool.name} failed: ${describeError(error)}`);
+    return { content: TOOL_BROKE, isError: true };
   }
 };

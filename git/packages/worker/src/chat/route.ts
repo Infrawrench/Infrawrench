@@ -21,7 +21,15 @@ import {
   reserveAiSpend,
   touchAiSpendReservation,
 } from "@infrawrench/server-core/billing/ai-usage";
-import { CHAT_MESSAGE_MAX_CHARS, type ChatTurnEvent } from "@infrawrench/git-contract";
+import {
+  CHAT_MESSAGE_MAX_CHARS,
+  type ChatEffort,
+  type ChatModelId,
+  type ChatTurnEvent,
+  DEFAULT_CHAT_EFFORT,
+  isChatEffort,
+  isChatModel,
+} from "@infrawrench/git-contract";
 import { type Authenticated, authenticateRequest } from "../auth/authenticate";
 import { repoAccess } from "../auth/repo-access";
 import { withDb } from "../db/client";
@@ -110,6 +118,22 @@ export const parseTurnInput = (body: unknown): TurnInput | string => {
   return "Send `message`, `approve` or `decline`";
 };
 
+/**
+ * The model and effort the request asks for, each defaulting when it is left
+ * out, or why they cannot be had. Switching models between turns is safe: the
+ * API drops thinking blocks a model cannot read.
+ */
+export const parseTurnOptions = (
+  body: unknown,
+): { readonly model: ChatModelId; readonly effort: ChatEffort } | string => {
+  const value = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
+  const model = value["model"] ?? CHAT_MODEL;
+  const effort = value["effort"] ?? DEFAULT_CHAT_EFFORT;
+  if (!isChatModel(model)) return "There is no such model to chat with";
+  if (!isChatEffort(effort)) return "There is no such effort";
+  return { model, effort };
+};
+
 export const chatTurnFetch = (
   request: Request,
   env: Env,
@@ -168,6 +192,8 @@ const serveTurn = async (
   }
   const input = parseTurnInput(body);
   if (typeof input === "string") return answer(json(400, input));
+  const options = parseTurnOptions(body);
+  if (typeof options === "string") return answer(json(400, options));
   if (input.kind === "message") {
     if ((await turnsSince(userId, new Date(Date.now() - 24 * 60 * 60_000))) >= limits.turnsPerDay) {
       return answer(
@@ -240,7 +266,8 @@ const serveTurn = async (
     }
     const outcome = await runTurn(input, {
       model: (deps.model ?? (() => anthropicChatModel(limits.stepTimeoutMs)))(),
-      modelId: CHAT_MODEL,
+      modelId: options.model,
+      effort: options.effort,
       system: chatSystemPrompt({
         repository: `${owner}/${name}`,
         defaultBranch: found.repository.defaultBranch,
@@ -275,7 +302,7 @@ const serveTurn = async (
           organizationId,
           workflowId: chatUsageSource(found.repository.id),
           runId: chat.id,
-          model: CHAT_MODEL,
+          model: options.model,
           usage,
         });
         await addChatUsage(chat.id, {

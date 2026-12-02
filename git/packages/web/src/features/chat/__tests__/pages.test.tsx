@@ -128,6 +128,39 @@ describe("the Chat tab", () => {
     expect(within(log).getByText("Read a file")).toBeTruthy();
   });
 
+  it("sends the model and effort picked under the field with the message", async () => {
+    const sent: unknown[] = [];
+    setChatTurnTransport((repo, chatId, request, signal) => {
+      sent.push(request);
+      return mockChatTurn(repo, chatId, request, signal);
+    });
+    try {
+      open("/acme/infra/chat");
+      const field = await screen.findByRole("textbox", { name: "Message" }, wait);
+      fireEvent.click(screen.getByRole("button", { name: /Model: Claude Opus 5\.5/ }));
+      const models = screen.getByRole("listbox", { name: "Model" });
+      // Names only: no vendor marks in the picker, just the tick on the one chosen.
+      expect(models.querySelectorAll("img")).toHaveLength(0);
+      expect(models.querySelectorAll("svg")).toHaveLength(1);
+      fireEvent.click(within(models).getByRole("option", { name: /Claude Sonnet 5\.5/ }));
+      fireEvent.click(screen.getByRole("button", { name: /Effort: Medium/ }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Low" }));
+      expect(screen.getByRole("button", { name: /Model: Claude Sonnet 5\.5/ })).toBeTruthy();
+
+      fireEvent.change(field, { target: { value: "Where are the flow logs?" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      await waitFor(() => expect(sent).toHaveLength(1), wait);
+      expect(sent[0]).toEqual({
+        model: "claude-sonnet-5-5",
+        effort: "low",
+        message: "Where are the flow logs?",
+      });
+    } finally {
+      setChatTurnTransport(mockChatTurn);
+      window.localStorage.clear();
+    }
+  });
+
   it("asks a signed-out reader to sign in", async () => {
     setScenario("signed-out");
     open("/acme/edge-router/chat");

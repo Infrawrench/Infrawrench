@@ -1,7 +1,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ChatTurnEvent } from "@infrawrench/git-contract";
 import type { GitChatPendingAction } from "@infrawrench/server-core/db/schema";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Principal } from "../../auth/principal";
 import type { RepositoryWithOwner } from "../../db/repositories";
 import type { Env } from "../../env";
@@ -21,9 +21,9 @@ import {
   CONTAINER_NEEDS_WRITE,
   chatAvailability,
 } from "../policy";
-import { parseTurnInput } from "../route";
+import { parseTurnInput, parseTurnOptions } from "../route";
 import { workspacePath } from "../sandbox";
-import { type ChatTool, chatTools } from "../tools";
+import { type ChatTool, TOOL_BROKE, chatTools } from "../tools";
 import { chatItems, titleFrom } from "../views";
 
 // ---------------------------------------------------------------------------
@@ -97,6 +97,7 @@ const harness = (
       },
     },
     modelId: "claude-opus-5-5",
+    effort: "medium",
     system: "system",
     tools: [
       tool("read_file", false, ran),
@@ -140,6 +141,36 @@ describe("runTurn", () => {
     expect(h.asked[1]?.messages.at(-1)).toEqual({
       role: "user",
       content: [{ type: "tool_result", tool_use_id: "t1", content: "read_file done" }],
+    });
+  });
+
+  it("tells the model a tool broke and goes on, rather than ending the turn", async () => {
+    const h = harness([
+      answer([call("t1", "start_container")], "tool_use"),
+      answer([text("The container could not start.")]),
+    ]);
+    const broken: ChatTool = {
+      ...tool("start_container", false, h.ran),
+      async run() {
+        throw new TypeError("a query the database could not take");
+      },
+    };
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const out = await runTurn(
+      { kind: "message", text: "Start a container." },
+      { ...h.deps, tools: [broken] },
+    );
+    logged.mockRestore();
+    expect(out).toMatchObject({ status: "idle", note: null });
+    expect(h.events).toContainEqual({
+      type: "tool_result",
+      id: "t1",
+      state: "error",
+      summary: TOOL_BROKE.slice(0, 300),
+    });
+    expect(h.asked[1]?.messages.at(-1)).toEqual({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "t1", content: TOOL_BROKE, is_error: true }],
     });
   });
 
@@ -284,6 +315,19 @@ describe("parseTurnInput", () => {
     expect(parseTurnInput({ message: "x".repeat(20_001) })).toMatch(/longer/);
     expect(parseTurnInput(null)).toMatch(/object/);
     expect(parseTurnInput({})).toMatch(/message/);
+  });
+
+  it("takes the model and effort a turn asks for, defaulting each", () => {
+    expect(parseTurnOptions({ message: "hi" })).toEqual({
+      model: "claude-opus-5-5",
+      effort: "medium",
+    });
+    expect(parseTurnOptions({ message: "hi", model: "claude-haiku-5-5", effort: "low" })).toEqual({
+      model: "claude-haiku-5-5",
+      effort: "low",
+    });
+    expect(parseTurnOptions({ model: "gpt-9" })).toMatch(/model/);
+    expect(parseTurnOptions({ effort: "huge" })).toMatch(/effort/);
   });
 });
 

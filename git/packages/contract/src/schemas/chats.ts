@@ -89,14 +89,60 @@ export type ChatUpdate = typeof ChatUpdate.Type;
 /** The most a message to the chat may be, in characters. */
 export const CHAT_MESSAGE_MAX_CHARS = 20_000;
 
+/** A model a chat can answer with: its API id, and what the picker shows. */
+export interface ChatModelOption {
+  readonly id: string;
+  readonly label: string;
+  readonly description: string;
+}
+
+/** The models a turn may ask for, the default first. */
+export const CHAT_MODELS = [
+  {
+    id: "claude-opus-5-5",
+    label: "Claude Opus 5.5",
+    description: "The most careful reader of a codebase",
+  },
+  {
+    id: "claude-sonnet-5-5",
+    label: "Claude Sonnet 5.5",
+    description: "Faster, for everyday questions",
+  },
+  {
+    id: "claude-haiku-5-5",
+    label: "Claude Haiku 5.5",
+    description: "Fastest and cheapest, for quick lookups",
+  },
+] as const satisfies ReadonlyArray<ChatModelOption>;
+export type ChatModelId = (typeof CHAT_MODELS)[number]["id"];
+export const DEFAULT_CHAT_MODEL: ChatModelId = "claude-opus-5-5";
+
+/** How hard the model thinks before it answers, least first. */
+export const CHAT_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type ChatEffort = (typeof CHAT_EFFORTS)[number];
+export const DEFAULT_CHAT_EFFORT: ChatEffort = "medium";
+
+export const isChatModel = (value: unknown): value is ChatModelId =>
+  CHAT_MODELS.some((model) => model.id === value);
+export const isChatEffort = (value: unknown): value is ChatEffort =>
+  (CHAT_EFFORTS as ReadonlyArray<unknown>).includes(value);
+
+/** The model and effort a turn answers with; each defaults when left out. */
+export interface ChatTurnOptions {
+  readonly model?: ChatModelId;
+  readonly effort?: ChatEffort;
+}
+
 /**
  * What `POST` to {@link chatTurnPath} takes: a message, or the person's
- * answer to the tool call the chat is waiting on.
+ * answer to the tool call the chat is waiting on, with the model to answer.
  */
-export type ChatTurnRequest =
-  | { readonly message: string }
-  | { readonly approve: string }
-  | { readonly decline: string; readonly reason?: string };
+export type ChatTurnRequest = ChatTurnOptions &
+  (
+    | { readonly message: string }
+    | { readonly approve: string }
+    | { readonly decline: string; readonly reason?: string }
+  );
 
 /**
  * One line of a turn's answer (`application/x-ndjson`), in the order things

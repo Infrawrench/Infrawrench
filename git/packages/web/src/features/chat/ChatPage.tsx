@@ -5,7 +5,7 @@
  */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { ChatAvailability, ChatSummary } from "@infrawrench/git-contract";
+import type { ChatAvailability, ChatSummary, ChatTurnOptions } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
 import { invalidate, queries, queryClient } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
@@ -19,7 +19,7 @@ import { paths, type RepoRef } from "../../lib/paths";
 import { signInHref, useSession } from "../../lib/session";
 import { pageColumn } from "../../lib/shell";
 import { usePageTitle } from "../../lib/title";
-import { Composer } from "./Composer";
+import { Composer, FILL_PAGE } from "./Composer";
 import { Conversation } from "./Conversation";
 import { startTurn } from "./live";
 
@@ -142,7 +142,7 @@ function NewChat({ repo, availability }: { repo: RepoRef; availability: ChatAvai
     return <EmptyState>{availability.reason ?? "Chat is not available here"}</EmptyState>;
   }
 
-  const send = async (message: string): Promise<boolean> => {
+  const send = async (message: string, options: ChatTurnOptions): Promise<boolean> => {
     setError(null);
     let chat: ChatSummary;
     try {
@@ -160,13 +160,13 @@ function NewChat({ repo, availability }: { repo: RepoRef; availability: ChatAvai
       items: [],
     });
     void invalidate("chats", "list");
-    void startTurn(repo, chat.id, { message }, []);
+    void startTurn(repo, chat.id, { ...options, message }, []);
     go(paths.chat(repo, chat.id));
     return true;
   };
 
   return (
-    <div className="mx-auto flex max-w-3xl flex-col gap-3">
+    <div className={`${FILL_PAGE} mx-auto flex w-full max-w-[46rem] flex-col justify-end gap-3`}>
       {repository.isEmpty ? null : (
         <div className="flex items-center gap-2">
           <RefPicker
