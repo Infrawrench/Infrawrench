@@ -1256,6 +1256,7 @@ export interface components {
             private_key_jwt?: components["schemas"]["ClientAuthenticationMethodPrivateKeyJWT"];
             self_signed_tls_client_auth?: components["schemas"]["ClientAuthenticationMethodSelfSignedTLSClientAuth"];
             tls_client_auth?: components["schemas"]["ClientAuthenticationMethodTLSClientAuth"];
+            workload_federation?: components["schemas"]["ClientAuthenticationMethodWorkloadFederation"];
         } | null;
         ClientAuthenticationMethodPrivateKeyJWT: {
             credentials: components["schemas"]["ClientAuthenticationMethodPrivateKeyJWTCredentials"];
@@ -1269,12 +1270,23 @@ export interface components {
             credentials: components["schemas"]["ClientAuthenticationMethodTLSClientAuthCredentials"];
         };
         ClientAuthenticationMethodTLSClientAuthCredentials: components["schemas"]["CredentialId"][];
+        ClientAuthenticationMethodWorkloadFederation: {
+            /** Format: workload-identity-issuer-id */
+            issuer_id?: string;
+            rules?: components["schemas"]["ClientAuthenticationMethodWorkloadFederationRules"];
+        };
+        ClientAuthenticationMethodWorkloadFederationRule: {
+            claim: string;
+            pattern: string;
+        };
+        ClientAuthenticationMethodWorkloadFederationRules: components["schemas"]["ClientAuthenticationMethodWorkloadFederationRule"][];
         /** @enum {string|null} */
         ClientComplianceLevelEnum: "none" | "fapi1_adv_pkj_par" | "fapi1_adv_mtls_par" | "fapi2_sp_pkj_mtls" | "fapi2_sp_mtls_mtls" | null;
         ClientCreateAuthenticationMethod: {
             private_key_jwt?: components["schemas"]["ClientCreateAuthenticationMethodPrivateKeyJWT"];
             self_signed_tls_client_auth?: components["schemas"]["CreateClientAuthenticationMethodSelfSignedTLSClientAuth"];
             tls_client_auth?: components["schemas"]["ClientCreateAuthenticationMethodTLSClientAuth"];
+            workload_federation?: components["schemas"]["ClientCreateAuthenticationMethodWorkloadFederation"];
         };
         ClientCreateAuthenticationMethodPrivateKeyJWT: {
             credentials: components["schemas"]["ClientCreateAuthenticationMethodPrivateKeyJWTCredentials"];
@@ -1284,6 +1296,16 @@ export interface components {
             credentials: components["schemas"]["ClientCreateAuthenticationMethodTLSClientAuthCredentials"];
         };
         ClientCreateAuthenticationMethodTLSClientAuthCredentials: components["schemas"]["CertificateSubjectDNCredential"][];
+        ClientCreateAuthenticationMethodWorkloadFederation: {
+            /** Format: workload-identity-issuer-id */
+            issuer_id?: string;
+            rules?: components["schemas"]["ClientCreateAuthenticationMethodWorkloadFederationRules"];
+        };
+        ClientCreateAuthenticationMethodWorkloadFederationRule: {
+            claim: string;
+            pattern: string;
+        };
+        ClientCreateAuthenticationMethodWorkloadFederationRules: components["schemas"]["ClientCreateAuthenticationMethodWorkloadFederationRule"][];
         ClientDefaultOrganization: {
             flows: components["schemas"]["ClientDefaultOrganizationFlowsEnum"][];
             /** Format: organization-id */
@@ -4313,6 +4335,7 @@ export interface operations {
                 per_page?: number;
                 q?: string;
                 take?: number;
+                workload_identity_issuer_id?: string;
             };
             header?: never;
             path?: never;
