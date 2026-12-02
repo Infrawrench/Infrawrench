@@ -666,6 +666,7 @@ export class UpstashClient implements PluginClient {
                   id: r.id,
                   label: r.id,
                   location: r.label,
+                  place: r.place,
                   availableFor: [r.platform],
                 })),
                 filterByFieldKey: "platform",

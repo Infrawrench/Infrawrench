@@ -1,7 +1,12 @@
 import type { Credentials } from "./plugin.js";
 import { lendNeonKey } from "./ci-credential.js";
 import { attempt, runPluginEffect } from "@infrawrench/plugin-base/effect";
-import type { CiCredentialRequest, CiLentMaterial, PluginEffect } from "@infrawrench/plugin-base";
+import type {
+  CiCredentialRequest,
+  CiLentMaterial,
+  PluginEffect,
+  RegionPlace,
+} from "@infrawrench/plugin-base";
 import type {
   PluginClient,
   HostServices,
@@ -96,20 +101,137 @@ import {
   listAllOauthProviders,
 } from "./services/auth.js";
 
-/** Fallback region table, used when `GET /regions` can't be read. */
-const NEON_REGIONS: Record<string, { location: string; flag: string }> = {
-  "aws-us-east-1": { location: "Virginia, USA", flag: "🇺🇸" },
-  "aws-us-east-2": { location: "Ohio, USA", flag: "🇺🇸" },
-  "aws-us-west-2": { location: "Oregon, USA", flag: "🇺🇸" },
-  "aws-eu-central-1": { location: "Frankfurt, Germany", flag: "🇩🇪" },
-  "aws-eu-west-1": { location: "Ireland", flag: "🇮🇪" },
-  "aws-eu-west-2": { location: "London, UK", flag: "🇬🇧" },
-  "aws-ap-southeast-1": { location: "Singapore", flag: "🇸🇬" },
-  "aws-ap-southeast-2": { location: "Sydney, Australia", flag: "🇦🇺" },
-  "aws-ap-northeast-1": { location: "Tokyo, Japan", flag: "🇯🇵" },
-  "aws-sa-east-1": { location: "São Paulo, Brazil", flag: "🇧🇷" },
-  "azure-eastus2": { location: "East US 2 (Azure)", flag: "🇺🇸" },
-  "azure-westeurope": { location: "West Europe (Azure)", flag: "🇪🇺" },
+/**
+ * Fallback region table, used when `GET /regions` can't be read, and the
+ * place (city, and the cloud region as a Workers placement hint) for the ids it knows.
+ */
+const NEON_REGIONS: Record<string, { location: string; flag: string; place: RegionPlace }> = {
+  "aws-us-east-1": {
+    location: "Virginia, USA",
+    flag: "🇺🇸",
+    place: {
+      country: "US",
+      lat: 39.0438,
+      lon: -77.4874,
+      metro: "ashburn",
+      workersPlacement: "aws:us-east-1",
+    },
+  },
+  "aws-us-east-2": {
+    location: "Ohio, USA",
+    flag: "🇺🇸",
+    place: {
+      country: "US",
+      lat: 39.9612,
+      lon: -82.9988,
+      metro: "columbus",
+      workersPlacement: "aws:us-east-2",
+    },
+  },
+  "aws-us-west-2": {
+    location: "Oregon, USA",
+    flag: "🇺🇸",
+    place: {
+      country: "US",
+      lat: 45.8399,
+      lon: -119.7006,
+      metro: "portland",
+      workersPlacement: "aws:us-west-2",
+    },
+  },
+  "aws-eu-central-1": {
+    location: "Frankfurt, Germany",
+    flag: "🇩🇪",
+    place: {
+      country: "DE",
+      lat: 50.1109,
+      lon: 8.6821,
+      metro: "frankfurt",
+      workersPlacement: "aws:eu-central-1",
+    },
+  },
+  "aws-eu-west-1": {
+    location: "Ireland",
+    flag: "🇮🇪",
+    place: {
+      country: "IE",
+      lat: 53.3498,
+      lon: -6.2603,
+      metro: "dublin",
+      workersPlacement: "aws:eu-west-1",
+    },
+  },
+  "aws-eu-west-2": {
+    location: "London, UK",
+    flag: "🇬🇧",
+    place: {
+      country: "GB",
+      lat: 51.5074,
+      lon: -0.1278,
+      metro: "london",
+      workersPlacement: "aws:eu-west-2",
+    },
+  },
+  "aws-ap-southeast-1": {
+    location: "Singapore",
+    flag: "🇸🇬",
+    place: {
+      country: "SG",
+      lat: 1.3521,
+      lon: 103.8198,
+      metro: "singapore",
+      workersPlacement: "aws:ap-southeast-1",
+    },
+  },
+  "aws-ap-southeast-2": {
+    location: "Sydney, Australia",
+    flag: "🇦🇺",
+    place: {
+      country: "AU",
+      lat: -33.8688,
+      lon: 151.2093,
+      metro: "sydney",
+      workersPlacement: "aws:ap-southeast-2",
+    },
+  },
+  "aws-ap-northeast-1": {
+    location: "Tokyo, Japan",
+    flag: "🇯🇵",
+    place: {
+      country: "JP",
+      lat: 35.6762,
+      lon: 139.6503,
+      metro: "tokyo",
+      workersPlacement: "aws:ap-northeast-1",
+    },
+  },
+  "aws-sa-east-1": {
+    location: "São Paulo, Brazil",
+    flag: "🇧🇷",
+    place: {
+      country: "BR",
+      lat: -23.5505,
+      lon: -46.6333,
+      metro: "sao-paulo",
+      workersPlacement: "aws:sa-east-1",
+    },
+  },
+  "azure-eastus2": {
+    location: "East US 2 (Azure)",
+    flag: "🇺🇸",
+    place: { country: "US", lat: 36.6676, lon: -78.3875, workersPlacement: "azure:eastus2" },
+  },
+  "azure-westeurope": {
+    location: "West Europe (Azure)",
+    flag: "🇪🇺",
+    place: {
+      country: "NL",
+      lat: 52.3676,
+      lon: 4.9041,
+      metro: "amsterdam",
+      workersPlacement: "azure:westeurope",
+    },
+  },
 };
 
 /** Scale-to-zero choices; Free plans can't change it and Launch can only toggle it. */
@@ -1666,7 +1788,7 @@ export class NeonClient implements PluginClient {
 
   /** Active regions from Neon, falling back to the static table. */
   private async fetchRegionOptions(): Promise<
-    Array<{ id: string; label: string; location: string; flag?: string }>
+    Array<{ id: string; label: string; location: string; flag?: string; place?: RegionPlace }>
   > {
     try {
       const resp = await this.api.getActiveRegions({});
@@ -1676,7 +1798,9 @@ export class NeonClient implements PluginClient {
           id: r.region_id,
           label: r.region_id,
           location: NEON_REGIONS[r.region_id]?.location ?? r.name,
-          ...(NEON_REGIONS[r.region_id] ? { flag: NEON_REGIONS[r.region_id]!.flag } : {}),
+          ...(NEON_REGIONS[r.region_id]
+            ? { flag: NEON_REGIONS[r.region_id]!.flag, place: NEON_REGIONS[r.region_id]!.place }
+            : {}),
         }));
       }
     } catch {
@@ -1687,6 +1811,7 @@ export class NeonClient implements PluginClient {
       label: id,
       location: info.location,
       flag: info.flag,
+      place: info.place,
     }));
   }
 

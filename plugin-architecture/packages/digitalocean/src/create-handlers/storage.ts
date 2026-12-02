@@ -31,7 +31,7 @@ export async function storageGetCreateConfig(
         return {
           id: r.slug,
           label: r.name,
-          ...(info ? { location: info.location, flag: info.flag } : {}),
+          ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         };
       });
 
@@ -69,7 +69,7 @@ export async function storageGetCreateConfig(
         return {
           id: r.slug,
           label: r.name,
-          ...(info ? { location: info.location, flag: info.flag } : {}),
+          ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         };
       });
     return {
@@ -126,7 +126,7 @@ export async function storageGetCreateConfig(
         return {
           id: r.slug,
           label: r.name,
-          ...(info ? { location: info.location, flag: info.flag } : {}),
+          ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         };
       });
     const vpcOptions = vpcsData.map((v) => ({

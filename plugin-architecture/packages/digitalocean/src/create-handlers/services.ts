@@ -55,7 +55,7 @@ async function regionOptions(ctx: DoCreateContext) {
       return {
         id: r.slug,
         label: r.name,
-        ...(info ? { location: info.location, flag: info.flag } : {}),
+        ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
       };
     });
 }

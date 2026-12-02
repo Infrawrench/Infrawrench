@@ -82,7 +82,7 @@ export async function genaiGetCreateConfig(
         return {
           id: r.region,
           label: r.region,
-          ...(info ? { location: info.location, flag: info.flag } : {}),
+          ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         };
       });
     // Toggle between a single foundation model and an Inference Router.
@@ -247,7 +247,7 @@ export async function genaiGetCreateConfig(
         return {
           id: r.region,
           label: r.region,
-          ...(info ? { location: info.location, flag: info.flag } : {}),
+          ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         };
       });
     return {
@@ -340,7 +340,7 @@ export async function genaiGetCreateConfig(
       return {
         id: region,
         label: region,
-        ...(info ? { location: info.location, flag: info.flag } : {}),
+        ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
       };
     });
     // The price goes in `description`, not the label: the picker gives the label a

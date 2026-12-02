@@ -2,6 +2,7 @@ import type {
   CreateFieldConfig,
   CreateResourceConfig,
   RegionOption,
+  RegionPlace,
   SelectOption,
 } from "@infrawrench/plugin-base";
 import { externalIdOf } from "@infrawrench/plugin-base";
@@ -33,6 +34,140 @@ const REGION_NAMES: Record<string, string> = {
   "ap-east-1": "East Asia (Hong Kong)",
 };
 
+/**
+ * Each region's place: every specific Supabase region is the AWS region of the
+ * same code, so the city is that AWS region's and the Workers placement hint
+ * names it.
+ */
+const REGION_PLACES: Record<string, RegionPlace> = {
+  "us-east-1": {
+    country: "US",
+    lat: 39.0438,
+    lon: -77.4874,
+    metro: "ashburn",
+    workersPlacement: "aws:us-east-1",
+  },
+  "us-east-2": {
+    country: "US",
+    lat: 39.9612,
+    lon: -82.9988,
+    metro: "columbus",
+    workersPlacement: "aws:us-east-2",
+  },
+  "us-west-1": {
+    country: "US",
+    lat: 37.3382,
+    lon: -121.8863,
+    metro: "san-jose",
+    workersPlacement: "aws:us-west-1",
+  },
+  "us-west-2": {
+    country: "US",
+    lat: 45.8399,
+    lon: -119.7006,
+    metro: "portland",
+    workersPlacement: "aws:us-west-2",
+  },
+  "ca-central-1": {
+    country: "CA",
+    lat: 45.5019,
+    lon: -73.5674,
+    metro: "montreal",
+    workersPlacement: "aws:ca-central-1",
+  },
+  "sa-east-1": {
+    country: "BR",
+    lat: -23.5505,
+    lon: -46.6333,
+    metro: "sao-paulo",
+    workersPlacement: "aws:sa-east-1",
+  },
+  "eu-west-1": {
+    country: "IE",
+    lat: 53.3498,
+    lon: -6.2603,
+    metro: "dublin",
+    workersPlacement: "aws:eu-west-1",
+  },
+  "eu-west-2": {
+    country: "GB",
+    lat: 51.5074,
+    lon: -0.1278,
+    metro: "london",
+    workersPlacement: "aws:eu-west-2",
+  },
+  "eu-west-3": {
+    country: "FR",
+    lat: 48.8566,
+    lon: 2.3522,
+    metro: "paris",
+    workersPlacement: "aws:eu-west-3",
+  },
+  "eu-central-1": {
+    country: "DE",
+    lat: 50.1109,
+    lon: 8.6821,
+    metro: "frankfurt",
+    workersPlacement: "aws:eu-central-1",
+  },
+  "eu-central-2": {
+    country: "CH",
+    lat: 47.3769,
+    lon: 8.5417,
+    metro: "zurich",
+    workersPlacement: "aws:eu-central-2",
+  },
+  "eu-north-1": {
+    country: "SE",
+    lat: 59.3293,
+    lon: 18.0686,
+    metro: "stockholm",
+    workersPlacement: "aws:eu-north-1",
+  },
+  "ap-south-1": {
+    country: "IN",
+    lat: 19.076,
+    lon: 72.8777,
+    metro: "mumbai",
+    workersPlacement: "aws:ap-south-1",
+  },
+  "ap-southeast-1": {
+    country: "SG",
+    lat: 1.3521,
+    lon: 103.8198,
+    metro: "singapore",
+    workersPlacement: "aws:ap-southeast-1",
+  },
+  "ap-southeast-2": {
+    country: "AU",
+    lat: -33.8688,
+    lon: 151.2093,
+    metro: "sydney",
+    workersPlacement: "aws:ap-southeast-2",
+  },
+  "ap-northeast-1": {
+    country: "JP",
+    lat: 35.6762,
+    lon: 139.6503,
+    metro: "tokyo",
+    workersPlacement: "aws:ap-northeast-1",
+  },
+  "ap-northeast-2": {
+    country: "KR",
+    lat: 37.5665,
+    lon: 126.978,
+    metro: "seoul",
+    workersPlacement: "aws:ap-northeast-2",
+  },
+  "ap-east-1": {
+    country: "HK",
+    lat: 22.3193,
+    lon: 114.1694,
+    metro: "hong-kong",
+    workersPlacement: "aws:ap-east-1",
+  },
+};
+
 const FLAGS: Record<string, string> = {
   us: "\u{1F1FA}\u{1F1F8}",
   ca: "\u{1F1E8}\u{1F1E6}",
@@ -47,6 +182,7 @@ function regionOption(code: string, name: string, recommended = false): RegionOp
     label: code,
     location: `${name}${recommended ? " (recommended)" : ""}`,
     flag: FLAGS[code.slice(0, 2)] ?? "",
+    ...(REGION_PLACES[code] ? { place: REGION_PLACES[code] } : {}),
   };
 }
 

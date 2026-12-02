@@ -30,7 +30,9 @@ export const gkeCreateConfigHandlers: Record<
         return {
           id: zone.name,
           label: zone.name,
-          ...(info ? { location: info.location, flag: info.flag } : { location: regionSlug }),
+          ...(info
+            ? { location: info.location, flag: info.flag, place: info.place }
+            : { location: regionSlug }),
         };
       })
       .sort((a, b) => a.id.localeCompare(b.id));

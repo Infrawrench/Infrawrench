@@ -1,6 +1,6 @@
 import type { Credentials } from "./plugin.js";
 import { attempt, runPluginEffect } from "@infrawrench/plugin-base/effect";
-import type { PluginEffect } from "@infrawrench/plugin-base";
+import type { PluginEffect, RegionPlace } from "@infrawrench/plugin-base";
 import type {
   ActionNode,
   PluginClient,
@@ -28,6 +28,7 @@ import {
   withMetricsCapability,
 } from "@infrawrench/plugin-base";
 import { fetchHetznerCostData } from "./cost-data.js";
+import { LOCATION_INFO } from "./locations.js";
 import { createHetznerApis, type CloudApi, type CloudResponse, type StorageBoxApi } from "./api.js";
 import {
   createRrset,
@@ -82,15 +83,6 @@ export class HetznerClient implements PluginClient {
   private readonly resourceTypes: ResourceTypeDefinition[];
   private readonly cloud: CloudApi;
   private readonly storageBoxes: StorageBoxApi;
-
-  private static readonly LOCATION_INFO: Record<string, { location: string; flag: string }> = {
-    fsn1: { location: "Falkenstein, Germany", flag: "🇩🇪" },
-    nbg1: { location: "Nuremberg, Germany", flag: "🇩🇪" },
-    hel1: { location: "Helsinki, Finland", flag: "🇫🇮" },
-    ash: { location: "Ashburn, USA", flag: "🇺🇸" },
-    hil: { location: "Hillsboro, USA", flag: "🇺🇸" },
-    sin: { location: "Singapore", flag: "🇸🇬" },
-  };
 
   /** One rate card per client, i.e. per cost-collection pass. */
   private readonly rateCardCache: RateCardCache = createRateCardCache();
@@ -261,11 +253,11 @@ export class HetznerClient implements PluginClient {
         ]);
 
         const regions = locationsData.map((loc) => {
-          const info = HetznerClient.LOCATION_INFO[loc.name];
+          const info = LOCATION_INFO[loc.name];
           return {
             id: loc.name,
             label: loc.city,
-            ...(info ? { location: info.location, flag: info.flag } : {}),
+            ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
           };
         });
 
@@ -396,11 +388,11 @@ export class HetznerClient implements PluginClient {
       if (typeId === "volume") {
         const locationsData = await this.cloud.getAll("/locations", "locations");
         const regions = locationsData.map((loc) => {
-          const info = HetznerClient.LOCATION_INFO[loc.name];
+          const info = LOCATION_INFO[loc.name];
           return {
             id: loc.name,
             label: loc.city,
-            ...(info ? { location: info.location, flag: info.flag } : {}),
+            ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
           };
         });
         const firstRegion = regions[0]?.id;
@@ -443,11 +435,11 @@ export class HetznerClient implements PluginClient {
       if (typeId === "floating-ip") {
         const locationsData = await this.cloud.getAll("/locations", "locations");
         const regions = locationsData.map((loc) => {
-          const info = HetznerClient.LOCATION_INFO[loc.name];
+          const info = LOCATION_INFO[loc.name];
           return {
             id: loc.name,
             label: loc.city,
-            ...(info ? { location: info.location, flag: info.flag } : {}),
+            ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
           };
         });
         const firstRegion = regions[0]?.id;
@@ -829,15 +821,22 @@ export class HetznerClient implements PluginClient {
   }
 
   private async locationRegions(): Promise<
-    Array<{ id: string; label: string; location?: string; flag?: string; networkZone?: string }>
+    Array<{
+      id: string;
+      label: string;
+      location?: string;
+      flag?: string;
+      place?: RegionPlace;
+      networkZone?: string;
+    }>
   > {
     const locations = await this.cloud.getAll("/locations", "locations");
     return locations.map((loc) => {
-      const info = HetznerClient.LOCATION_INFO[loc.name];
+      const info = LOCATION_INFO[loc.name];
       return {
         id: loc.name,
         label: loc.city,
-        ...(info ? { location: info.location, flag: info.flag } : {}),
+        ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         ...(loc.network_zone ? { networkZone: loc.network_zone } : {}),
       };
     });

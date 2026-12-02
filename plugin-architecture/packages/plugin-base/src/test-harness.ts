@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { HostPlugin, HostPluginClient } from "./contract-effect.js";
-import type { Plugin } from "./manifest.js";
+import type { Plugin, PluginManifest } from "./manifest.js";
 import type { ResourceInstance } from "./instance.js";
 import type { ResourceTypeDefinition } from "./resource.js";
 import { clientContractProblems, validatePluginContract } from "./define-plugin.js";
@@ -63,6 +63,71 @@ export function createMockResource(
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * What is wrong with a plugin's `deployTarget` declaration, given its client:
+ * one entry per problem, empty when it is sound. The manifest schema checks
+ * shapes; this checks what only makes sense across fields: each target id
+ * once, what it accepts, limits a route table can be checked against, sizes
+ * offered smallest first, and that a target the router reaches by anything
+ * other than plain HTTP comes with `deployRouterCredentials()` to sign with.
+ */
+export function deployTargetProblems(
+  manifest: Pick<PluginManifest, "deployTarget">,
+  client: object,
+): string[] {
+  const declaration = manifest.deployTarget;
+  if (!declaration) return [];
+  const problems: string[] = [];
+  const has = (method: string) => typeof Reflect.get(client, method) === "function";
+  const positiveInt = (n: number) => Number.isInteger(n) && n > 0;
+  if (declaration.targets.length === 0) problems.push("deployTarget declares no targets");
+  const seen = new Set<string>();
+  for (const target of declaration.targets) {
+    const at = `deployTarget.targets[${target.id}]`;
+    if (seen.has(target.id)) problems.push(`${at} is declared more than once`);
+    seen.add(target.id);
+    if (!/^[a-z][a-z0-9-]*$/.test(target.id)) problems.push(`${at}.id is not lowercase kebab-case`);
+    if (target.label.trim().length === 0) problems.push(`${at}.label is empty`);
+    if (target.accepts.length === 0) problems.push(`${at}.accepts is empty`);
+    if (new Set(target.accepts).size !== target.accepts.length) {
+      problems.push(`${at}.accepts names an artifact kind twice`);
+    }
+    const { maxRequestBodyBytes, maxDurationSeconds } = target.limits;
+    if (maxRequestBodyBytes !== null && !positiveInt(maxRequestBodyBytes)) {
+      problems.push(`${at}.limits.maxRequestBodyBytes is not a positive integer`);
+    }
+    // A day: anything longer is no request limit a route table could be checked against.
+    if (
+      maxDurationSeconds !== null &&
+      (!positiveInt(maxDurationSeconds) || maxDurationSeconds > 86_400)
+    ) {
+      problems.push(`${at}.limits.maxDurationSeconds is not between 1 and 86400`);
+    }
+    if (target.typicalDeploySeconds !== undefined && !positiveInt(target.typicalDeploySeconds)) {
+      problems.push(`${at}.typicalDeploySeconds is not a positive integer`);
+    }
+    const sizes = target.memoryOptionsMb ?? [];
+    if (target.memoryOptionsMb !== undefined && sizes.length === 0) {
+      problems.push(`${at}.memoryOptionsMb is empty (leave it out instead)`);
+    }
+    if (sizes.some((size) => !positiveInt(size))) {
+      problems.push(`${at}.memoryOptionsMb holds a size that is not a positive integer`);
+    }
+    if (sizes.some((size, i) => i > 0 && size <= (sizes[i - 1] ?? 0))) {
+      problems.push(`${at}.memoryOptionsMb is not strictly ascending`);
+    }
+    if (target.invoke !== "http" && !has("deployRouterCredentials")) {
+      problems.push(
+        `${at}.invoke is ${target.invoke} but the client has no deployRouterCredentials()`,
+      );
+    }
+  }
+  if (declaration.helpLink && !declaration.helpLink.url.startsWith("https://")) {
+    problems.push("deployTarget.helpLink.url is not https");
+  }
+  return problems;
 }
 
 export function runPluginContractTests(contract: Plugin, credentials?: Record<string, string>) {
@@ -201,6 +266,11 @@ export function runPluginContractTests(contract: Plugin, credentials?: Record<st
         it("ciExecutor declares each kind once", () => {
           const kinds = ciKinds.map((k) => k.kind);
           expect(new Set(kinds).size).toBe(kinds.length);
+        });
+      }
+      if (plugin.manifest.deployTarget) {
+        it("deployTarget declares each target once, with sane limits and what it needs", () => {
+          expect(deployTargetProblems(plugin.manifest, plugin.createClient(creds))).toEqual([]);
         });
       }
       const tokenFormats = plugin.manifest.tokenFormats ?? [];

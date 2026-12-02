@@ -114,7 +114,7 @@ export async function networkingGetCreateConfig(
         return {
           id: r.slug,
           label: r.name,
-          ...(info ? { location: info.location, flag: info.flag } : {}),
+          ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         };
       });
     const firstRegion = regions[0]?.id;
@@ -173,7 +173,7 @@ export async function networkingGetCreateConfig(
         return {
           id: r.slug,
           label: r.name,
-          ...(info ? { location: info.location, flag: info.flag } : {}),
+          ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         };
       });
     const firstRegion = regions[0]?.id;

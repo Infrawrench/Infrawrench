@@ -72,6 +72,26 @@ import type {
   CiTaggedCompute,
 } from "@infrawrench/plugin-base";
 import { lendAwsSession, sessionFromResponse, stsHost } from "./ci-credential.js";
+import type {
+  DeployInvokeDetails,
+  DeployPreflightResult,
+  DeployRouterCredentials,
+  DeploySpec,
+  DeployTaggedVersion,
+  DeployedVersion,
+} from "@infrawrench/plugin-base";
+import {
+  type AwsDeployCalls,
+  lambdaDeployVersion,
+  lambdaInvokeDetails,
+  lambdaListTagged,
+  lambdaPreflight,
+  lambdaPromote,
+  lambdaPrune,
+  lambdaRouterCredentials,
+  lambdaTeardown,
+  liveDeployCalls,
+} from "./deploy-lambda.js";
 import {
   awsCiListTagged,
   ciPreflight,
@@ -580,6 +600,46 @@ export class AWSClient implements PluginClient {
         request,
       ),
     );
+  }
+
+  /** Everything a hosting deploy calls AWS through (`deploy-lambda.ts`), bound to this connection. */
+  private get deployCalls(): AwsDeployCalls {
+    return liveDeployCalls(this.creds);
+  }
+
+  deployPreflight(target: string, region?: string): PluginEffect<DeployPreflightResult> {
+    return attempt(() => lambdaPreflight(this.deployCalls, target, region));
+  }
+
+  deployVersion(spec: DeploySpec): PluginEffect<DeployedVersion> {
+    return attempt(() => lambdaDeployVersion(this.deployCalls, spec));
+  }
+
+  deployInvokeDetails(version: DeployedVersion): PluginEffect<DeployInvokeDetails> {
+    return attempt(async () => lambdaInvokeDetails(version));
+  }
+
+  deployPromote(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => lambdaPromote(this.deployCalls, version));
+  }
+
+  deployPrune(version: DeployedVersion): PluginEffect<void> {
+    return attempt(() => lambdaPrune(this.deployCalls, version));
+  }
+
+  deployTeardown(target: string, region: string, name: string): PluginEffect<void> {
+    return attempt(() => lambdaTeardown(this.deployCalls, target, region, name));
+  }
+
+  deployListTagged(
+    tagKey: string,
+    regions: readonly string[],
+  ): PluginEffect<DeployTaggedVersion[]> {
+    return attempt(() => lambdaListTagged(this.deployCalls, tagKey, regions));
+  }
+
+  deployRouterCredentials(version: DeployedVersion): PluginEffect<DeployRouterCredentials> {
+    return attempt(() => lambdaRouterCredentials(this.deployCalls, version));
   }
 
   listResources(

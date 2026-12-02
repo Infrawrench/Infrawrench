@@ -40,7 +40,7 @@ export async function computeGetCreateConfig(
         return {
           id: r.slug,
           label: r.name,
-          ...(info ? { location: info.location, flag: info.flag } : {}),
+          ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
         };
       });
 
@@ -164,7 +164,7 @@ export async function computeGetCreateConfig(
       return {
         id: region.slug,
         label: region.name,
-        ...(info ? { location: info.location, flag: info.flag } : {}),
+        ...(info ? { location: info.location, flag: info.flag, place: info.place } : {}),
       };
     });
 

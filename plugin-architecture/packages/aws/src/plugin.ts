@@ -18,6 +18,7 @@ import { awsAiRequestLogCapability } from "./ai-request-logs.js";
 import { AWS_BUSINESS_METRIC_SOURCE } from "./business-metric-source.js";
 import { AWS_CI_CREDENTIAL } from "./ci-credential.js";
 import { AWS_CI_EXECUTOR } from "./ci-executor.js";
+import { AWS_DEPLOY_TARGET } from "./deploy-lambda.js";
 import { EC2InstanceResourceType } from "./resources/ec2-instance.js";
 import { EBSVolumeResourceType } from "./resources/ebs-volume.js";
 import { VPCResourceType } from "./resources/vpc.js";
@@ -239,6 +240,7 @@ export const manifest = {
   // STS session credentials for a CI job's `connections:`. GetSessionToken
   // needs no permission. See `ci-credential.ts`.
   ciCredential: AWS_CI_CREDENTIAL,
+  deployTarget: AWS_DEPLOY_TARGET,
 } satisfies PluginManifest;
 
 export type Credentials = CredentialsOf<typeof manifest>;

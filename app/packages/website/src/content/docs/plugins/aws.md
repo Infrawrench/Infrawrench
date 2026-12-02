@@ -129,6 +129,28 @@ ECS and CodeBuild writes have no dry run, so the check for `container` and `buil
 
 With **Lend its credentials to jobs** switched on, a job that names the connection in `connections:` gets STS session credentials minted from its access key for that run, never the key: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` and a profile named after the connection in `~/.aws`. They expire after four hours. `sts:GetSessionToken` needs no permission, and the session can do what the IAM user can, except call IAM, or STS beyond `AssumeRole` and `GetCallerIdentity`. See [Connections](../features/ci.md#connections).
 
+## Hosting
+
+An AWS connection can be a deploy target for Infrawrench Hosting: each service runs as a Lambda function in the account, and Infrawrench's router sends it the service's requests. A build's zip or container image runs unchanged, because Infrawrench adds AWS's [Lambda Web Adapter](https://github.com/awslabs/aws-lambda-web-adapter), which turns Lambda's events into ordinary HTTP requests to the port the app listens on.
+
+Each service gets one function, named after the service and tagged as Infrawrench Hosting's. Every release publishes one numbered version of it, and a version's description names its release, so a deploy that is retried publishes nothing new. Promoting a release points the function's `live` alias at its version. Old versions are pruned, but never the one `live` points at. Removing the service deletes the function, its image repository and, once no hosted function is left in the account, the two IAM roles described below.
+
+- **Zip builds** run on the managed runtime their start command needs (Node.js, Python, Java, .NET, Ruby, or `provided.al2023` for anything else), on x86_64. A zip can be at most 50 MB.
+- **Container images** are pushed to an ECR repository named after the service, with the adapter added as one more layer, and run on the image's own architecture (x86_64 or arm64).
+- **SnapStart** is turned on for Python, Java and .NET zip builds, which cuts their cold starts, except in the regions that don't offer it yet (New Zealand and Taipei).
+- **Limits**: a request body can be at most 4 MiB (Lambda's 6 MB invocation payload, with room for the request around it), a request can run for at most 30 minutes, responses are buffered rather than streamed, and there are no WebSockets. Memory can be set from 128 MB to 10,240 MB; at 1,769 MB a function has one full vCPU.
+
+Infrawrench creates two roles on first use. `iw-hosting-lambda-exec` is the functions' execution role, with only `AWSLambdaBasicExecutionRole` (writing logs). `iw-hosting-router-<id>` is the role the router assumes; it trusts only the connection's IAM user and may only invoke functions whose names start with `iw-`. Each time the router asks, it gets credentials for one hour, narrowed further to the one function it is calling. Because the router assumes a role, the connection must use an IAM user, not the account's root user.
+
+Choosing the target checks the connection's permissions and names any that are missing. Lambda and IAM writes have no dry run, so the check uses the IAM policy simulator, which needs `iam:SimulatePrincipalPolicy`. The connection needs:
+
+- **Lambda**: `lambda:CreateFunction`, `lambda:GetFunction`, `lambda:GetFunctionConfiguration`, `lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`, `lambda:PublishVersion`, `lambda:ListVersionsByFunction`, `lambda:InvokeFunction`, `lambda:GetAlias`, `lambda:CreateAlias`, `lambda:UpdateAlias`, `lambda:DeleteFunction`, `lambda:ListFunctions`, `lambda:ListTags`, `lambda:TagResource` and `lambda:GetLayerVersion`.
+- **IAM and STS**: `iam:GetRole`, `iam:CreateRole`, `iam:TagRole`, `iam:AttachRolePolicy`, `iam:PutRolePolicy`, `iam:PassRole`, `iam:ListRolePolicies`, `iam:ListAttachedRolePolicies`, `iam:DeleteRolePolicy`, `iam:DetachRolePolicy`, `iam:DeleteRole` and `sts:AssumeRole`, on roles named `iw-hosting-*`.
+- **ECR** (container images only): `ecr:CreateRepository`, `ecr:DescribeRepositories`, `ecr:ListTagsForResource`, `ecr:TagResource`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage`, `ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer`, `ecr:SetRepositoryPolicy`, `ecr:GetRepositoryPolicy`, `ecr:BatchDeleteImage` and `ecr:DeleteRepository`.
+- **Regions**: `ec2:DescribeRegions`, to offer only the regions the account has enabled.
+
+The Lambda and ECR permissions can be limited to resources named `iw-*`.
+
 ## Tips and limits
 
 - Each AWS account in Infrawrench uses one region for defaults. Add more accounts if you work across regions.

@@ -5,6 +5,7 @@ import {
   type ResourceInstance,
 } from "@infrawrench/plugin-base";
 import type { operations } from "./api-types.hetzner.gen.js";
+import { LOCATION_INFO } from "./locations.js";
 import {
   errorText,
   formBool,
@@ -113,7 +114,10 @@ export async function storageBoxCreateConfig(api: StorageBoxApi): Promise<Create
         label: "Location",
         kind: "region-picker",
         required: true,
-        regions: locations.map((l) => ({ id: l, label: l })),
+        regions: locations.map((l) => {
+          const info = LOCATION_INFO[l];
+          return { id: l, label: l, ...(info ? { place: info.place } : {}) };
+        }),
         ...(locations[0] ? { defaultValue: locations[0] } : {}),
       },
       {

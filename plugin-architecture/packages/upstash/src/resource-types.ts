@@ -1,4 +1,4 @@
-import type { ResourceTypeDefinition } from "@infrawrench/plugin-base";
+import type { RegionPlace, ResourceTypeDefinition } from "@infrawrench/plugin-base";
 import { f, o, rt } from "@infrawrench/plugin-base";
 
 export const T = {
@@ -13,26 +13,232 @@ export const T = {
   team: "upstash-team",
 } as const;
 
-/** Redis regions per platform (Developer API `primary_region` enum, 2026-10). */
-export const REDIS_REGIONS: Array<{ id: string; label: string; platform: "aws" | "gcp" }> = [
-  { id: "us-east-1", label: "N. Virginia, USA", platform: "aws" },
-  { id: "us-east-2", label: "Ohio, USA", platform: "aws" },
-  { id: "us-west-1", label: "N. California, USA", platform: "aws" },
-  { id: "us-west-2", label: "Oregon, USA", platform: "aws" },
-  { id: "ca-central-1", label: "Montreal, Canada", platform: "aws" },
-  { id: "eu-central-1", label: "Frankfurt, Germany", platform: "aws" },
-  { id: "eu-west-1", label: "Ireland", platform: "aws" },
-  { id: "eu-west-2", label: "London, UK", platform: "aws" },
-  { id: "sa-east-1", label: "São Paulo, Brazil", platform: "aws" },
-  { id: "ap-south-1", label: "Mumbai, India", platform: "aws" },
-  { id: "ap-northeast-1", label: "Tokyo, Japan", platform: "aws" },
-  { id: "ap-southeast-1", label: "Singapore", platform: "aws" },
-  { id: "ap-southeast-2", label: "Sydney, Australia", platform: "aws" },
-  { id: "af-south-1", label: "Cape Town, South Africa", platform: "aws" },
-  { id: "us-central1", label: "Iowa, USA", platform: "gcp" },
-  { id: "us-east4", label: "N. Virginia, USA", platform: "gcp" },
-  { id: "europe-west1", label: "Belgium", platform: "gcp" },
-  { id: "asia-northeast1", label: "Tokyo, Japan", platform: "gcp" },
+/**
+ * Redis regions per platform (Developer API `primary_region` enum, 2026-10),
+ * each with the city of the AWS or GCP region it runs in.
+ */
+export const REDIS_REGIONS: Array<{
+  id: string;
+  label: string;
+  platform: "aws" | "gcp";
+  place: RegionPlace;
+}> = [
+  {
+    id: "us-east-1",
+    label: "N. Virginia, USA",
+    platform: "aws",
+    place: {
+      country: "US",
+      lat: 39.0438,
+      lon: -77.4874,
+      metro: "ashburn",
+      workersPlacement: "aws:us-east-1",
+    },
+  },
+  {
+    id: "us-east-2",
+    label: "Ohio, USA",
+    platform: "aws",
+    place: {
+      country: "US",
+      lat: 39.9612,
+      lon: -82.9988,
+      metro: "columbus",
+      workersPlacement: "aws:us-east-2",
+    },
+  },
+  {
+    id: "us-west-1",
+    label: "N. California, USA",
+    platform: "aws",
+    place: {
+      country: "US",
+      lat: 37.3382,
+      lon: -121.8863,
+      metro: "san-jose",
+      workersPlacement: "aws:us-west-1",
+    },
+  },
+  {
+    id: "us-west-2",
+    label: "Oregon, USA",
+    platform: "aws",
+    place: {
+      country: "US",
+      lat: 45.8399,
+      lon: -119.7006,
+      metro: "portland",
+      workersPlacement: "aws:us-west-2",
+    },
+  },
+  {
+    id: "ca-central-1",
+    label: "Montreal, Canada",
+    platform: "aws",
+    place: {
+      country: "CA",
+      lat: 45.5019,
+      lon: -73.5674,
+      metro: "montreal",
+      workersPlacement: "aws:ca-central-1",
+    },
+  },
+  {
+    id: "eu-central-1",
+    label: "Frankfurt, Germany",
+    platform: "aws",
+    place: {
+      country: "DE",
+      lat: 50.1109,
+      lon: 8.6821,
+      metro: "frankfurt",
+      workersPlacement: "aws:eu-central-1",
+    },
+  },
+  {
+    id: "eu-west-1",
+    label: "Ireland",
+    platform: "aws",
+    place: {
+      country: "IE",
+      lat: 53.3498,
+      lon: -6.2603,
+      metro: "dublin",
+      workersPlacement: "aws:eu-west-1",
+    },
+  },
+  {
+    id: "eu-west-2",
+    label: "London, UK",
+    platform: "aws",
+    place: {
+      country: "GB",
+      lat: 51.5074,
+      lon: -0.1278,
+      metro: "london",
+      workersPlacement: "aws:eu-west-2",
+    },
+  },
+  {
+    id: "sa-east-1",
+    label: "São Paulo, Brazil",
+    platform: "aws",
+    place: {
+      country: "BR",
+      lat: -23.5505,
+      lon: -46.6333,
+      metro: "sao-paulo",
+      workersPlacement: "aws:sa-east-1",
+    },
+  },
+  {
+    id: "ap-south-1",
+    label: "Mumbai, India",
+    platform: "aws",
+    place: {
+      country: "IN",
+      lat: 19.076,
+      lon: 72.8777,
+      metro: "mumbai",
+      workersPlacement: "aws:ap-south-1",
+    },
+  },
+  {
+    id: "ap-northeast-1",
+    label: "Tokyo, Japan",
+    platform: "aws",
+    place: {
+      country: "JP",
+      lat: 35.6762,
+      lon: 139.6503,
+      metro: "tokyo",
+      workersPlacement: "aws:ap-northeast-1",
+    },
+  },
+  {
+    id: "ap-southeast-1",
+    label: "Singapore",
+    platform: "aws",
+    place: {
+      country: "SG",
+      lat: 1.3521,
+      lon: 103.8198,
+      metro: "singapore",
+      workersPlacement: "aws:ap-southeast-1",
+    },
+  },
+  {
+    id: "ap-southeast-2",
+    label: "Sydney, Australia",
+    platform: "aws",
+    place: {
+      country: "AU",
+      lat: -33.8688,
+      lon: 151.2093,
+      metro: "sydney",
+      workersPlacement: "aws:ap-southeast-2",
+    },
+  },
+  {
+    id: "af-south-1",
+    label: "Cape Town, South Africa",
+    platform: "aws",
+    place: {
+      country: "ZA",
+      lat: -33.9249,
+      lon: 18.4241,
+      metro: "cape-town",
+      workersPlacement: "aws:af-south-1",
+    },
+  },
+  {
+    id: "us-central1",
+    label: "Iowa, USA",
+    platform: "gcp",
+    place: {
+      country: "US",
+      lat: 41.2619,
+      lon: -95.8608,
+      metro: "council-bluffs",
+      workersPlacement: "gcp:us-central1",
+    },
+  },
+  {
+    id: "us-east4",
+    label: "N. Virginia, USA",
+    platform: "gcp",
+    place: {
+      country: "US",
+      lat: 39.0438,
+      lon: -77.4874,
+      metro: "ashburn",
+      workersPlacement: "gcp:us-east4",
+    },
+  },
+  {
+    id: "europe-west1",
+    label: "Belgium",
+    platform: "gcp",
+    place: {
+      country: "BE",
+      lat: 50.471,
+      lon: 3.8186,
+      metro: "brussels",
+      workersPlacement: "gcp:europe-west1",
+    },
+  },
+  {
+    id: "asia-northeast1",
+    label: "Tokyo, Japan",
+    platform: "gcp",
+    place: {
+      country: "JP",
+      lat: 35.6762,
+      lon: 139.6503,
+      metro: "tokyo",
+      workersPlacement: "gcp:asia-northeast1",
+    },
+  },
 ];
 
 export const REDIS_PLANS = [

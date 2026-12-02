@@ -131,7 +131,9 @@ export const computeEngineCreateConfigHandlers: Record<
         return {
           id: z.name,
           label: z.name,
-          ...(info ? { location: info.location, flag: info.flag } : { location: regionSlug }),
+          ...(info
+            ? { location: info.location, flag: info.flag, place: info.place }
+            : { location: regionSlug }),
         };
       })
       .sort((a, b) => a.id.localeCompare(b.id));
@@ -350,7 +352,9 @@ export const computeEngineCreateConfigHandlers: Record<
         return {
           id: z.name,
           label: z.name,
-          ...(info ? { location: info.location, flag: info.flag } : { location: regionSlug }),
+          ...(info
+            ? { location: info.location, flag: info.flag, place: info.place }
+            : { location: regionSlug }),
         };
       })
       .sort((a, b) => a.id.localeCompare(b.id));
@@ -556,7 +560,9 @@ export const computeEngineCreateConfigHandlers: Record<
         return {
           id: z.name,
           label: z.name,
-          ...(info ? { location: info.location, flag: info.flag } : { location: regionSlug }),
+          ...(info
+            ? { location: info.location, flag: info.flag, place: info.place }
+            : { location: regionSlug }),
         };
       })
       .sort((a, b) => a.id.localeCompare(b.id));

@@ -15,6 +15,7 @@ import type {
   LogsFetchResult,
   MetricSeries,
   RegionOption,
+  RegionPlace,
   SelectOption,
 } from "@infrawrench/plugin-base";
 import {
@@ -218,6 +219,180 @@ const PS_REGIONS: Record<string, { location: string; flag: string }> = {
   "ap-northeast": { location: "AWS ap-northeast-1 (Tokyo)", flag: "\u{1F1EF}\u{1F1F5}" },
   "sa-east": { location: "AWS sa-east-1 (S\u{00E3}o Paulo)", flag: "\u{1F1E7}\u{1F1F7}" },
   "ap-southeast-2": { location: "AWS ap-southeast-2 (Sydney)", flag: "\u{1F1E6}\u{1F1FA}" },
+};
+
+/**
+ * Each region slug's place: the city of the AWS, GCP or Azure region it runs
+ * in, with that region as a Workers placement hint. Keyed by slug rather than
+ * kept on PS_REGIONS so it covers every region an organization can list
+ * (https://planetscale.com/docs/concepts/regions), not just the fallback set.
+ * `sa-east` and `ap-southeast-2` are older slugs for the same AWS regions.
+ */
+const PS_REGION_PLACES: Record<string, RegionPlace> = {
+  "us-east": {
+    country: "US",
+    lat: 39.0438,
+    lon: -77.4874,
+    metro: "ashburn",
+    workersPlacement: "aws:us-east-1",
+  },
+  "aws-us-east-2": {
+    country: "US",
+    lat: 39.9612,
+    lon: -82.9988,
+    metro: "columbus",
+    workersPlacement: "aws:us-east-2",
+  },
+  "us-west": {
+    country: "US",
+    lat: 45.8399,
+    lon: -119.7006,
+    metro: "portland",
+    workersPlacement: "aws:us-west-2",
+  },
+  "aws-ca-central-1": {
+    country: "CA",
+    lat: 45.5019,
+    lon: -73.5674,
+    metro: "montreal",
+    workersPlacement: "aws:ca-central-1",
+  },
+  "aws-sa-east-1": {
+    country: "BR",
+    lat: -23.5505,
+    lon: -46.6333,
+    metro: "sao-paulo",
+    workersPlacement: "aws:sa-east-1",
+  },
+  "sa-east": {
+    country: "BR",
+    lat: -23.5505,
+    lon: -46.6333,
+    metro: "sao-paulo",
+    workersPlacement: "aws:sa-east-1",
+  },
+  "eu-west": {
+    country: "IE",
+    lat: 53.3498,
+    lon: -6.2603,
+    metro: "dublin",
+    workersPlacement: "aws:eu-west-1",
+  },
+  "aws-eu-west-2": {
+    country: "GB",
+    lat: 51.5074,
+    lon: -0.1278,
+    metro: "london",
+    workersPlacement: "aws:eu-west-2",
+  },
+  "eu-central": {
+    country: "DE",
+    lat: 50.1109,
+    lon: 8.6821,
+    metro: "frankfurt",
+    workersPlacement: "aws:eu-central-1",
+  },
+  "ap-south": {
+    country: "IN",
+    lat: 19.076,
+    lon: 72.8777,
+    metro: "mumbai",
+    workersPlacement: "aws:ap-south-1",
+  },
+  "ap-southeast": {
+    country: "SG",
+    lat: 1.3521,
+    lon: 103.8198,
+    metro: "singapore",
+    workersPlacement: "aws:ap-southeast-1",
+  },
+  "aws-ap-southeast-2": {
+    country: "AU",
+    lat: -33.8688,
+    lon: 151.2093,
+    metro: "sydney",
+    workersPlacement: "aws:ap-southeast-2",
+  },
+  "ap-southeast-2": {
+    country: "AU",
+    lat: -33.8688,
+    lon: 151.2093,
+    metro: "sydney",
+    workersPlacement: "aws:ap-southeast-2",
+  },
+  "ap-northeast": {
+    country: "JP",
+    lat: 35.6762,
+    lon: 139.6503,
+    metro: "tokyo",
+    workersPlacement: "aws:ap-northeast-1",
+  },
+  "gcp-us-central1": {
+    country: "US",
+    lat: 41.2619,
+    lon: -95.8608,
+    metro: "council-bluffs",
+    workersPlacement: "gcp:us-central1",
+  },
+  "gcp-us-east1": {
+    country: "US",
+    lat: 33.196,
+    lon: -80.0131,
+    metro: "moncks-corner",
+    workersPlacement: "gcp:us-east1",
+  },
+  "gcp-us-east4": {
+    country: "US",
+    lat: 39.0438,
+    lon: -77.4874,
+    metro: "ashburn",
+    workersPlacement: "gcp:us-east4",
+  },
+  "gcp-northamerica-northeast1": {
+    country: "CA",
+    lat: 45.5019,
+    lon: -73.5674,
+    metro: "montreal",
+    workersPlacement: "gcp:northamerica-northeast1",
+  },
+  "gcp-europe-west1": {
+    country: "BE",
+    lat: 50.471,
+    lon: 3.8186,
+    workersPlacement: "gcp:europe-west1",
+  },
+  "gcp-europe-west4": {
+    country: "NL",
+    lat: 53.4386,
+    lon: 6.8336,
+    workersPlacement: "gcp:europe-west4",
+  },
+  "gcp-asia-northeast3": {
+    country: "KR",
+    lat: 37.5665,
+    lon: 126.978,
+    metro: "seoul",
+    workersPlacement: "gcp:asia-northeast3",
+  },
+  "azure-centralus": {
+    country: "US",
+    lat: 41.5868,
+    lon: -93.625,
+    workersPlacement: "azure:centralus",
+  },
+  "azure-eastus2": {
+    country: "US",
+    lat: 36.6676,
+    lon: -78.3875,
+    workersPlacement: "azure:eastus2",
+  },
+  "azure-westeurope": {
+    country: "NL",
+    lat: 52.3676,
+    lon: 4.9041,
+    metro: "amsterdam",
+    workersPlacement: "azure:westeurope",
+  },
 };
 
 function formatRegion(slug: string): string {
@@ -1245,6 +1420,7 @@ export class PlanetScaleClient implements PluginClient {
             label: r.slug,
             location: r.location || r.display_name || PS_REGIONS[r.slug]?.location || r.slug,
             ...(PS_REGIONS[r.slug] ? { flag: PS_REGIONS[r.slug]!.flag } : {}),
+            ...(PS_REGION_PLACES[r.slug] ? { place: PS_REGION_PLACES[r.slug] } : {}),
             availableFor: engines,
           };
         });
@@ -1257,6 +1433,7 @@ export class PlanetScaleClient implements PluginClient {
       label: id,
       location: info.location,
       flag: info.flag,
+      ...(PS_REGION_PLACES[id] ? { place: PS_REGION_PLACES[id] } : {}),
     }));
   }
 

@@ -5,7 +5,7 @@ import type {
   DetailViewSchema,
   ResourceInstance,
 } from "@infrawrench/plugin-base";
-import { SPACES_REGIONS } from "../constants.js";
+import { SPACES_REGIONS, regionDisplay } from "../constants.js";
 import { parseJsonArray } from "./shared.js";
 
 /**
@@ -118,7 +118,10 @@ export function applyGenAiKnowledgeBaseDetail(
       label: "Bucket region",
       kind: "region-picker",
       required: false,
-      regions: SPACES_REGIONS.map((r) => ({ id: r, label: r })),
+      regions: SPACES_REGIONS.map((r) => {
+        const info = regionDisplay(r);
+        return { id: r, label: r, ...(info ? { place: info.place } : {}) };
+      }),
       ...(SPACES_REGIONS[0] ? { defaultValue: SPACES_REGIONS[0] } : {}),
       showWhen: { fieldKey: "bucketSource", fieldValue: "manual" },
     },
