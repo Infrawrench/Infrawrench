@@ -3171,6 +3171,36 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
+            data: components["schemas"]["ProtectedResource"];
+            /** @constant */
+            event: "protected_resource.created";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: components["schemas"]["ProtectedResource"];
+            /** @constant */
+            event: "protected_resource.deleted";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: components["schemas"]["ProtectedResource"];
+            /** @constant */
+            event: "protected_resource.updated";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
             data: {
                 email: string;
                 radar_challenge_id: string;
@@ -3962,6 +3992,19 @@ export interface components {
         PortalLinkResponse: {
             /** Format: password */
             link: string;
+        };
+        ProtectedResource: {
+            /** Format: date-time */
+            created_at: string;
+            id: string;
+            /** @enum {string} */
+            kind: "mcp" | "api";
+            name: string;
+            /** @constant */
+            object: "protected_resource";
+            slug: string;
+            /** Format: date-time */
+            updated_at: string;
         };
         ResendUserlandUserInviteOptionsDto: ResendUserlandUserInviteOptionsDto_5886b715;
         Role: Role_99550c3a;
