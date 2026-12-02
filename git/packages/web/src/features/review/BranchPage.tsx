@@ -21,6 +21,7 @@ import { CommentForm } from "../issues/CommentForm";
 import { LockControl, TriageFields } from "../issues/ThreadSidebar";
 import { Timeline } from "../issues/Timeline";
 import { ReviewEntry, Reviewers } from "../branch-page/Reviews";
+import { DeploymentBox } from "../branch-page/DeploymentBox";
 import { InfrastructureBox } from "../branch-page/InfrastructureBox";
 import { MergeBox } from "../branch-page/MergeBox";
 import { refreshBranchPage, showBranchPage, useBranchPage } from "../branch-page/BranchLayout";
@@ -274,6 +275,7 @@ export function BranchPage({
               />
             ) : null}
 
+            <DeploymentBox branchKey={key} />
             <InfrastructureBox branchKey={key} />
             <MergeBox page={page} tally={findings.data?.tally ?? null} />
 

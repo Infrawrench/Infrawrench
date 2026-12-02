@@ -275,4 +275,7 @@ export const API_ROUTES = {
     restoreStateVersion: ["POST", "/api/repos/:owner/:repo/terraform/workspaces/:workspace/state-versions/:versionId/restore"],
     listResources: ["GET", "/api/repos/:owner/:repo/terraform/workspaces/:workspace/resources"],
   },
+  hosting: {
+    branchDeployments: ["GET", "/api/repos/:owner/:repo/branches/:branch/hosting"],
+  },
 } as const;

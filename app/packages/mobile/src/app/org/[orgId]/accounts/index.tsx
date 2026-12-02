@@ -94,6 +94,13 @@ export default function AccountsScreen() {
           subtitle="Deploy frequency, lead time, failure rate and time to restore"
           onPress={() => router.push(`/org/${orgId}/delivery`)}
         />
+        {has("hosting:read") ? (
+          <Row
+            title="Hosting"
+            subtitle="Projects, releases, rollback and logs"
+            onPress={() => router.push(`/org/${orgId}/hosting`)}
+          />
+        ) : null}
         {has("git:read") ? (
           <Row
             title="Git"

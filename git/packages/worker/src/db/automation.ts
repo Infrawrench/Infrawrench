@@ -52,6 +52,13 @@ const ownRuns = (repositoryId: string, organizationId: string | null): SQL =>
     : (and(eq(ciRuns.gitRepositoryId, repositoryId), eq(ciRuns.organizationId, organizationId)) ??
       sql`false`);
 
+/**
+ * Not one of Infrawrench Hosting's build or migration runs
+ * (`server-core/src/ci/hosting-runs.ts`): those are a deploy's, shown on the
+ * branch page's Deployment card, not the repository's CI.
+ */
+export const notHostingRun: SQL = sql`(${ciRuns.dedupeKey} is null or (${ciRuns.dedupeKey} not like 'hosting:%' and ${ciRuns.dedupeKey} not like 'hosting-migrate:%'))`;
+
 /** A repository's CI runs, newest first. `skipped` ones only when asked for by status. */
 export const listCiRuns = async (
   repositoryId: string,
@@ -65,6 +72,7 @@ export const listCiRuns = async (
     .where(
       and(
         ownRuns(repositoryId, organizationId),
+        notHostingRun,
         options.status ? eq(ciRuns.status, options.status) : notInArray(ciRuns.status, ["skipped"]),
         options.sha ? eq(ciRuns.sha, options.sha.toLowerCase()) : undefined,
         options.ref ? eq(ciRuns.headRef, options.ref) : undefined,
