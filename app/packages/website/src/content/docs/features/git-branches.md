@@ -313,3 +313,13 @@ A fork of a private repository stays private and within the reach of the same ow
 - Repositories of an organization on a paid plan run [Infrawrench CI](./ci.md) on every push from the pipelines in `.infrawrench/ci/`. Results show on a branch's **Checks** tab, beside each commit, and under the repository's **CI** tab. A job can also put [notes on the branch's page](#notes-from-ci). Repositories in a personal namespace run CI once their owner [connects the namespace to an organization](./git-getting-started.md#where-your-own-repositories-run) on a paid plan. When the organization is on the free plan, the repository's **CI** tab, its **Settings > CI** and a branch's **Checks** tab say **Infrawrench CI is part of Pro**, with an **Upgrade to Pro** link to the organization's billing page in the app for its members. A personal namespace that is connected to no organization is pointed to **Settings > Profile** instead.
 - A repository with [Terraform workspaces](./git-terraform.md) plans each branch that touches one and shows the plan on the branch's page.
 - An agent that works in the repository can learn the branch workflow and the CI note commands from the [git.infrawrench.com and CI skill](./git-agents-and-mcp.md#a-skill-for-your-agent).
+
+### Deployments
+
+When your organization deploys the repository with [Infrawrench Hosting](./hosting.md), each push to a branch deploys the branch's preview environment, and the branch's page shows a **Deployment** card for it: the project, **Preview** (or **Production**), the environment's address, its newest release with its status and a strip of its deploy steps, and a one-line summary of that release's plan. The card refreshes while a release is in progress.
+
+- **Show** lists the whole plan, one line per change. It needs write access to the repository, because a plan names services, routes, variables and resources.
+- **Open in Infrawrench** opens the project in the app, for members of the organization that owns the repository.
+- Merging the branch deploys production from the merged commit, and deleting the branch removes its preview environment.
+
+<insert [A branch's page on git.infrawrench.com with the Deployment card: project "shop", Preview, the address shop--feature-cart on the hosting domain, Release 3 Live with its seven-step strip all green, the one-line plan summary, and the Show and Open in Infrawrench buttons] here>

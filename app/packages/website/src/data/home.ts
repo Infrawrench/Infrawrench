@@ -344,14 +344,20 @@ export const homeApps: HomeApp[] = [
     name: "Delivery",
     points: [
       "Pipelines on every push and pull request, each job in its own sandbox",
+      "Apps deployed from a push, on our compute or in your own cloud accounts",
       "Deployment frequency, lead time, failure rate and time to restore",
       "Environments from a template that delete themselves when time runs out",
       "A side by side comparison of two accounts",
     ],
     summary:
-      "From a push to production: pipelines, short-lived environments and how fast you ship.",
+      "From a push to production: pipelines, hosting, short-lived environments and how fast you ship.",
     tools: [
       { name: "CI", doc: "ci", body: "Pipelines on every push and pull request." },
+      {
+        name: "Hosting",
+        doc: "hosting",
+        body: "Apps deployed from your repositories, on our compute or in your accounts.",
+      },
       {
         name: "Delivery",
         doc: "dora-metrics",
