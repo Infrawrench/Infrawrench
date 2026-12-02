@@ -110,6 +110,12 @@ describe("the Chat tab", () => {
   it("creates a chat from its first message and streams the answer into its page", async () => {
     const router = open("/acme/infra/chat");
     const field = await screen.findByRole("textbox", { name: "Message" }, wait);
+    // The branch the chat reads is picked in the composer, beside the model.
+    const composer = field.closest("form");
+    expect(composer).not.toBeNull();
+    expect(
+      within(composer as HTMLElement).getByRole("button", { name: /^Switch branch: / }),
+    ).toBeTruthy();
     fireEvent.change(field, { target: { value: "Open a branch that adds flow logs" } });
     fireEvent.keyDown(field, { key: "Enter" });
 

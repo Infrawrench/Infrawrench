@@ -10,7 +10,7 @@ Every repository on [git.infrawrench.com](./git-getting-started.md) has a **Chat
 
 ## Model and effort
 
-Under the message box you pick the model that answers and how hard it thinks before it does. The choice goes with each message you send, so you can ask a quick question with a faster model and switch back for a careful one in the same chat; it is remembered in your browser for the next chat.
+Under the message box you pick the model that answers and how hard it thinks before it does. The choice goes with each message you send, so you can ask a quick question with a faster model and switch back for a careful one in the same chat; it is remembered in your browser for the next chat. A new chat also picks the branch it reads there, starting at the repository's default branch.
 
 | Model             | For                                     |
 | ----------------- | --------------------------------------- |

@@ -85,7 +85,8 @@ const EFFORT_LABEL: Record<ChatEffort, string> = {
   max: "Max",
 };
 
-const triggerClass =
+/** A control in the composer's row under the field. */
+export const composerTriggerClass =
   "inline-flex h-7 max-w-56 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-on-surface-muted hover:bg-surface-sunken hover:text-on-surface aria-expanded:bg-surface-sunken aria-expanded:text-on-surface";
 
 const OPTIONS = "[role=option]";
@@ -109,7 +110,7 @@ export function ModelPicker({ value }: { value: ChatModelId }) {
           type="button"
           aria-haspopup="listbox"
           aria-label={`Model: ${current.label}`}
-          className={triggerClass}
+          className={composerTriggerClass}
         >
           <span className="truncate">{current.label}</span>
           <Icon name="chevronDown" size={12} className="shrink-0 opacity-60" />
@@ -175,7 +176,7 @@ export function EffortMenu({ value }: { value: ChatEffort }) {
           type="button"
           aria-haspopup="menu"
           aria-label={`Effort: ${EFFORT_LABEL[value]}`}
-          className={triggerClass}
+          className={composerTriggerClass}
         >
           <Icon name="lightbulb" size={12} className="shrink-0" />
           {EFFORT_LABEL[value]}

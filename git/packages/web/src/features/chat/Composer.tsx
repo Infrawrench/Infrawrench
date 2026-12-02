@@ -5,7 +5,7 @@
  * the button sends). While a turn is answered the field is closed and Stop
  * takes Send's place.
  */
-import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import type { ChatTurnOptions } from "@infrawrench/git-contract";
 import { Icon, Spinner } from "../../components/icons";
 import { EffortMenu, ModelPicker, useChatChoice } from "./ModelPicker";
@@ -37,6 +37,7 @@ export function Composer({
   disabled = false,
   autoFocus = false,
   placeholder = "Ask about the code…",
+  controls,
 }: {
   /** Resolves false when the message was not taken, so it goes back in the field. */
   onSend: (message: string, options: ChatTurnOptions) => Promise<boolean>;
@@ -45,6 +46,8 @@ export function Composer({
   disabled?: boolean;
   autoFocus?: boolean;
   placeholder?: string;
+  /** More controls in the row under the field, before the model: a new chat's branch. */
+  controls?: ReactNode;
 }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
@@ -101,6 +104,7 @@ export function Composer({
           className="block max-h-60 min-h-11 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-sm text-on-surface outline-none placeholder:text-on-surface-muted focus-visible:outline-none disabled:opacity-70"
         />
         <div className="flex items-center gap-0.5 px-2 pb-2">
+          {controls}
           <ModelPicker value={choice.model} />
           <EffortMenu value={choice.effort} />
           <div className="flex-1" />

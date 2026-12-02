@@ -21,6 +21,7 @@ import { pageColumn } from "../../lib/shell";
 import { usePageTitle } from "../../lib/title";
 import { Composer, FILL_PAGE } from "./Composer";
 import { Conversation } from "./Conversation";
+import { composerTriggerClass } from "./ModelPicker";
 import { startTurn } from "./live";
 
 export function ChatPage({ chatId }: { chatId?: string | undefined }) {
@@ -167,24 +168,30 @@ function NewChat({ repo, availability }: { repo: RepoRef; availability: ChatAvai
 
   return (
     <div className={`${FILL_PAGE} mx-auto flex w-full max-w-[46rem] flex-col justify-end gap-3`}>
-      {repository.isEmpty ? null : (
-        <div className="flex items-center gap-2">
-          <RefPicker
-            repo={repo}
-            value={ref}
-            kind="branch"
-            branchesOnly
-            label="branch"
-            onSelect={(name) => setRef(name)}
-          />
-        </div>
-      )}
       {error === null ? null : (
         <p role="alert" className="text-xs text-danger">
           {error}
         </p>
       )}
-      <Composer onSend={send} running={false} autoFocus />
+      <Composer
+        onSend={send}
+        running={false}
+        autoFocus
+        controls={
+          repository.isEmpty ? null : (
+            <RefPicker
+              repo={repo}
+              value={ref}
+              kind="branch"
+              branchesOnly
+              label="branch"
+              side="top"
+              triggerClassName={composerTriggerClass}
+              onSelect={(name) => setRef(name)}
+            />
+          )
+        }
+      />
     </div>
   );
 }
