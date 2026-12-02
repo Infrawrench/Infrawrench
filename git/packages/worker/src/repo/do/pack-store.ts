@@ -179,6 +179,11 @@ class ObjectCache {
     private readonly maxEntryBytes: number,
   ) {}
 
+  /** Whether `key` is kept, without counting as a use of it. */
+  has(key: string): boolean {
+    return this.entries.has(key);
+  }
+
   get(key: string): GitObject | undefined {
     const hit = this.entries.get(key);
     if (hit) {
@@ -357,7 +362,12 @@ export class PackStore {
     return packs.some((pack) => pack.index.has(oid));
   }
 
-  async read(packs: readonly PackHandle[], oid: ObjectId): Promise<GitObject | null> {
+  async read(
+    packs: readonly PackHandle[],
+    oid: ObjectId,
+    /** Entries already fetched for this read (an {@link EntryPrefetch}'s). */
+    held?: HeldEntries,
+  ): Promise<GitObject | null> {
     // Only the repository's own list: a pack still arriving is read by its push alone,
     // and nothing it holds may be answered to anyone else by id.
     const shared = packs === this.liveList;
@@ -367,7 +377,7 @@ export class PackStore {
     }
     const located = this.locate(packs, oid);
     if (!located) return null;
-    const object = await this.readAt(packs, located.pack, located.offset);
+    const object = await this.readAt(packs, located.pack, located.offset, 0, held);
     if (shared && object.type !== "blob" && packs === this.liveList) {
       this.structure.set(oid, object);
     }
@@ -480,11 +490,343 @@ export class PackStore {
     await this.bucket.delete([packKey(this.repoId, packId), idxKey(this.repoId, packId)]);
   }
 
+  /** Whether the object at `key` (`pack id:offset`) is in the cache of whole objects. */
+  cached(key: string): boolean {
+    return this.cache.has(key);
+  }
+
   clearCaches(): void {
     this.handles.clear();
     this.liveList = null;
     this.cache.clear();
     this.structure.clear();
     this.blocks.clear();
+  }
+}
+
+/** Entries of one delta chain an {@link EntryPrefetch} fetches ahead, at most. */
+const PREFETCH_CHAIN = 16;
+/**
+ * Range requests an {@link EntryPrefetch} has out at once. A Worker has six
+ * storage requests waiting for their headers at a time and queues the rest;
+ * a few more than that keeps the six busy.
+ */
+const PREFETCH_REQUESTS = 10;
+/** An entry packed larger than this is not fetched ahead: it is a read of its own anyway. */
+const PREFETCH_ENTRY_BYTES = 1024 * 1024;
+/** What an {@link EntryPrefetch} asks R2 for: a block of a pack, wherever in it the entries are. */
+const PREFETCH_BLOCK_BYTES = 256 * 1024;
+/**
+ * Blocks it keeps after their entries are taken, for the entries asked for
+ * later: 12 MiB, apart from the budget for what is held ahead.
+ */
+const PREFETCH_KEPT_BLOCKS = 48;
+
+/** One entry an {@link EntryPrefetch} is to fetch. */
+interface Wanted {
+  readonly pack: PackHandle;
+  readonly offset: number;
+  readonly length: number;
+  readonly key: string;
+}
+
+/** An entry waiting or on its way, and the objects whose chains it is in (with how deep). */
+interface Asked {
+  readonly entry: Wanted;
+  readonly by: Array<{ readonly oid: ObjectId; readonly step: number }>;
+}
+
+/** An object asked for and not yet read. */
+interface Asking {
+  /** Entries held for it, each counted once in `refs`. */
+  readonly keys: string[];
+  /** Entries of its chain waiting or on their way. */
+  pending: number;
+  /** A read is waiting for it: its entries go first, past the budget. */
+  urgent: boolean;
+  readonly ready: Promise<void>;
+  readonly settle: () => void;
+}
+
+/**
+ * Reads objects while the entries the next ones need are fetched ahead. A
+ * commit's files sit wherever the pushes and repacks put them, across the
+ * whole of a pack and down delta chains, so read one after another each
+ * waits for round trips of its own to R2, and the shared block cache, too
+ * small for blocks scattered over a large pack, fetches the same ones over
+ * and over (a 100 MB pack read three times over for one archive). Told
+ * what comes next, the round trips overlap and few blocks are fetched twice.
+ *
+ * Where an entry is, and how long, is in the index before a byte of it is
+ * fetched. The blocks that hold the entries asked for are fetched, in the
+ * order they were asked for, and each entry's bytes are kept until every
+ * object that needs them has been read; the blocks themselves are kept a
+ * while for the entries asked for next. What is held is `budget` at most
+ * for what is only wanted ahead (a read waiting goes first, past it), and
+ * nothing is inflated ahead: the reads still rebuild one object at a time.
+ * A delta's base is asked for once the delta is in.
+ */
+export class EntryPrefetch {
+  private readonly held = new Map<string, Uint8Array>();
+  /** How many objects not yet read hold each entry in `held`. */
+  private readonly refs = new Map<string, number>();
+  private readonly asking = new Map<ObjectId, Asking>();
+  /** Entries to fetch: those a read waits for first, then in the order they were asked for. */
+  private readonly waiting: Wanted[] = [];
+  /** Entries waiting or on their way, so none is fetched twice. */
+  private readonly asked = new Map<string, Asked>();
+  /** Blocks fetched, by `pack id:index`, oldest first. */
+  private readonly blocks = new Map<string, Uint8Array>();
+  /** Blocks on their way, and the entries waiting for each. */
+  private readonly fetching = new Map<string, Wanted[]>();
+  private reserved = 0;
+
+  constructor(
+    private readonly store: PackStore,
+    private readonly packs: readonly PackHandle[],
+    private readonly budget = 16 * 1024 * 1024,
+  ) {}
+
+  /** Asks for what reading `oid` will need, after what was asked before. A hint: it never fails. */
+  prefetch(oid: ObjectId): void {
+    if (!this.asking.has(oid)) this.ask(oid, false);
+  }
+
+  /** The object, read once what it needs is fetched; its entries are let go after. */
+  async read(oid: ObjectId): Promise<GitObject | null> {
+    try {
+      const asking = this.asking.get(oid);
+      if (!asking) await this.ask(oid, true).ready;
+      else {
+        if (!asking.urgent) this.hurry(oid, asking);
+        await asking.ready;
+      }
+      return await this.store.read(this.packs, oid, (pack, offset) =>
+        this.held.get(`${pack.id}:${offset}`),
+      );
+    } finally {
+      this.release(oid);
+    }
+  }
+
+  private ask(oid: ObjectId, urgent: boolean): Asking {
+    let settle!: () => void;
+    const ready = new Promise<void>((resolve) => (settle = resolve));
+    const asking: Asking = { keys: [], pending: 0, urgent, ready, settle };
+    this.asking.set(oid, asking);
+    try {
+      this.follow(oid, asking, this.store.locate(this.packs, oid), 0);
+    } catch {
+      // Only a hint: the read reports what is wrong.
+    }
+    if (asking.pending === 0) asking.settle();
+    this.pump();
+    return asking;
+  }
+
+  /** Puts the entries `oid` is waiting for at the front. */
+  private hurry(oid: ObjectId, asking: Asking): void {
+    asking.urgent = true;
+    if (asking.pending === 0) return;
+    const first: Wanted[] = [];
+    const rest: Wanted[] = [];
+    for (const entry of this.waiting) {
+      const by = this.asked.get(entry.key)?.by ?? [];
+      (by.some((one) => one.oid === oid) ? first : rest).push(entry);
+    }
+    if (first.length === 0) return;
+    this.waiting.length = 0;
+    this.waiting.push(...first, ...rest);
+    this.pump();
+  }
+
+  /**
+   * Walks `oid`'s chain from `located` through entries already held, and
+   * asks for the first one that is neither held nor cached.
+   */
+  private follow(oid: ObjectId, asking: Asking, located: Located | null, step: number): void {
+    for (; located && step < PREFETCH_CHAIN; step++) {
+      const { pack, offset } = located;
+      const key = `${pack.id}:${offset}`;
+      if (this.store.cached(key)) return;
+      const bytes = this.held.get(key);
+      if (!bytes) {
+        const asked = this.asked.get(key);
+        if (asked) {
+          if (!asked.by.some((one) => one.oid === oid)) {
+            asked.by.push({ oid, step });
+            asking.pending++;
+          }
+          return;
+        }
+        const length = pack.lengthAt(offset);
+        if (length === undefined || length > PREFETCH_ENTRY_BYTES) return;
+        const entry: Wanted = { pack, offset, length, key };
+        this.asked.set(key, { entry, by: [{ oid, step }] });
+        asking.pending++;
+        // A base holds up an object already asked for, and a read waiting holds up everything.
+        if (asking.urgent || step > 0) this.waiting.unshift(entry);
+        else this.waiting.push(entry);
+        return;
+      }
+      if (!asking.keys.includes(key)) {
+        asking.keys.push(key);
+        this.refs.set(key, (this.refs.get(key) ?? 0) + 1);
+      }
+      const header = decodeEntryHeader(bytes, 0, offset);
+      if (header?.type === "ofs-delta") located = { pack, offset: header.baseOffset! };
+      else if (header?.type === "ref-delta")
+        located = this.store.locate(this.packs, header.baseOid!);
+      else return;
+    }
+  }
+
+  private release(oid: ObjectId): void {
+    const asking = this.asking.get(oid);
+    if (!asking) return;
+    this.asking.delete(oid);
+    for (const key of asking.keys) {
+      const left = (this.refs.get(key) ?? 1) - 1;
+      if (left > 0) {
+        this.refs.set(key, left);
+        continue;
+      }
+      this.refs.delete(key);
+      const bytes = this.held.get(key);
+      if (!bytes) continue;
+      this.held.delete(key);
+      this.reserved -= bytes.length;
+    }
+    this.pump();
+  }
+
+  /** Whether anyone still wants the entry, and whether a read is waiting on it. */
+  private demand(entry: Wanted): { wanted: boolean; urgent: boolean } {
+    let wanted = false;
+    let urgent = false;
+    for (const { oid } of this.asked.get(entry.key)?.by ?? []) {
+      const asking = this.asking.get(oid);
+      if (!asking) continue;
+      wanted = true;
+      urgent ||= asking.urgent;
+    }
+    return { wanted, urgent };
+  }
+
+  /** The blocks an entry lies in. */
+  private blockKeys(entry: Wanted): string[] {
+    const keys: string[] = [];
+    const last = Math.floor((entry.offset + entry.length - 1) / PREFETCH_BLOCK_BYTES);
+    for (let index = Math.floor(entry.offset / PREFETCH_BLOCK_BYTES); index <= last; index++) {
+      keys.push(`${entry.pack.id}:${index}`);
+    }
+    return keys;
+  }
+
+  /** Starts fetching blocks for the entries waiting, first first, while there is room. */
+  private pump(): void {
+    while (this.waiting.length > 0) {
+      const first = this.waiting[0]!;
+      const { wanted, urgent } = this.demand(first);
+      if (!wanted) {
+        this.waiting.shift();
+        this.asked.delete(first.key);
+        continue;
+      }
+      const missing = this.blockKeys(first).filter(
+        (key) => !this.blocks.has(key) && !this.fetching.has(key),
+      );
+      if (missing.length > 0) {
+        if (this.fetching.size + missing.length > PREFETCH_REQUESTS && this.fetching.size > 0) {
+          return;
+        }
+        if (!urgent && this.reserved >= this.budget) return;
+      }
+      this.waiting.shift();
+      for (const key of missing) this.fetchBlock(first.pack, key);
+      const pending = this.blockKeys(first).find((key) => this.fetching.has(key));
+      if (pending) this.fetching.get(pending)!.push(first);
+      else this.take(first);
+    }
+  }
+
+  private fetchBlock(pack: PackHandle, key: string): void {
+    this.fetching.set(key, []);
+    this.reserved += PREFETCH_BLOCK_BYTES;
+    const index = Number(key.slice(key.lastIndexOf(":") + 1));
+    void pack
+      .fetchRange(index * PREFETCH_BLOCK_BYTES, PREFETCH_BLOCK_BYTES)
+      .then(
+        (bytes) => bytes,
+        // The reads fetch what they need themselves, and report what is wrong.
+        () => null,
+      )
+      .then((bytes) => {
+        const waiting = this.fetching.get(key) ?? [];
+        this.fetching.delete(key);
+        this.reserved -= PREFETCH_BLOCK_BYTES;
+        if (bytes) this.keep(key, bytes);
+        for (const entry of waiting) {
+          const pending = this.blockKeys(entry).find((other) => this.fetching.has(other));
+          if (pending) this.fetching.get(pending)!.push(entry);
+          else this.take(entry);
+        }
+        this.pump();
+      });
+  }
+
+  /** Keeps a block for entries asked for later, letting the oldest go past the room for them. */
+  private keep(key: string, bytes: Uint8Array): void {
+    this.blocks.set(key, bytes);
+    while (this.blocks.size > PREFETCH_KEPT_BLOCKS) {
+      this.blocks.delete(this.blocks.keys().next().value!);
+    }
+  }
+
+  /** The entry's bytes, from the blocks it lies in, or null when one of them is not kept. */
+  private bytesOf(entry: Wanted): Uint8Array | null {
+    const out = new Uint8Array(entry.length);
+    let filled = 0;
+    for (const key of this.blockKeys(entry)) {
+      const block = this.blocks.get(key);
+      if (!block) return null;
+      // Used again: the newest, so the last to go.
+      this.blocks.delete(key);
+      this.blocks.set(key, block);
+      const index = Number(key.slice(key.lastIndexOf(":") + 1));
+      const from = entry.offset + filled - index * PREFETCH_BLOCK_BYTES;
+      const take = Math.min(block.length - from, entry.length - filled);
+      if (take <= 0) return null;
+      out.set(block.subarray(from, from + take), filled);
+      filled += take;
+    }
+    return filled === entry.length ? out : null;
+  }
+
+  /** An entry whose blocks are in: kept for the objects that want it, and their chains followed. */
+  private take(entry: Wanted): void {
+    const asked = this.asked.get(entry.key);
+    this.asked.delete(entry.key);
+    if (!asked) return;
+    const bytes = this.bytesOf(entry);
+    let kept = false;
+    for (const { oid, step } of asked.by) {
+      const asking = this.asking.get(oid);
+      // Read already: whatever it needed it fetched for itself.
+      if (!asking) continue;
+      if (bytes) {
+        if (!kept) {
+          this.held.set(entry.key, bytes);
+          this.reserved += bytes.length;
+          kept = true;
+        }
+        try {
+          this.follow(oid, asking, entry, step);
+        } catch {
+          // Only a hint: the read reports what is wrong.
+        }
+      }
+      if (--asking.pending === 0) asking.settle();
+    }
   }
 }

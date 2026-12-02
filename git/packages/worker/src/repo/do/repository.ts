@@ -43,7 +43,8 @@ import {
 import type { GitEvent, GitEventActor } from "../../env";
 import { type MirrorPlan, type MirrorPlanOptions, planMirror } from "../../mirror/plan";
 import { type Ingested, ingestPack } from "./ingest";
-import { type PackHandle, type PackRow, PackStore, repoPrefix } from "./pack-store";
+import type { ArchiveReader } from "./archive";
+import { EntryPrefetch, type PackHandle, type PackRow, PackStore, repoPrefix } from "./pack-store";
 import { selectByOid, selectEverything, streamPack, streamWhole } from "./pack-stream";
 import type { Bucket, EventSink, RepoStorage, Sql } from "./platform";
 import { type PushPolicy, checkPush } from "./policy";
@@ -703,6 +704,23 @@ export class Repository {
   // The protocol's view
 
   /** The repository as `@infrawrench/git-protocol` sees it. */
+  /**
+   * What an archive reads through: the objects, and a `prefetch` that
+   * fetches ahead what the archive is about to read
+   * ({@link EntryPrefetch}). One list of packs for as long as it is used.
+   */
+  async archiveReader(): Promise<ArchiveReader> {
+    const packs = await this.packs.live();
+    const ahead = new EntryPrefetch(this.packs, packs);
+    return {
+      read: (oid) => (isObjectId(oid) ? ahead.read(oid) : Promise.resolve(null)),
+      has: async (oid) => isObjectId(oid) && this.packs.has(packs, oid),
+      prefetch: (oid) => {
+        if (isObjectId(oid)) ahead.prefetch(oid);
+      },
+    };
+  }
+
   backend(): RepositoryBackend {
     const store = this.packs;
     return {
