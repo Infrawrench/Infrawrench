@@ -368,14 +368,14 @@ export function DatabaseDrawer({
               <h3 className={SECTION_TITLE}>{gt("Danger zone")}</h3>
               <div className="flex items-center justify-between gap-3">
                 <p className="text-sm text-on-surface-secondary">
-                  {database.source === "attached" ? (
+                  {database.source !== "provisioned" ? (
                     <T>Forget this database. The database itself is not touched.</T>
                   ) : (
                     <T>Delete this database and its data.</T>
                   )}
                 </p>
                 <button type="button" className={DANGER} onClick={() => setDeleting(true)}>
-                  {database.source === "attached" ? gt("Detach") : gt("Delete")}
+                  {database.source !== "provisioned" ? gt("Detach") : gt("Delete")}
                 </button>
               </div>
             </section>
@@ -386,6 +386,11 @@ export function DatabaseDrawer({
         <ConfirmDeleteModal
           kind={gt("database")}
           name={database.name}
+          summary={
+            database.source !== "provisioned" ? (
+              <T>Only the project forgets it. The database stays in your account with its data.</T>
+            ) : undefined
+          }
           onClose={() => setDeleting(false)}
           onConfirm={async () => {
             await client.deleteDatabase(projectId, database.id);

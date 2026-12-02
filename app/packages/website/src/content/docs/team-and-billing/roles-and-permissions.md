@@ -142,6 +142,16 @@ The organization's repositories on git.infrawrench.com use three permissions:
 
 A collaborator added to one repository gets the access that repository gives them, whatever their role. A person's own repositories are theirs and use none of these.
 
+### Hosting
+
+[Infrawrench Hosting](../features/hosting.md) uses three permissions:
+
+- `hosting:read`: see projects, environments, services, routes, releases, logs and usage. Members hold it.
+- `hosting:write`: change a project's configuration: services, routes, variables, domains, the location and preview environments, and add databases. Members hold it.
+- `hosting:deploy`: change what an environment serves: deploy, promote, roll back, start or stop a canary, apply or cancel a release, revoke pinned releases, delete or move a database, and delete a project or environment along with what it deployed. Admins and owners hold it.
+
+A push to a project's repository starts a release without any of these: who may push to a branch is decided by the repository on git.infrawrench.com.
+
 ### Config as code
 
 [Config as code](../features/config-as-code.md) has its own pair:

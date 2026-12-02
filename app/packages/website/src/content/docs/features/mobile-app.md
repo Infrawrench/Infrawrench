@@ -99,6 +99,7 @@ Pods listed by a Kubernetes integration have a **Shell** button that opens a `ku
 
 The mobile app is for reading and responding. Some things are limited or left out on purpose:
 
+- **[Hosting](./hosting.md) is read-only apart from rollback and promotion.** **Hosting** on the Resources tab lists your projects, each environment's services and routes as a list, releases with their steps, and logs. You can roll back or promote a release there. Editing services, routes, variables, domains, databases or the location, deploying, canaries and revoking pinned releases are on web and desktop.
 - **[Git](./git.md) is read-only.** **Git** on the Resources tab shows your organization's namespace on git.infrawrench.com, its private repositories and storage against the plan, and its repositories. Tapping one opens it in the browser. Claiming or renaming the namespace and the default visibility are in Settings > Git on web and desktop.
 - **Billing is read-only.** You can see your plan, your monthly and prepaid seats, and your [capacity slot](../team-and-billing/billing-and-plans.md#prepaid-capacity-slots) purchases with their expiry dates. Plan changes, slot purchases and payment details are managed on the web (App Store rules).
 - **[Canvases](./ai-canvas.md) are read-only.** Building and editing one is a conversation with the assistant next to the canvas, which needs a bigger screen.
