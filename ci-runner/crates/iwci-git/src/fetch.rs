@@ -49,10 +49,11 @@ const CONFIG_OVERRIDES: &[&str] = &[
 ];
 
 pub(crate) fn install_tls_provider() {
-    // reqwest is built without a crypto provider of its own (see
-    // Cargo.toml) and uses the process default. Installing fails only when
-    // something else already installed one, which is just as good.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // reqwest uses the process default when there is one. aws-lc-rs's, built
+    // with `prefer-post-quantum` (see Cargo.toml), offers X25519MLKEM768
+    // first. Installing fails only when something else already installed
+    // one; every provider the runner installs is this one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 pub(crate) fn is_ready(git_dir: &Path) -> bool {
@@ -434,6 +435,16 @@ fn prune_commit_refs(repo: &gix::Repository) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetches_offer_a_post_quantum_key_exchange_first() {
+        install_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("installed");
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
 
     fn asked(url: &str) -> gix::credentials::protocol::Context {
         // As gix's handshake asks: the URL and nothing else.

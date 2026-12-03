@@ -1,0 +1,201 @@
+diff --git a/lib/protocol/constants.js b/lib/protocol/constants.js
+index ad7759257d6bdbcafa353dec8946258d64c14eb0..3af5f4a39375c4a287b97c13dd09724554aeb6ff 100644
+--- a/lib/protocol/constants.js
++++ b/lib/protocol/constants.js
+@@ -32,6 +32,33 @@ const curve25519Supported = (typeof crypto.diffieHellman === 'function'
+                              && typeof crypto.generateKeyPairSync === 'function'
+                              && typeof crypto.createPublicKey === 'function');
+ 
++// mlkem768x25519-sha256 (RFC 10042, draft-ietf-sshm-mlkem-hybrid-kex): the
++// hybrid post-quantum exchange OpenSSH prefers since 9.9. node:crypto has
++// ML-KEM from Node 24.7; older runtimes (and builds whose OpenSSL lacks it)
++// keep the method out of the lists. One real round, once, decides.
++const mlkem768x25519Supported = (() => {
++  if (!curve25519Supported
++      || typeof crypto.encapsulate !== 'function'
++      || typeof crypto.decapsulate !== 'function') {
++    return false;
++  }
++  try {
++    const { publicKey, privateKey } = crypto.generateKeyPairSync('ml-kem-768');
++    const raw = publicKey.export({ format: 'raw-public' });
++    const { sharedKey, ciphertext } = crypto.encapsulate(crypto.createPublicKey({
++      key: raw,
++      format: 'raw-public',
++      asymmetricKeyType: 'ml-kem-768',
++    }));
++    return (raw.length === 1184
++            && ciphertext.length === 1088
++            && sharedKey.length === 32
++            && crypto.decapsulate(privateKey, ciphertext).equals(sharedKey));
++  } catch {
++    return false;
++  }
++})();
++
+ const DEFAULT_KEX = [
+   // https://tools.ietf.org/html/rfc5656#section-10.1
+   'ecdh-sha2-nistp256',
+@@ -52,6 +79,8 @@ if (curve25519Supported) {
+   DEFAULT_KEX.unshift('curve25519-sha256');
+   DEFAULT_KEX.unshift('curve25519-sha256@libssh.org');
+ }
++if (mlkem768x25519Supported)
++  DEFAULT_KEX.unshift('mlkem768x25519-sha256');
+ const SUPPORTED_KEX = DEFAULT_KEX.concat([
+   // https://tools.ietf.org/html/rfc4419#section-4
+   'diffie-hellman-group-exchange-sha1',
+@@ -82,8 +111,9 @@ const canUseCipher = (() => {
+ })();
+ let DEFAULT_CIPHER = [
+   // http://tools.ietf.org/html/rfc5647
+-  'aes128-gcm@openssh.com',
++  // AES-256 first: a 256-bit key keeps its margin against Grover's algorithm.
+   'aes256-gcm@openssh.com',
++  'aes128-gcm@openssh.com',
+ 
+   // http://tools.ietf.org/html/rfc4344#section-4
+   'aes128-ctr',
+@@ -348,6 +378,7 @@ module.exports = {
+   SUPPORTED_COMPRESSION,
+ 
+   curve25519Supported,
++  mlkem768x25519Supported,
+   eddsaSupported,
+ };
+ 
+diff --git a/lib/protocol/kex.js b/lib/protocol/kex.js
+index 811e631b8ab78d32776e540919d25aae56d628f7..151eb27d5c0b0152f14622c69c15d25fa21ac5c9 100644
+--- a/lib/protocol/kex.js
++++ b/lib/protocol/kex.js
+@@ -6,7 +6,9 @@ const {
+   createECDH,
+   createHash,
+   createPublicKey,
++  decapsulate,
+   diffieHellman,
++  encapsulate,
+   generateKeyPairSync,
+   randomFillSync,
+ } = require('crypto');
+@@ -16,6 +18,7 @@ const { Ber } = require('asn1');
+ const {
+   COMPAT,
+   curve25519Supported,
++  mlkem768x25519Supported,
+   DEFAULT_KEX,
+   DEFAULT_SERVER_HOST_KEY,
+   DEFAULT_CIPHER,
+@@ -1314,9 +1317,17 @@ const createKeyExchange = (() => {
+       return key;
+     }
+     computeSecret(otherPublicKey) {
++      try {
++        return convertToMpint(this.x25519(otherPublicKey));
++      } catch (ex) {
++        return ex;
++      }
++    }
++    // The raw 32-byte X25519 output; throws on a bad or low-order key.
++    x25519(otherPublicKey) {
+       this.generateKeys();
+ 
+-      try {
++      {
+         const asnWriter = new Ber.Writer();
+         asnWriter.startSequence();
+           // algorithm
+@@ -1337,14 +1348,79 @@ const createKeyExchange = (() => {
+           asnWriter.endSequence();
+         asnWriter.endSequence();
+ 
+-        return convertToMpint(diffieHellman({
++        return diffieHellman({
+           privateKey: this._keys.privateKey,
+           publicKey: createPublicKey({
+             key: asnWriter.buffer,
+             type: 'spki',
+             format: 'der',
+           }),
+-        }));
++        });
++      }
++    }
++  }
++
++  // mlkem768x25519-sha256 (RFC 10042): ML-KEM-768 beside X25519, so the
++  // session stays secret unless both are broken.
++  //   C_INIT  = ML-KEM-768 public key (1184) || X25519 public key (32)
++  //   S_REPLY = ML-KEM-768 ciphertext (1088) || X25519 public key (32)
++  //   K       = SHA-256(K_PQ || K_CL)
++  // Unlike every other method here, K enters the exchange hash and the key
++  // derivation as a string, not an mpint: computeSecret() returns the bare
++  // 32-byte digest, which finish() then length-prefixes as is.
++  const MLKEM768_PUBLIC_KEY_LEN = 1184;
++  const MLKEM768_CIPHERTEXT_LEN = 1088;
++  const X25519_KEY_LEN = 32;
++  class MLKEM768X25519Exchange extends Curve25519Exchange {
++    constructor(...args) {
++      super('sha256', ...args);
++
++      this.type = 'mlkem768x25519';
++      this._mlkemKeys = null;
++      this._reply = null;
++    }
++    getPublicKey() {
++      // Server: S_REPLY, made by computeSecret() from the client's C_INIT.
++      if (this._protocol._server)
++        return this._reply;
++
++      // Client: C_INIT
++      if (!this._mlkemKeys)
++        this._mlkemKeys = generateKeyPairSync('ml-kem-768');
++      return Buffer.concat([
++        this._mlkemKeys.publicKey.export({ format: 'raw-public' }),
++        super.getPublicKey(),
++      ]);
++    }
++    convertPublicKey(key) {
++      return key;
++    }
++    computeSecret(peerData) {
++      try {
++        let pqSecret;
++        let clSecret;
++        if (this._protocol._server) {
++          if (peerData.length !== MLKEM768_PUBLIC_KEY_LEN + X25519_KEY_LEN)
++            throw new Error('Invalid C_INIT length');
++          // Importing runs the FIPS 203 encapsulation key checks.
++          const { sharedKey, ciphertext } = encapsulate(createPublicKey({
++            key: peerData.subarray(0, MLKEM768_PUBLIC_KEY_LEN),
++            format: 'raw-public',
++            asymmetricKeyType: 'ml-kem-768',
++          }));
++          pqSecret = sharedKey;
++          clSecret = this.x25519(peerData.subarray(MLKEM768_PUBLIC_KEY_LEN));
++          this._reply = Buffer.concat([ciphertext, super.getPublicKey()]);
++        } else {
++          if (peerData.length !== MLKEM768_CIPHERTEXT_LEN + X25519_KEY_LEN)
++            throw new Error('Invalid S_REPLY length');
++          pqSecret = decapsulate(
++            this._mlkemKeys.privateKey,
++            peerData.subarray(0, MLKEM768_CIPHERTEXT_LEN)
++          );
++          clSecret = this.x25519(peerData.subarray(MLKEM768_CIPHERTEXT_LEN));
++        }
++        return createHash('sha256').update(pqSecret).update(clSecret).digest();
+       } catch (ex) {
+         return ex;
+       }
+@@ -1587,6 +1663,11 @@ const createKeyExchange = (() => {
+     if (typeof kexType === 'string') {
+       args = [negotiated, ...args];
+       switch (kexType) {
++        case 'mlkem768x25519-sha256':
++          if (!mlkem768x25519Supported)
++            break;
++          return new MLKEM768X25519Exchange(...args);
++
+         case 'curve25519-sha256':
+         case 'curve25519-sha256@libssh.org':
+           if (!curve25519Supported)

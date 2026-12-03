@@ -363,6 +363,15 @@ impl HttpFetcher {
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(120)))
             .timeout_recv_body(Some(Duration::from_secs(600)))
+            // aws-lc-rs, whose key exchange (built with
+            // `prefer-post-quantum`) offers X25519MLKEM768 first.
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .build(),
+            )
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
@@ -929,6 +938,22 @@ mod http_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetches_offer_a_post_quantum_key_exchange_first() {
+        let fetcher = HttpFetcher::new();
+        let provider = fetcher
+            .agent
+            .config()
+            .tls_config()
+            .unversioned_rustls_crypto_provider()
+            .clone()
+            .expect("a provider of its own");
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
 
     #[test]
     fn sri_and_hex_checks() {

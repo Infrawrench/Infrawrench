@@ -56,6 +56,7 @@ patchedDependencies:
   '@generaltranslation/react-core@11.1.6': 82ed717a142061bb078761a91b4d10a7962b07fccea2c0af6024e2b91e4e6653
   '@tsc-rs/typescript@0.8.0': 9cc9538baa11d2f109137f7adaf757cc7023c5f87f7414fa612203a3b6eaea8b
   postgres@3.4.9: ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09
+  ssh2@1.17.0: 4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59
 
 importers:
 
@@ -231,7 +232,7 @@ importers:
         version: 1.14.1
       ssh2:
         specifier: ^1.17.0
-        version: 1.17.0
+        version: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
       tar:
         specifier: ^7.5.22
         version: 7.5.22
@@ -871,7 +872,7 @@ importers:
         version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
       ssh2:
         specifier: ^1.17.0
-        version: 1.17.0
+        version: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
     devDependencies:
       '@types/node':
         specifier: ^22.20.1
@@ -1218,7 +1219,7 @@ importers:
         version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
       ssh2:
         specifier: ^1.17.0
-        version: 1.17.0
+        version: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^5.20260808.1
@@ -1778,7 +1779,7 @@ importers:
         version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
       ssh2:
         specifier: ^1.17.0
-        version: 1.17.0
+        version: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
       undici:
         specifier: ^7.30.2
         version: 7.30.2
@@ -2061,7 +2062,7 @@ importers:
         version: 19.2.8(react@19.2.8)
       ssh2:
         specifier: ^1.17.0
-        version: 1.17.0
+        version: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
       stripe:
         specifier: ^17.7.0
         version: 17.7.0
@@ -4918,7 +4919,7 @@ importers:
         version: 1.15.5
       ssh2:
         specifier: ^1.17.0
-        version: 1.17.0
+        version: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
       tsdown:
         specifier: ^0.22.14
         version: 0.22.14(@tsc-rs/typescript@0.8.0(patch_hash=9cc9538baa11d2f109137f7adaf757cc7023c5f87f7414fa612203a3b6eaea8b))(@volar/typescript@2.4.28(@tsc-rs/typescript@0.8.0(patch_hash=9cc9538baa11d2f109137f7adaf757cc7023c5f87f7414fa612203a3b6eaea8b)))(oxc-resolver@11.24.2)(tsx@4.23.11)(unrun@0.3.1)
@@ -5029,7 +5030,7 @@ importers:
         version: 1.15.5
       ssh2:
         specifier: ^1.17.0
-        version: 1.17.0
+        version: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
       tsdown:
         specifier: ^0.22.14
         version: 0.22.14(@tsc-rs/typescript@0.8.0(patch_hash=9cc9538baa11d2f109137f7adaf757cc7023c5f87f7414fa612203a3b6eaea8b))(@volar/typescript@2.4.28(@tsc-rs/typescript@0.8.0(patch_hash=9cc9538baa11d2f109137f7adaf757cc7023c5f87f7414fa612203a3b6eaea8b)))(oxc-resolver@11.24.2)(tsx@4.23.11)(unrun@0.3.1)
@@ -25137,7 +25138,7 @@ snapshots:
       debug: 4.4.3(supports-color@10.2.2)
       readable-stream: 3.6.2
       split-ca: 1.0.1
-      ssh2: 1.17.0
+      ssh2: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
     transitivePeerDependencies:
       - supports-color
 
@@ -30101,7 +30102,7 @@ snapshots:
 
   srvx@1.0.8: {}
 
-  ssh2@1.17.0:
+  ssh2@1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59):
     dependencies:
       asn1: 0.2.6
       bcrypt-pbkdf: 1.0.2

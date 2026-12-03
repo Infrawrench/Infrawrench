@@ -137,7 +137,12 @@ New versions do not go through Terraform at all. Each runner reads
 `releases/iwci/channels/<update_channel>.json` from R2 every five minutes.
 That manifest must be signed by the release key (`release_public_key`),
 because every host's R2 credentials can write to the bucket and an unsigned
-channel would let one host push a binary to all of them. When the channel
+channel would let one host push a binary to all of them. With
+`release_ml_dsa_public_key` set, it must also carry an ML-DSA-65 signature
+by that key's pair, so forging Ed25519 alone (as a quantum computer could)
+moves no host; set it only after a release has gone out with the workflow's
+`IWCI_RELEASE_ML_DSA_SIGNING_KEY` secret in place (`ci-runner/README.md`,
+"Post-quantum release signatures"). When the channel
 names another version, the runner downloads it, checks its signed size and
 sha256 and that it runs, drains, and `exec`s it with the same arguments.
 The process id and the unit stay the same.

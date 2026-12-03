@@ -36,8 +36,10 @@ serde_yaml_ng = { workspace = true }
 shared-buffer = "0.1.4"
 # The production fetcher. rustls with the bundled webpki roots, so a run
 # trusts the same CAs on every host; no gzip, because the integrity covers
-# the bytes as served.
-ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+# the bytes as served. Given aws-lc-rs's provider rather than ureq's ring,
+# so its key exchange offers X25519MLKEM768 first (`fetch.rs`).
+ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 # Cached installs (cache.rs) are stored as one zstd stream each: fast to
 # decompress, with a frame checksum so a damaged file reads as a miss.
 zstd = { version = "0.13", default-features = false }

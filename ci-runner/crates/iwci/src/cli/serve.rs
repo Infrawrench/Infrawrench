@@ -14,8 +14,10 @@
 //!
 //! SIGTERM and SIGINT drain (no new runs, running ones finish) and then
 //! exit. With `--update-channel`, the server installs the channel's signed
-//! release (`IWCI_RELEASE_PUBLIC_KEY`) the same way: drain, then `exec`
-//! the new binary in place. See `server_lifecycle.rs`.
+//! release (`IWCI_RELEASE_PUBLIC_KEY`, and `IWCI_RELEASE_ML_DSA_PUBLIC_KEY`
+//! when set, which makes an ML-DSA-65 signature required as well) the same
+//! way: drain, then `exec` the new binary in place. See
+//! `server_lifecycle.rs`.
 //!
 //! Every published builtin and environment is downloaded and compiled into
 //! the disk cache when the server starts and again every `--warm-every`,
@@ -165,11 +167,19 @@ pub fn serve(mut args: Args) -> Result<ExitCode, String> {
             .map_err(|_| format!("--helping takes a count, or 0 to help no run, not `{text}`"))?,
     };
     let release_key = match &update_channel {
-        Some(_) => Some(crate::server::lifecycle::verifying_key(
-            &std::env::var("IWCI_RELEASE_PUBLIC_KEY").map_err(|_| {
-                "--update-channel needs IWCI_RELEASE_PUBLIC_KEY, the key releases are signed with"
-            })?,
-        )?),
+        Some(_) => Some(crate::server::lifecycle::ReleaseKeys {
+            ed25519: crate::server::lifecycle::verifying_key(
+                &std::env::var("IWCI_RELEASE_PUBLIC_KEY").map_err(|_| {
+                    "--update-channel needs IWCI_RELEASE_PUBLIC_KEY, the key releases are signed with"
+                })?,
+            )?,
+            // With it, a release must be signed with ML-DSA-65 as well.
+            ml_dsa: std::env::var("IWCI_RELEASE_ML_DSA_PUBLIC_KEY")
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+                .map(|key| crate::server::lifecycle::ml_dsa_public_key(&key))
+                .transpose()?,
+        }),
         None => None,
     };
     if !args.rest().is_empty() {

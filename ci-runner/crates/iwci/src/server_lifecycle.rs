@@ -14,7 +14,14 @@
 //!   `--update-every`. A manifest is only believed if it is signed by the
 //!   release key (`IWCI_RELEASE_PUBLIC_KEY`): the hosts' own store
 //!   credentials can write to the bucket, and an unsigned manifest would let
-//!   any one host push a native binary to all of them. When the channel
+//!   any one host push a native binary to all of them. A server also given
+//!   `IWCI_RELEASE_ML_DSA_PUBLIC_KEY` believes it only when an ML-DSA-65
+//!   signature over the same release verifies as well ([`ReleaseKeys`]),
+//!   so a quantum computer that forges Ed25519 does not get a binary onto
+//!   the hosts. That signature is its own object beside the manifest
+//!   ([`ml_dsa_signature_key`]), not a field of it: `SignedRelease` refuses
+//!   unknown fields, so every server already deployed would stop reading
+//!   a manifest that gained one and never update again. When the channel
 //!   names another version, the server downloads its binary, checks its
 //!   size and sha256, checks that it runs, drains, and `exec`s it with the
 //!   same arguments: same process id, same unit, no job killed. The channel
@@ -26,8 +33,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use aws_lc_rs::signature::{
+    KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, ParsedPublicKey, PqdsaKeyPair,
+};
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use iwci_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -50,6 +61,12 @@ pub fn channel_key(channel: &str) -> String {
 
 pub fn binary_key(version: &str, target: &str) -> String {
     format!("releases/iwci/{version}/{target}")
+}
+
+/// Where a channel's ML-DSA-65 signature is: a directory of its own, so no
+/// channel's name can make it another channel's manifest.
+pub fn ml_dsa_signature_key(channel: &str) -> String {
+    format!("releases/iwci/channels-ml-dsa-65/{channel}.json")
 }
 
 /// What a channel points at, as signed.
@@ -109,6 +126,170 @@ pub fn sign(release: Release, key: &SigningKey) -> SignedRelease {
         signature: b64().encode(key.sign(&bytes).to_bytes()),
         release,
     }
+}
+
+/// A channel's ML-DSA-65 (FIPS 204) signature, over the same bytes as the
+/// manifest's Ed25519 one (`serde_json::to_vec(&release)`). Unknown fields
+/// are ignored, so this one can grow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseMlDsaSignature {
+    /// Base64 ML-DSA-65 signature, 3309 bytes.
+    pub signature: String,
+}
+
+/// An ML-DSA-65 public key, checked.
+#[derive(Clone)]
+pub struct MlDsaPublicKey(ParsedPublicKey);
+
+impl std::fmt::Debug for MlDsaPublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MlDsaPublicKey").finish_non_exhaustive()
+    }
+}
+
+/// Every key a release has to be signed by: Ed25519 always, and ML-DSA-65
+/// as well when one is configured. A manifest that lacks a signature a key
+/// here asks for is refused, so leaving the ML-DSA-65 one out downgrades
+/// nothing.
+#[derive(Debug, Clone)]
+pub struct ReleaseKeys {
+    pub ed25519: VerifyingKey,
+    pub ml_dsa: Option<MlDsaPublicKey>,
+}
+
+/// What `iwci release` signs with: Ed25519, and ML-DSA-65 when it is given
+/// that key too.
+pub struct ReleaseSigner {
+    pub ed25519: SigningKey,
+    pub ml_dsa: Option<PqdsaKeyPair>,
+}
+
+impl ReleaseSigner {
+    /// The keys a server checks this signer's releases with.
+    pub fn keys(&self) -> ReleaseKeys {
+        ReleaseKeys {
+            ed25519: self.ed25519.verifying_key(),
+            ml_dsa: self.ml_dsa.as_ref().map(ml_dsa_public_of),
+        }
+    }
+}
+
+/// The ML-DSA-65 signing key from its base64 32-byte seed (FIPS 204's
+/// `xi`, from which the key pair is made).
+pub fn ml_dsa_signing_key(seed_b64: &str) -> Result<PqdsaKeyPair, String> {
+    let seed = b64()
+        .decode(seed_b64.trim())
+        .ok()
+        .filter(|seed| seed.len() == ML_DSA_65_SIGNING.seed_len())
+        .ok_or("the ML-DSA-65 release signing key is 32 bytes, base64")?;
+    PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)
+        .map_err(|_| "the ML-DSA-65 release signing key is not usable".to_string())
+}
+
+/// The ML-DSA-65 public key from its base64 1952 bytes.
+pub fn ml_dsa_public_key(b64_key: &str) -> Result<MlDsaPublicKey, String> {
+    b64()
+        .decode(b64_key.trim())
+        .ok()
+        .filter(|key| key.len() == ML_DSA_65_SIGNING.public_key_len())
+        .and_then(|key| ParsedPublicKey::new(&ML_DSA_65, key).ok())
+        .map(MlDsaPublicKey)
+        .ok_or_else(|| "IWCI_RELEASE_ML_DSA_PUBLIC_KEY is 1952 bytes, base64".to_string())
+}
+
+/// The public half of an ML-DSA-65 signing key.
+pub fn ml_dsa_public_of(key: &PqdsaKeyPair) -> MlDsaPublicKey {
+    MlDsaPublicKey(
+        ParsedPublicKey::new(&ML_DSA_65, key.public_key().as_ref())
+            .expect("a key pair's own public key parses"),
+    )
+}
+
+/// A new ML-DSA-65 key pair: (seed, public key), both base64.
+pub fn generate_ml_dsa_keypair() -> Result<(String, String), String> {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut seed[..]).map_err(|e| format!("no randomness: {e}"))?;
+    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed[..])
+        .map_err(|_| "could not make an ML-DSA-65 key".to_string())?;
+    Ok((
+        b64().encode(&seed[..]),
+        b64().encode(key.public_key().as_ref()),
+    ))
+}
+
+/// The ML-DSA-65 signature over `release`.
+pub fn sign_ml_dsa(release: &Release, key: &PqdsaKeyPair) -> ReleaseMlDsaSignature {
+    let bytes = serde_json::to_vec(release).expect("serialisable");
+    let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+    let len = key
+        .sign(&bytes, &mut signature)
+        .expect("a buffer of the signature's length");
+    signature.truncate(len);
+    ReleaseMlDsaSignature {
+        signature: b64().encode(signature),
+    }
+}
+
+/// The release, if every key in `keys` signed it: the manifest's Ed25519
+/// signature always, and `ml_dsa` when `keys` has an ML-DSA-65 key. Without
+/// one, `ml_dsa` is not looked at, as a server that predates it does not.
+pub fn verify_all(
+    signed: &SignedRelease,
+    ml_dsa: Option<&ReleaseMlDsaSignature>,
+    keys: &ReleaseKeys,
+) -> Result<Release, String> {
+    let release = verify(signed, &keys.ed25519)?;
+    if let Some(key) = &keys.ml_dsa {
+        let ml_dsa = ml_dsa.ok_or(
+            "the channel has no ML-DSA-65 signature, which IWCI_RELEASE_ML_DSA_PUBLIC_KEY requires",
+        )?;
+        let signature = b64()
+            .decode(&ml_dsa.signature)
+            .map_err(|_| "the channel's ML-DSA-65 signature is not base64")?;
+        let bytes = serde_json::to_vec(&signed.release).expect("serialisable");
+        key.0
+            .verify_sig(&bytes, &signature)
+            .map_err(|_| "the channel is not signed by the ML-DSA-65 release key".to_string())?;
+    }
+    Ok(release)
+}
+
+/// A channel as the store has it: `None` when there is no manifest, the
+/// release when every key in `keys` signed it, and why not otherwise. The
+/// ML-DSA-65 signature is only read when `keys` asks for it.
+pub fn read_channel(
+    store: &dyn ObjectStore,
+    channel: &str,
+    keys: &ReleaseKeys,
+) -> Result<Option<Result<Release, String>>, String> {
+    let Some(bytes) = store
+        .get(&channel_key(channel))
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let signed: SignedRelease = match serde_json::from_slice(&bytes) {
+        Ok(signed) => signed,
+        Err(e) => return Ok(Some(Err(format!("channel `{channel}`: {e}")))),
+    };
+    let ml_dsa = match &keys.ml_dsa {
+        None => None,
+        Some(_) => match store
+            .get(&ml_dsa_signature_key(channel))
+            .map_err(|e| e.to_string())?
+        {
+            None => None,
+            Some(bytes) => match serde_json::from_slice::<ReleaseMlDsaSignature>(&bytes) {
+                Ok(signature) => Some(signature),
+                Err(e) => {
+                    return Ok(Some(Err(format!(
+                        "channel `{channel}`'s ML-DSA-65 signature: {e}"
+                    ))));
+                }
+            },
+        },
+    };
+    Ok(Some(verify_all(&signed, ml_dsa.as_ref(), keys)))
 }
 
 /// The release, if `key` signed it.
@@ -304,7 +485,7 @@ impl Server {
 
     /// Checks `channel` every `every`, and replaces this process with the
     /// release it names when that is not this version.
-    pub fn keep_updated(self: &Arc<Self>, channel: String, key: VerifyingKey, every: Duration) {
+    pub fn keep_updated(self: &Arc<Self>, channel: String, key: ReleaseKeys, every: Duration) {
         let server = self.clone();
         std::thread::Builder::new()
             .name("iwci-update".into())
@@ -389,18 +570,13 @@ impl Server {
     fn fetch_update(
         &self,
         channel: &str,
-        key: &VerifyingKey,
+        keys: &ReleaseKeys,
     ) -> Result<Option<(String, PathBuf)>, String> {
         let store = &self.runner.store;
-        let Some(bytes) = store
-            .get(&channel_key(channel))
-            .map_err(|e| e.to_string())?
-        else {
+        let Some(release) = read_channel(store.as_ref(), channel, keys)? else {
             return Ok(None);
         };
-        let signed: SignedRelease =
-            serde_json::from_slice(&bytes).map_err(|e| format!("channel `{channel}`: {e}"))?;
-        let release = verify(&signed, key)?;
+        let release = release?;
         if release.version == VERSION {
             return Ok(None);
         }
@@ -636,5 +812,132 @@ mod tests {
         let (_, other) = generate_keypair().unwrap();
         assert!(verify(&back, &verifying_key(&other).unwrap()).is_err());
         assert!(verifying_key("short").is_err());
+    }
+
+    fn release() -> Release {
+        Release {
+            version: "0.2.0".into(),
+            targets: BTreeMap::from([(
+                "x86_64-linux".to_string(),
+                ReleaseBinary {
+                    sha256: "ab".repeat(32),
+                    size: 10,
+                },
+            )]),
+        }
+    }
+
+    fn signer(ml_dsa: bool) -> ReleaseSigner {
+        let (seed, _) = generate_keypair().unwrap();
+        ReleaseSigner {
+            ed25519: signing_key(&seed).unwrap(),
+            ml_dsa: ml_dsa.then(|| {
+                let (seed, _) = generate_ml_dsa_keypair().unwrap();
+                ml_dsa_signing_key(&seed).unwrap()
+            }),
+        }
+    }
+
+    #[test]
+    fn with_an_ml_dsa_key_both_signatures_are_required() {
+        let both = signer(true);
+        let keys = both.keys();
+        let signed = sign(release(), &both.ed25519);
+        let ml_dsa = sign_ml_dsa(&release(), both.ml_dsa.as_ref().unwrap());
+        // Through JSON, as the store holds them.
+        let ml_dsa: ReleaseMlDsaSignature =
+            serde_json::from_slice(&serde_json::to_vec(&ml_dsa).unwrap()).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&ml_dsa.signature)
+                .unwrap()
+                .len(),
+            3309
+        );
+        assert_eq!(
+            verify_all(&signed, Some(&ml_dsa), &keys).unwrap(),
+            release()
+        );
+
+        // Stripping the ML-DSA-65 signature is no downgrade.
+        let err = verify_all(&signed, None, &keys).unwrap_err();
+        assert!(err.contains("no ML-DSA-65 signature"), "{err}");
+        // Nor is one by another key, one over another release, or garbage.
+        let other = signer(true);
+        let foreign = sign_ml_dsa(&release(), other.ml_dsa.as_ref().unwrap());
+        assert!(verify_all(&signed, Some(&foreign), &keys).is_err());
+        let mut later = release();
+        later.version = "6.6.6".into();
+        let mismatched = sign_ml_dsa(&later, both.ml_dsa.as_ref().unwrap());
+        assert!(verify_all(&signed, Some(&mismatched), &keys).is_err());
+        let garbage = ReleaseMlDsaSignature {
+            signature: "AAAA".into(),
+        };
+        assert!(verify_all(&signed, Some(&garbage), &keys).is_err());
+        // A good ML-DSA-65 signature does not stand in for Ed25519.
+        let mut ed25519_forged = signed.clone();
+        ed25519_forged.signature = sign(release(), &other.ed25519).signature;
+        assert!(verify_all(&ed25519_forged, Some(&ml_dsa), &keys).is_err());
+        // Nor is the release changed under both.
+        let mut tampered = signed.clone();
+        tampered.release.version = "6.6.6".into();
+        assert!(verify_all(&tampered, Some(&ml_dsa), &keys).is_err());
+    }
+
+    #[test]
+    fn without_an_ml_dsa_key_a_manifest_verifies_as_it_always_has() {
+        let both = signer(true);
+        let ed25519_only = ReleaseKeys {
+            ed25519: both.ed25519.verifying_key(),
+            ml_dsa: None,
+        };
+        let signed = sign(release(), &both.ed25519);
+        // An Ed25519-only manifest, with or without a signature beside it.
+        assert_eq!(verify_all(&signed, None, &ed25519_only).unwrap(), release());
+        let garbage = ReleaseMlDsaSignature {
+            signature: "AAAA".into(),
+        };
+        assert_eq!(
+            verify_all(&signed, Some(&garbage), &ed25519_only).unwrap(),
+            release()
+        );
+        // What it was never signed by is still refused.
+        let mut unsigned = signed.clone();
+        unsigned.signature = String::new();
+        assert!(verify_all(&unsigned, None, &ed25519_only).is_err());
+        assert!(verify_all(&unsigned, None, &both.keys()).is_err());
+    }
+
+    #[test]
+    fn the_manifest_keeps_the_shape_deployed_servers_read() {
+        // A server already deployed parses `SignedRelease` refusing unknown
+        // fields: what is written there has exactly the fields it knows.
+        let both = signer(true);
+        let json = serde_json::to_value(sign(release(), &both.ed25519)).unwrap();
+        let mut fields: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        fields.sort();
+        assert_eq!(fields, ["release", "signature"]);
+        assert_ne!(
+            ml_dsa_signature_key("stable"),
+            channel_key("stable.ml-dsa-65")
+        );
+    }
+
+    #[test]
+    fn ml_dsa_keys_are_checked() {
+        let (seed, public) = generate_ml_dsa_keypair().unwrap();
+        let key = ml_dsa_signing_key(&seed).unwrap();
+        assert_eq!(key.public_key().as_ref().len(), 1952);
+        // The seed makes the same key again.
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .encode(ml_dsa_signing_key(&seed).unwrap().public_key().as_ref()),
+            public
+        );
+        assert!(ml_dsa_public_key(&public).is_ok());
+        assert!(ml_dsa_public_key("short").is_err());
+        assert!(ml_dsa_signing_key("short").is_err());
+        let (_, ed25519_public) = generate_keypair().unwrap();
+        assert!(ml_dsa_public_key(&ed25519_public).is_err());
     }
 }

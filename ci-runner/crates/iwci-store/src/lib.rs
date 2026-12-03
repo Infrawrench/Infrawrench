@@ -28,6 +28,7 @@
 //! | `caches/<repo_id>/<scope>/turbo/<hash>.turbo` | a Turborepo artifact: a short text header (format, hash, duration, tag), then the artifact as `turbo` sent it | yes, by the runner |
 //! | `releases/iwci/<version>/<target>` | an `iwci` binary (`iwci release`) | never |
 //! | `releases/iwci/channels/<channel>.json` | a signed release manifest that servers update from | yes, by `iwci release` |
+//! | `releases/iwci/channels-ml-dsa-65/<channel>.json` | that manifest's ML-DSA-65 signature, which servers given an ML-DSA-65 key require | yes, by `iwci release` |
 //!
 //! Job caches (written by `iwci`, not this crate) are scoped by branch:
 //! `<scope>` is `b-<hash>` for pushes to a branch and `pr-<hash>` for pull
