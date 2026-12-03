@@ -4,6 +4,7 @@ import {
   CRYPTO_SCAN_DEFAULTS,
   SCANNER_VERSION,
   classifyScanPath,
+  CRYPTO_TEST_PATH_PATTERN,
   cryptoAssetKey,
   cryptoAssetKeyParts,
   cryptoRuleTitle,
@@ -13,6 +14,7 @@ import {
   maskComments,
   scanCryptoFile,
   scanFiles,
+  isTestScanPath,
   shouldScanPath,
   splitSshAlgorithmList,
   splitTlsGroupList,
@@ -24,6 +26,44 @@ import {
 const NODE_RSA = `import { generateKeyPairSync } from "node:crypto";\nconst pair = generateKeyPairSync("rsa", { modulusLength: 2048 });\n`;
 
 const scan = (path: string, content: string) => scanCryptoFile({ path, content }).assets;
+
+describe("which paths are tests", () => {
+  const tests = [
+    "packages/core/src/crypto/__tests__/asn1.test.ts",
+    "src/auth.test.ts",
+    "src/auth.spec.tsx",
+    "pkg/keys/keys_test.go",
+    "tests/test_keys.py",
+    "lib/test_keys.py",
+    "conftest.py",
+    "spec/models/user_spec.rb",
+    "src/test/java/com/acme/KeysTest.java",
+    "Tests/AppTests/KeysTests.swift",
+    "internal/testdata/server.pem",
+    "test/fixtures/key.pem",
+    "e2e/login.ts",
+    "./src\\__mocks__\\crypto.ts",
+  ];
+  const notTests = [
+    "src/auth.ts",
+    "src/attestation.ts",
+    "src/contest.ts",
+    "src/testing-utils.ts",
+    "cmd/latest/main.go",
+    "lib/protest.py",
+    "src/Contest.java",
+    "deploy/certs/server.pem",
+  ];
+
+  it("names test files and test directories", () => {
+    for (const path of tests) expect(isTestScanPath(path), path).toBe(true);
+    for (const path of notTests) expect(isTestScanPath(path), path).toBe(false);
+  });
+
+  it("is a pattern Postgres reads the same way: no escapes or classes only JavaScript knows", () => {
+    expect(CRYPTO_TEST_PATH_PATTERN).not.toMatch(/\\[dwsbDWSB]|\(\?/);
+  });
+});
 
 describe("which paths are read", () => {
   it("reads source, configuration, manifests and key files", () => {

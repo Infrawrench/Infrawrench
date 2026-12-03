@@ -1031,11 +1031,28 @@ describe("static checks", () => {
     const table = await screen.findByRole("table", { name: "Cryptography assets by path" }, wait);
     expect(within(table).getByText("RSA-2048")).toBeTruthy();
     expect(within(table).getByText("ECDSA P-256")).toBeTruthy();
+    // Assets in test files are hidden until asked for.
+    expect(within(table).queryByText(/__tests__/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Tests"), { target: { value: "show" } });
+    await waitFor(
+      () =>
+        expect(
+          within(screen.getByRole("table", { name: "Cryptography assets by path" })).getByText(
+            /__tests__\/tokens\.test\.ts/,
+          ),
+        ).toBeTruthy(),
+      wait,
+    );
+    fireEvent.change(screen.getByLabelText("Tests"), { target: { value: "hide" } });
+    await waitFor(() => expect(screen.queryByText(/__tests__/)).toBeNull(), wait);
     // The timeline is printed with where it is from.
     expect(screen.getByRole("link", { name: /NIST IR 8547/ })).toBeTruthy();
     expect(screen.getByText(/Deprecated after/)).toBeTruthy();
     expect(screen.getByText("Static scan")).toBeTruthy();
-    const row = within(table).getByText("RSA-2048").closest("tr") as HTMLElement;
+    const listed = await screen.findByRole("table", { name: "Cryptography assets by path" }, wait);
+    const row = (await within(listed).findByText("RSA-2048", {}, wait)).closest(
+      "tr",
+    ) as HTMLElement;
     fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
     const dialog = await screen.findByRole("dialog", {}, wait);
     fireEvent.change(within(dialog).getByLabelText(/Reason/), {

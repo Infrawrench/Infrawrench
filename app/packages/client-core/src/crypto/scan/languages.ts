@@ -285,6 +285,30 @@ export function classifyScanPath(path: string): CryptoScanPathDecision {
   return language ? { scan: true, language } : { scan: false, reason: "unsupported" };
 }
 
+/**
+ * What a test file's path looks like: under a test or fixture directory
+ * (`__tests__/`, `test/`, `spec/`, `testdata/`, `fixtures/`, ...) or named
+ * as one (`x.test.ts`, `x_test.go`, `test_x.py`, `x_spec.rb`, `XTest.java`).
+ * A test's keys and algorithms are there to be found, so the inventory's
+ * readers hide them. They are still scanned: this is a filter, not a skip.
+ *
+ * One regular expression that means the same in JavaScript and in
+ * Postgres's `~`, so the forge filters in SQL with this very string.
+ */
+export const CRYPTO_TEST_PATH_PATTERN =
+  "(^|/)(__tests?__|tests?|Tests?|specs?|__mocks__|__fixtures__|fixtures|testdata|e2e)/" +
+  "|[._-](test|spec)\\.[^/]+$" +
+  "|(^|/)test_[^/]+\\.py$" +
+  "|(^|/)conftest\\.py$" +
+  "|[a-z0-9]Tests?\\.(java|kt|cs|swift|scala)$";
+
+const TEST_PATH = new RegExp(CRYPTO_TEST_PATH_PATTERN);
+
+/** Whether a path is a test file's (`CRYPTO_TEST_PATH_PATTERN`). */
+export function isTestScanPath(path: string): boolean {
+  return TEST_PATH.test(normalizeScanPath(path));
+}
+
 /** Whether the scanner reads this path. The reason it does not is in `classifyScanPath`. */
 export function shouldScanPath(path: string): boolean {
   return classifyScanPath(path).scan;

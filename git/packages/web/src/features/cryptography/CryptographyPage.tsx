@@ -36,6 +36,8 @@ import {
 } from "./inventory";
 
 type View = "open" | "dismissed";
+/** Assets in test files are there to be found, so the list starts without them. */
+type Tests = "hide" | "show";
 
 const refresh = () => {
   void invalidate("crypto");
@@ -347,12 +349,14 @@ function Assets({ inventory, scan }: { inventory: CryptoInventory; scan: CryptoS
   const [view, setView] = useState<View>("open");
   const [status, setStatus] = useState("");
   const [path, setPath] = useState("");
+  const [tests, setTests] = useState<Tests>("hide");
   const request = {
     params: repo,
     query: {
       view,
       ...(status === "" ? {} : { status }),
       ...(path.trim() === "" ? {} : { path: path.trim() }),
+      tests,
       limit: 100,
     },
   };
@@ -389,6 +393,15 @@ function Assets({ inventory, scan }: { inventory: CryptoInventory; scan: CryptoS
                   {statusLabel(each)}
                 </option>
               ))}
+            </Select>
+            <Select
+              aria-label="Tests"
+              className="w-32"
+              value={tests}
+              onChange={(event) => setTests(event.target.value as Tests)}
+            >
+              <option value="hide">Hide tests</option>
+              <option value="show">Show tests</option>
             </Select>
             <Select
               aria-label="Show"

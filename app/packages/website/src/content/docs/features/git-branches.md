@@ -298,6 +298,7 @@ A repository's **Cryptography** tab is an inventory of the public-key cryptograp
 
 - A push to the default branch scans it again, reading only the files that changed. Anyone with write access can press **Scan now**.
 - The page says what a scan left out: the limits it reached and how many files it did not read, by reason (too large, binary, generated, lockfiles, dependency directories).
+- The list starts without uses in test files: under a test or fixture directory (`__tests__`, `test`, `spec`, `testdata`, `fixtures`, ...) or named as a test (`auth.test.ts`, `keys_test.go`, `test_keys.py`, `KeysTest.java`). Test keys and algorithms are there on purpose. **Show tests** lists them. They are still scanned, and the counts and the CBOM still include them.
 - **Dismiss** sets a use aside with a reason, and **Restore** brings it back. A dismissal is remembered when the code moves or the branch is scanned again. Both need write access.
 - **CBOM** downloads the inventory as a [CycloneDX](https://cyclonedx.org/capabilities/cbom/) 1.7 cryptography bill of materials. It holds algorithms, sizes and places, and no key.
 - Anyone who can read the repository can read its inventory. For a private repository, nobody else can tell that it has one.

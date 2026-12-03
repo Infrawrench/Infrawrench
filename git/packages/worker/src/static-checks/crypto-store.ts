@@ -9,7 +9,11 @@
  * changes nothing a reader sees until it is done.
  */
 import { type SQL, and, asc, desc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
-import { type CryptoAsset, cryptoAssetKey } from "@infrawrench/client-core";
+import {
+  CRYPTO_TEST_PATH_PATTERN,
+  type CryptoAsset,
+  cryptoAssetKey,
+} from "@infrawrench/client-core";
 import {
   gitCryptoAssets,
   gitCryptoDismissals,
@@ -339,6 +343,8 @@ export const listCryptoAssets = async (input: {
   readonly view: "open" | "dismissed" | "all";
   readonly status?: string | undefined;
   readonly path?: string | undefined;
+  /** Leave out assets in test files. */
+  readonly hideTests?: boolean | undefined;
   readonly offset: number;
   readonly limit: number;
 }): Promise<ListedCryptoAsset[]> => {
@@ -352,6 +358,9 @@ export const listCryptoAssets = async (input: {
     input.status !== undefined ? eq(gitCryptoAssets.status, input.status) : undefined,
     input.path !== undefined && input.path !== ""
       ? sql`position(${input.path} in ${gitCryptoAssets.path}) > 0`
+      : undefined,
+    input.hideTests === true
+      ? sql`${gitCryptoAssets.path} !~ ${CRYPTO_TEST_PATH_PATTERN}`
       : undefined,
   ];
   return db

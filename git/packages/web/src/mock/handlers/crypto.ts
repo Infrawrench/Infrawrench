@@ -11,6 +11,7 @@ import type {
   CryptoDismissal,
   CryptoScan,
 } from "@infrawrench/git-contract";
+import { isTestScanPath } from "@infrawrench/git-contract";
 import { defineMockHandlers, notFound, ok, paginate } from "../define";
 import {
   type RepositoryRecord,
@@ -109,6 +110,12 @@ const SEEDED: ReadonlyArray<Omit<CryptoAssetView, "dismissal">> = [
     curve: "P-256",
     usage: "certificate",
     title: "X.509 certificate",
+  }),
+  asset("ca1_test_key", "services/auth/src/__tests__/tokens.test.ts", 9, {
+    algorithm: "EC",
+    usage: "stored-key",
+    title: "Private key committed in PEM",
+    leakedPrivateKey: true,
   }),
   asset("ca1_go_tls", "services/edge/tls.go", 27, {
     algorithm: "X25519MLKEM768",
@@ -260,7 +267,8 @@ export default defineMockHandlers({
           (each) =>
             (view === "all" || (view === "dismissed") === (each.dismissal !== null)) &&
             (query?.status === undefined || each.status === query.status) &&
-            (query?.path === undefined || each.path.includes(query.path)),
+            (query?.path === undefined || each.path.includes(query.path)) &&
+            (query?.tests !== "hide" || !isTestScanPath(each.path)),
         ),
         query,
       );

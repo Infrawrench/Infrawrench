@@ -16,6 +16,7 @@ import { Authentication, RepositoryAccess } from "../http/auth";
 import { BadRequest, NotFound, UnprocessableEntity } from "../http/errors";
 import { NamespaceSlug, Ok, Page, PageQuery, RepoParams } from "../schemas/common";
 import {
+  CRYPTO_ASSET_TESTS,
   CRYPTO_ASSET_VIEWS,
   CryptoAssessmentRun,
   CryptoAssetView,
@@ -45,6 +46,12 @@ export class CryptoGroup extends HttpApiGroup.make("crypto")
           }),
         ),
         status: Schema.optionalKey(Schema.String),
+        tests: Schema.optionalKey(
+          Schema.Literals(CRYPTO_ASSET_TESTS).annotate({
+            description:
+              "`hide` leaves out assets in test files: under a test or fixture directory, or named as a test (`x.test.ts`, `x_test.go`, `test_x.py`). `show` (the default) keeps them.",
+          }),
+        ),
         path: Schema.optionalKey(
           Schema.String.annotate({ description: "Only paths that contain this." }),
         ),
