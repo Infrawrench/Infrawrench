@@ -2461,6 +2461,8 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             default: boolean;
+            /** @default null */
+            icon?: string | null;
             id: string;
             name: string;
         };
