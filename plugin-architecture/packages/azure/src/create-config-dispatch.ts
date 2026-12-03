@@ -26,6 +26,7 @@ import {
   getSimpleCreateConfig,
   getVNetCreateConfig,
   getKeyVaultCreateConfig,
+  getKeyVaultKeyCreateConfig,
   getContainerRegistryCreateConfig,
   getContainerAppCreateConfig,
 } from "./create-handlers.js";
@@ -83,6 +84,7 @@ export async function getAzureCreateConfig(
     return getSimpleCreateConfig(ctx, "NSG Name", "e.g. my-nsg", "azure-nsg");
   }
   if (typeId === "azure-key-vault") return getKeyVaultCreateConfig(ctx);
+  if (typeId === "azure-key-vault-key") return getKeyVaultKeyCreateConfig(ctx);
   if (typeId === "azure-container-registry") return getContainerRegistryCreateConfig(ctx);
   if (typeId === "azure-resource-group") {
     return {

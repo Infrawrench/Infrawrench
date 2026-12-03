@@ -53,3 +53,7 @@ You can [export](../features/terraform-export.md) primary indices and API keys t
 - Index settings sync for the first 150 indices. In larger applications, edit the rest through the Manifest tab.
 - A/B tests need a plan that includes them, plus the analytics ACL. You can't change a test's settings after creating it, only stop it.
 - Moving an index replaces the destination entirely.
+
+## Quantum readiness
+
+Application search hostnames are listed as endpoints in the quantum readiness inventory.

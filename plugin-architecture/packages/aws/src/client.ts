@@ -172,6 +172,11 @@ import {
   listRoute53HealthChecks,
   listCognitoUserPools,
   listBackupVaults,
+  listKMSKeys,
+  listEC2KeyPairs,
+  listIAMServerCertificates,
+  listTransferServers,
+  listAPIGatewayDomains,
 } from "./resource-listers-extended.js";
 import type { AwsCreateContext } from "./create-handlers.js";
 import { awsGetCreateConfig, awsCreateResource } from "./create-handlers.js";
@@ -208,6 +213,9 @@ import { SIZE_PICKER_PRICING } from "./instance-sizes.js";
 import {
   buildServerlessCacheModifyParams,
   modifyServerlessCache,
+  updateApiGatewayDomain,
+  updateKmsKey,
+  updateTransferServer,
   updateLambdaFunction,
 } from "./update-handlers.js";
 import {
@@ -294,6 +302,7 @@ export class AWSClient implements PluginClient {
     "s3-bucket",
     "iam-user",
     "iam-role",
+    "iam-server-certificate",
     "route53-hosted-zone",
     "route53-record-set",
     "cloudfront-distribution",
@@ -498,6 +507,11 @@ export class AWSClient implements PluginClient {
     "route53-health-check": listRoute53HealthChecks,
     "cognito-user-pool": listCognitoUserPools,
     "backup-vault": listBackupVaults,
+    "kms-key": listKMSKeys,
+    "ec2-key-pair": listEC2KeyPairs,
+    "iam-server-certificate": listIAMServerCertificates,
+    "transfer-server": listTransferServers,
+    "api-gateway-domain": listAPIGatewayDomains,
   };
 
   verifyCredentials(): PluginEffect<PreflightResult> {
@@ -1443,6 +1457,31 @@ export class AWSClient implements PluginClient {
         return {
           ...resource,
           fields: { ...resource.fields, ...fields, status: "modifying" },
+          updatedAt: new Date().toISOString(),
+        };
+      }
+
+      if (typeId === "kms-key" || typeId === "transfer-server" || typeId === "api-gateway-domain") {
+        const resource = await runPluginEffect(this.getResource(typeId, resourceId, accountId));
+        const externalId = String(resource.externalId ?? "");
+        if (!externalId) throw new Error("Cannot determine which resource to update");
+        const creds = this.credsFor(String(resource.fields["region"] ?? this.creds.region));
+        if (typeId === "kms-key") await updateKmsKey(creds, externalId, fields);
+        else if (typeId === "transfer-server")
+          await updateTransferServer(creds, externalId, fields);
+        else await updateApiGatewayDomain(creds, fields, resource.fields);
+        const overlay: Record<string, string | boolean> = { ...fields };
+        if (fields["rotationEnabled"] !== undefined) {
+          overlay["rotationEnabled"] = fields["rotationEnabled"] === "true";
+        }
+        // A Transfer policy is stored once per protocol that uses it.
+        if (typeId === "transfer-server" && fields["securityPolicy"]) {
+          if (resource.fields["sshKexPolicy"]) overlay["sshKexPolicy"] = fields["securityPolicy"];
+          if (resource.fields["ftpsTlsPolicy"]) overlay["ftpsTlsPolicy"] = fields["securityPolicy"];
+        }
+        return {
+          ...resource,
+          fields: { ...resource.fields, ...overlay },
           updatedAt: new Date().toISOString(),
         };
       }

@@ -989,6 +989,65 @@ infrawrench leaks reopen 3f9a1c2e
 
 `--reason` for `dismiss` is `false-positive`, `wont-fix` or `used-in-tests`. `rotate`, `mark-rotated` and `dismiss` also close the finding on the scanner when the scanner allows it; `--keep-upstream-open` leaves it open there. Every subcommand takes `--json`. Reading needs `resources:read`; scanning and every action need `secrets:write`. Cloud only: scanning runs on the server, so `--local` is refused.
 
+## Quantum readiness
+
+`infrawrench crypto` is [Quantum readiness](./quantum-readiness.md) in your terminal: where RSA, Diffie-Hellman and elliptic-curve cryptography is used across your synced resources, the keys Infrawrench holds and your probed endpoints, most urgent first. Above the table are the counts per status and the NIST dates they are read against.
+
+```bash
+infrawrench crypto                                   # the inventory, most urgent first
+infrawrench crypto --status vulnerable --priority 1  # key exchange and encryption still on classical algorithms
+infrawrench crypto --source endpoint                 # infrastructure, endpoint or held-key
+infrawrench crypto --dismissed                       # the accepted assets, with who accepted each and why
+infrawrench crypto summary                           # counts by status, priority and source, and the endpoints
+infrawrench crypto cbom --out org.cdx.json           # the CycloneDX 1.7 CBOM (stdout without --out)
+infrawrench crypto --json                            # the summary and the rows, with each asset's key
+```
+
+`dismiss` accepts an asset as a known risk and `restore` puts it back. Both take the asset's `key`, which `crypto --json` prints:
+
+```bash
+infrawrench crypto dismiss ca1_0f3c... --reason "Rotates with the March renewal"
+infrawrench crypto restore ca1_0f3c...
+```
+
+`crypto endpoints` lists the TLS and SSH endpoints your organization probes, with each one's status and what its last probe negotiated. `add` and `remove` edit the ones added by hand:
+
+```bash
+infrawrench crypto endpoints
+infrawrench crypto endpoints add api.example.com
+infrawrench crypto endpoints add bastion.example.com --ssh --port 2222
+infrawrench crypto endpoints remove bastion.example.com:2222   # or the endpoint's id
+```
+
+Reading needs `resources:read`, `dismiss` and `restore` need `resources:write`, and editing endpoints needs `org:settings:write`. These commands are cloud only.
+
+Two more run on your own machine. They don't sign in, they send nothing to Infrawrench, and they work in the standalone CLI too.
+
+**`crypto scan [path]`** scans a working tree with the same scanner git.infrawrench.com runs on your repositories. It prints what it found grouped by status, each with its file and line, and then what it did not read:
+
+```bash
+infrawrench crypto scan                        # the current directory
+infrawrench crypto scan services/api           # one directory, or one file
+infrawrench crypto scan --cbom app.cdx.json    # also write the findings as a CycloneDX 1.7 CBOM
+infrawrench crypto scan --fail-on vulnerable   # exit 1 when anything vulnerable is found, for CI
+infrawrench crypto scan --fail-on vulnerable,unknown
+infrawrench crypto scan --json
+```
+
+Dependency and build directories (`node_modules`, `vendor`, `dist`, `target` and the like) are not scanned, symbolic links are not followed, and a file over 1 MiB is reported, not read. A scan stops reading at 20,000 files or 256 MiB and says so. A private key committed to the tree is reported by its header alone; none of the key is read or printed. Algorithms set in Terraform files are read on git.infrawrench.com, not by the local scan.
+
+**`crypto probe <host[:port]>`** probes one TLS or SSH endpoint from your machine and prints what it negotiates: the TLS version, the key exchange group, whether it accepts a hybrid post-quantum key exchange, and its certificate's key, or an SSH server's key exchange and host key algorithms. Infrawrench Cloud only probes public addresses, so this is how you check an internal host:
+
+```bash
+infrawrench crypto probe api.example.com
+infrawrench crypto probe 10.0.4.12:8443
+infrawrench crypto probe bastion.internal --ssh           # port 22 unless --port or host:port says otherwise
+infrawrench crypto probe ssh://git.internal:2222 --timeout 5
+infrawrench crypto probe api.example.com --json
+```
+
+The probe completes a handshake and closes. It doesn't verify the certificate, sends nothing over the connection and never authenticates. It exits 1 when it could not reach the endpoint, which says nothing about the endpoint's cryptography. Nothing is saved: to keep watching an endpoint, add it with `crypto endpoints add`.
+
 ## Manage config as code
 
 `infrawrench config` exports your organization's dashboards, workflows, custom graphs, budgets, alert rules and policies as one JSON document, and applies one back:

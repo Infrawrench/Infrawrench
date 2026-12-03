@@ -1,0 +1,2 @@
+use x25519_dalek::EphemeralSecret;
+// fn make() { let secret = EphemeralSecret::random_from_rng(rng); }

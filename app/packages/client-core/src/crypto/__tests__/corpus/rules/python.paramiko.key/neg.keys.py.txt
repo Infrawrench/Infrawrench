@@ -1,0 +1,6 @@
+import paramiko
+# key = paramiko.RSAKey.generate(4096)
+def documented():
+    """Example:
+        key = paramiko.RSAKey.generate(4096)
+    """

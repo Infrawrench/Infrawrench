@@ -9,6 +9,7 @@ Before an infrastructure change merges, a reviewer usually wants to know two thi
 - the **estimated monthly cost change** of every Terraform resource the pull request adds, edits or removes, using the same [cost estimates](./cost-estimates.md) as the create form and edit dialog;
 - the **blast radius** of each existing resource it edits or removes: how many resources depend on it, and the dashboards, probes and status pages that name it, the same as the [blast radius](./blast-radius.md) report in the delete dialog;
 - **warnings** where Infrawrench already knows something: a resource flagged as [oversized](./right-sizing.md) being resized to something other than the recommendation, a new block that breaks your [tag policy](./tag-policy-and-showback.md), or an edit that starts matching a [posture check](./posture-checks.md);
+- the **RSA and elliptic-curve cryptography** the pull request introduces, in any file, as annotations on the lines that add it (see [Cryptography in a pull request](#cryptography-in-a-pull-request));
 - a link back to Infrawrench.
 
 You can also have it keep **one summary comment** on the pull request, updated on every push instead of posted again.
@@ -31,7 +32,7 @@ Open **Settings > Pull Request Checks** on the web, or the Settings tab of the d
 
 ![Settings \> Pull Request Checks with one installation showing all permissions granted, a configured repository with the comment toggle on, a 500 cost threshold set to Failure, and the Recent checks list below](https://agent-assets.infrawrench.com/docs-screenshots/features/pr-checks/settings-pr-checks.png)
 
-To make the check required, add **Infrawrench: cost and blast radius** to the branch protection rule (or ruleset) for the target branch on GitHub. Pull requests that don't change infrastructure still get a passing check, so a required check never holds up an unrelated pull request.
+To make the check required, add **Infrawrench: cost and blast radius** to the branch protection rule (or ruleset) for the target branch on GitHub. Pull requests that don't change infrastructure still get a passing check, so a required check never holds up an unrelated pull request. The one exception is a pull request that introduces classical cryptography while your organization's severity for that is **Must fix**.
 
 ## How the numbers are worked out
 
@@ -44,6 +45,32 @@ To make the check required, add **Infrawrench: cost and blast radius** to the br
 **Not priced doesn't mean zero.** Values set from a variable or expression are never guessed, a resource type no connected provider describes has no price, and `for_each` makes the number of instances unknown. Those changes say why they weren't priced, and the total reads "at least" when anything is missing.
 
 <insert [The check run summary's lower half: the Blast radius section naming direct dependants of an edited database, the Warnings section with a right-sizing and a tag policy warning, and the collapsed "Why some changes are not priced" list] here>
+
+## Cryptography in a pull request
+
+The same check also looks for public-key cryptography a quantum computer breaks. It is part of [quantum readiness](./quantum-readiness.md), and it is on unless your organization turns it off.
+
+**What it reports.** Each changed file the scanner has rules for is read at the merge base and at the head commit, and only what the head adds is reported: a new call that generates an RSA key, a new certificate, a new `ssh-keygen -t ecdsa` in a script, a Terraform attribute set to a classical algorithm. Cryptography the repository already had is not this pull request's and is left to the [default-branch scan](./quantum-readiness.md#code-on-github). Moving code inside a file, or renaming a file, introduces nothing. Hybrid and post-quantum cryptography is not reported.
+
+**Where it shows.** Each finding is an annotation on the line that introduces it, and the check's summary gets a **Cryptography** table. With the summary comment on, the comment carries the same table, and it is posted for a pull request with findings even when it changes no infrastructure.
+
+**Severity.** The level comes from **New RSA or elliptic-curve cryptography in a review is** in the Quantum readiness tab's settings:
+
+| Setting    | Annotation | Check                                                             |
+| ---------- | ---------- | ----------------------------------------------------------------- |
+| Note       | Notice     | Not affected.                                                     |
+| Should fix | Warning    | Not affected. This is the default.                                |
+| Must fix   | Failure    | Fails, which blocks merging when the check is required on GitHub. |
+
+An algorithm the scanner could not read, and a cryptography library added to a dependency file, are always notices: neither is proof of a new use. A private key committed in the pull request is reported by its type and its place, never below a warning, and nothing of the key is quoted.
+
+**Limits.** The first 100 changed files the scanner has rules for are read, inside the repository's **Only these directories** when that is set. When a pull request is larger than that, or a file is too large to read, the summary says so instead of reporting nothing.
+
+**Static analysis only.** No model reads the pull request for this, so it costs nothing and gives the same answer every time.
+
+**Turning it off.** Untick **Report new RSA or elliptic-curve cryptography in pull request checks** under the repository list in the Quantum readiness tab. It needs `org:settings:write` and applies to every repository with checks.
+
+<insert [A GitHub pull request's Files changed tab with an Infrawrench warning annotation on a line calling generateKeyPairSync("rsa"), titled with the rule name and saying RSA-2048 is quantum-vulnerable with the NIST IR 8547 dates] here>
 
 ## Preview without posting
 
@@ -58,7 +85,7 @@ infrawrench pr-check --repo acme/infra --pr 42
 infrawrench pr-check --json                   # the full report, for scripts
 ```
 
-Locally, only the infrastructure files that differ are sent (Terraform and Kubernetes-looking YAML, at most 50), including uncommitted edits. With `--repo`, or when your `origin` remote is a GitHub repository, that repository's threshold and Terraform state mapping apply.
+Locally, only the infrastructure files that differ are sent (Terraform and Kubernetes-looking YAML, at most 50), including uncommitted edits. The cryptography section runs over those same files, so a local preview covers Terraform and manifests and the check on GitHub covers the rest. With `--repo`, or when your `origin` remote is a GitHub repository, that repository's threshold and Terraform state mapping apply.
 
 ## Manage it from Terraform
 

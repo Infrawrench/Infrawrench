@@ -84,7 +84,7 @@ export const AppResourceType = rt({
     o("appName", "App Name"),
     o("appId", "App ID"),
     o("webUrl", "URL"),
-    o("hostname", "Hostname"),
+    o("hostname", "Hostname", { crypto: { role: "endpoint" } }),
   ],
   dependsOn: [
     { fieldKey: "teamId", targetTypeId: "team", label: "owned by" },
@@ -289,7 +289,7 @@ export const DomainResourceType = rt({
     f("appName", "App Name", ro),
     f("createdAt", "Created", { ...ro, showcase: true }),
   ],
-  outputs: [o("hostname", "Hostname"), o("cname", "DNS Target")],
+  outputs: [o("hostname", "Hostname", { crypto: { role: "endpoint" } }), o("cname", "DNS Target")],
   dependsOn: [
     inApp,
     {

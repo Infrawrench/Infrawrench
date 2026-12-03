@@ -25,9 +25,10 @@ import {
   SEVERITY_LABEL,
   describeLines,
   findingCiSource,
+  groupFindings,
   instructionFor,
   openBySeverity,
-  sortFindings,
+  staticCheckLabel,
 } from "./branch";
 import { InstructionBadge, SendToAgentButton, useInstructions } from "./Instructions";
 import { CiSourceLabel } from "./Trace";
@@ -167,7 +168,9 @@ export function FindingCard({
         {ci !== null ? (
           <CiSourceLabel source={ci} />
         ) : (
-          <span className="text-on-surface-muted">{finding.reviewerKind}</span>
+          <span className="text-on-surface-muted">
+            {staticCheckLabel(finding.reviewerKind) ?? finding.reviewerKind}
+          </span>
         )}
         {whereLink !== undefined ? (
           whereLink
@@ -328,17 +331,25 @@ export function FindingsPanel({
       {findings.length === 0 ? (
         <EmptyState>No findings</EmptyState>
       ) : (
-        <ul className="divide-y divide-border">
-          {sortFindings(findings).map((finding) => (
-            <li key={finding.id} id={`finding-${finding.id}`} className="scroll-mt-24">
-              <FindingCard
-                finding={finding}
-                branchKey={branchKey}
-                {...(finding.id === linked ? { startOpen: true } : {})}
-              />
-            </li>
-          ))}
-        </ul>
+        // By source: what a static check read off the code is never listed among what a model said.
+        groupFindings(findings).map((group) => (
+          <section key={group.source} aria-label={group.label}>
+            <h3 className="border-b border-border bg-surface-inset px-3 py-1 text-[11px] font-medium text-on-surface-muted">
+              {group.label}
+            </h3>
+            <ul className="divide-y divide-border">
+              {group.findings.map((finding) => (
+                <li key={finding.id} id={`finding-${finding.id}`} className="scroll-mt-24">
+                  <FindingCard
+                    finding={finding}
+                    branchKey={branchKey}
+                    {...(finding.id === linked ? { startOpen: true } : {})}
+                  />
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))
       )}
     </Panel>
   );

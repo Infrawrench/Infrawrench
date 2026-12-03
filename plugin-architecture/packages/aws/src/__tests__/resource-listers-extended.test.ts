@@ -55,7 +55,12 @@ interface MockResponses {
   ec2?: (action: string) => unknown;
   json?: (service: string, target: string, body: Record<string, unknown>) => unknown;
   jsonGet?: (service: string, path: string) => unknown;
-  ec2Query?: (service: string, action: string) => unknown;
+  ec2Query?: (
+    service: string,
+    action: string,
+    version: string,
+    params: Record<string, string>,
+  ) => unknown;
   restJson?: (service: string, path: string) => unknown;
   xmlGet?: (service: string, path?: string) => unknown;
 }
@@ -66,7 +71,10 @@ function makeCtx(r: MockResponses): ListerContext {
     json: vi.fn(async (service, target, body) => r.json?.(service, target, body) ?? {}) as never,
     jsonGet: vi.fn(async (service, path) => r.jsonGet?.(service, path) ?? {}) as never,
     restJson: vi.fn(async (service, path) => r.restJson?.(service, path) ?? {}) as never,
-    ec2Query: vi.fn(async (service, action) => r.ec2Query?.(service, action) ?? {}) as never,
+    ec2Query: vi.fn(
+      async (service, action, version, params) =>
+        r.ec2Query?.(service, action, version, params ?? {}) ?? {},
+    ) as never,
     xmlGet: vi.fn(async (service, path) => r.xmlGet?.(service, path) ?? {}) as never,
     id: (a, t, e) => `${a}:${t}:${e}`,
     now: () => "2020-01-01T00:00:00Z",
@@ -273,6 +281,62 @@ describe("networking listers", () => {
     const [lb] = await listALBs(ctx, "acct");
     expect(lb!.fields).toMatchObject({ name: "web", createdTime: "2024-01-02T03:04:05.000Z" });
     expect(lb!.resolvedOutputs["loadBalancerArn"]).toContain("loadbalancer/app/web/");
+  });
+
+  it("listALBs stores the TLS policies of each balancer's listeners", async () => {
+    const arn = (name: string) =>
+      `arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/${name}/50dc6c495c0c9188`;
+    const balancers = `<DescribeLoadBalancersResponse>
+  <DescribeLoadBalancersResult>
+    <LoadBalancers>
+      <member><LoadBalancerName>web</LoadBalancerName><LoadBalancerArn>${arn("web")}</LoadBalancerArn><Type>application</Type></member>
+      <member><LoadBalancerName>plain</LoadBalancerName><LoadBalancerArn>${arn("plain")}</LoadBalancerArn><Type>network</Type></member>
+      <member><LoadBalancerName>denied</LoadBalancerName><LoadBalancerArn>${arn("denied")}</LoadBalancerArn><Type>application</Type></member>
+      <member><LoadBalancerName>gwlb</LoadBalancerName><LoadBalancerArn>${arn("gwlb")}</LoadBalancerArn><Type>gateway</Type></member>
+    </LoadBalancers>
+  </DescribeLoadBalancersResult>
+</DescribeLoadBalancersResponse>`;
+    const listener = (protocol: string, policy: string) =>
+      `<member><Protocol>${protocol}</Protocol>${policy ? `<SslPolicy>${policy}</SslPolicy>` : ""}</member>`;
+    const listeners = (members: string) => `<DescribeListenersResponse>
+  <DescribeListenersResult><Listeners>${members}</Listeners></DescribeListenersResult>
+</DescribeListenersResponse>`;
+    const ctx = makeCtx({
+      ec2Query: (_service, action, _version, params) => {
+        if (action === "DescribeLoadBalancers") return parseXml(balancers);
+        const target = params["LoadBalancerArn"];
+        if (target === arn("web")) {
+          return parseXml(
+            listeners(
+              listener("HTTPS", "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09") +
+                listener("HTTP", "") +
+                listener("HTTPS", "ELBSecurityPolicy-2016-08") +
+                listener("HTTPS", "ELBSecurityPolicy-2016-08"),
+            ),
+          );
+        }
+        if (target === arn("denied")) {
+          throw Object.assign(new Error("AccessDenied: not authorized"), { status: 403 });
+        }
+        return parseXml(listeners(listener("TCP", "")));
+      },
+    });
+    const lbs = await listALBs(ctx, "acct");
+    const byName = Object.fromEntries(lbs.map((lb) => [lb.externalId, lb.fields]));
+    // Distinct, sorted, and only the listeners that terminate TLS.
+    expect(byName["web"]!["sslPolicies"]).toBe(
+      "ELBSecurityPolicy-2016-08, ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09",
+    );
+    // No TLS listener is a known answer; a refused read is not.
+    expect(byName["plain"]!["sslPolicies"]).toBe("");
+    expect(byName["denied"]).not.toHaveProperty("sslPolicies");
+    expect(byName["gwlb"]).not.toHaveProperty("sslPolicies");
+    // One call per balancer that can have listeners, none for the gateway one.
+    const asked = vi
+      .mocked(ctx.ec2Query)
+      .mock.calls.filter((call) => call[1] === "DescribeListeners")
+      .map((call) => (call[3] as Record<string, string>)["LoadBalancerArn"]);
+    expect(asked.sort()).toEqual([arn("denied"), arn("plain"), arn("web")]);
   });
 
   it("listClassicELBs pages through Classic Load Balancers", async () => {

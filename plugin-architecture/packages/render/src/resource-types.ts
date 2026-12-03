@@ -173,7 +173,7 @@ export const ServiceResourceType = rt({
   outputs: [
     o("serviceId", "Service ID"),
     o("url", "URL"),
-    o("hostname", "Hostname"),
+    o("hostname", "Hostname", { crypto: { role: "endpoint" } }),
     o("sshAddress", "SSH Address"),
   ],
   dependsOn: [
@@ -273,7 +273,7 @@ export const CustomDomainResourceType = rt({
     f("serviceName", "Service Name", { required: false }),
     f("createdAt", "Created", { showcase: true, required: false }),
   ],
-  outputs: [o("hostname", "Hostname")],
+  outputs: [o("hostname", "Hostname", { crypto: { role: "endpoint" } })],
   dependsOn: [{ fieldKey: "serviceId", targetTypeId: "service", label: "routes to" }],
   supportsCreate: true,
   iconKey: "globe",

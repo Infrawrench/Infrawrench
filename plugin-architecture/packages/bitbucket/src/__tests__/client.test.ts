@@ -9,7 +9,13 @@ import {
   parseVariableLines,
   runnerLabels,
 } from "../client.js";
-import { mapPipeline, parseRunnerId, runnerExternalId, stateWord } from "../mappers.js";
+import {
+  mapDeployKey,
+  mapPipeline,
+  parseRunnerId,
+  runnerExternalId,
+  stateWord,
+} from "../mappers.js";
 import { pipelineSeries } from "../metrics.js";
 import { plugin } from "../plugin.js";
 import { parseStatusFeed } from "../status-feed.js";
@@ -41,6 +47,20 @@ const REPO = {
   is_private: true,
   project: { key: "PLAT" },
 };
+
+describe("a deploy key's type", () => {
+  it("is the first word of the public key, and the key itself is not kept", () => {
+    // A made-up key body: only its first word is read.
+    const mapped = mapDeployKey("acc", "acme/api", {
+      type: "deploy_key",
+      id: 1,
+      label: "ci",
+      key: "ecdsa-sha2-nistp256 AAAAnotarealkeybody deploy@example",
+    });
+    expect(mapped.fields["keyType"]).toBe("ecdsa-sha2-nistp256");
+    expect(JSON.stringify(mapped)).not.toContain("AAAAnotarealkeybody");
+  });
+});
 
 describe("auth", () => {
   it("uses Basic with the email for API tokens and Bearer for access tokens", () => {

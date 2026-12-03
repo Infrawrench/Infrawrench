@@ -1,0 +1,2 @@
+<?php
+// openssl_public_encrypt($data, $sealed, $publicKey, OPENSSL_PKCS1_OAEP_PADDING);

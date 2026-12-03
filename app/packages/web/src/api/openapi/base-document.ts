@@ -285,6 +285,11 @@ export const TAGS: readonly OpenApiTag[] = [
       "CVE findings read from each connected provider's own scanner and joined to what is actually running: a finding in an image names the pods, tasks and functions running that digest. Marked against the CISA Known Exploited Vulnerabilities catalog. A provider with no scanner contributes nothing rather than a clean result.",
   },
   {
+    name: "Quantum readiness",
+    description:
+      "The inventory of public-key cryptography in the organization's infrastructure: the algorithms its synced resources use, the keys Infrawrench holds for it, and what its endpoints negotiate when probed. Each asset has a quantum status (`vulnerable`, `hybrid`, `pq`, `not-affected`, `unknown`) and a priority. Computed from stored state; an algorithm that could not be read is `unknown`, never safe.",
+  },
+  {
     name: "Incidents",
     description:
       "Incidents the organization declares itself (not the provider status incidents under Resources). Declaring records the incident and can open a change freeze, pin the moment, announce through alert routing and post a status-page update; each side effect is recorded as an artefact, and a failure is stored rather than thrown. The timeline is assembled on read, and the postmortem export pre-fills everything except the judgement.",

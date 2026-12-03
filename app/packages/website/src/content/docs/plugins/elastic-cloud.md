@@ -68,3 +68,7 @@ If you're on prepaid consumption, your balance shows in the [credit burndown](..
 - **Delete shuts a deployment down.** Elastic Cloud keeps shut-down deployments for a while before removing them. Restore one from the console if you need it back.
 - **Private connectivity filters are listed, not created.** Their rules need endpoint IDs from your cloud provider, so create them in the Elastic Cloud console. You can still edit their name, description and default inclusion here.
 - **Provider status** follows the Elastic Cloud status page, matched to your deployments and projects by region.
+
+## Quantum readiness
+
+Hosted Deployment and Serverless Project hostnames are listed as endpoints in the quantum readiness inventory.

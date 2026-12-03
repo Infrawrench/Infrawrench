@@ -1,0 +1,2 @@
+using System.Security.Cryptography;
+// class Keys { ECDiffieHellman Make() { return ECDiffieHellman.Create(); } }

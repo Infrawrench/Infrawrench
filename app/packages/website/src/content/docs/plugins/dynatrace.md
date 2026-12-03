@@ -65,3 +65,7 @@ Alerting profiles and SLOs export to the `dynatrace-oss/dynatrace` provider (`dy
 - SLOs come from the SLO API classic, which Dynatrace still supports. Platform SLOs from the new SLO app aren't listed yet.
 - Alerting profile event filters and per-rule tag filters are kept when you edit a profile, but you can't edit them here.
 - You can list, toggle and delete synthetic browser monitors, but not create them, since their scripts are recorded in the Dynatrace UI.
+
+## Quantum readiness
+
+Environment hostnames are listed as endpoints in the quantum readiness inventory.

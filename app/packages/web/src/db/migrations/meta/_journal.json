@@ -1559,8 +1559,29 @@
     {
       "idx": 222,
       "version": "7",
-      "when": 1796296737616,
-      "tag": "0222_hosting",
+      "when": 1796311967302,
+      "tag": "0222_quantum_readiness",
+      "breakpoints": true
+    },
+    {
+      "idx": 223,
+      "version": "7",
+      "when": 1796313198857,
+      "tag": "0223_github_crypto_scan",
+      "breakpoints": true
+    },
+    {
+      "idx": 224,
+      "version": "7",
+      "when": 1796314093652,
+      "tag": "0224_crypto_assessment_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 225,
+      "version": "7",
+      "when": 1796317364862,
+      "tag": "0225_hosting",
       "breakpoints": true
     }
   ]

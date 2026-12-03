@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { findUnsafeSvgConstructs, resourceTypeHasMetrics } from "@infrawrench/plugin-base";
+import { lookupCryptoAlgorithm } from "@infrawrench/client-core";
 import { createMockResource, makeMockCredentials } from "@infrawrench/plugin-base/test-harness";
 
 let loader: typeof import("../plugin-loader");
@@ -815,6 +816,247 @@ describe("runningImages declarations", () => {
         .map((t) => `${plugin.manifest.id}/${t.id}`),
     );
     expect(declaring).toContain("kubernetes/k8s-pod");
+  });
+});
+
+/**
+ * The quantum readiness inventory reads these flags off stored values and
+ * never calls a provider, so a flag on the wrong thing fails silently: a
+ * `values` map with an empty entry classifies as nothing, a flag on a secret
+ * would put its value in front of the classifier, and a hostname flagged
+ * twice is probed and counted twice.
+ */
+describe("crypto flags", () => {
+  interface Flagged {
+    where: string;
+    typeKey: string;
+    key: string;
+    kind: "field" | "output";
+    secret: boolean;
+    flag: import("@infrawrench/plugin-base").CryptoFieldFlag;
+  }
+
+  async function flagged(): Promise<Flagged[]> {
+    const loaded = await loader.loadPlugins();
+    const out: Flagged[] = [];
+    for (const { plugin } of loaded) {
+      for (const type of plugin.resourceTypes) {
+        const typeKey = `${plugin.manifest.id}/${type.id}`;
+        for (const field of type.fields) {
+          if (!field.crypto) continue;
+          out.push({
+            where: `${typeKey}.${field.key}`,
+            typeKey,
+            key: field.key,
+            kind: "field",
+            secret: field.kind === "secret" || field.kind === "password",
+            flag: field.crypto,
+          });
+        }
+        for (const output of type.outputs) {
+          if (!output.crypto) continue;
+          out.push({
+            where: `${typeKey}.${output.key} (output)`,
+            typeKey,
+            key: output.key,
+            kind: "output",
+            secret: output.sensitive,
+            flag: output.crypto,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  it("sit on a named field or output the type declares once", async () => {
+    const loaded = await loader.loadPlugins();
+    const suspicious: string[] = [];
+    for (const { plugin } of loaded) {
+      for (const type of plugin.resourceTypes) {
+        const where = `${plugin.manifest.id}/${type.id}`;
+        const fields = type.fields.filter((f) => f.crypto).map((f) => f.key);
+        const outputs = type.outputs.filter((o) => o.crypto).map((o) => o.key);
+        for (const key of [...fields, ...outputs]) {
+          if (key.trim() === "") suspicious.push(`${where}: a flag on an unnamed key`);
+        }
+        // The same key declared twice would make which flag wins a matter of order.
+        for (const [kind, keys, all] of [
+          ["field", fields, type.fields.map((f) => f.key)],
+          ["output", outputs, type.outputs.map((o) => o.key)],
+        ] as const) {
+          for (const key of keys) {
+            if (all.filter((k) => k === key).length !== 1) {
+              suspicious.push(`${where}.${key}: ${kind} declared more than once`);
+            }
+          }
+        }
+        // A value stored as both a field and an output is one asset: flag one.
+        for (const key of fields) {
+          if (outputs.includes(key)) {
+            suspicious.push(`${where}.${key}: flagged as a field and as an output`);
+          }
+        }
+      }
+    }
+    expect(suspicious).toEqual([]);
+  });
+
+  it("never sit on a secret or password field, or a sensitive output", async () => {
+    const leaks = (await flagged()).filter((f) => f.secret).map((f) => f.where);
+    expect(leaks).toEqual([]);
+  });
+
+  it("map each of the plugin's own values to algorithm names", async () => {
+    // What a normalised name looks like: `X25519MLKEM768`, `RSA-2048`,
+    // `ECDSA-P256`, `SLH-DSA-SHA2-128s`, `mlkem768x25519-sha256`.
+    const algorithmName = /^[A-Za-z0-9][A-Za-z0-9 ._@-]*$/;
+    const suspicious: string[] = [];
+    for (const { where, flag } of await flagged()) {
+      if (flag.values === undefined) continue;
+      const entries = Object.entries(flag.values);
+      if (entries.length === 0) suspicious.push(`${where}: an empty values map`);
+      for (const [value, mapped] of entries) {
+        if (value.trim() === "" || value !== value.trim()) {
+          suspicious.push(`${where}: values key ${JSON.stringify(value)}`);
+        }
+        const names: readonly string[] = typeof mapped === "string" ? [mapped] : mapped;
+        if (names.length === 0) suspicious.push(`${where}: ${value} maps to no algorithm`);
+        for (const name of names) {
+          if (typeof name !== "string" || !algorithmName.test(name) || name !== name.trim()) {
+            suspicious.push(`${where}: ${value} maps to ${JSON.stringify(name)}`);
+          }
+        }
+        if (new Set(names).size !== names.length) {
+          suspicious.push(`${where}: ${value} lists an algorithm twice`);
+        }
+      }
+    }
+    expect(suspicious).toEqual([]);
+  });
+
+  it("map only to algorithm names the classifier knows", async () => {
+    // A name the core cannot read would land in the inventory as `unknown`
+    // for every resource using that value, which reads as a gap, not a typo.
+    const unknown: string[] = [];
+    for (const { where, flag } of await flagged()) {
+      for (const [value, mapped] of Object.entries(flag.values ?? {})) {
+        for (const name of typeof mapped === "string" ? [mapped] : mapped) {
+          if (lookupCryptoAlgorithm(name) === undefined)
+            unknown.push(`${where}: ${value} -> ${name}`);
+        }
+      }
+    }
+    expect(unknown).toEqual([]);
+  });
+
+  it("keep port and protocol to endpoints, and values off them", async () => {
+    const suspicious: string[] = [];
+    for (const { where, flag } of await flagged()) {
+      if (flag.role === "endpoint") {
+        // An endpoint's value is a hostname to probe, not a vocabulary.
+        if (flag.values !== undefined) suspicious.push(`${where}: an endpoint with values`);
+        if (
+          flag.port !== undefined &&
+          !(Number.isInteger(flag.port) && flag.port >= 1 && flag.port <= 65535)
+        ) {
+          suspicious.push(`${where}: port ${flag.port}`);
+        }
+        // SSH is never on the TLS default port, so it has to say where it is.
+        if (flag.protocol === "ssh" && flag.port === undefined) {
+          suspicious.push(`${where}: an ssh endpoint without a port`);
+        }
+      } else if (flag.port !== undefined || flag.protocol !== undefined) {
+        suspicious.push(`${where}: port or protocol on a ${flag.role}`);
+      }
+    }
+    expect(suspicious).toEqual([]);
+  });
+
+  it("are declared by the providers the inventory is built around", async () => {
+    const declared = new Map((await flagged()).map((f) => [`${f.typeKey}.${f.key}`, f.flag.role]));
+    expect(declared.get("aws/acm-certificate.keyAlgorithm")).toBe("certificate-key");
+    expect(declared.get("aws/alb.sslPolicies")).toBe("tls-policy");
+    expect(declared.get("aws/cloudfront-distribution.minimumProtocolVersion")).toBe("tls-policy");
+    expect(declared.get("gcp/kms-key.algorithm")).toBe("stored-key");
+    expect(declared.get("azure/azure-app-gateway.sslPolicy")).toBe("tls-policy");
+    expect(declared.get("cloudflare/zone.originTlsCompliance")).toBe("kex-setting");
+    expect(declared.get("kubernetes/k8s-secret.certificateKeyAlgorithm")).toBe("certificate-key");
+    expect(declared.get("hashicorp-vault/vault-pki-role.keyAlgorithm")).toBe("certificate-key");
+    expect(declared.get("gitlab/deploy-key.keyType")).toBe("ssh-key");
+    expect(declared.get("bitbucket/deploy-key.keyType")).toBe("ssh-key");
+    expect(declared.get("aws/alb.dnsName")).toBe("endpoint");
+    // Objects that are resource types only because the inventory needs them.
+    expect(declared.get("aws/kms-key.keySpec")).toBe("stored-key");
+    expect(declared.get("aws/ec2-key-pair.keyType")).toBe("ssh-key");
+    expect(declared.get("aws/iam-server-certificate.keyAlgorithm")).toBe("certificate-key");
+    expect(declared.get("aws/transfer-server.sshKexPolicy")).toBe("kex-setting");
+    expect(declared.get("aws/transfer-server.hostKeyTypes")).toBe("ssh-host-key");
+    expect(declared.get("aws/api-gateway-domain.securityPolicy")).toBe("tls-policy");
+    expect(declared.get("gcp/ssl-policy.postQuantumKeyExchange")).toBe("kex-setting");
+    expect(declared.get("gcp/certificate-manager-certificate.keyAlgorithm")).toBe(
+      "certificate-key",
+    );
+    expect(declared.get("gcp/certificate-authority.keyAlgorithm")).toBe("certificate-key");
+    expect(declared.get("azure/azure-key-vault-key.keyAlgorithm")).toBe("stored-key");
+    expect(declared.get("azure/azure-front-door-domain.serverTlsGroups")).toBe("tls-policy");
+    expect(declared.get("azure/azure-front-door-endpoint.hostName")).toBe("endpoint");
+    expect(declared.get("hashicorp-vault/vault-transit-key.keyAlgorithm")).toBe("stored-key");
+    expect(declared.get("kubernetes/k8s-certificate.keyAlgorithm")).toBe("certificate-key");
+    expect(declared.get("github/deploy-key.keyType")).toBe("ssh-key");
+    expect(declared.get("github/member-ssh-key.keyType")).toBe("ssh-key");
+  });
+
+  it("give a policy that offers hybrid key exchange its hybrid groups", async () => {
+    const all = await flagged();
+    const valuesOf = (id: string) =>
+      all.find((f) => `${f.typeKey}.${f.key}` === id)?.flag.values ?? {};
+    const elb = valuesOf("aws/alb.sslPolicies");
+    expect(elb["ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"]).toContain("X25519MLKEM768");
+    // Hybrid is offered next to the classical groups, not instead of them.
+    expect(elb["ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"]).toContain("secp256r1");
+    expect(elb["ELBSecurityPolicy-2016-08"]).not.toContain("X25519MLKEM768");
+    // CNSA 2.0 is pure ML-KEM, which is post-quantum and not a hybrid.
+    expect(elb["ELBSecurityPolicy-TLS13-1-3-CNSA2-INTEROP1-FIPS-PQ-2026-07"]).toEqual([
+      "MLKEM1024",
+      "secp384r1",
+    ]);
+    // Every policy AWS names with -PQ- offers a post-quantum group.
+    for (const [policy, groups] of Object.entries(elb)) {
+      expect([policy, [...groups].some((g) => /MLKEM/.test(g))]).toEqual([
+        policy,
+        policy.includes("-PQ-"),
+      ]);
+    }
+    expect(valuesOf("cloudflare/zone.originTlsCompliance")["pqh"]).toBe("X25519MLKEM768");
+    expect(valuesOf("gcp/kms-key.algorithm")["KEM_ECDH_P256"]).toBe("ECDH-P256");
+    expect(valuesOf("gcp/kms-key.algorithm")["PQ_SIGN_ML_DSA_65"]).toBe("ML-DSA-65");
+    expect(valuesOf("aws/kms-key.keySpec")["ML_KEM_768"]).toBe("ML-KEM-768");
+    // An SSH policy keeps its order: the hybrid is what the server prefers.
+    expect(
+      valuesOf("aws/transfer-server.sshKexPolicy")["TransferSecurityPolicy-2025-03"]?.[0],
+    ).toBe("mlkem768x25519-sha256");
+    expect(
+      [
+        ...(valuesOf("aws/transfer-server.sshKexPolicy")["TransferSecurityPolicy-2024-01"] ?? []),
+      ].some((kex) => /mlkem/.test(kex)),
+    ).toBe(false);
+    // Google's DEFERRED is the one value that keeps a load balancer classical
+    // (until October 2027, which is when this map has to change).
+    const gcpPq = valuesOf("gcp/ssl-policy.postQuantumKeyExchange");
+    expect(gcpPq["DEFAULT"]).toContain("X25519MLKEM768");
+    expect(gcpPq["ENABLED"]).toContain("X25519MLKEM768");
+    expect([...(gcpPq["DEFERRED"] ?? [])].some((g) => /MLKEM/.test(g))).toBe(false);
+    const frontDoor = valuesOf("azure/azure-front-door-domain.serverTlsGroups");
+    expect(frontDoor["prime256v1"]).toBe("secp256r1");
+    expect(frontDoor["X25519MLKEM768"]).toBe("X25519MLKEM768");
+    // Vault's `hybrid` is a composite signature, and a key Vault does not
+    // hold itself is not given an algorithm.
+    const transit = valuesOf("hashicorp-vault/vault-transit-key.keyAlgorithm");
+    expect(
+      lookupCryptoAlgorithm(String(transit["hybrid-ml-dsa-65-ecdsa-p256"]))?.entry.status,
+    ).toBe("hybrid");
+    expect(transit["managed_key"]).toBeUndefined();
   });
 });
 

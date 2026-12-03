@@ -83,8 +83,8 @@ export const DeploymentResourceType = rt({
     f("deploymentId", "Deployment ID", { required: false, editable: false }),
   ],
   outputs: [
-    o("esEndpoint", "Elasticsearch Endpoint"),
-    o("kibanaUrl", "Kibana URL"),
+    o("esEndpoint", "Elasticsearch Endpoint", { crypto: { role: "endpoint" } }),
+    o("kibanaUrl", "Kibana URL", { crypto: { role: "endpoint" } }),
     o("cloudId", "Cloud ID"),
     o("deploymentId", "Deployment ID"),
   ],
@@ -131,8 +131,8 @@ export const ProjectResourceType = rt({
     f("projectId", "Project ID", { required: false, editable: false }),
   ],
   outputs: [
-    o("esEndpoint", "Elasticsearch Endpoint"),
-    o("kibanaUrl", "Kibana URL"),
+    o("esEndpoint", "Elasticsearch Endpoint", { crypto: { role: "endpoint" } }),
+    o("kibanaUrl", "Kibana URL", { crypto: { role: "endpoint" } }),
     o("cloudId", "Cloud ID"),
     o("username", "Admin Username"),
     o("password", "Admin Password", { sensitive: true }),

@@ -68,3 +68,7 @@ Every licensed Okta user shows on the **Seats** page. It flags users nobody sign
 - Create applications and policies in the Admin Console, since both need settings specific to their sign-on mode or policy type. You can rename, toggle, reassign and delete existing ones here.
 - Okta never shows an event hook's auth header value. **Edit** can set a new one. Leave it blank to keep the current value. If you change the endpoint, verify the hook again.
 - Okta incidents show on every Okta account, because Okta doesn't say which cell your org is in.
+
+## Quantum readiness
+
+Okta Org and Custom Domain hostnames are listed as endpoints in the quantum readiness inventory.

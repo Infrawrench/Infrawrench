@@ -143,7 +143,7 @@ export const ISO27001_FRAMEWORK: ComplianceFrameworkDefinition = {
       id: "8.24",
       title: "Cryptography is used to protect information",
       group: TECH,
-      sources: ["posture"],
+      sources: ["posture", "crypto-inventory"],
     },
     {
       id: "8.32",

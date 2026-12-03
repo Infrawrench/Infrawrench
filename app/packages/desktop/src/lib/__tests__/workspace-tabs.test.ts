@@ -356,6 +356,14 @@ describe("getWorkspaceNavigateArgs", () => {
     expect(getWorkspaceNavigateArgs({ kind: "posture" })).toEqual({ to: "/posture" });
   });
 
+  it("returns quantum readiness route args", () => {
+    expect(getWorkspaceNavigateArgs({ kind: "crypto" })).toEqual({ to: "/crypto" });
+    expect(getWorkspaceNavigateArgs({ kind: "crypto" }, true)).toEqual({
+      to: "/crypto",
+      replace: true,
+    });
+  });
+
   it("returns vulnerabilities route args", () => {
     expect(getWorkspaceNavigateArgs({ kind: "vulnerabilities" })).toEqual({
       to: "/vulnerabilities",
@@ -537,6 +545,10 @@ describe("syncWorkspaceRouteFromPath", () => {
 
   it("parses the posture path", () => {
     expect(syncWorkspaceRouteFromPath("/posture")).toEqual({ kind: "posture" });
+  });
+
+  it("parses the quantum readiness path", () => {
+    expect(syncWorkspaceRouteFromPath("/crypto")).toEqual({ kind: "crypto" });
   });
 
   it("parses the vulnerabilities path", () => {

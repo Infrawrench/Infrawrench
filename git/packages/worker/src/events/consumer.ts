@@ -5,8 +5,9 @@
  * For each push: the repository row (`pushed_at`, size, counts); the pull
  * requests whose head or base moved (new head, timeline entry, mergeability
  * back to unknown, stale approvals dismissed); the branch's version and its
- * page (`events/versions.ts`) and the review agents' run on it
- * (`events/reviews.ts`); the merge conflicts of pages the push left
+ * page (`events/versions.ts`), the review agents' run on it
+ * (`events/reviews.ts`) and the static checks' (`events/static.ts`, which
+ * also queues the default branch's cryptography inventory); the merge conflicts of pages the push left
  * conflicting, sent to their agents (`review/conflicts.ts`), and the
  * failing checks of a head that already has them (`review/ci-failures.ts`);
  * the issues a commit on the
@@ -47,6 +48,7 @@ import { announcePullRequest, announcePush } from "./ci";
 import { watchFailedChecks } from "../review/ci-failures";
 import { watchBaseConflicts, watchConflicts } from "../review/conflicts";
 import { queueReviewForVersion } from "./reviews";
+import { queueInventoryForDefaultBranch, queueStaticForVersion } from "./static";
 import { queueMergeApplies, queuePullRequestPlans, scanAhead } from "./terraform";
 import { settleBasePush, settleDeletedHead } from "./landed";
 import { branchDeleted, carryThreads, openBranchPage, recordVersions } from "./versions";
@@ -301,6 +303,10 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
   for (const found of opened ? [opened] : heads) {
     await queueReviewForVersion(cx, found, update.newOid);
   }
+  // The static checks read it too, whatever the review agents' settings, and on a fork's page as well.
+  for (const found of opened ? [opened] : heads) {
+    await queueStaticForVersion(cx, found, update.newOid);
+  }
   for (const { pull } of pulls) {
     if (pull.repositoryId !== repository.id || pull.baseRef !== branch) continue;
     if (pull.baseOid !== update.newOid) {
@@ -313,6 +319,8 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
   await watchBaseConflicts(cx.env, cx.reader, { repositoryId: repository.id, branch, pulls });
 
   if (branch === repository.defaultBranch && commits) await applyCommitMessages(cx, commits);
+  // The repository's cryptography inventory is of the default branch's head.
+  if (branch === repository.defaultBranch) await queueInventoryForDefaultBranch(cx, update.newOid);
 
   await queueMergeApplies({
     repositoryId: repository.id,

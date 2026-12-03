@@ -76,3 +76,7 @@ To run [cloud jobs](../features/ci.md#cloud-jobs) on a CKS cluster, connect the 
 - **Prices are dated.** List prices are CoreWeave's published North America on-demand rates at the time this version shipped. The instance type page shows the date. Negotiated rates always win.
 - **Private clusters.** Node Pools and the Kubernetes tab need the cluster's API server to be reachable. In the web app, turn on **Public API Server**: the Kubernetes tab connects to the API server directly, not through a [bastion](../features/bastion-vms.md). The desktop app also works from a machine that can reach the private endpoint, such as one on the cluster's Tailscale proxy. Node Pools of a cluster Infrawrench can't reach keep their last values.
 - **Provider status** follows CoreWeave's status page, including maintenance windows once they start.
+
+## Quantum readiness
+
+CKS Cluster hostnames (public API servers only) are listed as endpoints in the quantum readiness inventory.

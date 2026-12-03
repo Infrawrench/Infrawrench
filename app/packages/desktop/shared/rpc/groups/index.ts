@@ -13,6 +13,7 @@ import { LocalEnvironmentDiffRpcs } from "./local-environment-diff";
 import { LocalExpiringRpcs } from "./local-expiring";
 import { LocalExtendedSupportRpcs } from "./local-extended-support";
 import { LocalOrphansRpcs } from "./local-orphans";
+import { LocalCryptoRpcs } from "./local-crypto";
 import { LocalPostureRpcs } from "./local-posture";
 import { ShellCommandRpcs } from "./shell-command";
 import { SshRpcs } from "./ssh";
@@ -43,6 +44,7 @@ export class DesktopRpcs extends ShellCommandRpcs.merge(
   LocalExtendedSupportRpcs,
   LocalOrphansRpcs,
   LocalPostureRpcs,
+  LocalCryptoRpcs,
   SshRpcs,
   CloudAuthRpcs,
   CloudChatRpcs,

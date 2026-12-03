@@ -26,7 +26,6 @@
  * being away is thrown, after the claim is given back, so the message is
  * retried.
  */
-import type { ReviewerKind } from "@infrawrench/git-contract";
 import {
   AiSpendCapExceededError,
   recordWorkflowAiUsage,
@@ -36,7 +35,6 @@ import {
 } from "@infrawrench/server-core/billing/ai-usage";
 import { locatorOf } from "../api/context";
 import { mayProposeTo } from "../api/repos";
-import { listTerraformRuns } from "../db/automation";
 import {
   type ReviewRunRow,
   addRunUsage,
@@ -49,14 +47,21 @@ import {
 } from "../db/findings";
 import { type PullRequestWithThread, getPullRequestByIssueId } from "../db/pulls";
 import { type RepositoryWithOwner, getRepositoryById } from "../db/repositories";
-import { type VersionRow, getAgentLink, getReviewSettings, versionsForPull } from "../db/review";
+import {
+  type ReviewSettingsValue,
+  type VersionRow,
+  getAgentLink,
+  getReviewSettings,
+  versionsForPull,
+} from "../db/review";
 import type { Env } from "../env";
 import type { RepoReaderFactory } from "../repo/select";
 import { isForgeReviewer } from "./findings";
 import type { ReviewModel } from "./model";
+import { REVIEW_POINTS, reviewPointOptionsOf } from "./points";
 import { REVIEW_LIMITS, type ReviewLimits, reviewAvailability } from "./policy";
 import { runReviewer } from "./reviewer";
-import { type CiJobsReader, type ReviewerContext, appCiJobs } from "./tools";
+import { type CiJobsReader, type ReviewerContext, appCiJobs, reviewToolsOf } from "./tools";
 
 export interface ReviewDeps {
   readonly env: Env;
@@ -85,20 +90,14 @@ export const reviewUsageSource = (repositoryId: string): string => `git-review:$
 export const SPEND_CAP_REACHED =
   "Skipped: the organisation has reached its monthly AI spend cap. An administrator can raise it under Settings > AI Chat in the Infrawrench app, or it resets when the month starts";
 
-const NAMES: Readonly<Record<ReviewerKind, string>> = {
-  general: "general",
-  security: "security",
-  tests: "tests",
-  terraform: "Terraform",
-  intent: "intent",
-};
-
 interface Loaded {
   readonly found: PullRequestWithThread;
   readonly base: RepositoryWithOwner;
   readonly version: VersionRow;
   readonly previous: VersionRow | null;
   readonly organizationId: string;
+  /** The repository's review settings as the run found them: each point's options are read from here. */
+  readonly settings: ReviewSettingsValue;
 }
 
 /** What the run is of, or the reason it is skipped. */
@@ -121,7 +120,8 @@ const load = async (
   }
   const availability = reviewAvailability(base, deps.configured);
   if (!availability.available) return { skipped: `Skipped: ${availability.reason}` };
-  if (!(await getReviewSettings(base.repository.id)).reviewAgentsEnabled) {
+  const settings = await getReviewSettings(base.repository.id);
+  if (!settings.reviewAgentsEnabled) {
     return { skipped: "Skipped: review agents are off for this repository" };
   }
   return {
@@ -130,6 +130,7 @@ const load = async (
     version,
     previous: versions.find((candidate) => candidate.number === version.number - 1) ?? null,
     organizationId: availability.organizationId,
+    settings,
   };
 };
 
@@ -137,22 +138,6 @@ const load = async (
 const overtakenBy = async (loaded: Loaded): Promise<number | null> => {
   const latest = (await versionsForPull(loaded.found.pull)).at(-1);
   return latest && latest.id !== loaded.version.id ? latest.number : null;
-};
-
-/** Reviewers with nothing to read are not asked: a plan reviewer with no plan, an intent reviewer with no ask. */
-const applies = async (kind: ReviewerKind, loaded: Loaded, fork: boolean): Promise<boolean> => {
-  const { thread, pull } = loaded.found;
-  if (kind === "intent") return thread.body.trim() !== "";
-  if (kind === "terraform") {
-    if (fork) return false;
-    const plans = await listTerraformRuns(pull.repositoryId, {
-      pull: thread.number,
-      kind: "plan",
-      limit: 1,
-    });
-    return plans.items.length > 0;
-  }
-  return true;
 };
 
 const review = async (
@@ -211,9 +196,14 @@ const review = async (
             `Stopped: version ${newer} was pushed while this review ran. ${notes.join(" ")}`.trim(),
         };
       }
-      if (!(await applies(kind, loaded, fork))) continue;
+      const point = REVIEW_POINTS[kind];
+      // A point with nothing to read is not asked: a plan reviewer with no plan, an intent reviewer with no ask.
+      if (!(await point.applies({ base, found, version, previous, reader }, fork))) continue;
       const cx: ReviewerContext = {
         kind,
+        tools: reviewToolsOf(point.tools, point.withoutShared),
+        // What the repository stored for this point, decoded with its Schema over its defaults.
+        options: reviewPointOptionsOf(kind, loaded.settings.reviewPointOptions),
         base,
         found,
         version,
@@ -278,9 +268,9 @@ const review = async (
       await touchAiSpendReservation(reservation);
       if (result.outcome === "failed") {
         failed++;
-        notes.push(`The ${NAMES[kind]} reviewer failed: ${result.reason}.`);
+        notes.push(`The ${point.name} reviewer failed: ${result.reason}.`);
       } else if (result.outcome === "stopped") {
-        notes.push(`The ${NAMES[kind]} reviewer stopped early: ${result.reason}.`);
+        notes.push(`The ${point.name} reviewer stopped early: ${result.reason}.`);
       }
     }
   } finally {

@@ -4,7 +4,7 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import { GitLabApiError, gitlabApi, resolveBaseUrl, statusOf } from "../api.js";
 import { FANOUT_LIMIT, GitLabClient, cleanTrace, parseListish, splitVariable } from "../client.js";
 import { hookEventFlags, parseVariableLines } from "../inputs.js";
-import { describeLevels, mapVariable } from "../mappers.js";
+import { describeLevels, mapDeployKey, mapVariable } from "../mappers.js";
 import { jobSeries, percentile, pipelineSeries, projectSeries } from "../metrics.js";
 import { plugin } from "../plugin.js";
 import { parseStatusFeed } from "../status-feed.js";
@@ -39,6 +39,27 @@ function client(
   );
   return { c, calls };
 }
+
+describe("a deploy key's type", () => {
+  const project = { kind: "project" as const, id: 7, path: "acme/api" };
+  // A made-up key body: only its first word is read.
+  const key = (type: string) => `${type} AAAAnotarealkeybody deploy@example`;
+
+  it("is the first word of the public key, and the key itself is not kept", () => {
+    const mapped = mapDeployKey(ACC, project, { id: 1, title: "ci", key: key("ssh-ed25519") });
+    expect(mapped.fields["keyType"]).toBe("ssh-ed25519");
+    expect(JSON.stringify(mapped)).not.toContain("AAAAnotarealkeybody");
+    expect(
+      mapDeployKey(ACC, project, { id: 2, title: "old", key: `  ${key("ssh-rsa")}` }).fields[
+        "keyType"
+      ],
+    ).toBe("ssh-rsa");
+  });
+
+  it("is left out when GitLab returns no key", () => {
+    expect(mapDeployKey(ACC, project, { id: 3, title: "bare" }).fields["keyType"]).toBeUndefined();
+  });
+});
 
 describe("base URL", () => {
   it("normalises what people paste", () => {

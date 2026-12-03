@@ -1,0 +1,2 @@
+[system_default_sect]
+Groups = X25519MLKEM768:X25519:P-256

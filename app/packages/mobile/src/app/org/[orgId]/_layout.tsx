@@ -143,6 +143,7 @@ export default function OrgLayout() {
       <Tabs.Screen name="dependencies" options={{ href: null, title: "Dependencies" }} />
       <Tabs.Screen name="expiring" options={{ href: null, title: "Expiring" }} />
       <Tabs.Screen name="posture" options={{ href: null, title: "Posture" }} />
+      <Tabs.Screen name="crypto" options={{ href: null, title: "Quantum readiness" }} />
       <Tabs.Screen name="vulnerabilities" options={{ href: null, title: "Vulnerabilities" }} />
       <Tabs.Screen name="compliance" options={{ href: null, title: "Compliance" }} />
       <Tabs.Screen name="jit-access" options={{ href: null, title: "Just-in-time access" }} />

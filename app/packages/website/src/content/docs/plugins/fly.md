@@ -98,3 +98,7 @@ The connection must use an organization token (`fly tokens create org`); an app 
 - Managed Postgres endpoints live on your organization's private network. You can reach them from your Fly apps or over WireGuard, not from the public internet.
 - Logs show the most recent 100 lines from the last 24 hours, the same as `fly logs`. Fly calls that source mostly stable but not officially supported. For search and long retention, [ship logs](https://fly.io/docs/monitoring/exporting-logs/) somewhere else.
 - Metrics go back about 15 days.
+
+## Quantum readiness
+
+Certificate hostnames are listed as endpoints in the quantum readiness inventory.

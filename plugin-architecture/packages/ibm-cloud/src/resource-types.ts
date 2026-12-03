@@ -361,7 +361,10 @@ export const LoadBalancerResourceType = rt({
     resourceGroupField,
     createdField,
   ],
-  outputs: [o("hostname", "Hostname", { dnsValue: "hostname" }), o("id", "Load Balancer ID")],
+  outputs: [
+    o("hostname", "Hostname", { dnsValue: "hostname", crypto: { role: "endpoint" } }),
+    o("id", "Load Balancer ID"),
+  ],
   dependsOn: [
     {
       fieldKey: "subnetIds",
@@ -427,7 +430,7 @@ export const ClusterResourceType = rt({
     resourceGroupField,
     createdField,
   ],
-  outputs: [o("masterUrl", "Master URL"), o("id", "Cluster ID")],
+  outputs: [o("masterUrl", "Master URL", { crypto: { role: "endpoint" } }), o("id", "Cluster ID")],
   dependsOn: [rgDep],
   iconKey: "kubernetes",
   supportsUpdate: true,
@@ -510,7 +513,7 @@ export const CodeEngineAppResourceType = rt({
     { ...statusField, showcase: true },
     createdField,
   ],
-  outputs: [o("url", "URL"), o("internalUrl", "Internal URL")],
+  outputs: [o("url", "URL", { crypto: { role: "endpoint" } }), o("internalUrl", "Internal URL")],
   dependsOn: [
     {
       fieldKey: "projectId",

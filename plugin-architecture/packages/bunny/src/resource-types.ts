@@ -40,7 +40,7 @@ export const PullZoneResourceType = rt({
     f("type", "Tier", { showcase: true, ...ro }),
     f("enabled", "Enabled", { kind: "boolean", ...ro }),
     f("suspended", "Suspended", { kind: "boolean", ...ro }),
-    f("cdnHostname", "CDN Hostname", ro),
+    f("cdnHostname", "CDN Hostname", { ...ro, crypto: { role: "endpoint" } }),
     f("hostnames", "Hostnames", ro),
     // `MonthlyBandwidthUsed` ("the amount of bandwidth in bytes that the pull zone used this
     // month") against `MonthlyBandwidthLimit` ("the monthly limit of bandwidth in bytes that
@@ -129,7 +129,7 @@ export const HostnameResourceType = rt({
   parentTypeId: "pull-zone",
   fields: [
     f("pullZoneId", "Pull Zone ID", { editable: false }),
-    f("hostname", "Hostname", { showcase: true, editable: false }),
+    f("hostname", "Hostname", { showcase: true, editable: false, crypto: { role: "endpoint" } }),
     f("forceSsl", "Force SSL", { kind: "boolean", required: false }),
     f("hasCertificate", "Has Certificate", { kind: "boolean", ...ro }),
     f("isSystem", "bunny.net Hostname", { kind: "boolean", ...ro }),
@@ -344,7 +344,7 @@ export const EdgeScriptResourceType = rt({
   fields: [
     f("name", "Name", { required: false }),
     f("scriptType", "Type", ro),
-    f("defaultHostname", "Hostname", ro),
+    f("defaultHostname", "Hostname", { ...ro, crypto: { role: "endpoint" } }),
     f("linkedPullZones", "Linked Pull Zones", ro),
     f("currentReleaseId", "Current Release", { kind: "number", ...ro }),
     f("monthlyRequests", "Requests This Month", { kind: "number", ...ro }),

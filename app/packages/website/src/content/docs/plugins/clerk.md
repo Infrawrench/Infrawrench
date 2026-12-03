@@ -48,3 +48,7 @@ Each secret key belongs to one instance, so add a separate account for developme
 - OIDC enterprise connections, and SAML connections set up with raw certificates, can be listed, edited and deleted here but must be created in the Clerk Dashboard.
 - Clerk API keys are scoped to individual users and organizations and aren't listed.
 - There is no official Clerk Terraform provider, so Terraform export isn't available.
+
+## Quantum readiness
+
+Instance and Domain hostnames (Frontend API and Account Portal) are listed as endpoints in the quantum readiness inventory.

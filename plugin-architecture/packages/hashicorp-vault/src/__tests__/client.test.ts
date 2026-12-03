@@ -2,7 +2,7 @@ import { hostClient } from "@infrawrench/plugin-base/effect";
 import { describe, expect, it } from "vitest";
 import { normaliseAddress, VaultApiError } from "../api.js";
 import { parseKvValue, VaultClient } from "../client.js";
-import { mapMount, mapToken } from "../mappers.js";
+import { mapMount, mapPkiRole, mapToken, pkiRoleKeyAlgorithm } from "../mappers.js";
 import { isVaultIncident } from "../status-feed.js";
 import { vaultTerraformExport } from "../terraform.js";
 import { parsePemCertificate } from "../x509.js";
@@ -37,14 +37,33 @@ describe("helpers", () => {
     expect(parseKvValue("just a string")).toEqual({ value: "just a string" });
   });
 
-  it("reads CN and validity from a certificate", () => {
+  it("reads CN, validity and the key algorithm from a certificate", () => {
     expect(parsePemCertificate(CERT_PEM)).toEqual({
       commonName: "api.example.internal",
       issuerCommonName: "api.example.internal",
+      keyAlgorithm: "ECDSA-P256",
       notBefore: "2026-10-07T01:07:14.000Z",
       notAfter: "2026-11-06T01:07:14.000Z",
     });
     expect(parsePemCertificate("garbage")).toEqual({});
+  });
+
+  it("names the key a PKI role issues with from its type and bits", () => {
+    expect(pkiRoleKeyAlgorithm("rsa", 0)).toBe("RSA-2048");
+    expect(pkiRoleKeyAlgorithm("rsa", 4096)).toBe("RSA-4096");
+    expect(pkiRoleKeyAlgorithm("ec", 0)).toBe("ECDSA-P256");
+    expect(pkiRoleKeyAlgorithm("ec", 384)).toBe("ECDSA-P384");
+    // key_bits is ignored for these two.
+    expect(pkiRoleKeyAlgorithm("ed25519", 0)).toBe("Ed25519");
+    expect(pkiRoleKeyAlgorithm("ml-dsa", 0)).toBe("ML-DSA");
+    // The requester chooses: not an algorithm, and not guessed at.
+    expect(pkiRoleKeyAlgorithm("any", 0)).toBe("any");
+    expect(pkiRoleKeyAlgorithm(undefined, 2048)).toBeUndefined();
+    expect(mapPkiRole("a", "pki", "web", { key_type: "ec", key_bits: 384 }).fields).toMatchObject({
+      keyType: "ec",
+      keyBits: 384,
+      keyAlgorithm: "ECDSA-P384",
+    });
   });
 
   it("labels kv v2 mounts", () => {

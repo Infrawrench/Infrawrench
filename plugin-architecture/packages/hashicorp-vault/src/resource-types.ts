@@ -1,5 +1,6 @@
 import type { ResourceTypeDefinition } from "@infrawrench/plugin-base";
 import { f, o, rt } from "@infrawrench/plugin-base";
+import { TRANSIT_KEY_ALGORITHMS } from "./mappers.js";
 
 /** HashiCorp Vault resource types, all within the namespace in the credentials. */
 const ro = { required: false, editable: false } as const;
@@ -40,7 +41,10 @@ export const ClusterResourceType = rt({
     f("raftAppliedIndex", "Raft Applied Index", { ...ro, kind: "number" }),
     f("buildDate", "Build Date", ro),
   ],
-  outputs: [o("address", "Vault address"), o("namespace", "Namespace")],
+  outputs: [
+    o("address", "Vault address", { crypto: { role: "endpoint" } }),
+    o("namespace", "Namespace"),
+  ],
   supportsMetrics: true,
   supportsDelete: false,
   iconKey: "server",
@@ -215,6 +219,12 @@ export const PkiRoleResourceType = rt({
     f("maxTtl", "Max TTL (seconds)", { kind: "number", required: false }),
     f("keyType", "Key Type", ro),
     f("keyBits", "Key Bits", { ...ro, kind: "number" }),
+    f("keyAlgorithm", "Key Algorithm", {
+      ...ro,
+      description:
+        "The key certificates from this role are issued with, from its key type and bits",
+      crypto: { role: "certificate-key" },
+    }),
     f("issuerRef", "Issuer", ro),
     f("noStore", "Certificates Not Stored", { ...ro, kind: "boolean" }),
   ],
@@ -250,6 +260,7 @@ export const PkiCertResourceType = rt({
     f("serial", "Serial", ro),
     f("commonName", "Common Name", ro),
     f("issuer", "Issuer", ro),
+    f("keyAlgorithm", "Key Algorithm", { ...ro, crypto: { role: "certificate-key" } }),
     f("notBefore", "Valid From", ro),
     f("notAfter", "Expires", ro),
     f("expires", "Validity Ends", ro),
@@ -263,6 +274,77 @@ export const PkiCertResourceType = rt({
   ],
   supportsDelete: false,
   iconKey: "certificate",
+});
+
+export const TransitKeyResourceType = rt({
+  name: "Transit Key",
+  id: "vault-transit-key",
+  apiDocsUrl: "https://developer.hashicorp.com/vault/api-docs/secret/transit#create-key",
+  parentTypeId: "vault-mount",
+  showInSidebar: true,
+  description:
+    "A named key in a Transit engine: its type, versions, rotation and what it may be used for. Create a key, rotate it, set its minimum versions and automatic rotation, or delete it once deletion is allowed. Key material never leaves Vault.",
+  fields: [
+    f("mount", "Engine", ro),
+    f("name", "Name", { editable: false }),
+    f("type", "Type", { ...ro, showcase: true }),
+    f("keyAlgorithm", "Key Algorithm", {
+      ...ro,
+      description:
+        "The newest version's type with its parameter set, such as rsa-4096, ml-dsa-65 or hybrid-ml-dsa-65-ecdsa-p256",
+      crypto: { role: "stored-key", values: TRANSIT_KEY_ALGORITHMS },
+    }),
+    f("parameterSet", "Parameter Set", ro),
+    f("hybridKeyTypePqc", "Hybrid Post-Quantum Algorithm", ro),
+    f("hybridKeyTypeEc", "Hybrid Elliptic Curve Algorithm", ro),
+    f("latestVersion", "Latest Version", { ...ro, kind: "number", showcase: true }),
+    f("minAvailableVersion", "Min Available Version", { ...ro, kind: "number" }),
+    f("minDecryptionVersion", "Min Decryption Version", {
+      kind: "number",
+      required: false,
+      description:
+        "The oldest version that may decrypt or verify. Raising it archives older versions.",
+    }),
+    f("minEncryptionVersion", "Min Encryption Version", {
+      kind: "number",
+      required: false,
+      description: "The oldest version that may encrypt or sign; 0 always uses the latest.",
+    }),
+    f("createdAt", "Oldest Version Created", ro),
+    f("rotatedAt", "Latest Version Created", ro),
+    f("autoRotatePeriod", "Auto-Rotate Period (seconds)", {
+      kind: "number",
+      required: false,
+      description: "0 turns automatic rotation off; otherwise at least 3600.",
+    }),
+    f("deletionAllowed", "Deletion Allowed", { kind: "boolean", required: false }),
+    f("exportable", "Exportable", { ...ro, kind: "boolean" }),
+    f("allowPlaintextBackup", "Plaintext Backup Allowed", { ...ro, kind: "boolean" }),
+    f("derived", "Derived", { ...ro, kind: "boolean" }),
+    f("convergentEncryption", "Convergent Encryption", { ...ro, kind: "boolean" }),
+    f("imported", "Imported", { ...ro, kind: "boolean" }),
+    f("supportsEncryption", "Supports Encryption", { ...ro, kind: "boolean" }),
+    f("supportsDecryption", "Supports Decryption", { ...ro, kind: "boolean" }),
+    f("supportsSigning", "Supports Signing", { ...ro, kind: "boolean" }),
+    f("supportsDerivation", "Supports Derivation", { ...ro, kind: "boolean" }),
+  ],
+  outputs: [o("name", "Key name"), o("path", "Key path")],
+  dependsOn: [{ fieldKey: "mount", targetTypeId: "vault-mount", label: "in" }],
+  postureChecks: [
+    {
+      id: "vault-transit-key-exportable",
+      title: "Transit key is exportable",
+      severity: "medium",
+      category: "other",
+      conditions: [{ fieldKey: "exportable", when: "truthy" }],
+      reason:
+        "Anyone allowed to read the export path can take this key out of Vault, and the setting cannot be turned off again.",
+    },
+  ],
+  supportsCreate: true,
+  supportsUpdate: true,
+  supportsDelete: true,
+  iconKey: "key",
 });
 
 export const LeaseResourceType = rt({
@@ -364,6 +446,7 @@ export const RESOURCE_TYPES: ResourceTypeDefinition[] = [
   PolicyResourceType,
   PkiRoleResourceType,
   PkiCertResourceType,
+  TransitKeyResourceType,
   LeaseResourceType,
   TokenResourceType,
   AuditDeviceResourceType,

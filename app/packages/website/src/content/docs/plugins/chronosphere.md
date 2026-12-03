@@ -48,3 +48,7 @@ Teams, buckets and collections export to the `chronosphereio/chronosphere` provi
 - Lists show up to 50,000 objects per type.
 - Graphite and log monitors are listed and shown only as text. Edit their queries in Chronosphere.
 - Edit dashboard panels, notifier settings and SLO indicators in Chronosphere.
+
+## Quantum readiness
+
+Tenant hostnames are listed as endpoints in the quantum readiness inventory.

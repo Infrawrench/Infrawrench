@@ -12,6 +12,11 @@
  * (findings are upserts). So: one message a batch, a deadline, a lease on the
  * row.
  *
+ * The queue also carries the AI assessments of cryptography inventories
+ * (`./crypto-assessment.ts`), which are the same kind of work: a model, a
+ * lease on a row, a deadline. They are not on the static queue, whose
+ * consumer never waits on a model.
+ *
  * A message is only a run's id; the row is the truth. Three things keep a row
  * from being stranded: a delivery that finds it held asks again later, a
  * delivery past its attempts fails it, and the hourly sweep sends queued runs
@@ -25,6 +30,10 @@ import { describeError } from "../http/log";
 import { type RepoReaderFactory, repoReaderFor } from "../repo/select";
 import { isForgeReviewer } from "./findings";
 import { REVIEW_LIMITS } from "./policy";
+import {
+  activeCryptoAssessmentRunsBefore,
+  finishCryptoAssessmentRun,
+} from "./crypto-assessment-store";
 import { type ReviewDeps, runReview } from "./runner";
 
 export type { GitReviewMessage as ReviewMessage } from "../env";
@@ -56,7 +65,7 @@ export const consumeReviewRuns = async (
   await withDb(env, ctx, async () => {
     for (const message of batch.messages) {
       try {
-        const outcome = await runReview(message.body.runId, {
+        const deps = {
           env,
           readers: overrides.readers ?? repoReaderFor,
           model:
@@ -64,12 +73,18 @@ export const consumeReviewRuns = async (
             // The SDK is not loaded for a run that is skipped.
             (() => lazyModel()),
           attempt: message.attempts,
-        });
+        };
+        const outcome =
+          message.body.type === "crypto-assessment"
+            ? await (
+                await import("./crypto-assessment")
+              ).runCryptoAssessment(message.body.runId, deps)
+            : await runReview(message.body.runId, deps);
         if (outcome === "busy") message.retry({ delaySeconds: BUSY_DELAY_SECONDS });
         else message.ack();
       } catch (error) {
         console.error(
-          `[git] review run ${message.body.runId} could not be worked on and will be retried: ${describeError(error)}`,
+          `[git] ${message.body.type === "crypto-assessment" ? "cryptography assessment" : "review run"} ${message.body.runId} could not be worked on and will be retried: ${describeError(error)}`,
         );
         message.retry({ delaySeconds: 30 });
       }
@@ -142,6 +157,35 @@ export const sweepReviewRuns = async (
       if (await enqueueReviewRun(env, run.id)) resent++;
     } catch (error) {
       console.error(`[git] could not send review run ${run.id}: ${describeError(error)}`);
+    }
+  }
+  // The AI assessments of cryptography inventories, by the same rules.
+  for (const run of await activeCryptoAssessmentRunsBefore(
+    new Date(now.getTime() - RESEND_AFTER_MS),
+    500,
+  )) {
+    const end = async (error: string) => {
+      if (await finishCryptoAssessmentRun(run.id, { status: "failed", error }, now)) failed++;
+    };
+    if (run.status === "running") {
+      if (age(run.startedAt) > REVIEW_LIMITS.leaseMs * 2) {
+        await end("The assessment stopped without finishing");
+      }
+      continue;
+    }
+    if (age(run.createdAt) > QUEUED_TOO_LONG_MS) {
+      await end("The assessment was never started");
+      continue;
+    }
+    try {
+      if (env.REVIEWS) {
+        await env.REVIEWS.send({ type: "crypto-assessment", runId: run.id });
+        resent++;
+      }
+    } catch (error) {
+      console.error(
+        `[git] could not send cryptography assessment ${run.id}: ${describeError(error)}`,
+      );
     }
   }
   return { resent, failed };

@@ -651,6 +651,66 @@ function renderCostCenter(r: ResourceInstance, ctx: RenderContext): DetailViewSc
   };
 }
 
+function renderDeployKey(r: ResourceInstance, ctx: RenderContext): DetailViewSchema {
+  const f = r.fields;
+  const repo = str(f["repository"]);
+  const write = f["writeAccess"] === true;
+  const disabled = f["enabled"] === false;
+  return {
+    title: str(f["title"]) || r.displayName,
+    subtitle: joinSubtitle("Deploy key", repo),
+    status: {
+      kind: "status-dot",
+      status: disabled ? "unknown" : write ? "info" : "healthy",
+      label: disabled ? "Disabled by policy" : write ? "Read and write" : "Read only",
+    },
+    sections: [
+      section("Deploy key", [
+        kv([
+          ["Title", f["title"]],
+          ["Repository", repo, true],
+          ["Key type", f["keyType"]],
+          ["Write access", f["writeAccess"]],
+          ["Verified", f["verified"]],
+          ["Enabled", f["enabled"]],
+          ["Added by", f["addedBy"]],
+          ["Last used", f["lastUsed"]],
+          ["Created", f["createdAt"]],
+        ]),
+      ]),
+    ],
+    headerActions: repo
+      ? [
+          openLink(
+            "Open deploy keys in GitHub",
+            `${ctx.host.webUrl}/${repo.split("/").map(encodeURIComponent).join("/")}/settings/keys`,
+          ),
+        ]
+      : [],
+  };
+}
+
+function renderMemberSshKey(r: ResourceInstance, ctx: RenderContext): DetailViewSchema {
+  const f = r.fields;
+  const login = str(f["login"]);
+  return {
+    title: r.displayName,
+    subtitle: joinSubtitle("Member SSH key", f["keyType"]),
+    sections: [
+      section("SSH key", [
+        kv([
+          ["Member", login],
+          ["Key type", f["keyType"]],
+          ["Fingerprint", f["fingerprint"], true],
+        ]),
+      ]),
+    ],
+    headerActions: login
+      ? [openLink("Open profile in GitHub", `${ctx.host.webUrl}/${encodeURIComponent(login)}`)]
+      : [],
+  };
+}
+
 export function renderGitHubDetail(r: ResourceInstance, ctx: RenderContext): DetailViewSchema {
   switch (r.resourceTypeId) {
     case "billing-account":
@@ -669,6 +729,10 @@ export function renderGitHubDetail(r: ResourceInstance, ctx: RenderContext): Det
       return renderBudget(r, ctx);
     case "cost-center":
       return renderCostCenter(r, ctx);
+    case "deploy-key":
+      return renderDeployKey(r, ctx);
+    case "member-ssh-key":
+      return renderMemberSshKey(r, ctx);
     default:
       return {
         title: r.displayName,

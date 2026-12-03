@@ -27,9 +27,9 @@ Someone who is not signed in gets a shorter sidebar: the site's name, **Explore*
 
 ## Inside a repository
 
-A repository has no header of its own. The top bar says where you are, as namespace / repository / page, with a lock beside a private repository's name. To the right are the repository's sections: **Code**, **Issues**, **Branches**, **CI**, **Infrastructure** and **Settings** (on a narrow window, their icons). The star and the fork, each with its count, are at the end of the bar.
+A repository has no header of its own. The top bar says where you are, as namespace / repository / page, with a lock beside a private repository's name. To the right are the repository's sections: **Code**, **Issues**, **Branches**, **CI**, **Infrastructure**, **Cryptography** and **Settings** (on a narrow window, their icons). The star and the fork, each with its count, are at the end of the bar.
 
-**Branches** lists the repository's branch pages, one line each. [Issues and branches](./git-branches.md) has what a branch page holds.
+**Branches** lists the repository's branch pages, one line each. [Issues and branches](./git-branches.md) has what a branch page holds. **Cryptography** is the repository's [cryptography inventory](./git-branches.md#cryptography).
 
 ## Home
 

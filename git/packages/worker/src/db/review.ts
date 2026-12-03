@@ -412,6 +412,12 @@ export interface ReviewSettingsValue {
   readonly mustFixBlocksMerge: boolean;
   readonly conflictsToAgent: boolean;
   readonly ciFailuresToAgent: boolean;
+  /** The static checks the repository chose. Null: it chose nothing, and the defaults run (`static-checks/`). */
+  readonly staticChecks: readonly string[] | null;
+  /** Each static check's stored options, by kind, as written. */
+  readonly staticCheckOptions: Readonly<Record<string, unknown>>;
+  /** Each review point's stored options, by kind, as written. */
+  readonly reviewPointOptions: Readonly<Record<string, unknown>>;
 }
 
 export const DEFAULT_REVIEW_SETTINGS: ReviewSettingsValue = {
@@ -420,6 +426,9 @@ export const DEFAULT_REVIEW_SETTINGS: ReviewSettingsValue = {
   mustFixBlocksMerge: true,
   conflictsToAgent: true,
   ciFailuresToAgent: true,
+  staticChecks: null,
+  staticCheckOptions: {},
+  reviewPointOptions: {},
 };
 
 /** A repository's review settings: its row, or the defaults when it has none. */
@@ -436,6 +445,9 @@ export const getReviewSettings = async (repositoryId: string): Promise<ReviewSet
         mustFixBlocksMerge: row.mustFixBlocksMerge,
         conflictsToAgent: row.conflictsToAgent,
         ciFailuresToAgent: row.ciFailuresToAgent,
+        staticChecks: row.staticChecks,
+        staticCheckOptions: row.staticCheckOptions,
+        reviewPointOptions: row.reviewPointOptions,
       }
     : DEFAULT_REVIEW_SETTINGS;
 };
@@ -452,6 +464,9 @@ export const updateReviewSettings = async (
     mustFixBlocksMerge: next.mustFixBlocksMerge,
     conflictsToAgent: next.conflictsToAgent,
     ciFailuresToAgent: next.ciFailuresToAgent,
+    staticChecks: next.staticChecks === null ? null : [...next.staticChecks],
+    staticCheckOptions: { ...next.staticCheckOptions },
+    reviewPointOptions: { ...next.reviewPointOptions },
     updatedByUserId: userId,
     updatedAt: new Date(),
   };

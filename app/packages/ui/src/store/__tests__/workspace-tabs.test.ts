@@ -112,6 +112,10 @@ describe("getWorkspaceTabId", () => {
     expect(getWorkspaceTabId({ kind: "posture" })).toBe("posture");
   });
 
+  it("returns the singleton id for the quantum readiness target", () => {
+    expect(getWorkspaceTabId({ kind: "crypto" })).toBe("crypto");
+  });
+
   it("returns the singleton id for the vulnerabilities target", () => {
     expect(getWorkspaceTabId({ kind: "vulnerabilities" })).toBe("vulnerabilities");
   });
@@ -447,6 +451,10 @@ describe("getWorkspaceTabFallbackTitle", () => {
     expect(getWorkspaceTabFallbackTitle({ kind: "posture" })).toBe("Posture");
   });
 
+  it("returns 'Quantum readiness' for the crypto target, matching the sidebar tile", () => {
+    expect(getWorkspaceTabFallbackTitle({ kind: "crypto" })).toBe("Quantum readiness");
+  });
+
   it("returns 'Vulnerabilities' for the vulnerabilities target, matching the sidebar tile", () => {
     expect(getWorkspaceTabFallbackTitle({ kind: "vulnerabilities" })).toBe("Vulnerabilities");
   });
@@ -586,6 +594,11 @@ describe("workspaceTabTargetsEqual", () => {
 
   it("treats two posture targets as equal (singleton tab)", () => {
     expect(workspaceTabTargetsEqual({ kind: "posture" }, { kind: "posture" })).toBe(true);
+  });
+
+  it("treats two quantum readiness targets as equal and never as posture", () => {
+    expect(workspaceTabTargetsEqual({ kind: "crypto" }, { kind: "crypto" })).toBe(true);
+    expect(workspaceTabTargetsEqual({ kind: "crypto" }, { kind: "posture" })).toBe(false);
   });
 
   it("treats two vulnerabilities targets as equal and never as posture", () => {

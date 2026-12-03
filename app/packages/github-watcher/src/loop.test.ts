@@ -55,6 +55,10 @@ vi.mock("@infrawrench/server-core/pr-checks/pass", () => ({
 vi.mock("@infrawrench/server-core/dora/github-pass", () => ({
   runDoraGithubPass: () => Promise.resolve(),
 }));
+const runCodeCryptoPass = vi.fn().mockResolvedValue({});
+vi.mock("@infrawrench/server-core/code-crypto/pass", () => ({
+  runCodeCryptoPass: () => runCodeCryptoPass(),
+}));
 
 const { GithubWatcher } = await import("./loop");
 
@@ -75,6 +79,45 @@ describe("GithubWatcher", () => {
     updateReturning.mockResolvedValue([{ id: "wf1" }]);
     rows.mockResolvedValue([]);
     installs.mockResolvedValue([{ organizationId: "org1", installationId: 42 }]);
+    runCodeCryptoPass.mockResolvedValue({});
+  });
+
+  it("starts the cryptography pass after the others, without holding the tick for it", async () => {
+    let finish!: () => void;
+    runCodeCryptoPass.mockReturnValue(new Promise<void>((resolve) => (finish = resolve)));
+    const watcher = new GithubWatcher();
+    // The tick returns while a repository is still being read.
+    await watcher.tick();
+    expect(runPrCheckPass).toHaveBeenCalledTimes(1);
+    expect(runCodeCryptoPass).toHaveBeenCalledTimes(1);
+
+    // A tick that finds the pass still going starts nothing.
+    await watcher.tick();
+    expect(runPrCheckPass).toHaveBeenCalledTimes(2);
+    expect(runCodeCryptoPass).toHaveBeenCalledTimes(1);
+
+    finish();
+    await watcher.cryptoPassSettled();
+    await watcher.tick();
+    expect(runCodeCryptoPass).toHaveBeenCalledTimes(2);
+    await watcher.cryptoPassSettled();
+  });
+
+  it("carries on when the cryptography pass fails", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    runCodeCryptoPass.mockRejectedValue(new Error("boom"));
+    const watcher = new GithubWatcher();
+    await watcher.tick();
+    await watcher.cryptoPassSettled();
+    expect(error).toHaveBeenCalledWith(
+      "[github-watcher] cryptography pass failed:",
+      expect.any(Error),
+    );
+    runCodeCryptoPass.mockResolvedValue({});
+    await watcher.tick();
+    expect(runCodeCryptoPass).toHaveBeenCalledTimes(2);
+    await watcher.cryptoPassSettled();
+    error.mockRestore();
   });
 
   it("never polls an installation the workflow's org has not connected", async () => {

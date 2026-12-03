@@ -1,0 +1,3 @@
+package main
+import "crypto/ecdsa"
+var key, _ = ecdsa.GenerateKey(elliptic.P256(), random)

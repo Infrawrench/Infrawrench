@@ -134,7 +134,7 @@ export const SandboxResourceType = rt({
       description: "host:port to SSH to when boat routes SSH through a relay",
     }),
     o("sshCommand", "SSH Command"),
-    o("url", "Machine URL"),
+    o("url", "Machine URL", { crypto: { role: "endpoint" } }),
     o("hostedUrls", "Hosted Port URLs", {
       sensitive: true,
       description:

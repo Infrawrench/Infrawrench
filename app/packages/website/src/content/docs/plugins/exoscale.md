@@ -68,3 +68,7 @@ Opting in reads the API key's role and names `compute` when the role denies it. 
 
 - Exoscale marks its billing report as beta. If Exoscale delivers it as Parquet, costs show a setup error.
 - Not covered yet: private networks' static leases, security group external sources, IAM roles and keys, DBaaS integrations and connection pools, SOS bucket policies and the AI services.
+
+## Quantum readiness
+
+SKS Cluster hostnames are listed as endpoints in the quantum readiness inventory.

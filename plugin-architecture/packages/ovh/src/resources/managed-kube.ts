@@ -93,6 +93,7 @@ export const ManagedKubeResourceType = rt({
     }),
     o("clusterUrl", "Cluster URL", {
       hidden: true,
+      crypto: { role: "endpoint" },
       description: "HTTPS endpoint for the Kubernetes API server",
     }),
     o("nodeHourlyRates", "Node Hourly Rates", {

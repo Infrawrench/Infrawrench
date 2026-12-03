@@ -1,0 +1,2 @@
+const subtle = globalThis.crypto.subtle;
+const key = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);

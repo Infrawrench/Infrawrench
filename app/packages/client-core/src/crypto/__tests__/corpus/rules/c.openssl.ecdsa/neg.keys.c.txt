@@ -1,0 +1,2 @@
+#include <openssl/ecdsa.h>
+// int sign(void) { return ECDSA_sign(0, digest, 32, sig, &siglen, key); }

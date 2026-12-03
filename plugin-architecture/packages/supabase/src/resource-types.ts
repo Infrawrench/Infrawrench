@@ -90,7 +90,7 @@ export const ProjectType = rt({
     f("postgresVersion", "Postgres Version", { required: false, editable: false }),
     f("postgresEngine", "Postgres Engine", { required: false, editable: false }),
     f("releaseChannel", "Release Channel", { required: false, editable: false }),
-    f("apiUrl", "API URL", { required: false, editable: false }),
+    f("apiUrl", "API URL", { required: false, editable: false, crypto: { role: "endpoint" } }),
     f("computeSize", "Compute Size", {
       kind: "enum",
       enumValues: COMPUTE_ADDON_SIZES,
@@ -659,7 +659,7 @@ export const SigningKeyType = rt({
   description:
     "A key Supabase Auth signs access tokens with (asymmetric or the legacy HS256 secret)",
   fields: [
-    f("algorithm", "Algorithm", { editable: false }),
+    f("algorithm", "Algorithm", { editable: false, crypto: { role: "stored-key" } }),
     f("projectRef", "Project", { editable: false }),
     f("status", "Status", {
       showcase: true,

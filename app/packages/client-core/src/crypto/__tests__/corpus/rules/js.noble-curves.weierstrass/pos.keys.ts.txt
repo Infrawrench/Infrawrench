@@ -1,0 +1,2 @@
+import { p256 } from "@noble/curves/p256";
+const signature = p256.sign(digest, privateKey);

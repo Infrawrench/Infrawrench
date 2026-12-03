@@ -2608,6 +2608,66 @@ const secretsOf = (
     : {};
 };
 
+const listCryptoAssets: ToolDefinition = {
+  name: "list_crypto_assets",
+  title: "A repository's cryptography inventory",
+  description:
+    "Lists the uses of public-key cryptography the forge's static scanner found on a repository's default branch: for each, the file and line, the algorithm (RSA, ECDSA, X25519, ML-KEM, ...), what it is used for, and its quantum status (`vulnerable`, `hybrid`, `pq`, `not-affected` or `unknown`). `priority` 1 is the most urgent to migrate (key exchange and long-lived encryption). Each asset is a static result with no model behind it, and it holds no key material: a committed private key is listed by its type and place only. Where a model has assessed an asset it also carries `assessment` (`source: \"ai\"`): whether the code is real, a test, documentation or vendored, what the key protects and for how long, and a migration step. An assessment is a second opinion beside the asset and never changes it, its status or the counts. Also answers the counts by status and priority and the scan they are of. Empty before a repository's first scan.",
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      status: {
+        type: "string",
+        enum: ["vulnerable", "hybrid", "pq", "not-affected", "unknown"],
+        description: "Only assets of this quantum status. All when omitted.",
+      },
+      path: { type: "string", description: "Only files whose path contains this." },
+      view: {
+        type: "string",
+        enum: ["open", "dismissed", "all"],
+        description: "`open` (the default) leaves out what a person dismissed.",
+      },
+      cursor: { type: "string", description: "`nextCursor` of the previous answer." },
+      limit: { type: "integer", minimum: 1, maximum: 100, description: "Default 50." },
+    },
+    ["repository"],
+  ),
+  outputSchema: output(
+    {
+      assets: LIST,
+      nextCursor: { type: ["string", "null"] },
+      counts: ANY_OBJECT,
+      scan: { type: ["object", "null"] },
+    },
+    ["assets"],
+  ),
+  readOnly: true,
+  idempotent: true,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const [inventory, listed] = await Promise.all([
+      cx.api("GET", `${repo}/crypto`),
+      cx.api("GET", `${repo}/crypto/assets`, {
+        query: {
+          status: input["status"] as string | undefined,
+          path: input["path"] as string | undefined,
+          view: input["view"] as string | undefined,
+          cursor: input["cursor"] as string | undefined,
+          limit: (input["limit"] as number | undefined) ?? 50,
+        },
+      }),
+    ]);
+    const summary = record(expectOk(inventory, "Reading the cryptography inventory"));
+    const page = record(expectOk(listed, "Reading the cryptography inventory"));
+    return {
+      assets: Array.isArray(page["items"]) ? page["items"] : [],
+      nextCursor: typeof page["nextCursor"] === "string" ? page["nextCursor"] : null,
+      counts: record(summary["counts"]),
+      scan: summary["scan"] === null ? null : record(summary["scan"]),
+    };
+  },
+};
+
 /** Every tool, in the order `tools/list` gives them. */
 export const TOOLS: readonly ToolDefinition[] = [
   whoami,
@@ -2658,4 +2718,6 @@ export const TOOLS: readonly ToolDefinition[] = [
   listT3Threads,
   setBranchAgent,
   disconnectBranchAgent,
+  // What a repository uses, read off its default branch with no model.
+  listCryptoAssets,
 ];

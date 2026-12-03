@@ -21,6 +21,8 @@ import { EmptyState, ErrorState, Loading, LoadMore, QueryView } from "../../comp
 import { formatDate, plural } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { webUrl } from "../../lib/safe-url";
+import { useSession } from "../../lib/session";
+import { NamespaceCryptography } from "../cryptography/NamespaceCryptography";
 import { SORT_LABEL, type RepositorySortName } from "../explore/ExplorePage";
 import { BioText } from "./BioText";
 import { BotPage } from "./BotPage";
@@ -36,15 +38,19 @@ const TYPE_LABEL: Record<ListType, string> = {
   private: "Private",
 };
 
-export function NamespacePage({ slug, tab }: { slug: string; tab: "repositories" | "stars" }) {
+export type NamespaceTab = "repositories" | "stars" | "cryptography";
+
+export function NamespacePage({ slug, tab }: { slug: string; tab: NamespaceTab }) {
   // A bot account is no namespace: its page is drawn from the contract, with nothing asked.
   const bot = botByUsername(slug);
   if (bot !== null) return <BotPage bot={bot} />;
   return <NamespaceProfile slug={slug} tab={tab} />;
 }
 
-function NamespaceProfile({ slug, tab }: { slug: string; tab: "repositories" | "stars" }) {
+function NamespaceProfile({ slug, tab }: { slug: string; tab: NamespaceTab }) {
   const namespace = useQuery(queries.namespaces.get({ params: { namespace: slug } }));
+  // The list of inventories is for someone signed in: it is asked for with their reach.
+  const signedIn = useSession().data?.user != null;
   return (
     <Page>
       <QueryView query={namespace}>
@@ -52,7 +58,7 @@ function NamespaceProfile({ slug, tab }: { slug: string; tab: "repositories" | "
           <div className="grid gap-6 lg:grid-cols-[16rem_minmax(0,1fr)]">
             <Profile namespace={data} />
             <div className="min-w-0">
-              {data.kind === "user" ? (
+              {data.kind === "user" || signedIn ? (
                 <LinkTabs
                   label="Profile"
                   className="mb-4 border-b border-border"
@@ -64,16 +70,32 @@ function NamespaceProfile({ slug, tab }: { slug: string; tab: "repositories" | "
                       count: data.repositoryCount,
                       match: () => tab === "repositories",
                     },
-                    {
-                      label: "Stars",
-                      href: paths.namespace(data.slug, { tab: "stars" }),
-                      icon: <Icon name="star" />,
-                      match: () => tab === "stars",
-                    },
+                    ...(data.kind === "user"
+                      ? [
+                          {
+                            label: "Stars",
+                            href: paths.namespace(data.slug, { tab: "stars" }),
+                            icon: <Icon name="star" />,
+                            match: () => tab === "stars",
+                          },
+                        ]
+                      : []),
+                    ...(signedIn
+                      ? [
+                          {
+                            label: "Cryptography",
+                            href: paths.namespace(data.slug, { tab: "cryptography" }),
+                            icon: <Icon name="key" />,
+                            match: () => tab === "cryptography",
+                          },
+                        ]
+                      : []),
                   ]}
                 />
               ) : null}
-              {tab === "stars" && data.kind === "user" ? (
+              {tab === "cryptography" && signedIn ? (
+                <NamespaceCryptography slug={data.slug} />
+              ) : tab === "stars" && data.kind === "user" ? (
                 <Stars slug={data.slug} />
               ) : (
                 <Repositories namespace={data} />

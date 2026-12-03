@@ -495,7 +495,77 @@ export const gitReviewSettings = pgTable("git_review_settings", {
   conflictsToAgent: boolean("conflicts_to_agent").notNull().default(true),
   /** A branch page whose checks fail on its head is sent to its agent to fix, or to say why not. */
   ciFailuresToAgent: boolean("ci_failures_to_agent").notNull().default(true),
+  /**
+   * The static checks that run (the contract's `STATIC_CHECK_KINDS`). Null,
+   * the default, is every check that is on by default, so a check added
+   * later is on for a repository that never chose; a list is what the
+   * repository chose, and a kind left out of it is off.
+   */
+  staticChecks: jsonb("static_checks").$type<string[]>(),
+  /** Per-check options by kind, decoded with the check's own Schema (the worker's `static-checks/`). */
+  staticCheckOptions: jsonb("static_check_options")
+    .$type<Record<string, unknown>>()
+    .notNull()
+    .default({}),
+  /** Per-reviewer options by kind, decoded with the review point's own Schema (`review/points/`). */
+  reviewPointOptions: jsonb("review_point_options")
+    .$type<Record<string, unknown>>()
+    .notNull()
+    .default({}),
   updatedByUserId: text("updated_by_user_id").references(() => users.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
+
+export type GitStaticRunStatus = "queued" | "running" | "done" | "failed";
+
+/**
+ * One run of the static checks over one version of a branch page (the
+ * worker's `static-checks/`). No model and no spend: the checks are
+ * deterministic, so a run is repeated freely and its findings are upserts.
+ * A message on the `infrawrench-git-static` queue names a row here and
+ * nothing else; the row holds the state and the lease.
+ */
+export const gitStaticRuns = pgTable(
+  "git_static_runs",
+  {
+    id: text("id").primaryKey(),
+    /** The repository the branch page is in (the base, for a fork's page). */
+    repositoryId: text("repository_id")
+      .notNull()
+      .references(() => gitRepositories.id, { onDelete: "cascade" }),
+    pullRequestId: text("pull_request_id")
+      .notNull()
+      .references(() => gitPullRequests.issueId, { onDelete: "cascade" }),
+    versionId: text("version_id").references(() => gitBranchVersions.id, { onDelete: "set null" }),
+    versionNumber: integer("version_number").notNull(),
+    /** The commit checked. */
+    headOid: text("head_oid").notNull(),
+    status: text("status").$type<GitStaticRunStatus>().notNull().default("queued"),
+    /** The checks the run was queued for. What actually runs is decided from the settings when it starts. */
+    checkKinds: jsonb("check_kinds").$type<string[]>().notNull().default([]),
+    /**
+     * What each check said, by kind: counts, what it could not read, and (for
+     * `crypto`) the assets the version introduces. Never a value: an asset
+     * holds an algorithm, a place and the matched call, and a private key is
+     * its header line only.
+     */
+    results: jsonb("results").$type<Record<string, unknown>>().notNull().default({}),
+    error: text("error"),
+    /** How many times a delivery has taken the run. */
+    attempts: integer("attempts").notNull().default(0),
+    /** Set while a consumer holds the run; another takes it over once this has passed. */
+    leaseExpiresAt: timestamp("lease_expires_at"),
+    startedAt: timestamp("started_at"),
+    finishedAt: timestamp("finished_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    // One run a version: what makes a second delivery of a push queue nothing.
+    versionIdx: uniqueIndex("git_static_runs_version_idx").on(t.pullRequestId, t.versionId),
+    // What is waiting to run or running: the sweep.
+    activeIdx: index("git_static_runs_active_idx")
+      .on(t.status, t.createdAt)
+      .where(sql`${t.status} in ('queued', 'running')`),
+  }),
+);

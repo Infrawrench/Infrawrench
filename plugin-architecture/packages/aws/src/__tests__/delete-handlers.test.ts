@@ -116,6 +116,32 @@ describe("deleteResource json-rpc + query-post types", () => {
       expect(jsonCall).toHaveBeenCalled();
     }
   });
+  it("kms-key schedules deletion with the longest wait; key pairs, server certificates and transfer servers delete by id", async () => {
+    await deleteResource(ctx(res("key-1")), "kms-key", "rid", "acct");
+    expect(jsonCall.mock.calls.at(-1)!.slice(1)).toEqual([
+      "kms",
+      "TrentService.ScheduleKeyDeletion",
+      { KeyId: "key-1", PendingWindowInDays: 30 },
+    ]);
+    await deleteResource(ctx(res("key-0abc")), "ec2-key-pair", "rid", "acct");
+    expect(ec2Call.mock.calls.at(-1)!.slice(1)).toEqual([
+      "DeleteKeyPair",
+      { KeyPairId: "key-0abc" },
+    ]);
+    await deleteResource(ctx(res("ProdCert")), "iam-server-certificate", "rid", "acct");
+    expect(queryPostCall.mock.calls.at(-1)!.slice(1)).toEqual([
+      "iam",
+      "DeleteServerCertificate",
+      "2010-05-08",
+      { ServerCertificateName: "ProdCert" },
+    ]);
+    await deleteResource(ctx(res("s-1")), "transfer-server", "rid", "acct");
+    expect(jsonCall.mock.calls.at(-1)!.slice(1)).toEqual([
+      "transfer",
+      "TransferService.DeleteServer",
+      { ServerId: "s-1" },
+    ]);
+  });
   it("step-function uses stateMachineArn", async () => {
     await deleteResource(
       ctx(res("ext", {}, { stateMachineArn: "arn:sm" })),

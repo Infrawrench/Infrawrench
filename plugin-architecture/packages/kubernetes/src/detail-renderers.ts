@@ -1483,3 +1483,60 @@ export function renderSecretDetail(resource: ResourceInstance): DetailViewSchema
     describe: K8S_DESCRIBE,
   };
 }
+
+export function renderCertificateDetail(resource: ResourceInstance): DetailViewSchema {
+  const fields = resource.fields;
+  const ready = String(fields["ready"] || "Unknown");
+  const row = (key: string, fieldKey: string) =>
+    fields[fieldKey] !== undefined && fields[fieldKey] !== ""
+      ? [{ key, value: String(fields[fieldKey]) }]
+      : [];
+  return {
+    title: resource.displayName,
+    subtitle: `Certificate in ${fields["namespace"] ?? "default"}`,
+    status: {
+      kind: "status-dot",
+      status: ready === "True" ? "healthy" : ready === "False" ? "error" : "info",
+    },
+    sections: [
+      {
+        kind: "section",
+        title: "Certificate Info",
+        children: [
+          {
+            kind: "key-value-list",
+            items: [
+              { key: "Namespace", value: String(fields["namespace"] ?? "") },
+              { key: "Ready", value: ready },
+              ...row("Status", "readyMessage"),
+              ...row("Common Name", "commonName"),
+              ...row("DNS Names", "dnsNames"),
+              ...row("Issuer", "issuer"),
+              ...row("Secret", "secret"),
+              ...row("Expires", "notAfter"),
+              ...row("Renewal Time", "renewalTime"),
+              ...row("Duration", "duration"),
+              ...row("Renew Before", "renewBefore"),
+            ],
+          },
+        ],
+      },
+      {
+        kind: "section",
+        title: "Private Key",
+        children: [
+          {
+            kind: "key-value-list",
+            items: [
+              ...row("Algorithm", "keyAlgorithm"),
+              ...row("Rotation Policy", "rotationPolicy"),
+            ],
+          },
+        ],
+      },
+    ],
+    headerActions: [{ kind: "action", label: "Refresh", action: { type: "refresh-resource" } }],
+    manifestEditor: { ...K8S_MANIFEST_EDITOR, resourceKind: "Certificate" },
+    describe: K8S_DESCRIBE,
+  };
+}

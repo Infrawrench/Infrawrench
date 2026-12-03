@@ -60,3 +60,10 @@ export {
   listCloudTrailTrails,
   listBackupVaults,
 } from "./resource-listers-extended/observability.js";
+export {
+  listKMSKeys,
+  listEC2KeyPairs,
+  listIAMServerCertificates,
+  listTransferServers,
+  listAPIGatewayDomains,
+} from "./resource-listers-extended/keys.js";

@@ -11,6 +11,6 @@ export const AppEngineServiceResourceType = rt({
     f("latestVersion", "Latest Version", { required: false }),
     f("trafficSplit", "Traffic Split", { required: false }),
   ],
-  outputs: [o("url", "Service URL")],
+  outputs: [o("url", "Service URL", { crypto: { role: "endpoint" } })],
   supportsMetrics: true,
 });

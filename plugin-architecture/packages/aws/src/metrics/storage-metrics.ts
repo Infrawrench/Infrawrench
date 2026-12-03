@@ -124,3 +124,27 @@ export async function backupVaultMetrics(
     results.push({ ...restoreFailed, label: "Restores Failed" });
   return results;
 }
+
+export async function transferServerMetrics(
+  ctx: MetricsContext,
+  resource: ResourceInstance,
+): Promise<MetricSeries[]> {
+  // Verified: https://docs.aws.amazon.com/transfer/latest/userguide/metrics.html
+  const serverId = String(resource.fields.serverId ?? resource.externalId ?? "");
+  if (!serverId) return [];
+  const dims = [{ Name: "ServerId", Value: serverId }];
+  const [bytesIn, bytesOut, filesIn, filesOut] = await Promise.all([
+    ctx.fetchCw("AWS/Transfer", "BytesIn", dims, "Sum").catch(() => null),
+    ctx.fetchCw("AWS/Transfer", "BytesOut", dims, "Sum").catch(() => null),
+    ctx.fetchCw("AWS/Transfer", "FilesIn", dims, "Sum").catch(() => null),
+    ctx.fetchCw("AWS/Transfer", "FilesOut", dims, "Sum").catch(() => null),
+  ]);
+  const results: MetricSeries[] = [];
+  if (bytesIn && bytesIn.points.length > 0)
+    results.push({ ...bytesIn, label: "Bytes In", unit: "bytes" });
+  if (bytesOut && bytesOut.points.length > 0)
+    results.push({ ...bytesOut, label: "Bytes Out", unit: "bytes" });
+  if (filesIn && filesIn.points.length > 0) results.push({ ...filesIn, label: "Files In" });
+  if (filesOut && filesOut.points.length > 0) results.push({ ...filesOut, label: "Files Out" });
+  return results;
+}

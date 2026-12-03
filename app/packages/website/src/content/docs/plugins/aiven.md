@@ -58,3 +58,7 @@ Incidents on [status.aiven.io](https://status.aiven.io) show on every Aiven reso
 - Powering a service off keeps its backups, but you lose anything written after the last one.
 - Moving a service to another cloud or changing its plan migrates it online. Aiven shows progress in the service state.
 - Kafka topic partitions can only grow.
+
+## Quantum readiness
+
+Kafka service SASL endpoint hostnames are listed as endpoints in the quantum readiness inventory.

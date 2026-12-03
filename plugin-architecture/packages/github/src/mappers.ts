@@ -68,7 +68,7 @@ export type GhBudget = Sparse<
 
 export type GhCostCenterResource = NonNullable<CostCenter["resources"]>[number];
 
-function instance(
+export function instance(
   accountId: string,
   typeId: string,
   externalId: string,

@@ -1,0 +1,2 @@
+import jwt
+claims = jwt.decode(token, public_key, algorithms=["RS256"])

@@ -86,7 +86,9 @@
       "paths": {
         "/actions/cache/usage": ["get"],
         "/actions/caches": ["get"],
-        "/actions/caches/{cache_id}": ["delete"]
+        "/actions/caches/{cache_id}": ["delete"],
+        "/keys": ["get"],
+        "/keys/{key_id}": ["delete"]
       }
     },
     {

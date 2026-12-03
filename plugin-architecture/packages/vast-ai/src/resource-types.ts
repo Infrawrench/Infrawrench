@@ -193,7 +193,10 @@ export const SshKeyResourceType = rt({
   description: "An SSH public key Vast installs on your instances",
   fields: [
     f("name", "Name", { editable: false }),
-    f("publicKey", "Public Key", { description: "Replacing it updates the key on Vast" }),
+    f("publicKey", "Public Key", {
+      description: "Replacing it updates the key on Vast",
+      crypto: { role: "ssh-key" },
+    }),
     f("createdAt", "Created", { showcase: true, required: false, editable: false }),
   ],
   iconKey: "key",

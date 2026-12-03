@@ -70,6 +70,10 @@ import { CloudDeployPipelineResourceType } from "./resources/cloud-deploy-pipeli
 import { AppEngineServiceResourceType } from "./resources/app-engine-service.js";
 import { HealthCheckResourceType } from "./resources/health-check.js";
 import { SslCertificateResourceType } from "./resources/ssl-certificate.js";
+import { SslPolicyResourceType } from "./resources/ssl-policy.js";
+import { CertificateManagerCertificateResourceType } from "./resources/certificate-manager-certificate.js";
+import { CaPoolResourceType } from "./resources/ca-pool.js";
+import { CertificateAuthorityResourceType } from "./resources/certificate-authority.js";
 import { InstanceGroupResourceType } from "./resources/instance-group.js";
 import { InstanceTemplateResourceType } from "./resources/instance-template.js";
 import { GCP_TRANSFER_RATES } from "./transfer-rates.js";
@@ -252,6 +256,11 @@ const resourceTypes: ResourceTypeDefinition[] = [
   ForwardingRuleResourceType,
   HealthCheckResourceType,
   SslCertificateResourceType,
+  SslPolicyResourceType,
+  // Certificates
+  CertificateManagerCertificateResourceType,
+  CaPoolResourceType,
+  CertificateAuthorityResourceType,
   // DNS
   CloudDnsZoneResourceType,
   CloudDnsRecordSetResourceType,

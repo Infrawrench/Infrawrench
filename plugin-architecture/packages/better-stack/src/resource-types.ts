@@ -181,7 +181,7 @@ export const StatusPageResourceType = rt({
     f("subscribable", "Subscribable", { kind: "boolean", required: false, editable: false }),
     f("createdAt", "Created", { showcase: true, required: false, editable: false }),
   ],
-  outputs: [o("url", "Status Page URL")],
+  outputs: [o("url", "Status Page URL", { crypto: { role: "endpoint" } })],
   dnsServiceHosts: [
     {
       id: "status-page-subdomain",
@@ -369,7 +369,7 @@ export const SourceResourceType = rt({
     f("createdAt", "Created", { showcase: true, required: false, editable: false }),
   ],
   outputs: [
-    o("ingestingHost", "Ingesting Host"),
+    o("ingestingHost", "Ingesting Host", { crypto: { role: "endpoint" } }),
     o("sourceToken", "Source Token", { sensitive: true }),
   ],
   secretExportTemplates: [

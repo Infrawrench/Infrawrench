@@ -79,6 +79,11 @@ import { BedrockModelResourceType } from "./resources/bedrock-model.js";
 import { Route53HealthCheckResourceType } from "./resources/route53-health-check.js";
 import { CognitoUserPoolResourceType } from "./resources/cognito-user-pool.js";
 import { BackupVaultResourceType } from "./resources/backup-vault.js";
+import { KMSKeyResourceType } from "./resources/kms-key.js";
+import { EC2KeyPairResourceType } from "./resources/ec2-key-pair.js";
+import { IAMServerCertificateResourceType } from "./resources/iam-server-certificate.js";
+import { TransferServerResourceType } from "./resources/transfer-server.js";
+import { APIGatewayDomainResourceType } from "./resources/api-gateway-domain.js";
 
 import { AWS_JIT_ACCESS } from "./jit-access.js";
 
@@ -321,6 +326,12 @@ const resourceTypes: ResourceTypeDefinition[] = [
   CognitoUserPoolResourceType,
   // Backup
   BackupVaultResourceType,
+  // Keys, certificates and TLS or SSH policies
+  KMSKeyResourceType,
+  EC2KeyPairResourceType,
+  IAMServerCertificateResourceType,
+  TransferServerResourceType,
+  APIGatewayDomainResourceType,
 ];
 
 export const plugin = definePlugin({

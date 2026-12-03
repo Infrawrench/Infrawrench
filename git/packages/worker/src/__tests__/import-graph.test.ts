@@ -50,9 +50,20 @@ const GATEWAY_ONLY = fileURLToPath(
  * took it to 7 698 806: the chat itself (its turn route, tools, container
  * object and API handlers) and the MCP server's branch-page tools it shares,
  * about 150 kB of the forge's own text with their descriptions, and the
- * bound moved to 7 800 000.
+ * bound moved to 7 800 000. Static checks and the cryptography inventory
+ * took it to 7 992 121: client-core's scanner (166 kB: the classifier's
+ * tables, the rules, the lexers, the ASN.1 reader and the CBOM writer, which
+ * the repository's object runs beside the blobs) and 60 kB of the forge's
+ * own, and the bound moved to 8 100 000. `wrangler check startup` put the
+ * classifier's tables at about a millisecond of start-up (client-core's
+ * barrel evaluates them with everything else it exports). The AI half of
+ * that work took it to 8 079 703: the `crypto` review point and its tools,
+ * the inventory's assessments (their run, store and endpoint), server-core's
+ * prompts and assessment schema (`crypto/assess.ts`) and the generated
+ * Terraform attribute map (3.5 kB of data, and none of the plugin code it
+ * is derived from), about 88 kB together, and the bound moved to 8 200 000.
  */
-const MAX_BUNDLE_BYTES = 7_800_000;
+const MAX_BUNDLE_BYTES = 8_200_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [

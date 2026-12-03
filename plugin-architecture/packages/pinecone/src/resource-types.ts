@@ -156,7 +156,10 @@ export const IndexResourceType = rt({
   ],
   outputs: [
     o("indexName", "Index Name"),
-    o("host", "Host URL", { description: "Data-plane endpoint for upserts and queries" }),
+    o("host", "Host URL", {
+      description: "Data-plane endpoint for upserts and queries",
+      crypto: { role: "endpoint" },
+    }),
     o("privateHost", "Private Host URL"),
     o("apiKey", "API Key", {
       sensitive: true,

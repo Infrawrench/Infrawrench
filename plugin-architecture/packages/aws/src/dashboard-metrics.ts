@@ -43,6 +43,7 @@ import {
   s3BucketMetrics,
   efsFileSystemMetrics,
   backupVaultMetrics,
+  transferServerMetrics,
 } from "./metrics/storage-metrics.js";
 import {
   sageMakerEndpointMetrics,
@@ -254,6 +255,8 @@ export async function fetchMetricSeries(
       return route53HealthCheckMetrics(ctx, resource);
     case "backup-vault":
       return backupVaultMetrics(ctx, resource);
+    case "transfer-server":
+      return transferServerMetrics(ctx, resource);
     case "eks-cluster":
       return eksClusterMetrics(ctx, resource);
     default:

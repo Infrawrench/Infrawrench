@@ -13,7 +13,7 @@ export const manifest = {
   egressHosts: [],
   displayName: "HashiCorp Vault",
   description:
-    "Self-hosted or HCP Vault: secrets engines, a KV v2 browser with versions, auth methods, editable ACL policies, PKI roles and certificates with expiry, leases, tokens, audit devices, and seal, health and client-count metrics.",
+    "Self-hosted or HCP Vault: secrets engines, a KV v2 browser with versions, auth methods, editable ACL policies, PKI roles and certificates with expiry, Transit keys, leases, tokens, audit devices, and seal, health and client-count metrics.",
   logoSvg: LOGO_SVG,
   // The tokens this plugin issues, so a leak a secret scanner reports can be
   // matched to an account here. Identifiers from GitHub's supported secret

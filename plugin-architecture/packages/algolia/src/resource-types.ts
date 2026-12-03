@@ -67,7 +67,7 @@ export const ApplicationResourceType = rt({
   ],
   outputs: [
     o("appId", "Application ID"),
-    o("searchHost", "Search Host"),
+    o("searchHost", "Search Host", { crypto: { role: "endpoint" } }),
     o("adminApiKey", "Admin API Key", { sensitive: true }),
   ],
   secretExportTemplates: [

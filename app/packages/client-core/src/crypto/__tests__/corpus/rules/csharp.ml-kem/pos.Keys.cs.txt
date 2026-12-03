@@ -1,0 +1,2 @@
+using System.Security.Cryptography;
+class Keys { MLKem Make() { return MLKem.GenerateKey(MLKemAlgorithm.MLKem768); } }

@@ -1,0 +1,2 @@
+from cryptography.hazmat.primitives.asymmetric import padding
+sealed = public_key.encrypt(data, padding.OAEP(mgf=mgf, algorithm=algorithm, label=None))

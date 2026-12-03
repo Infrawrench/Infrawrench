@@ -1,0 +1,2 @@
+#include <openssl/ecdh.h>
+int agree(void) { return ECDH_compute_key(out, outlen, point, key, NULL); }

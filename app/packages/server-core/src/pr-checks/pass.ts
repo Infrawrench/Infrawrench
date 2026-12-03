@@ -17,6 +17,11 @@
  * **Never runs code from the pull request.** The Terraform is read as text,
  * because a pull request from a fork would otherwise run its author's code
  * with the org's credentials.
+ *
+ * **The check is built from sections** (`sections/`): `cost` is the check as
+ * it always was, `crypto` is the cryptography the pull request introduces
+ * (static analysis; on unless the organisation turned it off). One check
+ * run and one sticky comment carry whatever the enabled sections found.
  */
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, isNotNull, isNull } from "drizzle-orm";
@@ -26,8 +31,6 @@ import {
   PR_CHECK_NAME,
   classifyPrCheckPath,
   pathInPrCheckDirectories,
-  prCheckConclusion,
-  prCheckTitle,
   type PrCheckConclusion,
   type PrCheckPreview,
   type PrCheckReport,
@@ -35,6 +38,9 @@ import {
 } from "@infrawrench/client-core";
 
 import { orgAppUrl } from "../app-url.js";
+import { getCodeCryptoSettings } from "../code-crypto/settings.js";
+import { loadTerraformCryptoAttributes } from "../code-crypto/terraform.js";
+import { getCryptoSettings } from "../crypto/settings.js";
 import { db } from "../db/client.js";
 import { githubInstallations, prCheckRepositories, prCheckRuns } from "../db/schema.js";
 import { isGithubAppConfigured } from "../github/app.js";
@@ -50,15 +56,20 @@ import {
   listPullRequestFiles,
   updatePullRequestComment,
   type GithubOpenPullRequest,
+  type GithubPullRequestFile,
 } from "../github/issues-api.js";
 import { analyzePrCheck, type PrCheckSourceFile } from "./analyze.js";
-import {
-  renderCheckOutput,
-  renderComment,
-  renderReportMarkdown,
-  type RenderLinks,
-} from "./render.js";
+import type { RenderLinks } from "./render.js";
 import { prunePrCheckRuns } from "./runs.js";
+import { analyzeCryptoSection, selectCryptoFiles } from "./sections/crypto.js";
+import {
+  renderSectionsComment,
+  renderSectionsOutput,
+  sectionsConclusion,
+  sectionsMarkdown,
+  sectionsTitle,
+  sectionsWorthComment,
+} from "./sections/index.js";
 import { toPrCheckRepository } from "./settings.js";
 
 /** Pull requests analysed per tick across all orgs; the rest wait a tick. */
@@ -85,6 +96,50 @@ export function prCheckLinks(organizationId: string): RenderLinks {
 }
 
 /**
+ * What every section reads a pull request through: its file list, its merge
+ * base, and a reader that fetches a file at a commit once however many
+ * sections ask for it.
+ */
+export interface PullRequestContext {
+  installationId: number;
+  repo: string;
+  pull: GithubOpenPullRequest;
+  listed: { files: GithubPullRequestFile[]; truncated: boolean };
+  /** The merge base: the "before" side of every file. */
+  base: string;
+  /** A file's text at a commit, or null when it is not there. */
+  readFile(path: string, ref: string): Promise<string | null>;
+}
+
+export async function loadPullRequestContext(
+  installationId: number,
+  repo: string,
+  pull: GithubOpenPullRequest,
+): Promise<PullRequestContext> {
+  const listed = await listPullRequestFiles(installationId, repo, pull.number);
+  const base =
+    (await getMergeBaseSha(installationId, repo, pull.baseSha, pull.headSha).catch(() => null)) ??
+    pull.baseSha;
+  const read = new Map<string, Promise<string | null>>();
+  return {
+    installationId,
+    repo,
+    pull,
+    listed,
+    base,
+    readFile(path, ref) {
+      const key = `${ref}\u001f${path}`;
+      let pending = read.get(key);
+      if (!pending) {
+        pending = getFile(installationId, repo, path, ref).then((x) => x?.content ?? null);
+        read.set(key, pending);
+      }
+      return pending;
+    },
+  };
+}
+
+/**
  * Both sides of every infrastructure file a pull request changes, read at
  * the merge base and the head through the installation.
  */
@@ -93,13 +148,12 @@ export async function loadPullRequestSources(
   repo: string,
   pull: GithubOpenPullRequest,
   directories: readonly string[],
+  context?: PullRequestContext,
 ): Promise<{ files: PrCheckSourceFile[]; notes: string[] }> {
   const notes: string[] = [];
-  const listed = await listPullRequestFiles(installationId, repo, pull.number);
+  const cx = context ?? (await loadPullRequestContext(installationId, repo, pull));
+  const { listed, base } = cx;
   if (listed.truncated) notes.push("The pull request changes more files than the check reads.");
-  const base =
-    (await getMergeBaseSha(installationId, repo, pull.baseSha, pull.headSha).catch(() => null)) ??
-    pull.baseSha;
 
   const candidates = listed.files.filter((f) => {
     if (!pathInPrCheckDirectories(f.filename, directories)) return false;
@@ -119,12 +173,8 @@ export async function loadPullRequestSources(
     if (isYaml && ++yamlProbes > MAX_YAML_PROBES) continue;
     const previous = f.previousFilename ?? f.filename;
     const [after, before] = await Promise.all([
-      f.status === "removed"
-        ? null
-        : getFile(installationId, repo, f.filename, pull.headSha).then((x) => x?.content ?? null),
-      f.status === "added"
-        ? null
-        : getFile(installationId, repo, previous, base).then((x) => x?.content ?? null),
+      f.status === "removed" ? null : cx.readFile(f.filename, pull.headSha),
+      f.status === "added" ? null : cx.readFile(previous, base),
     ]);
     if (before === null && after === null) continue;
     const tooBig = [before, after].some(
@@ -140,6 +190,108 @@ export async function loadPullRequestSources(
   return { files, notes };
 }
 
+/**
+ * Both sides of the changed files the cryptography section reads: the ones
+ * the scanner has rules for, inside the repository's directories, up to the
+ * section's cap. What is left out is counted, never dropped quietly.
+ */
+export async function loadPullRequestCryptoSources(
+  context: PullRequestContext,
+  directories: readonly string[],
+): Promise<{ files: PrCheckSourceFile[]; unread: Record<string, number>; capsHit: string[] }> {
+  const selected = selectCryptoFiles(
+    context.listed.files.filter((f) => pathInPrCheckDirectories(f.filename, directories)),
+  );
+  const capsHit = [...selected.capsHit];
+  if (context.listed.truncated) capsHit.push("changes");
+  const unread = { ...selected.unread };
+  const files: PrCheckSourceFile[] = [];
+  for (const f of selected.files) {
+    const [after, before] = await Promise.all([
+      context.readFile(f.filename, context.pull.headSha),
+      f.status === "added"
+        ? null
+        : context.readFile(f.previousFilename ?? f.filename, context.base),
+    ]);
+    if (after === null) {
+      unread["unread"] = (unread["unread"] ?? 0) + 1;
+      continue;
+    }
+    files.push({ path: f.filename, previousPath: f.previousFilename, before, after });
+  }
+  return { files, unread, capsHit };
+}
+
+/** What the sections are run over. */
+interface SectionSources {
+  /** Infrastructure files, for the cost section. */
+  cost: PrCheckSourceFile[];
+  /** Files for the cryptography section; null when the organisation turned it off. */
+  crypto: {
+    files: PrCheckSourceFile[];
+    unread?: Record<string, number>;
+    capsHit?: readonly string[];
+  } | null;
+  notes: string[];
+}
+
+/**
+ * Run the sections and put what they found in one report. The cost section
+ * always runs; the cryptography section runs when its files were supplied
+ * (the caller leaves them out when the organisation turned it off), at the
+ * organisation's severity.
+ */
+async function analyzeSections(
+  organizationId: string,
+  sources: SectionSources,
+  options: { repo: string | null; directories: readonly string[] },
+): Promise<PrCheckReport> {
+  const report = await analyzePrCheck(organizationId, sources.cost, {
+    repo: options.repo,
+    directories: [...options.directories],
+  });
+  report.notes.push(...sources.notes);
+  if (sources.crypto) {
+    const [settings, terraformCryptoAttributes] = await Promise.all([
+      getCryptoSettings(organizationId),
+      loadTerraformCryptoAttributes(),
+    ]);
+    report.crypto = analyzeCryptoSection({
+      files: sources.crypto.files,
+      severity: settings.defaultNewClassicalSeverity,
+      terraformCryptoAttributes,
+      unread: sources.crypto.unread,
+      capsHit: sources.crypto.capsHit,
+    });
+  }
+  return report;
+}
+
+/** Whether the organisation has the cryptography section on: decides whether its files are fetched. */
+async function cryptoSectionEnabled(organizationId: string): Promise<boolean> {
+  return (await getCodeCryptoSettings(organizationId)).prCheckEnabled;
+}
+
+/** Everything the sections need of one pull request, read through the installation. */
+async function loadSectionSources(
+  organizationId: string,
+  repository: PrCheckRepository,
+  pull: GithubOpenPullRequest,
+): Promise<SectionSources> {
+  const context = await loadPullRequestContext(repository.installationId, repository.repo, pull);
+  const cost = await loadPullRequestSources(
+    repository.installationId,
+    repository.repo,
+    pull,
+    repository.directories,
+    context,
+  );
+  const crypto = (await cryptoSectionEnabled(organizationId))
+    ? await loadPullRequestCryptoSources(context, repository.directories)
+    : null;
+  return { cost: cost.files, crypto, notes: cost.notes };
+}
+
 /** Analyse a pull request without posting anything: the CLI and settings preview. */
 export async function previewPullRequestCheck(
   organizationId: string,
@@ -148,31 +300,34 @@ export async function previewPullRequestCheck(
 ): Promise<PrCheckPreview | null> {
   const pull = await getPullRequest(repository.installationId, repository.repo, pullNumber);
   if (!pull) return null;
-  const sources = await loadPullRequestSources(
-    repository.installationId,
-    repository.repo,
-    pull,
-    repository.directories,
-  );
-  const report = await analyzePrCheck(organizationId, sources.files, {
+  const sources = await loadSectionSources(organizationId, repository, pull);
+  const report = await analyzeSections(organizationId, sources, {
     repo: repository.repo,
     directories: repository.directories,
   });
-  report.notes.push(...sources.notes);
   return toPreview(organizationId, report, repository);
 }
 
-/** Analyse files a caller supplied (a local diff from the CLI). */
+/**
+ * Analyse files a caller supplied (a local diff from the CLI or an editor).
+ * The cryptography section reads the same files, so it sees what the caller
+ * chose to send: infrastructure files, from every client today.
+ */
 export async function previewFilesCheck(
   organizationId: string,
   files: PrCheckSourceFile[],
   repository: PrCheckRepository | null,
   repo: string | null,
 ): Promise<PrCheckPreview> {
-  const report = await analyzePrCheck(organizationId, files, {
-    repo: repository?.repo ?? repo,
-    directories: repository?.directories ?? [],
-  });
+  const report = await analyzeSections(
+    organizationId,
+    {
+      cost: files,
+      crypto: (await cryptoSectionEnabled(organizationId)) ? { files } : null,
+      notes: [],
+    },
+    { repo: repository?.repo ?? repo, directories: repository?.directories ?? [] },
+  );
   return toPreview(organizationId, report, repository);
 }
 
@@ -181,14 +336,12 @@ function toPreview(
   report: PrCheckReport,
   repository: PrCheckRepository | null,
 ): PrCheckPreview {
-  const conclusion = repository
-    ? prCheckConclusion(report, repository)
-    : prCheckConclusion(report, { costThreshold: null, thresholdConclusion: "neutral" });
+  const links = prCheckLinks(organizationId);
   return {
     report,
-    conclusion,
-    title: prCheckTitle(report),
-    markdown: renderReportMarkdown(report, prCheckLinks(organizationId)),
+    conclusion: sectionsConclusion(report, repository),
+    title: sectionsTitle(report),
+    markdown: sectionsMarkdown(report, links),
   };
 }
 
@@ -327,33 +480,27 @@ async function checkPullRequest(
       .set({ checkRunId: checkRun.id, checkRunUrl: checkRun.htmlUrl })
       .where(eq(prCheckRuns.id, runId));
 
-    const sources = await loadPullRequestSources(
-      installationId,
-      repo,
-      pull,
-      repository.directories,
-    );
-    const report = await analyzePrCheck(organizationId, sources.files, {
+    const sources = await loadSectionSources(organizationId, repository, pull);
+    const report = await analyzeSections(organizationId, sources, {
       repo,
       directories: repository.directories,
     });
-    report.notes.push(...sources.notes);
-    const conclusion: PrCheckConclusion = prCheckConclusion(report, repository);
+    const conclusion: PrCheckConclusion = sectionsConclusion(report, repository);
 
     await completeCheckRun(installationId, repo, checkRun.id, {
       conclusion,
-      output: renderCheckOutput(report, links),
+      output: renderSectionsOutput(report, links),
       detailsUrl,
     });
 
-    // The comment is for pull requests that touch infrastructure; on every
-    // other pull request the check alone says "nothing to see".
+    // The comment is for pull requests a section has something to say
+    // about; on every other pull request the check alone says "nothing to see".
     let comment: { id: number; htmlUrl: string | null } | null = null;
-    if (repository.commentEnabled && report.files.length > 0) {
+    if (repository.commentEnabled && sectionsWorthComment(report)) {
       comment = await upsertComment(
         repository,
         pull.number,
-        renderComment(report, conclusion, links, pull.headSha),
+        renderSectionsComment(report, repository, links, pull.headSha),
       ).catch((e) => {
         console.warn(`[pr-checks] comment failed on ${repo}#${pull.number}:`, e);
         report.notes.push("The summary comment could not be posted.");

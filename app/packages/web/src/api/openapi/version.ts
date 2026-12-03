@@ -647,7 +647,21 @@
 // organization with a qualifying repository. `BillingStatus` answers
 // `openSource`, and `GET /org/{orgId}/github/install-url` takes
 // `return=settings/billing`. Additive.
-// 1.138.0: Infrawrench Hosting. `/api/org/:orgId/hosting/...`: locations,
+// 1.138.0: Quantum readiness. The `crypto` domain under `/org/{orgId}/crypto`:
+// `GET /summary`, `GET /assets`, `POST /dismissals` and `DELETE
+// /dismissals/{assetKey}`, the endpoint list (`GET`, `POST`, `PUT`, `DELETE
+// /endpoints`, `POST /endpoints/{endpointId}/probe`), `GET` and `PUT
+// /settings`, `GET /cbom` (a CycloneDX 1.7 CBOM) and `GET /forge`; and its
+// `cryptoCode` group under `/crypto/code` for GitHub repositories
+// (repositories, scan now, assets, dismissals, settings). `PrCheckReport`
+// answers an optional `crypto` section. Seventeen new `resourceTypeId`
+// values (AWS KMS keys, EC2 key pairs, IAM server certificates, Transfer
+// servers, API Gateway domains; GCP SSL policies, Certificate Manager
+// certificates, CA pools and certificate authorities; Azure Key Vault keys
+// and Front Door profiles, endpoints and domains; Vault transit keys;
+// Kubernetes cert-manager certificates; GitHub deploy keys and member SSH
+// keys), and the `crypto` workspace tab kind in `TabTarget`. Additive.
+// 1.139.0: Infrawrench Hosting. `/api/org/:orgId/hosting/...`: locations,
 // placements, usage, projects (with `app.yml` export and apply), services,
 // environments (location resolution, routes, variables, domains, deploy,
 // canary, revoking pins), databases, releases (apply, cancel, rollback,
@@ -655,4 +669,4 @@
 // `hosting:write` and `hosting:deploy` permissions. The live topic `hosting`;
 // the workspace tab kinds `hosting` and `project` (`TabTarget.projectId`,
 // `TabTarget.environmentId`). Additive.
-export const API_VERSION = "1.138.0";
+export const API_VERSION = "1.139.0";

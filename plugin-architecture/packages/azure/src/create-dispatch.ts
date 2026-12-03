@@ -21,6 +21,7 @@ import { createLogAnalyticsWorkspace } from "./log-analytics-create-handlers.js"
 import { createSimpleResource } from "./simple-create-handlers.js";
 import { createVNet } from "./vnet-create-handlers.js";
 import { createKeyVault } from "./key-vault-create-handlers.js";
+import { createKeyVaultKey } from "./key-vault-key-create-handlers.js";
 import { createContainerRegistry } from "./container-registry-create-handlers.js";
 import { createResourceGroup } from "./resource-group-create-handlers.js";
 import { createContainerInstance } from "./container-instance-create-handlers.js";
@@ -102,6 +103,7 @@ export async function createAzureResource(
     );
   }
   if (typeId === "azure-key-vault") return createKeyVault(ctx, accountId, fields);
+  if (typeId === "azure-key-vault-key") return createKeyVaultKey(ctx, accountId, fields);
   if (typeId === "azure-container-registry") return createContainerRegistry(ctx, accountId, fields);
   if (typeId === "azure-resource-group") return createResourceGroup(ctx, accountId, fields);
   if (typeId === "azure-container-instance") return createContainerInstance(ctx, accountId, fields);

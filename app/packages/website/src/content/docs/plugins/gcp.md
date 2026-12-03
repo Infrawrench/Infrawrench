@@ -15,6 +15,7 @@ Connect a Google Cloud project to work with its VMs, clusters, databases, storag
 - **Analytics**: BigQuery datasets and tables.
 - **App hosting**: App Engine services, Cloud Run services and **Cloud Run jobs**.
 - **Storage**: Cloud Storage buckets and Filestore instances.
+- **TLS and certificates**: Compute Engine SSL certificates and **SSL policies** (global and regional), **Certificate Manager certificates** in every location, and Certificate Authority Service **CA pools** and **certificate authorities**.
 - **AI/ML**: Vertex AI endpoints and a curated list of Vertex AI Gemini chat models (Gemini 3.8, 3.7, 3.6 and 3.5 Flash, 3.5 and 3.1 Flash-Lite, the Gemini 3.1 Pro and 3 Flash previews, and Gemini 2.5).
 
 Region pickers list every public Google Cloud region, including Mexico (`northamerica-south1`), Stockholm (`europe-north2`) and Bangkok (`asia-southeast3`). If a service isn't offered in the region you pick, you'll get an error naming the region. The VM image picker includes Debian 13 (Trixie).
@@ -83,6 +84,26 @@ Valkey instances, with cluster mode on or off, show their node type, shard and r
 
 Listing needs `memorystore.instances.list` (in `roles/memorystore.viewer`). Creating and editing need `roles/memorystore.admin`.
 
+## Manage SSL policies
+
+An SSL policy sets which TLS versions, cipher suites and key exchange a load balancer offers to clients. Global and regional policies are listed together, with the region in the **Scope** column.
+
+- **Create** a policy by picking its scope (global or a region), profile (Compatible, Modern, Restricted or FIPS 202205), minimum TLS version and post-quantum key exchange setting. Google only accepts a minimum of TLS 1.3 with the Restricted profile, and the FIPS 202205 profile needs a minimum of TLS 1.2.
+- **Edit** the profile, minimum TLS version, post-quantum key exchange and description. The name and scope are fixed.
+- **Delete** a policy that no target proxy uses. Google refuses to delete one that is still attached.
+
+**Post-Quantum Key Exchange** controls the hybrid `X25519MLKEM768` key exchange. `DEFAULT` and `ENABLED` both offer it to clients that support it over TLS 1.3. `DEFERRED` keeps it off until October 2027, after which Google turns it on for every policy. A load balancer with no policy attached behaves like `DEFAULT`.
+
+A policy with a `CUSTOM` profile is listed with its cipher suites, but the cipher list itself is edited in the Google Cloud console. Creating, editing and deleting need the `compute.sslPolicies.create`, `update` and `delete` permissions (the **Compute Security Admin** role has them); the read-only role only lists.
+
+## Certificates and certificate authorities
+
+- **Certificate Manager certificates** show their type (Google-managed, self-managed or managed identity), state, scope, domains, expiry and whether anything uses them. You can delete one that is not in use (`certificatemanager.certs.delete`). Expiry dates feed the [expiry radar](../features/expiry-radar.md).
+- **CA pools** show their tier, the key types they accept in certificate requests, the maximum certificate lifetime and whether they publish the CA certificate and CRL.
+- **Certificate authorities** are listed under their pool with type (root or subordinate), state, key algorithm, lifetime and the expiry of the CA certificate. A soft-deleted CA stays listed in the `DELETED` state until Google purges it. Pools and CAs are read-only here.
+
+Infrawrench stores the key algorithm of each certificate and never the certificate or any key. The Certificate Manager API (`certificatemanager.googleapis.com`) and the Certificate Authority Service API (`privateca.googleapis.com`) are off in most projects, so [enable them](#enable-each-services-api) in a project that uses them. The generated least-privilege role includes the list permissions (`compute.sslPolicies.list`, `certificatemanager.certs.list`, `privateca.caPools.list`, `privateca.certificateAuthorities.list`).
+
 ## Metrics and logs
 
 The **Metrics** tab reads Cloud Monitoring and the **Logs** tab reads Cloud Logging, both for the resource you're looking at. Each chart shows the whole resource as one line, rather than one slice of it (one response code or one storage class, for example). Counters are shown as per-second rates, latency is the 95th percentile, and utilization is 0 to 100 percent. Longer time ranges are averaged into wider steps so a 30-day view stays readable.
@@ -131,7 +152,7 @@ Forwarding rules aren't checked. Unused static IPs are already flagged by the [o
 
 ## Export to Terraform
 
-[Eject to Terraform](../features/terraform-export.md) covers Cloud Storage buckets, VPC networks and subnets, GKE clusters, Pub/Sub topics, Cloud DNS zones, BigQuery datasets, Artifact Registry repositories, service accounts, Cloud Run jobs (`google_cloud_run_v2_job`; only the first container's image is exported) and Memorystore for Valkey instances (`google_memorystore_instance`).
+[Eject to Terraform](../features/terraform-export.md) covers Cloud Storage buckets, VPC networks and subnets, GKE clusters, Pub/Sub topics, Cloud DNS zones, BigQuery datasets, Artifact Registry repositories, service accounts, Cloud Run jobs (`google_cloud_run_v2_job`; only the first container's image is exported) Memorystore for Valkey instances (`google_memorystore_instance`) and SSL policies (`google_compute_ssl_policy`, or `google_compute_region_ssl_policy` for a regional one; `post_quantum_key_exchange` is written when it is not `DEFAULT`).
 
 ## Connect to Cloud SQL
 
@@ -264,3 +285,15 @@ What you need:
 Findings are matched to what's running: **Cloud Run services and jobs** by their container images (every container, sidecars included), and GKE workloads through the Kubernetes plugin. A Cloud Run service deployed by tag matches on repository and tag. One deployed by digest matches exactly.
 
 Limits: Infrawrench reads up to 50,000 occurrences per project. Past that, the source shows an error and keeps the findings it last read. Artifact Analysis only keeps rescanning images pulled in the last 30 days. Older images keep their last results, which can be out of date.
+
+## Quantum readiness
+
+The quantum readiness inventory reads each Cloud KMS key's algorithm (post-quantum ML-KEM, ML-DSA and SLH-DSA keys and the X-Wing hybrid are recognised) and the public key algorithm of each Compute Engine SSL certificate, read from the certificate itself. Cloud Run, Cloud Functions and App Engine URLs are listed as endpoints.
+
+It also reads:
+
+- **SSL policies**: the post-quantum key exchange setting. `DEFAULT` and `ENABLED` mean the load balancer offers the hybrid `X25519MLKEM768` group next to the classical ones (X25519, P-256, P-384), so hybrid is available to clients that ask for it. `DEFERRED` is classical only until October 2027. You can change the setting from the policy's **Edit** form.
+- **Certificate Manager certificates**: the public key algorithm of the leaf certificate. A managed certificate that is still provisioning has none yet and shows as unknown.
+- **Certificate authorities**: the algorithm of the CA's signing key, read from the CA certificate, so it is right for a CA on a Cloud KMS key of your own too. A CA that has not been activated yet is read from its key spec. CA Service has no post-quantum key type today.
+
+A load balancer with no SSL policy attached is not an SSL policy, so it does not appear here; it behaves like `DEFAULT`.

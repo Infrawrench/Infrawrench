@@ -19,12 +19,24 @@
  * (server-core `ci/git-notes.ts`), through the same `recordFindings`. Those
  * names are refused to `report` for the reason the forge's own are: a job
  * that passes marks that name's other findings fixed.
+ *
+ * A fourth is the forge's static checks (`static-checks/`), under
+ * `static:<check>`, refused to `report` for the same reason: a run marks
+ * what it no longer finds as fixed.
  */
 import { maskSecrets } from "../../review/masking";
 import { maskPayload, valuesToMaskWith } from "../../review/secret-values";
 import { HttpApiBuilder } from "effect/http-api";
 import { CI_REVIEWER_PREFIX } from "@infrawrench/client-core";
-import { GitApi, conflict, forbidden, notFound, unprocessable } from "@infrawrench/git-contract";
+import {
+  GitApi,
+  STATIC_REVIEWER_PREFIX,
+  conflict,
+  forbidden,
+  isStaticReviewer,
+  notFound,
+  unprocessable,
+} from "@infrawrench/git-contract";
 import {
   type FindingRow,
   dismissFinding,
@@ -134,6 +146,11 @@ export const FindingsHandlers = HttpApiBuilder.group(GitApi, "findings", (handle
         if (isCiReviewer(payload.reviewerKind)) {
           throw unprocessable(
             `\`${CI_REVIEWER_PREFIX}\` names are Infrawrench CI's, written from a job's note commands: report under another name`,
+          );
+        }
+        if (isStaticReviewer(payload.reviewerKind)) {
+          throw unprocessable(
+            `\`${STATIC_REVIEWER_PREFIX}\` names are the forge's static checks': report under another name`,
           );
         }
         const { version } = versionOr422(await versionsForPull(pull), payload.version);
@@ -264,6 +281,11 @@ export const FindingsHandlers = HttpApiBuilder.group(GitApi, "findings", (handle
         const settings = await getReviewSettings(cx.repo.repository.id);
         const kinds = unique(payload.reviewerKinds ?? settings.reviewerKinds);
         if (kinds.length === 0) throw unprocessable("Name a reviewer to run");
+        if (kinds.some(isStaticReviewer)) {
+          throw unprocessable(
+            `\`${STATIC_REVIEWER_PREFIX}\` names are the forge's static checks', which run on every version by themselves`,
+          );
+        }
         const forge = kinds.filter(isForgeReviewer);
         if (forge.length > 0 && forge.length < kinds.length) {
           throw unprocessable("A run is the forge's reviewers or a reviewer of your own, not both");

@@ -24,6 +24,7 @@ export const CdnEndpointResourceType = rt({
     }),
     f("customDomain", "Custom Domain", {
       required: false,
+      crypto: { role: "endpoint" },
       description: "Optional subdomain served by the CDN. Needs a certificate covering it.",
     }),
     f("certificateId", "Certificate", {
@@ -32,7 +33,7 @@ export const CdnEndpointResourceType = rt({
     }),
     f("createdAt", "Created At", { showcase: true, required: false, editable: false }),
   ],
-  outputs: [o("endpoint", "CDN Hostname"), o("url", "CDN URL")],
+  outputs: [o("endpoint", "CDN Hostname", { crypto: { role: "endpoint" } }), o("url", "CDN URL")],
   dependsOn: [{ fieldKey: "certificateId", targetTypeId: "certificate", label: "uses" }],
   showInSidebar: true,
   supportsCreate: true,

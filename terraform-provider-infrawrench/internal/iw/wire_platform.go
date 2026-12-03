@@ -2264,3 +2264,98 @@ type CompliancePackSchedule struct {
 	CreatedAt       string   `json:"createdAt"`
 	UpdatedAt       string   `json:"updatedAt"`
 }
+
+/* ---------------------------- quantum readiness ---------------------------- */
+
+// CryptoSettings is the org singleton for quantum readiness: whether TLS and
+// SSH endpoints are probed at all, and how severe newly introduced classical
+// cryptography is in a review by default.
+type CryptoSettings struct {
+	ProbingEnabled              bool   `json:"probingEnabled"`
+	DefaultNewClassicalSeverity string `json:"defaultNewClassicalSeverity"`
+}
+
+// CryptoSettingsUpdate is the PUT body. An omitted key is left as it is.
+type CryptoSettingsUpdate struct {
+	ProbingEnabled              *bool   `json:"probingEnabled,omitempty"`
+	DefaultNewClassicalSeverity *string `json:"defaultNewClassicalSeverity,omitempty"`
+}
+
+// CryptoEndpointCreate is the POST body. The server reads Host as a hostname,
+// host:port or a URL and keeps only the host and port; a port in Host beats
+// Port. The provider sends a bare hostname so what is stored is what was
+// configured.
+type CryptoEndpointCreate struct {
+	Host     string  `json:"host"`
+	Port     *int64  `json:"port,omitempty"`
+	Protocol *string `json:"protocol,omitempty"`
+}
+
+// CryptoEndpointUpdate is the PUT body. An omitted key is left as it is, with
+// one trap: a Host sent without a Port resets the port to the protocol's
+// default, so a retarget carries all three.
+type CryptoEndpointUpdate struct {
+	Host     *string `json:"host,omitempty"`
+	Port     *int64  `json:"port,omitempty"`
+	Protocol *string `json:"protocol,omitempty"`
+	Enabled  *bool   `json:"enabled,omitempty"`
+}
+
+// CryptoEndpointCertificate is the public key of the leaf certificate a TLS
+// probe saw. The certificate itself is not kept.
+type CryptoEndpointCertificate struct {
+	Algorithm string  `json:"algorithm"`
+	KeySize   *int64  `json:"keySize"`
+	Curve     *string `json:"curve"`
+}
+
+// CryptoEndpointSSH is what an SSH server offered in its KEXINIT.
+type CryptoEndpointSSH struct {
+	Banner            *string  `json:"banner"`
+	KexAlgorithms     []string `json:"kexAlgorithms"`
+	HostKeyAlgorithms []string `json:"hostKeyAlgorithms"`
+}
+
+// CryptoEndpointProbe is the latest stored probe of an endpoint: the fields of
+// a handshake and nothing else of the reply. ErrorClass is set when the probe
+// did not finish.
+type CryptoEndpointProbe struct {
+	CheckedAt       string                     `json:"checkedAt"`
+	TLSVersion      *string                    `json:"tlsVersion"`
+	NegotiatedGroup *string                    `json:"negotiatedGroup"`
+	HybridSupported *string                    `json:"hybridSupported"`
+	PQOnlySupported *bool                      `json:"pqOnlySupported"`
+	Certificate     *CryptoEndpointCertificate `json:"certificate"`
+	SSH             *CryptoEndpointSSH         `json:"ssh"`
+	ErrorClass      *string                    `json:"errorClass"`
+}
+
+// CryptoEndpointResource is the synced resource a discovered endpoint was read
+// from.
+type CryptoEndpointResource struct {
+	PluginID       string `json:"pluginId"`
+	AccountID      string `json:"accountId"`
+	ResourceTypeID string `json:"resourceTypeId"`
+	ResourceID     string `json:"resourceId"`
+	Field          string `json:"field"`
+	DisplayName    string `json:"displayName"`
+	Count          int64  `json:"count"`
+}
+
+// CryptoEndpoint is a TLS or SSH endpoint the organization probes. Origin is
+// "manual" for one added by hand (the only kind this provider creates) and
+// "discovered" for one read from a synced resource, which can be turned off
+// but neither retargeted nor deleted.
+type CryptoEndpoint struct {
+	ID          string                  `json:"id"`
+	Host        string                  `json:"host"`
+	Port        int64                   `json:"port"`
+	Protocol    string                  `json:"protocol"`
+	Origin      string                  `json:"origin"`
+	Enabled     bool                    `json:"enabled"`
+	Resource    *CryptoEndpointResource `json:"resource"`
+	CreatedAt   string                  `json:"createdAt"`
+	CreatedBy   *string                 `json:"createdBy"`
+	Status      string                  `json:"status"`
+	LatestProbe *CryptoEndpointProbe    `json:"latestProbe"`
+}

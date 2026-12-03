@@ -1,4 +1,4 @@
-import { base64ToBytes } from "@infrawrench/plugin-base";
+import { base64ToBytes, certificateKeyAlgorithm } from "@infrawrench/plugin-base";
 
 /**
  * Just enough DER to read a certificate's subject common name and validity
@@ -77,6 +77,8 @@ export interface CertInfo {
   issuerCommonName?: string;
   notBefore?: string;
   notAfter?: string;
+  /** The public key algorithm, as `certificateKeyAlgorithm` names it (`RSA-2048`). */
+  keyAlgorithm?: string;
 }
 
 /** Parse the first certificate of a PEM bundle. Returns {} for anything unreadable. */
@@ -106,6 +108,8 @@ export function parsePemCertificate(pem: string): CertInfo {
     if (cn) out.commonName = cn;
     const icn = issuer ? commonName(der, issuer) : undefined;
     if (icn) out.issuerCommonName = icn;
+    const keyAlgorithm = certificateKeyAlgorithm(pem);
+    if (keyAlgorithm) out.keyAlgorithm = keyAlgorithm;
     return out;
   } catch {
     return {};

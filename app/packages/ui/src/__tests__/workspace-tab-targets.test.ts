@@ -8,6 +8,7 @@ import {
   k8sEfficiencyTabTarget,
   invoicesTabTarget,
   postureTabTarget,
+  cryptoTabTarget,
   vulnerabilitiesTabTarget,
   complianceTabTarget,
   accessReviewTabTarget,
@@ -84,6 +85,10 @@ describe("tab target factories", () => {
 
   it("postureTabTarget", () => {
     expect(postureTabTarget()).toEqual({ kind: "posture" });
+  });
+
+  it("cryptoTabTarget", () => {
+    expect(cryptoTabTarget()).toEqual({ kind: "crypto" });
   });
 
   it("vulnerabilitiesTabTarget", () => {

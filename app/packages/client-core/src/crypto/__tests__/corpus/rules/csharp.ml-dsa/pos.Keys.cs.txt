@@ -1,0 +1,2 @@
+using System.Security.Cryptography;
+class Keys { MLDsa Make() { return MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa65); } }

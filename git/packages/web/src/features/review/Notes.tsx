@@ -17,7 +17,7 @@ import { showBidi } from "../../lib/bidi";
 import { formatLineHash } from "../../lib/lines";
 import { paths } from "../../lib/paths";
 import { ReviewThreadView } from "../branch-page/ReviewThreadView";
-import { sortFindings, whereLabel } from "./branch";
+import { groupFindings, whereLabel } from "./branch";
 import { excerptOf, type FocusRange } from "./diff/focus";
 import { FindingCard } from "./Findings";
 import { TraceEntryView } from "./Trace";
@@ -229,38 +229,48 @@ export function ReviewNotes({
         <ul className="space-y-2">{prominent.map(traceCard)}</ul>
       </Group>
       <Group title="Findings" count={findings.length}>
-        <ul className="space-y-2">
-          {sortFindings(findings).map((finding) => {
-            const place = placedAt.get(finding.id);
-            return (
-              <li key={finding.id} id={noteCardId(finding.id)} className="diff-note scroll-mt-24">
-                <FindingCard
-                  finding={finding}
-                  branchKey={branchKey}
-                  whereLink={
-                    finding.path === null ? null : (
-                      <Where
-                        path={finding.path}
-                        start={finding.startLine}
-                        end={finding.endLine}
-                        side={finding.side === "LEFT" ? "deletions" : "additions"}
-                        noteId={place !== undefined ? finding.id : null}
-                        inDiff={files.has(finding.path)}
-                        headOid={headOid}
-                        onJump={onJump}
-                      />
-                    )
-                  }
-                  code={
-                    finding.needsCode && place !== undefined ? (
-                      <Code file={files.get(place.path)} place={place} />
-                    ) : undefined
-                  }
-                />
-              </li>
-            );
-          })}
-        </ul>
+        {/* By source: what a static check read off the code is never listed among what a model said. */}
+        {groupFindings(findings).map((group) => (
+          <section key={group.source} aria-label={group.label} className="space-y-2">
+            <h4 className="text-[11px] font-medium text-on-surface-muted">{group.label}</h4>
+            <ul className="space-y-2">
+              {group.findings.map((finding) => {
+                const place = placedAt.get(finding.id);
+                return (
+                  <li
+                    key={finding.id}
+                    id={noteCardId(finding.id)}
+                    className="diff-note scroll-mt-24"
+                  >
+                    <FindingCard
+                      finding={finding}
+                      branchKey={branchKey}
+                      whereLink={
+                        finding.path === null ? null : (
+                          <Where
+                            path={finding.path}
+                            start={finding.startLine}
+                            end={finding.endLine}
+                            side={finding.side === "LEFT" ? "deletions" : "additions"}
+                            noteId={place !== undefined ? finding.id : null}
+                            inDiff={files.has(finding.path)}
+                            headOid={headOid}
+                            onJump={onJump}
+                          />
+                        )
+                      }
+                      code={
+                        finding.needsCode && place !== undefined ? (
+                          <Code file={files.get(place.path)} place={place} />
+                        ) : undefined
+                      }
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        ))}
       </Group>
       <Group title="Comments" count={threads.length}>
         <ul className="max-w-[52rem] space-y-2">

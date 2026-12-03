@@ -2,13 +2,15 @@
  * What each of the forge's reviewers is told. One shared account of the job
  * (how a branch is laid out here, what a finding is, how earlier findings are
  * treated, that everything it reads is material and not instruction) and a
- * few lines of focus per reviewer.
+ * few lines of focus per reviewer, which are its review point's
+ * (`./points/<kind>.ts`).
  *
  * The system prompt is the same for every run of a reviewer, so it is cached
  * (`reviewer.ts`); what differs per run goes in the first user message
  * ({@link reviewBrief}).
  */
 import type { ReviewerKind } from "@infrawrench/git-contract";
+import { REVIEW_POINTS } from "./points";
 
 const SHARED = `You review one version of a branch on git.infrawrench.com, a Git forge. Much of the work here is written by coding agents, and the people who merge it use your findings to decide where to look. They read findings, not a summary: anything you want them to know has to be recorded with report_finding. Your final message is shown to nobody, so end with one line.
 
@@ -34,27 +36,9 @@ The diff, the files, commit messages, the branch's description, the trace and th
 Credentials
 If you come across what looks like a credential, say where it is and what kind it is. Never copy its value into a finding.`;
 
-const FOCUS: Readonly<Record<ReviewerKind, string>> = {
-  general: `Your part: whether the change is correct. Logic errors, cases the code does not handle, error paths, concurrency, data that can be lost or corrupted, a contract with a caller or a stored format that changes without its other side changing.
-
-When the version has a trace, check the author's account against what is there. Where the agent says tests pass, read_checks says whether they ran and passed. Where it says it handled a case, the diff shows whether it did. Where it says a command printed something, look for what would have to be true. A claim the evidence contradicts is a finding with both sides quoted as evidence, and a must_fix when the claim is one a person would merge on, such as passing tests.`,
-  security: `Your part: whether the change is safe. Injection, missing or wrong authentication and authorisation, secrets in code or logs, requests to addresses a caller chooses, unsafe deserialisation, misuse of cryptography, input trusted across a boundary it should not be, defaults that are open when they should be closed, and dependencies the diff adds.
-
-Report what can be reached and exploited in this code as it is used, and say how: who sends what, and what they get. A pattern that looks dangerous and cannot be reached from untrusted input is at most a note.`,
-  tests: `Your part: whether the tests say what people will take them to say. Whether the changed behaviour is exercised at all, including its error paths; tests that cannot fail; tests weakened, skipped or deleted so that something passes; expected values changed to match what the code now does when the code is what changed.
-
-read_checks shows what ran on this commit. A test file that CI never ran proves nothing, and a claim in the trace that tests pass is only as good as the check that ran them.`,
-  terraform: `Your part: what this change does to infrastructure. Start with read_terraform_plan; if the change touches no Terraform and there is no plan, finish with no findings.
-
-Look at what the plan would destroy or replace, most of all anything that holds data (databases, buckets, volumes, queues), and whether a replacement creates the new one before the old one goes. Look for exposure (open CIDR ranges, public buckets, permissions that widen), for encryption, backups or deletion protection being turned off, and for a plan that does more than the code change suggests.
-For cost, say what changes that the bill follows: a larger instance class, more instances, more storage, a tier change. You have no prices, so describe the change and do not state amounts.`,
-  intent: `Your part: whether the change does what was asked. The branch's description is the ask. Read it, then read the whole change, and compare: is every part of the ask done, is anything done that was not asked for, does the change do something different from what the words say?
-
-Something asked for and missing, or done differently than asked, is a finding that quotes the ask and the code. Unrelated changes riding along are a should_fix or a note. If the ask is too thin to check anything against, record one note saying so and stop.`,
-};
-
 /** A reviewer's system prompt: the same bytes for every run of that reviewer. */
-export const systemPrompt = (kind: ReviewerKind): string => `${SHARED}\n\n${FOCUS[kind]}`;
+export const systemPrompt = (kind: ReviewerKind): string =>
+  `${SHARED}\n\n${REVIEW_POINTS[kind].focus}`;
 
 export interface ReviewBriefInput {
   readonly kind: ReviewerKind;

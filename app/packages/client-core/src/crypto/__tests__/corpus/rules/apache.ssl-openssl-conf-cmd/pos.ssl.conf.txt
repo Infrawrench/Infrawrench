@@ -1,0 +1,2 @@
+SSLEngine on
+SSLOpenSSLConfCmd Groups X25519MLKEM768:X25519

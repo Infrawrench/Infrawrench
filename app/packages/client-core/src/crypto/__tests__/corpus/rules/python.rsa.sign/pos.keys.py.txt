@@ -1,0 +1,2 @@
+import rsa
+signature = rsa.sign(message, private_key, "SHA-256")

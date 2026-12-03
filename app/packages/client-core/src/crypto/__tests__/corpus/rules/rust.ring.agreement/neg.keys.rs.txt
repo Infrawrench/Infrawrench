@@ -1,0 +1,2 @@
+use ring::agreement;
+// fn make() { let alg = &agreement::X25519; }

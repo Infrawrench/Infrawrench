@@ -119,6 +119,7 @@ import { fetchAzureVulnerabilityFindings } from "./vulnerabilities.js";
 import { deleteAzureResource } from "./delete-handlers.js";
 import { invokeAzureAction, supportsAzureAction } from "./actions.js";
 import { updateContainerApp } from "./container-app-create-handlers.js";
+import { updateFrontDoorDomain } from "./front-door-update.js";
 import { attachAzureResource } from "./attach-handlers.js";
 import { applyAzureManifest, getAzureManifest } from "./manifest.js";
 import { exportAzureCredential } from "./export-credential.js";
@@ -445,6 +446,7 @@ export class AzureClient implements PluginClient {
     "azure-app-service-plan": listers.listAppServicePlans,
     "azure-container-instance": listers.listContainerInstances,
     "azure-key-vault": listers.listKeyVaults,
+    "azure-key-vault-key": listers.listKeyVaultKeys,
     "azure-redis-cache": listers.listRedisCaches,
     "azure-service-bus": listers.listServiceBusNamespaces,
     "azure-container-registry": listers.listContainerRegistries,
@@ -457,6 +459,9 @@ export class AzureClient implements PluginClient {
     "azure-mysql-flexible": listers.listMySQLFlexibleServers,
     "azure-event-hub": listers.listEventHubNamespaces,
     "azure-app-gateway": listers.listAppGateways,
+    "azure-front-door": listers.listFrontDoorProfiles,
+    "azure-front-door-endpoint": listers.listFrontDoorEndpoints,
+    "azure-front-door-domain": listers.listFrontDoorDomains,
     "azure-log-analytics": listers.listLogAnalyticsWorkspaces,
     "azure-managed-identity": listers.listManagedIdentities,
     "azure-firewall": listers.listFirewalls,
@@ -841,7 +846,8 @@ export class AzureClient implements PluginClient {
 
   /**
    * Edit a container app (image, CPU/memory, replica bounds: see
-   * `updateContainerApp`) or a VM.
+   * `updateContainerApp`), a Front Door custom domain's key exchange policy
+   * (`updateFrontDoorDomain`) or a VM.
    *
    * VM: change its size (`vmSize`); the right-sizing apply path.
    * ARM PATCH on `hardwareProfile.vmSize`; Azure accepts it on a running VM
@@ -859,6 +865,11 @@ export class AzureClient implements PluginClient {
       if (typeId === "azure-container-app") {
         const resource = await runPluginEffect(this.getResource(typeId, resourceId, accountId));
         await updateContainerApp(this.httpCtx, resource, fields);
+        return runPluginEffect(this.getResource(typeId, resourceId, accountId));
+      }
+      if (typeId === "azure-front-door-domain") {
+        const resource = await runPluginEffect(this.getResource(typeId, resourceId, accountId));
+        await updateFrontDoorDomain(this.httpCtx, resource, fields);
         return runPluginEffect(this.getResource(typeId, resourceId, accountId));
       }
       if (typeId !== "azure-vm") {

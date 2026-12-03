@@ -29,6 +29,7 @@ import { Route as OrgOrgIdComplianceRouteImport } from './routes/org.$orgId.comp
 import { Route as OrgOrgIdCostCanvasesRouteImport } from './routes/org.$orgId.cost-canvases'
 import { Route as OrgOrgIdCostReportsRouteImport } from './routes/org.$orgId.cost-reports'
 import { Route as OrgOrgIdCostsRouteImport } from './routes/org.$orgId.costs'
+import { Route as OrgOrgIdCryptoRouteImport } from './routes/org.$orgId.crypto'
 import { Route as OrgOrgIdDeliveryRouteImport } from './routes/org.$orgId.delivery'
 import { Route as OrgOrgIdDnsRouteImport } from './routes/org.$orgId.dns'
 import { Route as OrgOrgIdEnvFilesRouteImport } from './routes/org.$orgId.env-files'
@@ -220,6 +221,11 @@ const OrgOrgIdCostReportsRoute = OrgOrgIdCostReportsRouteImport.update({
 const OrgOrgIdCostsRoute = OrgOrgIdCostsRouteImport.update({
   id: '/costs',
   path: '/costs',
+  getParentRoute: () => OrgOrgIdRoute,
+} as any)
+const OrgOrgIdCryptoRoute = OrgOrgIdCryptoRouteImport.update({
+  id: '/crypto',
+  path: '/crypto',
   getParentRoute: () => OrgOrgIdRoute,
 } as any)
 const OrgOrgIdDeliveryRoute = OrgOrgIdDeliveryRouteImport.update({
@@ -740,6 +746,7 @@ export interface FileRoutesByFullPath {
   '/org/$orgId/cost-canvases': typeof OrgOrgIdCostCanvasesRouteWithChildren
   '/org/$orgId/cost-reports': typeof OrgOrgIdCostReportsRouteWithChildren
   '/org/$orgId/costs': typeof OrgOrgIdCostsRoute
+  '/org/$orgId/crypto': typeof OrgOrgIdCryptoRoute
   '/org/$orgId/delivery': typeof OrgOrgIdDeliveryRoute
   '/org/$orgId/dns': typeof OrgOrgIdDnsRoute
   '/org/$orgId/env-files': typeof OrgOrgIdEnvFilesRoute
@@ -852,6 +859,7 @@ export interface FileRoutesByTo {
   '/org/$orgId/cost-canvases': typeof OrgOrgIdCostCanvasesRouteWithChildren
   '/org/$orgId/cost-reports': typeof OrgOrgIdCostReportsRouteWithChildren
   '/org/$orgId/costs': typeof OrgOrgIdCostsRoute
+  '/org/$orgId/crypto': typeof OrgOrgIdCryptoRoute
   '/org/$orgId/delivery': typeof OrgOrgIdDeliveryRoute
   '/org/$orgId/dns': typeof OrgOrgIdDnsRoute
   '/org/$orgId/env-files': typeof OrgOrgIdEnvFilesRoute
@@ -966,6 +974,7 @@ export interface FileRoutesById {
   '/org/$orgId/cost-canvases': typeof OrgOrgIdCostCanvasesRouteWithChildren
   '/org/$orgId/cost-reports': typeof OrgOrgIdCostReportsRouteWithChildren
   '/org/$orgId/costs': typeof OrgOrgIdCostsRoute
+  '/org/$orgId/crypto': typeof OrgOrgIdCryptoRoute
   '/org/$orgId/delivery': typeof OrgOrgIdDeliveryRoute
   '/org/$orgId/dns': typeof OrgOrgIdDnsRoute
   '/org/$orgId/env-files': typeof OrgOrgIdEnvFilesRoute
@@ -1082,6 +1091,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/cost-canvases'
     | '/org/$orgId/cost-reports'
     | '/org/$orgId/costs'
+    | '/org/$orgId/crypto'
     | '/org/$orgId/delivery'
     | '/org/$orgId/dns'
     | '/org/$orgId/env-files'
@@ -1194,6 +1204,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/cost-canvases'
     | '/org/$orgId/cost-reports'
     | '/org/$orgId/costs'
+    | '/org/$orgId/crypto'
     | '/org/$orgId/delivery'
     | '/org/$orgId/dns'
     | '/org/$orgId/env-files'
@@ -1307,6 +1318,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/cost-canvases'
     | '/org/$orgId/cost-reports'
     | '/org/$orgId/costs'
+    | '/org/$orgId/crypto'
     | '/org/$orgId/delivery'
     | '/org/$orgId/dns'
     | '/org/$orgId/env-files'
@@ -1553,6 +1565,13 @@ declare module '@tanstack/react-router' {
       path: '/costs'
       fullPath: '/org/$orgId/costs'
       preLoaderRoute: typeof OrgOrgIdCostsRouteImport
+      parentRoute: typeof OrgOrgIdRoute
+    }
+    '/org/$orgId/crypto': {
+      id: '/org/$orgId/crypto'
+      path: '/crypto'
+      fullPath: '/org/$orgId/crypto'
+      preLoaderRoute: typeof OrgOrgIdCryptoRouteImport
       parentRoute: typeof OrgOrgIdRoute
     }
     '/org/$orgId/delivery': {
@@ -2490,6 +2509,7 @@ interface OrgOrgIdRouteChildren {
   OrgOrgIdCostCanvasesRoute: typeof OrgOrgIdCostCanvasesRouteWithChildren
   OrgOrgIdCostReportsRoute: typeof OrgOrgIdCostReportsRouteWithChildren
   OrgOrgIdCostsRoute: typeof OrgOrgIdCostsRoute
+  OrgOrgIdCryptoRoute: typeof OrgOrgIdCryptoRoute
   OrgOrgIdDeliveryRoute: typeof OrgOrgIdDeliveryRoute
   OrgOrgIdDnsRoute: typeof OrgOrgIdDnsRoute
   OrgOrgIdEnvFilesRoute: typeof OrgOrgIdEnvFilesRoute
@@ -2544,6 +2564,7 @@ const OrgOrgIdRouteChildren: OrgOrgIdRouteChildren = {
   OrgOrgIdCostCanvasesRoute: OrgOrgIdCostCanvasesRouteWithChildren,
   OrgOrgIdCostReportsRoute: OrgOrgIdCostReportsRouteWithChildren,
   OrgOrgIdCostsRoute: OrgOrgIdCostsRoute,
+  OrgOrgIdCryptoRoute: OrgOrgIdCryptoRoute,
   OrgOrgIdDeliveryRoute: OrgOrgIdDeliveryRoute,
   OrgOrgIdDnsRoute: OrgOrgIdDnsRoute,
   OrgOrgIdEnvFilesRoute: OrgOrgIdEnvFilesRoute,

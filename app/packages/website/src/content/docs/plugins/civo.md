@@ -62,3 +62,7 @@ Civo API keys have no scopes, so opting in checks with harmless reads: the insta
 - Civo has no metrics API, so Civo resources have no Metrics tab.
 - The load balancer create form offers instances from the default region. If you create one in another region, pick the backends from the load balancer page afterwards.
 - Civo can only resize instances up.
+
+## Quantum readiness
+
+SSH key public keys are read for the quantum readiness inventory.

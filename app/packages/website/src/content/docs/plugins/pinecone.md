@@ -61,3 +61,7 @@ Pinecone's [status page](https://status.pinecone.io) feeds [provider status](../
 - There's no cost data, since Pinecone has no billing or usage API. Use the console's Usage page and CSV export for spend.
 - Backups and backup schedules are for serverless and BYOC indexes. Collections are only for pod-based ones.
 - Index names are 1 to 45 lowercase letters, digits or hyphens.
+
+## Quantum readiness
+
+Index hostnames are listed as endpoints in the quantum readiness inventory.

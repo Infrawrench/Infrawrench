@@ -124,6 +124,7 @@ export const PodResourceType = rt({
     o("sshProxyHost", "SSH Proxy Host", { hidden: true }),
     o("httpProxyUrl", "HTTP Proxy URL", {
       description: "https://<pod>-<port>.proxy.runpod.net for the first exposed HTTP port",
+      crypto: { role: "endpoint" },
     }),
   ],
   dependsOn: [
@@ -247,6 +248,7 @@ export const ServerlessEndpointResourceType = rt({
     o("runSyncUrl", "Sync Run URL"),
     o("loadBalancerUrl", "Load Balancer URL", {
       description: "Base URL of a load balancing endpoint, for the paths your workers define",
+      crypto: { role: "endpoint" },
     }),
     o("openAiBaseUrl", "OpenAI-compatible Base URL", {
       description: "For vLLM workers that serve the OpenAI API",
@@ -379,7 +381,7 @@ export const SshKeyResourceType = rt({
     f("name", "Name"),
     f("keyType", "Type", { required: false }),
     f("fingerprint", "Fingerprint (SHA256)", { required: false }),
-    f("publicKey", "Public Key", { required: false }),
+    f("publicKey", "Public Key", { required: false, crypto: { role: "ssh-key" } }),
   ],
   iconKey: "key",
   supportsCreate: true,

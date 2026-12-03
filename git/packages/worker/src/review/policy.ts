@@ -13,27 +13,11 @@
  * connected it to (`runsInOrganization`), on that organisation's pool exactly
  * as one of its own repositories would, and do not run until it is connected.
  */
-import type { ReviewerKind } from "@infrawrench/git-contract";
 import { isAnthropicConfigured } from "@infrawrench/server-core/anthropic-client";
 import { type RepositoryWithOwner, runsInOrganization } from "../db/repositories";
 
-/** The model each of the forge's reviewers runs on. */
-export const REVIEWER_MODELS: Readonly<Record<ReviewerKind, string>> = {
-  general: "claude-opus-5-5",
-  security: "claude-opus-5-5",
-  tests: "claude-opus-5-5",
-  terraform: "claude-opus-5-5",
-  intent: "claude-opus-5-5",
-};
-
-/** How hard each reviewer thinks (`output_config.effort`). */
-export const REVIEWER_EFFORT: Readonly<Record<ReviewerKind, "medium" | "high">> = {
-  general: "high",
-  security: "high",
-  tests: "medium",
-  terraform: "medium",
-  intent: "medium",
-};
+// Each reviewer's model and effort are its review point's (`./points/`).
+export { REVIEWER_EFFORT, REVIEWER_MODELS } from "./points";
 
 export interface ReviewLimits {
   /** A run still `running` this long after it started is taken to be dead. Past the consumer's 15 minutes. */

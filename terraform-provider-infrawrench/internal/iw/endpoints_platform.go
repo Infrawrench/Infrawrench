@@ -1770,3 +1770,67 @@ func (c *Client) UpdateCompliancePackSchedule(ctx context.Context, id string, in
 func (c *Client) DeleteCompliancePackSchedule(ctx context.Context, id string) error {
 	return c.Delete(ctx, "/compliance/schedules/"+seg(id))
 }
+
+/* ---------------------------- quantum readiness ---------------------------- */
+
+func (c *Client) GetCryptoSettings(ctx context.Context) (*CryptoSettings, error) {
+	var out CryptoSettings
+	if err := c.Get(ctx, "/crypto/settings", &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) PutCryptoSettings(ctx context.Context, in CryptoSettingsUpdate) (*CryptoSettings, error) {
+	var out CryptoSettings
+	if err := c.Put(ctx, "/crypto/settings", in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListCryptoEndpoints unwraps the {"endpoints": […]} envelope. The listing
+// holds discovered endpoints as well as the ones added by hand.
+func (c *Client) ListCryptoEndpoints(ctx context.Context) ([]CryptoEndpoint, error) {
+	var envelope struct {
+		Endpoints []CryptoEndpoint `json:"endpoints"`
+	}
+	if err := c.Get(ctx, "/crypto/endpoints", &envelope); err != nil {
+		return nil, err
+	}
+	return envelope.Endpoints, nil
+}
+
+// GetCryptoEndpoint lists and filters: there is no single-GET route.
+func (c *Client) GetCryptoEndpoint(ctx context.Context, id string) (*CryptoEndpoint, error) {
+	all, err := c.ListCryptoEndpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].ID == id {
+			return &all[i], nil
+		}
+	}
+	return nil, notFound(http.MethodGet, "/crypto/endpoints", id)
+}
+
+func (c *Client) CreateCryptoEndpoint(ctx context.Context, in CryptoEndpointCreate) (*CryptoEndpoint, error) {
+	var out CryptoEndpoint
+	if err := c.Post(ctx, "/crypto/endpoints", in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) UpdateCryptoEndpoint(ctx context.Context, id string, in CryptoEndpointUpdate) (*CryptoEndpoint, error) {
+	var out CryptoEndpoint
+	if err := c.Put(ctx, "/crypto/endpoints/"+seg(id), in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) DeleteCryptoEndpoint(ctx context.Context, id string) error {
+	return c.Delete(ctx, "/crypto/endpoints/"+seg(id))
+}

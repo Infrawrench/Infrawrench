@@ -101,6 +101,7 @@ import {
   renderDaemonSetDetail,
   renderJobDetail,
   renderCronJobDetail,
+  renderCertificateDetail,
   renderIngressDetail,
   renderConfigMapDetail,
   renderSecretDetail,
@@ -470,6 +471,8 @@ export class KubernetesClient implements PluginClient {
           return listers.listConfigMaps(this.listerCtx, accountId);
         case "k8s-secret":
           return listers.listSecrets(this.listerCtx, accountId);
+        case "k8s-certificate":
+          return listers.listCertificates(this.listerCtx, accountId);
         default:
           throw new Error(`Kubernetes plugin: unknown resource type "${typeId}"`);
       }
@@ -697,6 +700,8 @@ export class KubernetesClient implements PluginClient {
         return renderConfigMapDetail(resource);
       case "k8s-secret":
         return renderSecretDetail(resource);
+      case "k8s-certificate":
+        return renderCertificateDetail(resource);
       default:
         return renderGenericDetail(resource);
     }

@@ -963,6 +963,104 @@ describe("repository review settings", () => {
   });
 });
 
+describe("static checks", () => {
+  const repoRef = { owner: "acme", repo: "infra" };
+
+  it("are switched and configured from the review settings, apart from review agents", async () => {
+    serve();
+    open("/acme/infra/settings/review");
+    const section = (await screen.findByRole("heading", { name: "Static checks" }, wait)).closest(
+      "section",
+    ) as HTMLElement;
+    // Rendered from the contract: the check's label and what it does.
+    expect(within(section).getByText("Cryptography")).toBeTruthy();
+    expect(
+      within(section).getByText(
+        "Finds RSA and elliptic-curve cryptography that a version introduces",
+      ),
+    ).toBeTruthy();
+    const severity = within(section).getByLabelText(
+      "Severity of new RSA and elliptic-curve cryptography",
+    ) as HTMLSelectElement;
+    expect(severity.value).toBe("should-fix");
+    expect([...severity.options].map((option) => option.value)).toEqual([
+      "note",
+      "should-fix",
+      "must-fix",
+    ]);
+    fireEvent.change(severity, { target: { value: "must-fix" } });
+    await waitFor(
+      async () =>
+        expect(
+          (await api.reviewSettings.get({ params: repoRef })).staticCheckOptions.crypto
+            ?.newClassicalSeverity,
+        ).toBe("must-fix"),
+      wait,
+    );
+    fireEvent.click(within(section).getByRole("button", { name: "Switch off: Cryptography" }));
+    await waitFor(
+      async () =>
+        expect((await api.reviewSettings.get({ params: repoRef })).staticChecks).toEqual([]),
+      wait,
+    );
+    // Off, its option waits; review agents were never touched.
+    await waitFor(
+      () =>
+        expect(
+          (
+            screen.getByLabelText(
+              "Severity of new RSA and elliptic-curve cryptography",
+            ) as HTMLSelectElement
+          ).disabled,
+        ).toBe(true),
+      wait,
+    );
+    await api.reviewSettings.update({
+      params: repoRef,
+      payload: {
+        staticChecks: ["crypto"],
+        staticCheckOptions: { crypto: { newClassicalSeverity: "should-fix" } },
+      },
+    });
+  });
+
+  it("show a repository's cryptography inventory, with dismissing and the CBOM", async () => {
+    serve();
+    open("/acme/infra/cryptography");
+    expect(await screen.findByRole("heading", { name: "Cryptography" }, wait)).toBeTruthy();
+    const table = await screen.findByRole("table", { name: "Cryptography assets by path" }, wait);
+    expect(within(table).getByText("RSA-2048")).toBeTruthy();
+    expect(within(table).getByText("ECDSA P-256")).toBeTruthy();
+    // The timeline is printed with where it is from.
+    expect(screen.getByRole("link", { name: /NIST IR 8547/ })).toBeTruthy();
+    expect(screen.getByText(/Deprecated after/)).toBeTruthy();
+    expect(screen.getByText("Static scan")).toBeTruthy();
+    const row = within(table).getByText("RSA-2048").closest("tr") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+    const dialog = await screen.findByRole("dialog", {}, wait);
+    fireEvent.change(within(dialog).getByLabelText(/Reason/), {
+      target: { value: "Rotated next quarter" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Dismiss" }));
+    await waitFor(
+      async () => expect((await api.crypto.get({ params: repoRef })).dismissedCount).toBe(1),
+      wait,
+    );
+    await waitFor(() => expect(screen.queryByText("RSA-2048")).toBeNull(), wait);
+    await api.crypto.restore({ params: { ...repoRef, assetKey: "ca1_jwt_sign" } });
+    expect(asked.some((url) => url.startsWith("/api/repos/acme/infra/crypto/assets"))).toBe(true);
+  });
+
+  it("list a namespace's repositories with their inventories", async () => {
+    serve();
+    open("/acme?tab=cryptography");
+    const table = await screen.findByRole("table", { name: "Cryptography by repository" }, wait);
+    const infra = within(table).getByRole("link", { name: "infra" });
+    expect(infra.getAttribute("href")).toBe("/acme/infra/cryptography");
+    expect(within(table).getAllByText("Not scanned").length).toBeGreaterThan(0);
+  });
+});
+
 describe("a version's notes and its files", () => {
   const WHOLE = `${PEERING}?v=3&diff=whole`;
   const MAIN = "modules/network/main.tf";

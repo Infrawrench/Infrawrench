@@ -51,3 +51,7 @@ Pull zones, hostnames, edge rules, storage zones, DNS zones and records, and Str
 - Edit forms change the first trigger of an edge rule. More complex rules are easier to edit in the bunny.net dashboard.
 - You can add storage zone replication regions but not remove them, and the main region can't change.
 - Edit Edge Script code in the bunny.net dashboard or deploy it from your repository. Infrawrench publishes the latest saved code.
+
+## Quantum readiness
+
+Pull Zone, Hostname and Edge Script hostnames are listed as endpoints in the quantum readiness inventory.

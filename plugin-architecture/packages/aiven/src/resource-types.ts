@@ -119,7 +119,11 @@ const ServiceType = rt({
     f("projectVpcId", "VPC", { required: false, editable: false }),
     f("host", "Host", { required: false, editable: false }),
     f("port", "Port", { kind: "number", required: false, editable: false }),
-    f("kafkaSasl", "Kafka SASL Endpoint", { required: false, editable: false }),
+    f("kafkaSasl", "Kafka SASL Endpoint", {
+      required: false,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
     f("integrations", "Integrations", { kind: "number", required: false, editable: false }),
     f("tags", "Tags", { required: false, editable: false }),
     f("createdAt", "Created", { required: false, editable: false }),

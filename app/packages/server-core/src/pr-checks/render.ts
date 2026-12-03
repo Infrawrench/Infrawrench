@@ -184,7 +184,8 @@ export function renderReportMarkdown(report: PrCheckReport, links: RenderLinks):
   return clamp(lines.join("\n"));
 }
 
-function clamp(text: string): string {
+/** Keep a body under GitHub's limit for a summary or a comment. */
+export function clamp(text: string): string {
   if (text.length <= GITHUB_SUMMARY_LIMIT) return text;
   const tail = "\n\n…truncated.";
   return text.slice(0, GITHUB_SUMMARY_LIMIT - tail.length) + tail;
@@ -235,6 +236,18 @@ const CONCLUSION_LINE: Record<PrCheckConclusion, string> = {
   failure: "> ❌ The monthly cost increase is above this repository's threshold.\n\n",
 };
 
+/** The line a comment opens with when the cost threshold was crossed. */
+export function costConclusionLine(conclusion: PrCheckConclusion): string {
+  return CONCLUSION_LINE[conclusion];
+}
+
+/** The sticky comment around a body: the marker, the heading, the body, the commit. */
+export function wrapComment(body: string, headSha: string): string {
+  return clamp(
+    `${PR_CHECK_COMMENT_MARKER}\n### Infrawrench: cost and blast radius\n\n${body}\n\n<sub>Updated for ${headSha.slice(0, 7)}.</sub>`,
+  );
+}
+
 /** The sticky comment's body: the marker, a heading, then the same report. */
 export function renderComment(
   report: PrCheckReport,
@@ -242,7 +255,8 @@ export function renderComment(
   links: RenderLinks,
   headSha: string,
 ): string {
-  return clamp(
-    `${PR_CHECK_COMMENT_MARKER}\n### Infrawrench: cost and blast radius\n\n${CONCLUSION_LINE[conclusion]}${renderReportMarkdown(report, links)}\n\n<sub>Updated for ${headSha.slice(0, 7)}.</sub>`,
+  return wrapComment(
+    `${CONCLUSION_LINE[conclusion]}${renderReportMarkdown(report, links)}`,
+    headSha,
   );
 }

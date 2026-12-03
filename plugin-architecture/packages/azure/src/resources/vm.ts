@@ -59,7 +59,10 @@ export const VMResourceType = rt({
   outputs: [
     o("publicIp", "Public IP", { dnsValue: "ipv4" }),
     o("privateIp", "Private IP"),
-    o("fqdn", "FQDN", { dnsValue: "hostname" }),
+    o("fqdn", "FQDN", {
+      dnsValue: "hostname",
+      crypto: { role: "endpoint", port: 22, protocol: "ssh" },
+    }),
   ],
   dependsOn: [
     { fieldKey: "resourceGroup", targetTypeId: "azure-resource-group", label: "in resource group" },

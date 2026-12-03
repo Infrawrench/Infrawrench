@@ -29,7 +29,10 @@ export const UtAppResourceType = rt({
   ],
   outputs: [
     o("appId", "App ID"),
-    o("appUrl", "App URL", { description: "https://<appId>.ufs.sh, the app's file-serving host" }),
+    o("appUrl", "App URL", {
+      description: "https://<appId>.ufs.sh, the app's file-serving host",
+      crypto: { role: "endpoint" },
+    }),
     o("fileUrlPrefix", "File URL Prefix", {
       description: "Prepend to a file key to get its public URL",
     }),

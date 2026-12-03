@@ -179,7 +179,7 @@ export const KeypairResourceType = rt({
     f("type", "Type", { ...ro, showcase: true }),
     f("fingerprint", "Fingerprint", ro),
   ],
-  outputs: [o("publicKey", "Public Key")],
+  outputs: [o("publicKey", "Public Key", { crypto: { role: "ssh-key" } })],
   supportsCreate: true,
   pinnable: false,
   iconKey: "key",

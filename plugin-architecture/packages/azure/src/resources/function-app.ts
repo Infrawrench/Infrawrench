@@ -26,7 +26,10 @@ export const FunctionAppResourceType = rt({
     }),
     f("managedIdentities", "Managed Identities", { required: false }),
   ],
-  outputs: [o("defaultHostName", "Default Hostname"), o("outboundIpAddresses", "Outbound IPs")],
+  outputs: [
+    o("defaultHostName", "Default Hostname", { crypto: { role: "endpoint" } }),
+    o("outboundIpAddresses", "Outbound IPs"),
+  ],
   dependsOn: [
     { fieldKey: "resourceGroup", targetTypeId: "azure-resource-group", label: "in resource group" },
     { fieldKey: "subnetRef", targetTypeId: "azure-subnet", label: "VNet integrated with" },

@@ -1,0 +1,2 @@
+require "openssl"
+# params = OpenSSL::PKey::DH.new(2048)

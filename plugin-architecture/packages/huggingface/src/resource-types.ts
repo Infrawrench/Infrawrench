@@ -63,7 +63,7 @@ export const InferenceEndpointType = rt({
     f("lastUsedAt", "Last Used", { required: false, editable: false }),
   ],
   outputs: [
-    o("url", "Endpoint URL"),
+    o("url", "Endpoint URL", { crypto: { role: "endpoint" } }),
     o("name", "Endpoint Name"),
     o("chatCompletionsUrl", "OpenAI-Compatible Chat URL", {
       description: "`{url}/v1/chat/completions`, served by TGI, vLLM and SGLang containers.",
@@ -185,7 +185,10 @@ export const SpaceType = rt({
   outputs: [
     o("repoId", "Space ID"),
     o("url", "Hub URL"),
-    o("appUrl", "App URL", { description: "https://{subdomain}.hf.space" }),
+    o("appUrl", "App URL", {
+      description: "https://{subdomain}.hf.space",
+      crypto: { role: "endpoint" },
+    }),
   ],
   lifecycle: {
     startActionId: "restart",

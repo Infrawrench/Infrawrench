@@ -80,7 +80,7 @@ export const VmResourceType = rt({
   outputs: [
     o("publicIp", "Public IPv4"),
     o("privateIp", "Private IPv4"),
-    o("dnsName", "External DNS Name"),
+    o("dnsName", "External DNS Name", { crypto: { role: "endpoint", port: 22, protocol: "ssh" } }),
   ],
   dependsOn: [
     {
@@ -335,7 +335,7 @@ export const SshKeyResourceType = rt({
   fields: [
     f("name", "Name"),
     f("fingerprint", "Fingerprint (SHA256)", { required: false }),
-    f("publicKey", "Public Key", { required: false }),
+    f("publicKey", "Public Key", { required: false, crypto: { role: "ssh-key" } }),
     f("createdAt", "Created", { showcase: true, required: false }),
   ],
   iconKey: "key",

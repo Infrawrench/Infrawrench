@@ -1,0 +1,6 @@
+from Crypto.Signature import pkcs1_15
+# signature = pkcs1_15.new(key).sign(digest)
+def documented():
+    """Example:
+        signature = pkcs1_15.new(key).sign(digest)
+    """

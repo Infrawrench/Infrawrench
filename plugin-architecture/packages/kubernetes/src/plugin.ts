@@ -19,6 +19,7 @@ import { StatefulSetResourceType } from "./resources/statefulset.js";
 import { DaemonSetResourceType } from "./resources/daemonset.js";
 import { JobResourceType } from "./resources/job.js";
 import { CronJobResourceType } from "./resources/cronjob.js";
+import { CertificateResourceType } from "./resources/certificate.js";
 import { IngressResourceType } from "./resources/ingress.js";
 import { ConfigMapResourceType } from "./resources/configmap.js";
 import { SecretResourceType } from "./resources/secret.js";
@@ -240,6 +241,7 @@ const resourceTypes: ResourceTypeDefinition[] = [
   IngressResourceType,
   ConfigMapResourceType,
   SecretResourceType,
+  CertificateResourceType,
 ];
 
 export const plugin = definePlugin({

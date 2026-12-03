@@ -30,6 +30,25 @@ describe.skipIf(!configured)("postgres store modules against a real server", () 
     await db.$client.end();
   });
 
+  it("reads the cryptography inventory's stores", async () => {
+    const cryptoDismissals = await import("../../crypto/dismissals");
+    expect(await cryptoDismissals.listCryptoDismissals(orgId)).toEqual([]);
+
+    const cryptoEndpoints = await import("../../crypto/endpoints");
+    expect((await cryptoEndpoints.listCryptoEndpoints(orgId)).endpoints).toEqual([]);
+    expect(await cryptoEndpoints.claimDueCryptoEndpoints(orgId, 3)).toEqual([]);
+    expect(await cryptoEndpoints.countCryptoProbesStartedSince(orgId, new Date(0))).toBe(0);
+
+    const cryptoHeldKeys = await import("../../crypto/held-keys");
+    expect(await cryptoHeldKeys.listCryptoHeldKeys(orgId)).toEqual({ keys: [], sshHosts: [] });
+
+    const cryptoSettings = await import("../../crypto/settings");
+    expect(await cryptoSettings.getCryptoSettings(orgId)).toMatchObject({ probingEnabled: true });
+
+    const cryptoPass = await import("../../crypto/pass");
+    expect(await cryptoPass.organizationsWithDueCryptoProbes(3)).toBeInstanceOf(Array);
+  });
+
   it("lists probes, leases, backups and log workspaces", async () => {
     const probes = await import("../../probes/store");
     expect(await probes.listProbeRecords(orgId)).toEqual([]);

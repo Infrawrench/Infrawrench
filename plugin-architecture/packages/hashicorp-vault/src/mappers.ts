@@ -96,6 +96,41 @@ export interface VaultPkiRole {
   no_store?: boolean;
 }
 
+/**
+ * `GET /{mount}/keys/{name}`, minus `keys`: for an asymmetric type that map
+ * holds each version's public key, which is never kept. Only the creation
+ * time of a version is read from it.
+ * https://developer.hashicorp.com/vault/api-docs/secret/transit#read-key and
+ * `pathPolicyRead` in builtin/logical/transit/path_keys.go (read 2026-12-03).
+ */
+export interface VaultTransitKey {
+  type?: string;
+  /** The newest version's type, which differs from `type` after a rotation with an algorithm change (Enterprise). */
+  latest_version_type?: string;
+  /** ML-DSA: `44`, `65`, `87`. SLH-DSA: `slh-dsa-sha2-128s` and the like. A hybrid key: its ML-DSA set. */
+  parameter_set?: string;
+  hybrid_key_type_pqc?: string;
+  hybrid_key_type_ec?: string;
+  latest_version?: number;
+  min_available_version?: number;
+  min_decryption_version?: number;
+  min_encryption_version?: number;
+  deletion_allowed?: boolean;
+  exportable?: boolean;
+  allow_plaintext_backup?: boolean;
+  derived?: boolean;
+  convergent_encryption?: boolean;
+  /** Seconds; 0 is off. */
+  auto_rotate_period?: number;
+  imported_key?: boolean;
+  supports_encryption?: boolean;
+  supports_decryption?: boolean;
+  supports_signing?: boolean;
+  supports_derivation?: boolean;
+  /** Version to a creation time (symmetric: Unix seconds) or an object with `creation_time` (asymmetric). */
+  keys?: Record<string, unknown> | null;
+}
+
 export interface VaultLease {
   id?: string;
   issue_time?: string;
@@ -344,6 +379,7 @@ export function mapPkiRole(
       clientFlag: r?.client_flag,
       keyType: r?.key_type,
       keyBits: r?.key_bits,
+      keyAlgorithm: r ? pkiRoleKeyAlgorithm(r.key_type, r.key_bits) : undefined,
       ttl: r?.ttl,
       maxTtl: r?.max_ttl,
       issuerRef: r?.issuer_ref,
@@ -351,6 +387,31 @@ export function mapPkiRole(
     },
     { parentResourceId: `${accountId}:vault-mount:${mount}` },
   );
+}
+
+/**
+ * The key a PKI role issues with, as one name: `key_type` and `key_bits` only
+ * mean something together. `key_bits` 0 is the type's default (RSA 2048, EC
+ * P-256) and is ignored for `ed25519` and `ml-dsa`. `any` lets the requester
+ * choose, so it stays `any`.
+ * https://developer.hashicorp.com/vault/api-docs/secret/pki#create-update-role
+ */
+export function pkiRoleKeyAlgorithm(keyType?: string, keyBits?: number): string | undefined {
+  switch (keyType) {
+    case undefined:
+    case "":
+      return undefined;
+    case "rsa":
+      return `RSA-${keyBits || 2048}`;
+    case "ec":
+      return `ECDSA-P${keyBits || 256}`;
+    case "ed25519":
+      return "Ed25519";
+    case "ml-dsa":
+      return "ML-DSA";
+    default:
+      return keyType;
+  }
 }
 
 /** Vault takes serials colon- or hyphen-separated; ids use hyphens so `::` stays unambiguous. */
@@ -375,6 +436,7 @@ export function mapPkiCert(
       serial: s,
       commonName: info.commonName,
       issuer: info.issuerCommonName,
+      keyAlgorithm: info.keyAlgorithm,
       notBefore: info.notBefore,
       notAfter: revoked ? undefined : info.notAfter,
       expires: info.notAfter,
@@ -382,6 +444,153 @@ export function mapPkiCert(
       revokedAt: revoked ? new Date(revocationTime! * 1000).toISOString() : undefined,
     },
     { parentResourceId: `${accountId}:vault-mount:${mount}` },
+  );
+}
+
+const SLH_DSA_SETS = ["128s", "128f", "192s", "192f", "256s", "256f"].flatMap((set) => [
+  `slh-dsa-sha2-${set}`,
+  `slh-dsa-shake-${set}`,
+]);
+const HYBRID_EC = {
+  "ecdsa-p256": "ECDSA-P256",
+  "ecdsa-p384": "ECDSA-P384",
+  "ecdsa-p521": "ECDSA-P521",
+  ed25519: "Ed25519",
+} as const;
+
+/**
+ * What `transitKeyAlgorithm` can say, mapped to algorithm names: the `values`
+ * of the transit key's `crypto` flag. Types are from "Create key" in
+ * https://developer.hashicorp.com/vault/api-docs/secret/transit (read
+ * 2026-12-03). The post-quantum and hybrid types are Vault Enterprise only.
+ * `managed_key` is left out on purpose: the key lives in an external KMS or
+ * HSM and Vault does not say what it is, so it reads as unknown.
+ */
+export const TRANSIT_KEY_ALGORITHMS: Record<string, string> = {
+  "aes128-gcm96": "AES-128",
+  "aes256-gcm96": "AES-256",
+  "aes128-cbc": "AES-128",
+  "aes256-cbc": "AES-256",
+  "aes128-cmac": "AES-128",
+  "aes192-cmac": "AES-192",
+  "aes256-cmac": "AES-256",
+  "chacha20-poly1305": "ChaCha20-Poly1305",
+  hmac: "HMAC",
+  ed25519: "Ed25519",
+  "ecdsa-p256": "ECDSA-P256",
+  "ecdsa-p384": "ECDSA-P384",
+  "ecdsa-p521": "ECDSA-P521",
+  "rsa-2048": "RSA-2048",
+  "rsa-3072": "RSA-3072",
+  "rsa-4096": "RSA-4096",
+  // A parameter set Vault did not return: still post-quantum, set unknown.
+  "ml-dsa": "ML-DSA",
+  "slh-dsa": "SLH-DSA",
+  hybrid: "Composite ML-DSA",
+  ...Object.fromEntries(["44", "65", "87"].map((set) => [`ml-dsa-${set}`, `ML-DSA-${set}`])),
+  ...Object.fromEntries(
+    SLH_DSA_SETS.map((set) => [
+      set,
+      `SLH-DSA-${set.slice("slh-dsa-".length, -1).toUpperCase()}${set.slice(-1)}`,
+    ]),
+  ),
+  ...Object.fromEntries(
+    ["44", "65", "87"].flatMap((set) =>
+      Object.entries(HYBRID_EC).map(([ec, name]) => [
+        `hybrid-ml-dsa-${set}-${ec}`,
+        `ML-DSA-${set}-${name}`,
+      ]),
+    ),
+  ),
+};
+
+/**
+ * One word for what a transit key is, since `type` alone does not say for the
+ * three post-quantum types: `ml-dsa` needs its parameter set (`ml-dsa-65`),
+ * `slh-dsa` is named by its set (`slh-dsa-sha2-128s`), and `hybrid` is its
+ * ML-DSA set and its elliptic curve half (`hybrid-ml-dsa-65-ecdsa-p256`).
+ * Every other type is returned as Vault wrote it. The newest version's type
+ * wins, because that is the key new signatures and ciphertexts are made with.
+ */
+export function transitKeyAlgorithm(k: VaultTransitKey): string | undefined {
+  const type = (k.latest_version_type || k.type || "").trim().toLowerCase();
+  if (!type) return undefined;
+  const set = (k.parameter_set ?? "").trim().toLowerCase();
+  switch (type) {
+    case "ml-dsa":
+      return /^(44|65|87)$/.test(set) ? `ml-dsa-${set}` : type;
+    case "slh-dsa":
+      return SLH_DSA_SETS.includes(set) ? set : type;
+    case "hybrid": {
+      const ec = (k.hybrid_key_type_ec ?? "").trim().toLowerCase();
+      const pqc = (k.hybrid_key_type_pqc ?? "ml-dsa").trim().toLowerCase();
+      return pqc === "ml-dsa" && /^(44|65|87)$/.test(set) && ec in HYBRID_EC
+        ? `hybrid-ml-dsa-${set}-${ec}`
+        : type;
+    }
+    default:
+      return type;
+  }
+}
+
+/** When a key version was made: Unix seconds for a symmetric key, `creation_time` for an asymmetric one. */
+function transitVersionTime(entry: unknown): string | undefined {
+  if (typeof entry === "number" && entry > 0) return new Date(entry * 1000).toISOString();
+  if (entry && typeof entry === "object") {
+    const at = (entry as { creation_time?: unknown }).creation_time;
+    if (typeof at === "string" && Number.isFinite(Date.parse(at)))
+      return new Date(Date.parse(at)).toISOString();
+  }
+  return undefined;
+}
+
+export function mapTransitKey(
+  accountId: string,
+  mount: string,
+  name: string,
+  k?: VaultTransitKey,
+): ResourceInstance {
+  const versions = Object.keys(k?.keys ?? {})
+    .map(Number)
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  const at = (version: number | undefined) =>
+    version === undefined ? undefined : transitVersionTime(k?.keys?.[String(version)]);
+  return instance(
+    accountId,
+    "vault-transit-key",
+    `${mount}${SEP}${name}`,
+    name,
+    {
+      mount,
+      name,
+      type: k?.type,
+      keyAlgorithm: k ? transitKeyAlgorithm(k) : undefined,
+      parameterSet: k?.parameter_set || undefined,
+      hybridKeyTypePqc: k?.hybrid_key_type_pqc || undefined,
+      hybridKeyTypeEc: k?.hybrid_key_type_ec || undefined,
+      latestVersion: k?.latest_version,
+      minAvailableVersion: k?.min_available_version,
+      minDecryptionVersion: k?.min_decryption_version,
+      minEncryptionVersion: k?.min_encryption_version,
+      createdAt: at(versions[0]),
+      rotatedAt: at(k?.latest_version ?? versions[versions.length - 1]),
+      autoRotatePeriod: k?.auto_rotate_period,
+      deletionAllowed: k?.deletion_allowed,
+      exportable: k?.exportable,
+      allowPlaintextBackup: k?.allow_plaintext_backup,
+      derived: k?.derived,
+      convergentEncryption: k?.convergent_encryption,
+      imported: k?.imported_key,
+      supportsEncryption: k?.supports_encryption,
+      supportsDecryption: k?.supports_decryption,
+      supportsSigning: k?.supports_signing,
+      supportsDerivation: k?.supports_derivation,
+    },
+    {
+      parentResourceId: `${accountId}:vault-mount:${mount}`,
+      resolvedOutputs: { name, path: `${mount}/keys/${name}` },
+    },
   );
 }
 

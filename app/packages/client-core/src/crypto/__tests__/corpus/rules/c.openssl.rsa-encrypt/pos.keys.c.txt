@@ -1,0 +1,2 @@
+#include <openssl/rsa.h>
+int seal(void) { return RSA_public_encrypt(len, from, to, rsa, RSA_PKCS1_OAEP_PADDING); }

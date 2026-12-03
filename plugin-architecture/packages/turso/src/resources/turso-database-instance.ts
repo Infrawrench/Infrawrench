@@ -10,7 +10,7 @@ export const TursoDatabaseInstanceResourceType = rt({
     f("uuid", "UUID", { required: false }),
     f("type", "Type", { showcase: true, required: false }),
     f("region", "Region", { showcase: true, required: false }),
-    f("hostname", "Hostname", { required: false }),
+    f("hostname", "Hostname", { required: false, crypto: { role: "endpoint" } }),
   ],
   outputs: [o("hostname", "Hostname"), o("instanceName", "Instance Name")],
   dependsOn: [

@@ -23,6 +23,7 @@ import {
   LogsIcon,
   MetricAlertIcon,
   PostureIcon,
+  QuantumIcon,
   PriceCatalogIcon,
   ProbesIcon,
   HeartbeatsIcon,
@@ -412,6 +413,15 @@ export function useOrgTools(): SidebarToolDef[] {
       label: gt("Posture"),
       icon: <PostureIcon />,
       onClick: () => void navigate({ to: "/posture" }),
+    },
+    // Quantum readiness has a local half too: the infrastructure inventory is
+    // computed from stored state and the plugins' `crypto` flags. Endpoints,
+    // settings and the forge link are cloud only and the panel leaves them out.
+    {
+      key: "crypto",
+      label: gt("Quantum readiness"),
+      icon: <QuantumIcon />,
+      onClick: () => void navigate({ to: "/crypto" }),
     },
     // Vulnerabilities is cloud only (the poller collects scanner findings)
     // but shows in both modes like Backups, so local mode gets the panel's

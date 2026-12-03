@@ -25,7 +25,7 @@ export const StorageAccountResourceType = rt({
     }),
   ],
   outputs: [
-    o("primaryBlobEndpoint", "Blob Endpoint"),
+    o("primaryBlobEndpoint", "Blob Endpoint", { crypto: { role: "endpoint" } }),
     o("primaryKey", "Primary Key", { sensitive: true }),
     o("connectionString", "Connection String", { sensitive: true }),
   ],

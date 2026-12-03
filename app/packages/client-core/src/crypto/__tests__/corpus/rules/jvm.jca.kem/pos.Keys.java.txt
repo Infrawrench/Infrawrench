@@ -1,0 +1,2 @@
+import javax.crypto.KEM;
+class Keys { Object make() throws Exception { return KEM.getInstance("DHKEM"); } }

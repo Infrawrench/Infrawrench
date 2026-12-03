@@ -1,0 +1,2 @@
+import { ml_kem768 } from "@noble/post-quantum/ml-kem";
+const keys = ml_kem768.keygen();

@@ -59,3 +59,8 @@ export { BedrockModelResourceType } from "./resources/bedrock-model.js";
 export { Route53HealthCheckResourceType } from "./resources/route53-health-check.js";
 export { CognitoUserPoolResourceType } from "./resources/cognito-user-pool.js";
 export { BackupVaultResourceType } from "./resources/backup-vault.js";
+export { KMSKeyResourceType } from "./resources/kms-key.js";
+export { EC2KeyPairResourceType } from "./resources/ec2-key-pair.js";
+export { IAMServerCertificateResourceType } from "./resources/iam-server-certificate.js";
+export { TransferServerResourceType } from "./resources/transfer-server.js";
+export { APIGatewayDomainResourceType } from "./resources/api-gateway-domain.js";

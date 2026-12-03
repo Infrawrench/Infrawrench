@@ -62,3 +62,7 @@ Incidents come from Fastly's status page. Incidents at a POP show under the POP 
 - Changing a service's domains, backends or logging endpoints needs a new service version. Clone the active version here, then edit and activate it in Fastly or with the Fastly CLI.
 - Upload certificates and create TLS subscriptions in Fastly.
 - Large accounts refresh in turns. Each sync reads full details for up to 2,000 services, logging endpoints for 100 services and dictionaries for 500, starting somewhere different each time. The rest keep their last values until their turn comes.
+
+## Quantum readiness
+
+Domain hostnames are listed as endpoints in the quantum readiness inventory. The signature algorithm of each TLS certificate is read for it too.

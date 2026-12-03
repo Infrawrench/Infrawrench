@@ -99,8 +99,8 @@ describe("whether a finding's reader needs the code", () => {
 });
 
 describe("the forge's reviewers", () => {
-  it("are the contract's five, each with a model, an effort and a prompt of its own", () => {
-    for (const kind of ["general", "security", "tests", "terraform", "intent"] as const) {
+  it("are the contract's six, each with a model, an effort and a prompt of its own", () => {
+    for (const kind of ["general", "security", "tests", "terraform", "intent", "crypto"] as const) {
       expect(isForgeReviewer(kind)).toBe(true);
       expect(REVIEWER_MODELS[kind]).toBe("claude-opus-5-5");
       expect(["medium", "high"]).toContain(REVIEWER_EFFORT[kind]);
@@ -112,8 +112,9 @@ describe("the forge's reviewers", () => {
       expect(prompt).not.toContain(String.fromCharCode(0x2014));
     }
     expect(
-      new Set(["general", "security", "tests"].map((kind) => systemPrompt(kind as never))).size,
-    ).toBe(3);
+      new Set(["general", "security", "tests", "crypto"].map((kind) => systemPrompt(kind as never)))
+        .size,
+    ).toBe(4);
     expect(isForgeReviewer("licenses")).toBe(false);
   });
 

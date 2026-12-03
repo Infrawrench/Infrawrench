@@ -290,7 +290,7 @@ export const AppResourceType = rt({
     f("url", "URL", { required: false }),
     f("budgetPolicyId", "Budget Policy", { required: false }),
   ],
-  outputs: [o("appName", "App Name"), o("appUrl", "App URL")],
+  outputs: [o("appName", "App Name"), o("appUrl", "App URL", { crypto: { role: "endpoint" } })],
   // Sleep/wake schedules: POST /api/2.0/apps/{name}/start and /stop act on
   // the app's compute; a stopped app bills nothing.
   lifecycle: {

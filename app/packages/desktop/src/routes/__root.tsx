@@ -160,6 +160,7 @@ async function validateWorkspaceTab(tab: WorkspaceTab): Promise<WorkspaceTab | n
     target.kind === "changes" ||
     target.kind === "expiring" ||
     target.kind === "posture" ||
+    target.kind === "crypto" ||
     target.kind === "vulnerabilities" ||
     target.kind === "home" ||
     target.kind === "compliance" ||

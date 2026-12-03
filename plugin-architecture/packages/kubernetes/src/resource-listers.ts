@@ -1,4 +1,8 @@
-import type { ResourceInstance } from "@infrawrench/plugin-base";
+import {
+  base64ToUtf8,
+  certificateKeyAlgorithm,
+  type ResourceInstance,
+} from "@infrawrench/plugin-base";
 
 import { effectivePodResources } from "./pod-resources.js";
 import { formatCores, formatMemory } from "./quantity.js";
@@ -19,7 +23,14 @@ import type {
   K8sIngressBackend,
   K8sConfigMap,
   K8sSecret,
+  CertManagerCertificate,
 } from "./types.js";
+import {
+  certificateIssuerLabel,
+  certificateReadiness,
+  certificateRequestedKeyAlgorithm,
+} from "./cert-manager.js";
+import { CERT_MANAGER_API, isApiNotServed } from "./shared.js";
 
 export interface ListerContext {
   k8sFetch<T>(path: string, options?: RequestInit): Promise<T>;
@@ -666,6 +677,21 @@ export async function listConfigMaps(
     });
 }
 
+/**
+ * The public key algorithm of a TLS Secret's certificate. Only `tls.crt` is
+ * decoded, and only its algorithm is kept: `tls.key` is never read, and no
+ * part of either value is stored.
+ */
+function tlsSecretKeyAlgorithm(secret: K8sSecret): string {
+  const encoded = secret.data?.["tls.crt"];
+  if (!encoded) return "";
+  try {
+    return certificateKeyAlgorithm(base64ToUtf8(encoded)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export async function listSecrets(
   ctx: ListerContext,
   accountId: string,
@@ -692,6 +718,9 @@ export async function listSecrets(
             type: s.type ?? "Opaque",
             keys: keys.join(", "),
             dataCount: keys.length,
+            ...(s.type === "kubernetes.io/tls"
+              ? { certificateKeyAlgorithm: tlsSecretKeyAlgorithm(s) }
+              : {}),
           },
           resolvedOutputs: {},
           secretStates: [],
@@ -701,4 +730,67 @@ export async function listSecrets(
         };
       })
   );
+}
+
+/**
+ * cert-manager Certificates. cert-manager is an add-on, so a cluster without
+ * its CRDs answers 404 here: that is "not installed" and lists nothing. Any
+ * other failure (a 403 for a role that may not read them, an unreachable
+ * cluster) fails the list like every other kind, so a refused read is never
+ * mistaken for a cluster with no certificates.
+ *
+ * Only the Certificate object is read. The Secret it writes to is never
+ * fetched here, so the key algorithm is what the manifest asks for.
+ */
+export async function listCertificates(
+  ctx: ListerContext,
+  accountId: string,
+): Promise<ResourceInstance[]> {
+  const now = new Date().toISOString();
+  let data: K8sList<CertManagerCertificate>;
+  try {
+    data = await ctx.k8sFetch<K8sList<CertManagerCertificate>>(`${CERT_MANAGER_API}/certificates`);
+  } catch (err) {
+    if (isApiNotServed(err)) return [];
+    throw err;
+  }
+  return (data.items ?? [])
+    .filter((c) => !SYSTEM_NAMESPACES.has(c.metadata.namespace ?? ""))
+    .map((c) => {
+      const namespace = c.metadata.namespace ?? "default";
+      const spec = c.spec ?? {};
+      const { ready, message } = certificateReadiness(c);
+      return {
+        id: `${accountId}:k8s-certificate:${namespace}:${c.metadata.name}`,
+        pluginId: "kubernetes",
+        resourceTypeId: "k8s-certificate",
+        accountId,
+        displayName: c.metadata.name,
+        fields: {
+          name: c.metadata.name,
+          namespace,
+          ready,
+          readyMessage: message,
+          commonName: spec.commonName ?? "",
+          dnsNames: (spec.dnsNames ?? []).join(", "),
+          issuer: certificateIssuerLabel(spec.issuerRef),
+          secret: spec.secretName ? qualify(namespace, spec.secretName) : "",
+          keyAlgorithm: certificateRequestedKeyAlgorithm(spec.privateKey),
+          privateKeyAlgorithm: spec.privateKey?.algorithm ?? "",
+          ...(typeof spec.privateKey?.size === "number"
+            ? { privateKeySize: spec.privateKey.size }
+            : {}),
+          rotationPolicy: spec.privateKey?.rotationPolicy ?? "",
+          duration: spec.duration ?? "",
+          renewBefore: spec.renewBefore ?? "",
+          notAfter: c.status?.notAfter ?? "",
+          renewalTime: c.status?.renewalTime ?? "",
+        },
+        resolvedOutputs: {},
+        secretStates: [],
+        parentResourceId: `${accountId}:k8s-namespace:${namespace}`,
+        createdAt: c.metadata.creationTimestamp,
+        updatedAt: now,
+      };
+    });
 }

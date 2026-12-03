@@ -57,3 +57,7 @@ sidebar_order: 21
 - Disks can only grow, and a resize applies while the service is running.
 - Environment variable values are fetched when you need them and never stored with the resource.
 - Render isn't offered for [CI](../features/ci.md) cloud jobs. A one-off job runs on an existing service's build with all of that service's environment variables, so it can't run a job's own image without handing it your secrets; a cron job made per CI job may carry Render's $1 monthly minimum for each one.
+
+## Quantum readiness
+
+Service and Custom Domain hostnames are listed as endpoints in the quantum readiness inventory.

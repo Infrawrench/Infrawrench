@@ -100,7 +100,7 @@ export const ServiceResourceType = rt({
     o("port", "Port"),
     o("nativePort", "Native Port"),
     o("connectionString", "Connection String", { sensitive: true }),
-    o("httpUrl", "HTTP URL"),
+    o("httpUrl", "HTTP URL", { crypto: { role: "endpoint" } }),
     o("mysqlHost", "MySQL Interface Host", {
       description: "Present only when the MySQL interface is enabled on the service.",
     }),

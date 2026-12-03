@@ -25,7 +25,7 @@ export const EventHubNamespaceResourceType = rt({
     }),
   ],
   outputs: [
-    o("serviceBusEndpoint", "Endpoint"),
+    o("serviceBusEndpoint", "Endpoint", { crypto: { role: "endpoint" } }),
     o("primaryConnectionString", "Connection String", { sensitive: true }),
   ],
   dependsOn: [

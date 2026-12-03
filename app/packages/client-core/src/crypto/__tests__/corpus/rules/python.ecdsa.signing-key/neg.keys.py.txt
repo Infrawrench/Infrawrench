@@ -1,0 +1,6 @@
+from ecdsa import SigningKey, NIST256p
+# key = SigningKey.generate(curve=NIST256p)
+def documented():
+    """Example:
+        key = SigningKey.generate(curve=NIST256p)
+    """

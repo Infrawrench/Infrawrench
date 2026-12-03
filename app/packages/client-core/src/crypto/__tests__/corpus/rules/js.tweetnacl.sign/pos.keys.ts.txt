@@ -1,0 +1,2 @@
+import nacl from "tweetnacl";
+const signed = nacl.sign(message, secretKey);

@@ -12,6 +12,14 @@
  * model reads it can be talked into repeating in a finding, which the fork's
  * author reads. So a fork's review gets no CI log and no Terraform plan of
  * the base repository: only the names and states of its checks.
+ *
+ * **A tool is a `ReviewTool`**: what the model is told about it and what it
+ * runs. Every reviewer has the shared set below ({@link SHARED_REVIEW_TOOLS});
+ * a review point (`./points/`) may name tools of its own on top, and the
+ * runner puts the two together for each reviewer ({@link reviewToolsOf}). A
+ * point may also leave a shared tool out when a tool of its own stands in
+ * for it: the `crypto` point records findings only through tools that check
+ * what they are given, so it is not handed `report_finding`.
  */
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Diff, ReviewerKind } from "@infrawrench/git-contract";
@@ -30,7 +38,7 @@ import type { PullRequestWithThread } from "../db/pulls";
 import { type RepositoryWithOwner, runsInOrganization } from "../db/repositories";
 import type { VersionRow } from "../db/review";
 import { type RepoReader, RepoReaderError } from "../repo/reader";
-import { fingerprintOf, recordFindings } from "./findings";
+import { type FindingInput, fingerprintOf, recordFindings } from "./findings";
 import { maskSecrets } from "./masking";
 import type { ReviewLimits } from "./policy";
 
@@ -50,8 +58,22 @@ export type CiJobsReader = (
 export const appCiJobs: CiJobsReader = async (organizationId, runId) =>
   (await (await import("@infrawrench/server-core/ci/runs")).getRun(organizationId, runId)).jobs;
 
+/** A tool call's input, as the model sent it: unvalidated JSON. */
+export type ToolInput = Record<string, unknown>;
+
+/** One thing a reviewer can do: what the model is told about it, and what it runs. */
+export interface ReviewTool {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Anthropic.Tool.InputSchema;
+  /** Answers the text of the `tool_result`. Throws a {@link ToolRefusal} for what the model got wrong. */
+  readonly run: (cx: ReviewerContext, state: ReviewerState, input: ToolInput) => Promise<string>;
+}
+
 export interface ReviewerContext {
   readonly kind: ReviewerKind;
+  /** What this reviewer can call: the shared set and its point's own ({@link reviewToolsOf}). */
+  readonly tools: readonly ReviewTool[];
   /** The repository the branch page is in. */
   readonly base: RepositoryWithOwner;
   readonly found: PullRequestWithThread;
@@ -65,6 +87,12 @@ export interface ReviewerContext {
   readonly runId: string;
   readonly limits: ReviewLimits;
   readonly ciJobs: CiJobsReader;
+  /**
+   * The point's options for the repository the page is in, decoded with its
+   * Schema and laid over its defaults (`points/index.ts`
+   * `reviewPointOptionsOf`). Undefined for a point that takes none.
+   */
+  readonly options?: unknown;
 }
 
 /** What one reviewer has done so far in a run. */
@@ -73,17 +101,23 @@ export interface ReviewerState {
   readonly written: Array<{ row: FindingRow; outcome: FindingOutcome }>;
 }
 
-class ToolRefusal extends Error {}
+/** What a tool answers when the model asked for something it cannot have: text it can correct itself from. */
+export class ToolRefusal extends Error {}
 
-const SEVERITIES: readonly GitFindingSeverity[] = ["must_fix", "should_fix", "note"];
-const EVIDENCE_KINDS = ["code", "command", "test", "ci", "reference"] as const;
+export const SEVERITIES: readonly GitFindingSeverity[] = ["must_fix", "should_fix", "note"];
+export const EVIDENCE_KINDS = ["code", "command", "test", "ci", "reference"] as const;
 
-export const REVIEW_TOOLS: Anthropic.Tool[] = [
+/**
+ * What every reviewer can call, in the order the model is given them. The
+ * definitions are part of what is cached with the system prompt, so their
+ * bytes and their order are the same for every run.
+ */
+export const SHARED_REVIEW_TOOLS: readonly ReviewTool[] = [
   {
     name: "read_diff",
     description:
       "Read what changed. `step` is what this version changed since the version before it (each taken against its own base, so a rebase alone shows nothing); on a first version it is the whole change. `whole` is the whole change at this version, base to tip. Files come a page at a time in path order: pass the `cursor` a page ends with to read on. Pass `path` to read one file's diff however large it is. Each line is shown with its old and new line numbers.",
-    input_schema: {
+    inputSchema: {
       type: "object",
       properties: {
         scope: { type: "string", enum: ["step", "whole"] },
@@ -92,12 +126,13 @@ export const REVIEW_TOOLS: Anthropic.Tool[] = [
       },
       required: ["scope"],
     },
+    run: (cx, _state, input) => readDiff(cx, input),
   },
   {
     name: "read_file",
     description:
       "Read a file as it is at this version's commit, with line numbers. Use it for the code around a change: callers, definitions, tests, configuration. Reads 400 lines from `start_line` unless `end_line` says otherwise.",
-    input_schema: {
+    inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "From the repository root." },
@@ -106,46 +141,52 @@ export const REVIEW_TOOLS: Anthropic.Tool[] = [
       },
       required: ["path"],
     },
+    run: (cx, _state, input) => readFile(cx, input),
   },
   {
     name: "list_directory",
     description:
       "List a directory at this version's commit: its files and directories. An empty path is the repository root. There is no search: walk to what you need.",
-    input_schema: {
+    inputSchema: {
       type: "object",
       properties: { path: { type: "string" } },
       required: ["path"],
     },
+    run: (cx, _state, input) => listDirectory(cx, input),
   },
   {
     name: "read_trace",
     description:
       "Read what the agent that wrote this version recorded while it worked: the ask, its steps and decisions, the commands it says it ran and what it says they printed, and its doubts. It is the author's own account, not a fact: compare it with the diff and with the checks.",
-    input_schema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: {} },
+    run: (cx) => readTrace(cx),
   },
   {
     name: "read_checks",
     description:
       "Read the checks that ran on this version's commit: each one's name and state, and for a failed Infrawrench CI job the end of its log. This is what actually ran, as opposed to what anyone says ran.",
-    input_schema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: {} },
+    run: (cx) => readChecks(cx),
   },
   {
     name: "read_terraform_plan",
     description:
       "Read the Terraform plans made for this branch's head: per workspace, how many resources would be added, changed, replaced and destroyed, and each resource with the attributes that change.",
-    input_schema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: {} },
+    run: (cx) => readTerraformPlan(cx),
   },
   {
     name: "list_findings",
     description:
       "List what has already been found on this branch by every reviewer: open findings, fixed ones, and ones a person dismissed, with the reason they gave. Read it before reporting, so nothing is reported twice and nothing a person dismissed is raised again.",
-    input_schema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: {} },
+    run: (cx) => listKnownFindings(cx),
   },
   {
     name: "recheck_finding",
     description:
       "Say whether one of your own open findings from an earlier version still holds on this one. `fixed` when this version resolves it. `still_present` when it does not; give its lines as they are now if they moved.",
-    input_schema: {
+    inputSchema: {
       type: "object",
       properties: {
         finding_id: { type: "string" },
@@ -156,12 +197,13 @@ export const REVIEW_TOOLS: Anthropic.Tool[] = [
       },
       required: ["finding_id", "verdict"],
     },
+    run: (cx, _state, input) => recheckFinding(cx, input),
   },
   {
     name: "report_finding",
     description:
       "Record one finding. `must_fix`: the change is wrong or unsafe to merge as it is. `should_fix`: worth changing, not a reason to hold the merge. `note`: something the reviewer should know. Anchor it to the lines of the new file it is about (`path`, `start_line`, `end_line`) or leave them out for a finding about the change as a whole. `evidence` is how you know: the code that shows it (`code`), a command that reproduces it (`command`), a test (`test`), a failing check and its log line (`ci`), or a document (`reference`). A `must_fix` needs evidence. A finding without evidence is shown to people folded, as a question.",
-    input_schema: {
+    inputSchema: {
       type: "object",
       properties: {
         severity: { type: "string", enum: [...SEVERITIES] },
@@ -198,6 +240,7 @@ export const REVIEW_TOOLS: Anthropic.Tool[] = [
       },
       required: ["severity", "title", "body"],
     },
+    run: (cx, state, input) => reportFinding(cx, state, input),
   },
 ];
 
@@ -205,22 +248,22 @@ export const REVIEW_TOOLS: Anthropic.Tool[] = [
 // Reading inputs. A model's tool input is unvalidated JSON.
 // ---------------------------------------------------------------------------
 
-type Input = Record<string, unknown>;
+type Input = ToolInput;
 
-const text = (input: Input, key: string): string | undefined => {
+export const text = (input: Input, key: string): string | undefined => {
   const value = input[key];
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") throw new ToolRefusal(`\`${key}\` must be a string`);
   return value;
 };
 
-const requiredText = (input: Input, key: string): string => {
+export const requiredText = (input: Input, key: string): string => {
   const value = text(input, key);
   if (value === undefined || value.trim() === "") throw new ToolRefusal(`\`${key}\` is needed`);
   return value;
 };
 
-const line = (input: Input, key: string): number | undefined => {
+export const line = (input: Input, key: string): number | undefined => {
   const value = input[key];
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
@@ -229,14 +272,14 @@ const line = (input: Input, key: string): number | undefined => {
   return value;
 };
 
-const flag = (input: Input, key: string): boolean | undefined => {
+export const flag = (input: Input, key: string): boolean | undefined => {
   const value = input[key];
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "boolean") throw new ToolRefusal(`\`${key}\` must be true or false`);
   return value;
 };
 
-const oneOf = <T extends string>(input: Input, key: string, values: readonly T[]): T => {
+export const oneOf = <T extends string>(input: Input, key: string, values: readonly T[]): T => {
   const value = input[key];
   if (typeof value !== "string" || !(values as readonly string[]).includes(value)) {
     throw new ToolRefusal(`\`${key}\` must be one of ${values.join(", ")}`);
@@ -245,13 +288,13 @@ const oneOf = <T extends string>(input: Input, key: string, values: readonly T[]
 };
 
 /** A path as the storage names it: no leading slash, no way out of the tree. */
-const cleanPath = (path: string): string => {
+export const cleanPath = (path: string): string => {
   const cleaned = path.replace(/^\.?\/+/, "").replace(/\/+$/, "");
   if (cleaned.split("/").includes("..")) throw new ToolRefusal("A path cannot contain `..`");
   return cleaned;
 };
 
-const bounded = (value: string, limit: number): string =>
+export const bounded = (value: string, limit: number): string =>
   value.length > limit
     ? `${value.slice(0, limit)}\n[cut here: ${value.length - limit} more characters. Ask for less at a time.]`
     : value;
@@ -315,9 +358,14 @@ const readDiff = async (cx: ReviewerContext, input: Input): Promise<string> => {
   return `${head}\n${renderDiff(answer.diff)}`;
 };
 
-const readFile = async (cx: ReviewerContext, input: Input): Promise<string> => {
+/** A file at a commit, with line numbers. What `read_file` answers, for whoever holds a reader and a commit. */
+export const readFileAt = async (
+  reader: Pick<RepoReader, "blob">,
+  commitOid: string,
+  input: Input,
+): Promise<string> => {
   const path = cleanPath(requiredText(input, "path"));
-  const blob = await cx.reader.blob({ ref: cx.version.tipOid, path, lastCommit: false });
+  const blob = await reader.blob({ ref: commitOid, path, lastCommit: false });
   if (blob.binary) return `${path} is a binary file of ${blob.size} bytes.`;
   if (blob.text === null || blob.text === undefined) {
     return `${path} is ${blob.size} bytes, too large to read here.`;
@@ -331,12 +379,23 @@ const readFile = async (cx: ReviewerContext, input: Input): Promise<string> => {
     end < lines.length || blob.truncated
       ? `\n[lines ${start} to ${end} of ${blob.truncated ? "more than " : ""}${lines.length}]`
       : "";
-  return `${path} at ${cx.version.tipOid.slice(0, 12)}\n${shown.join("\n")}${more}`;
+  return `${path} at ${commitOid.slice(0, 12)}\n${shown.join("\n")}${more}`;
 };
 
-const listDirectory = async (cx: ReviewerContext, input: Input): Promise<string> => {
+const readFile = async (cx: ReviewerContext, input: Input): Promise<string> => {
+  // What the model got wrong is said before anything of the version is read.
+  requiredText(input, "path");
+  return readFileAt(cx.reader, cx.version.tipOid, input);
+};
+
+/** A directory at a commit. What `list_directory` answers. */
+export const listDirectoryAt = async (
+  reader: Pick<RepoReader, "tree">,
+  commitOid: string,
+  input: Input,
+): Promise<string> => {
   const path = cleanPath(text(input, "path") ?? "");
-  const listing = await cx.reader.tree({ ref: cx.version.tipOid, path, lastCommits: false });
+  const listing = await reader.tree({ ref: commitOid, path, lastCommits: false });
   const entries = listing.entries.map((entry) =>
     entry.type === "tree"
       ? `${entry.name}/`
@@ -348,6 +407,9 @@ const listDirectory = async (cx: ReviewerContext, input: Input): Promise<string>
     ...(listing.truncated ? ["[more entries than are listed]"] : []),
   ].join("\n");
 };
+
+const listDirectory = (cx: ReviewerContext, input: Input): Promise<string> =>
+  listDirectoryAt(cx.reader, cx.version.tipOid, input);
 
 const readTrace = async (cx: ReviewerContext): Promise<string> => {
   const entries = await traceEntriesOfVersion(cx.version.id, 200);
@@ -528,16 +590,56 @@ const recheckFinding = async (cx: ReviewerContext, input: Input): Promise<string
   return `Still open, now seen on version ${cx.version.number}.`;
 };
 
-const reportFinding = async (
-  cx: ReviewerContext,
-  state: ReviewerState,
-  input: Input,
-): Promise<string> => {
+/** Refuses once a reviewer has recorded as many findings as one review records. */
+export const refuseOverLimit = (cx: ReviewerContext, state: ReviewerState): void => {
   if (state.raised >= cx.limits.maxFindingsPerReviewer) {
     throw new ToolRefusal(
       `You have recorded ${state.raised} findings, which is the most one review records. Stop here.`,
     );
   }
+};
+
+/**
+ * Writes one finding under the reviewer's own name and answers what the
+ * model is told of it. Every tool that records a finding ends here, so the
+ * limit, the masking (`recordFindings`), a person's dismissal and what goes
+ * back to the authoring agent are the same whichever tool was called.
+ */
+export const recordReviewerFinding = async (
+  cx: ReviewerContext,
+  state: ReviewerState,
+  finding: FindingInput,
+): Promise<string> => {
+  refuseOverLimit(cx, state);
+  const [written] = await recordFindings(
+    {
+      repositoryId: cx.found.pull.repositoryId,
+      pullRequestId: cx.found.pull.issueId,
+      version: cx.version,
+      runId: cx.runId,
+    },
+    cx.kind,
+    [finding],
+  );
+  const { row, outcome } = written!;
+  if (outcome === "dismissed") {
+    return `A person dismissed this finding (${row.dismissalReason ?? "no reason given"}). It stays dismissed and is not raised again.`;
+  }
+  state.raised++;
+  state.written.push({ row, outcome });
+  return outcome === "raised"
+    ? `Recorded as ${row.id}.`
+    : outcome === "reopened"
+      ? `This was marked fixed before and is open again as ${row.id}.`
+      : `Already known as ${row.id}: updated, and seen on version ${cx.version.number}.`;
+};
+
+const reportFinding = async (
+  cx: ReviewerContext,
+  state: ReviewerState,
+  input: Input,
+): Promise<string> => {
+  refuseOverLimit(cx, state);
   const severity = oneOf(input, "severity", SEVERITIES);
   const title = requiredText(input, "title");
   const rawPath = text(input, "path");
@@ -561,40 +663,53 @@ const reportFinding = async (
     );
   }
   const side = input["side"] === undefined ? undefined : oneOf(input, "side", ["LEFT", "RIGHT"]);
-  const [written] = await recordFindings(
-    {
-      repositoryId: cx.found.pull.repositoryId,
-      pullRequestId: cx.found.pull.issueId,
-      version: cx.version,
-      runId: cx.runId,
-    },
-    cx.kind,
-    [
-      {
-        severity,
-        title,
-        body: text(input, "body") ?? "",
-        path,
-        side,
-        startLine: line(input, "start_line"),
-        endLine: line(input, "end_line"),
-        needsCode: flag(input, "needs_code"),
-        evidence,
-        fingerprint: await fingerprintOf(cx.kind, path, title),
-      },
-    ],
-  );
-  const { row, outcome } = written!;
-  if (outcome === "dismissed") {
-    return `A person dismissed this finding (${row.dismissalReason ?? "no reason given"}). It stays dismissed and is not raised again.`;
+  return recordReviewerFinding(cx, state, {
+    severity,
+    title,
+    body: text(input, "body") ?? "",
+    path,
+    side,
+    startLine: line(input, "start_line"),
+    endLine: line(input, "end_line"),
+    needsCode: flag(input, "needs_code"),
+    evidence,
+    fingerprint: await fingerprintOf(cx.kind, path, title),
+  });
+};
+
+/** The tools as the Messages API takes them. */
+export const toolDefinitions = (tools: readonly ReviewTool[]): Anthropic.Tool[] =>
+  tools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    input_schema: tool.inputSchema,
+  }));
+
+/** The shared set as the Messages API takes it: what a reviewer with no tools of its own is given. */
+export const REVIEW_TOOLS: Anthropic.Tool[] = toolDefinitions(SHARED_REVIEW_TOOLS);
+
+/**
+ * One reviewer's tools: the shared set, less what its point leaves out, then
+ * its point's own. A name is one tool, so a point that reuses a shared name
+ * is a mistake found at the first run and not a tool that quietly never
+ * runs; so is leaving out a name the shared set does not have.
+ */
+export const reviewToolsOf = (
+  own: readonly ReviewTool[] = [],
+  without: readonly string[] = [],
+): readonly ReviewTool[] => {
+  for (const name of without) {
+    if (!SHARED_REVIEW_TOOLS.some((tool) => tool.name === name)) {
+      throw new Error(`There is no shared review tool called ${name} to leave out`);
+    }
   }
-  state.raised++;
-  state.written.push({ row, outcome });
-  return outcome === "raised"
-    ? `Recorded as ${row.id}.`
-    : outcome === "reopened"
-      ? `This was marked fixed before and is open again as ${row.id}.`
-      : `Already known as ${row.id}: updated, and seen on version ${cx.version.number}.`;
+  const tools = [...SHARED_REVIEW_TOOLS.filter((tool) => !without.includes(tool.name)), ...own];
+  const seen = new Set<string>();
+  for (const tool of tools) {
+    if (seen.has(tool.name)) throw new Error(`Two review tools are called ${tool.name}`);
+    seen.add(tool.name);
+  }
+  return tools;
 };
 
 /**
@@ -608,34 +723,29 @@ export const runTool = async (
   name: string,
   input: unknown,
 ): Promise<{ readonly content: string; readonly isError: boolean }> => {
-  const args: Input =
-    typeof input === "object" && input !== null && !Array.isArray(input) ? (input as Input) : {};
+  const args = toolInput(input);
+  return answerTool(cx.limits.toolResultChars, async () => {
+    const tool = cx.tools.find((candidate) => candidate.name === name);
+    if (!tool) throw new ToolRefusal(`There is no tool called ${name}`);
+    return tool.run(cx, state, args);
+  });
+};
+
+/** A tool call's input as an object, whatever the model sent. */
+export const toolInput = (input: unknown): ToolInput =>
+  typeof input === "object" && input !== null && !Array.isArray(input) ? (input as Input) : {};
+
+/**
+ * Runs a tool's work and answers the text of its `tool_result`, bounded,
+ * and whether it is a refusal: what the model got wrong ({@link ToolRefusal})
+ * and what the storage refused are the model's to read; anything else goes up.
+ */
+export const answerTool = async (
+  limit: number,
+  run: () => Promise<string>,
+): Promise<{ readonly content: string; readonly isError: boolean }> => {
   try {
-    const content = await (async () => {
-      switch (name) {
-        case "read_diff":
-          return readDiff(cx, args);
-        case "read_file":
-          return readFile(cx, args);
-        case "list_directory":
-          return listDirectory(cx, args);
-        case "read_trace":
-          return readTrace(cx);
-        case "read_checks":
-          return readChecks(cx);
-        case "read_terraform_plan":
-          return readTerraformPlan(cx);
-        case "list_findings":
-          return listKnownFindings(cx);
-        case "recheck_finding":
-          return recheckFinding(cx, args);
-        case "report_finding":
-          return reportFinding(cx, state, args);
-        default:
-          throw new ToolRefusal(`There is no tool called ${name}`);
-      }
-    })();
-    return { content: bounded(content, cx.limits.toolResultChars), isError: false };
+    return { content: bounded(await run(), limit), isError: false };
   } catch (error) {
     if (error instanceof ToolRefusal) return { content: error.message, isError: true };
     if (error instanceof RepoReaderError) {

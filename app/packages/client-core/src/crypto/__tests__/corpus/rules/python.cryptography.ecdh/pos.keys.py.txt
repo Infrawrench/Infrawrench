@@ -1,0 +1,2 @@
+from cryptography.hazmat.primitives.asymmetric import ec
+shared = key.exchange(ec.ECDH(), peer)

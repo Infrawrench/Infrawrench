@@ -145,7 +145,7 @@ export const KafkaClusterResourceType = rt({
   ],
   outputs: [
     o("clusterId", "Cluster ID"),
-    o("bootstrapServers", "Bootstrap Servers"),
+    o("bootstrapServers", "Bootstrap Servers", { crypto: { role: "endpoint" } }),
     o("restEndpoint", "REST Endpoint"),
     o("connectionString", "Kafka Connection URL", { sensitive: true, hidden: true }),
   ],
@@ -301,7 +301,10 @@ export const KsqlClusterResourceType = rt({
     f("ksqlId", "ksqlDB Cluster ID", { required: false, editable: false }),
     f("createdAt", "Created", { showcase: true, required: false, editable: false }),
   ],
-  outputs: [o("ksqlId", "ksqlDB Cluster ID"), o("endpoint", "Endpoint")],
+  outputs: [
+    o("ksqlId", "ksqlDB Cluster ID"),
+    o("endpoint", "Endpoint", { crypto: { role: "endpoint" } }),
+  ],
   dependsOn: [{ fieldKey: "kafkaClusterId", targetTypeId: "kafka-cluster", label: "reads from" }],
   supportsDelete: true,
   supportsMetrics: true,
@@ -334,7 +337,10 @@ export const SchemaRegistryResourceType = rt({
     f("environmentId", "Environment ID", { required: false, editable: false }),
     f("registryId", "Schema Registry ID", { required: false, editable: false }),
   ],
-  outputs: [o("registryId", "Schema Registry ID"), o("endpoint", "Endpoint")],
+  outputs: [
+    o("registryId", "Schema Registry ID"),
+    o("endpoint", "Endpoint", { crypto: { role: "endpoint" } }),
+  ],
   supportsMetrics: true,
   // "Schemas" charts `io.confluent.kafka.schema_registry/schema_count`. The
   // Advanced package enforces a default cap of 20,000 schemas (every version,

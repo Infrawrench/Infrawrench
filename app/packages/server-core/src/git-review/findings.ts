@@ -22,6 +22,10 @@
  *   pull request): writing one that is already there updates it, reopens it
  *   when it was fixed, and leaves it alone when a person dismissed it. That
  *   is how a dismissal is remembered.
+ * - **`static:<check>` is the forge's static checks'** (its worker's
+ *   `static-checks/`), as `ci:` is CI's: written here like any finding, and
+ *   fixed by what a run no longer reports on the files it read
+ *   ({@link markUnreportedFixed}).
  * - **A must-fix finding on an agent's branch goes back to the agent** as a
  *   queued instruction, when it is raised and when it comes back after
  *   having been fixed. Not when it is merely seen again: the agent already
@@ -284,6 +288,38 @@ export const markOthersFixed = async (
         eq(gitReviewFindings.status, "open"),
         sql`${gitReviewFindings.lastSeenVersionNumber} <= ${versionNumber}`,
         seenIds.length > 0 ? notInArray(gitReviewFindings.id, [...seenIds]) : undefined,
+      ),
+    )
+    .returning();
+
+/**
+ * {@link markOthersFixed} for a reviewer that is complete only for what it
+ * read (a static check, `static:<check>`): a finding on one of `unreadPaths`
+ * is left open, since a file the run could not read says nothing about
+ * whether its finding still stands. Everything else of the reviewer's that
+ * is open, was last seen on this version or before and is not among
+ * `seenIds` is fixed in it.
+ */
+export const markUnreportedFixed = async (input: {
+  readonly pullRequestId: string;
+  readonly reviewerKind: string;
+  readonly versionNumber: number;
+  readonly seenIds: readonly string[];
+  readonly unreadPaths: readonly string[];
+}): Promise<FindingRow[]> =>
+  db
+    .update(gitReviewFindings)
+    .set({ status: "fixed", fixedInVersionNumber: input.versionNumber, updatedAt: new Date() })
+    .where(
+      and(
+        eq(gitReviewFindings.pullRequestId, input.pullRequestId),
+        eq(gitReviewFindings.reviewerKind, input.reviewerKind),
+        eq(gitReviewFindings.status, "open"),
+        sql`${gitReviewFindings.lastSeenVersionNumber} <= ${input.versionNumber}`,
+        input.seenIds.length > 0 ? notInArray(gitReviewFindings.id, [...input.seenIds]) : undefined,
+        input.unreadPaths.length > 0
+          ? sql`(${gitReviewFindings.path} is null or ${notInArray(gitReviewFindings.path, [...input.unreadPaths])})`
+          : undefined,
       ),
     )
     .returning();

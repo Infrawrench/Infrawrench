@@ -325,6 +325,7 @@ const TAB_KINDS = [
   "changes",
   "expiring",
   "posture",
+  "crypto",
   "vulnerabilities",
   "compliance",
   "access-review",

@@ -33,7 +33,13 @@ export const SOC2_FRAMEWORK: ComplianceFrameworkDefinition = {
       id: "CC6.1",
       title: "Logical access security protects information assets",
       group: CC6,
-      sources: ["access-review", "posture", "session-recordings", "leaked-credentials"],
+      sources: [
+        "access-review",
+        "posture",
+        "session-recordings",
+        "leaked-credentials",
+        "crypto-inventory",
+      ],
     },
     {
       id: "CC6.2",
@@ -57,7 +63,7 @@ export const SOC2_FRAMEWORK: ComplianceFrameworkDefinition = {
       id: "CC6.7",
       title: "Data in transit and at rest is restricted and protected",
       group: CC6,
-      sources: ["posture"],
+      sources: ["posture", "crypto-inventory"],
     },
     {
       id: "CC6.8",

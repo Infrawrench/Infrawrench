@@ -1,0 +1,5 @@
+package main
+import "golang.org/x/crypto/ssh"
+// var config = ssh.Config{
+// KeyExchanges: []string{"curve25519-sha256", "ecdh-sha2-nistp256"},
+// }

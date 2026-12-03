@@ -6,7 +6,7 @@ export const OpenSearchClusterResourceType = rt({
   description:
     "An OpenSearch (or Elasticsearch-compatible) cluster: browse indices, run searches, manage snapshots, aliases, data streams and lifecycle policies",
   fields: [
-    f("endpoint", "Endpoint"),
+    f("endpoint", "Endpoint", { crypto: { role: "endpoint" } }),
     f("version", "Version", { showcase: true, required: false }),
     f("clusterName", "Cluster Name", { required: false }),
     f("distribution", "Distribution", { required: false }),

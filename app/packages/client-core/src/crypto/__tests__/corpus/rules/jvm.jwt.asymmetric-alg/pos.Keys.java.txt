@@ -1,0 +1,2 @@
+import io.jsonwebtoken.SignatureAlgorithm;
+class Keys { Object alg = SignatureAlgorithm.RS256; }

@@ -185,7 +185,12 @@ describe.skipIf(!configured)("versions of a branch, against a real Postgres", ()
       mustFixBlocksMerge: true,
       conflictsToAgent: true,
       ciFailuresToAgent: true,
-      availableReviewerKinds: ["general", "security", "tests", "terraform", "intent"],
+      availableReviewerKinds: ["general", "security", "tests", "terraform", "intent", "crypto"],
+      // Static checks are on for a repository that chose nothing, whatever review agents are.
+      staticChecks: ["crypto"],
+      availableStaticChecks: ["crypto"],
+      staticCheckOptions: { crypto: { newClassicalSeverity: "should-fix" } },
+      reviewPointOptions: { crypto: { assessInventory: true } },
     });
     const changed = await world.call("PATCH", `${repo}/review-settings`, {
       as: alice,

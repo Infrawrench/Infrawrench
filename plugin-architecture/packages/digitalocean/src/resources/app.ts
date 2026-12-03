@@ -30,7 +30,10 @@ export const AppResourceType = rt({
     f("tierSlug", "Tier", { required: false }),
     f("createdAt", "Created At", { showcase: true, required: false }),
   ],
-  outputs: [o("liveUrl", "Live URL"), o("defaultIngress", "Default Ingress")],
+  outputs: [
+    o("liveUrl", "Live URL", { crypto: { role: "endpoint" } }),
+    o("defaultIngress", "Default Ingress", { crypto: { role: "endpoint" } }),
+  ],
   parentTypeId: "project",
   showInSidebar: true,
   supportsMetrics: true,

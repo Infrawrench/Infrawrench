@@ -146,6 +146,30 @@ describe("GitApi", () => {
     expect(allowed).toContain("repositories.delete");
   });
 
+  it("reads a cryptography inventory with read and changes it with write", () => {
+    const gate = (id: string) => {
+      const found = endpoints.find((e) => `${e.group}.${e.name}` === id);
+      expect(found, id).toBeDefined();
+      return found!;
+    };
+    for (const name of ["get", "listAssets", "cbom"]) {
+      const e = gate(`crypto.${name}`);
+      expect(e.method).toBe("GET");
+      expect(Context.get(e.annotations, RequiredAccess), name).toBe("read");
+    }
+    // Asking a model to assess the inventory spends the organisation's AI pool: `write`, like a scan.
+    for (const name of ["scan", "assess", "dismiss", "restore"]) {
+      const e = gate(`crypto.${name}`);
+      expect(e.method).not.toBe("GET");
+      expect(Context.get(e.annotations, RequiredAccess), name).toBe("write");
+    }
+    // The list across a namespace is for someone signed in: it is not an open read.
+    const list = gate("cryptoLists.listForNamespace");
+    expect(Context.get(list.annotations, RequiresUser)).toBe(true);
+    expect(OPEN.has("cryptoLists.listForNamespace")).toBe(false);
+    expect(OPEN.size).toBe(6);
+  });
+
   it("only documents a handler gate beside an enforced one", () => {
     for (const e of endpoints) {
       if (Context.get(e.annotations, HandlerGate) === undefined) continue;

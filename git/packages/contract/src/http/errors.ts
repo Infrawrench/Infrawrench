@@ -132,6 +132,10 @@ export const ERROR_CODES = [
   "issue_not_found",
   "issue_closed",
   "secret_files_pending",
+  "no_scan",
+  "static_check_off",
+  "review_agents_off",
+  "ai_unavailable",
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

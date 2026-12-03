@@ -159,6 +159,11 @@ vi.mock("../vulnerabilities", () => ({
     { name: "vu1", title: "VU1", description: "", inputSchema: {}, risk: "read", handler: vi.fn() },
   ],
 }));
+vi.mock("../crypto", () => ({
+  cryptoTools: () => [
+    { name: "cr1", title: "CR1", description: "", inputSchema: {}, risk: "read", handler: vi.fn() },
+  ],
+}));
 vi.mock("../ci", () => ({
   ciTools: () => [
     { name: "ci1", title: "CI1", description: "", inputSchema: {}, risk: "read", handler: vi.fn() },

@@ -8,13 +8,13 @@ Connect an AWS account to browse, create and manage the services most teams use 
 
 ## What you can manage
 
-- **Compute**: EC2 instances, Auto Scaling Groups, Lambda functions, ECS services.
+- **Compute**: EC2 instances, EC2 key pairs, Auto Scaling Groups, Lambda functions, ECS services.
 - **Kubernetes**: EKS clusters (links to the [Kubernetes plugin](./kubernetes.md) for pod-level access).
 - **Databases**: RDS (Postgres, MySQL, MariaDB, SQL Server, Oracle), Aurora, DocumentDB, Neptune, Redshift, DynamoDB, ElastiCache node-based clusters (Valkey, Redis OSS, Memcached), ElastiCache Serverless caches, OpenSearch Service domains, DB subnet groups.
-- **Storage**: S3 buckets, EBS volumes, EFS file systems.
-- **Networking**: VPC, Subnets, Security Groups, Internet and NAT Gateways, Elastic IPs, Load Balancers (Application, Network, Gateway and Classic), API Gateway, CloudFront.
+- **Storage**: S3 buckets, EBS volumes, EFS file systems, Transfer Family servers.
+- **Networking**: VPC, Subnets, Security Groups, Internet and NAT Gateways, Elastic IPs, Load Balancers (Application, Network, Gateway and Classic), API Gateway APIs and custom domain names, CloudFront.
 - **Messaging**: SQS, SNS.
-- **Secrets and identity**: Secrets Manager, IAM users, roles and policies, KMS keys.
+- **Secrets and identity**: Secrets Manager, IAM users, roles and policies, IAM server certificates, ACM certificates, customer managed KMS keys.
 - **CI/CD**: CodeBuild, CodePipeline, Step Functions, Glue, CloudFormation stacks.
 - **ML and AI**: SageMaker endpoints, Bedrock foundation models and inference profiles (chat playground and usage metrics).
 
@@ -83,6 +83,10 @@ The daily check makes CloudWatch metric requests, which AWS bills to your accoun
 - **Lambda metrics**: invocations, duration, errors, throttles, concurrency and provisioned-concurrency spillover, extension duration, dead-letter and destination delivery failures, async events received, aged and dropped, stream iterator age, Kafka offset lag, and invocations dropped by recursive loop detection. Series a function never emits are hidden.
 - **ECS service metrics**: running, desired and pending task counts, deployments, container restarts, network throughput and storage I/O when [Container Insights](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/ContainerInsights.html) is on for the cluster. Without it you get CPU and memory utilization only.
 - **Capacity runway**: tracks subnet IPv4 addresses in use, Auto Scaling desired capacity against max size, EKS nodes against node group maximums, SQS in-flight messages, Route 53 records per zone, metric filters per log group and WAF web ACL capacity units. For resources pinned to a dashboard it also tracks RDS storage against the allocated size (or the autoscaling maximum), the Aurora and Neptune cluster volume, DocumentDB volume, ElastiCache memory, Serverless cache data and ECPU rate against their limits, OpenSearch and Redshift disk, MSK broker disk, Amazon MQ store and memory, EFS I/O limit, EKS etcd size, and Lambda duration against the timeout.
+- **KMS keys**: every customer managed key with its alias, key spec, usage, state, key material origin and rotation status. **Edit** changes the description and turns automatic rotation on or off (`kms:UpdateKeyDescription`, `kms:EnableKeyRotation`, `kms:DisableKeyRotation`); AWS only rotates symmetric encryption keys. **Delete** schedules the key for deletion after the longest waiting period, 30 days (`kms:ScheduleKeyDeletion`), and you can cancel it from the AWS console until then. AWS managed keys (`aws/...`) aren't listed, since you can't change them.
+- **Transfer Family servers**: protocols, endpoint type, security policy, host key types and user count, with a Metrics tab for bytes and files in and out. **Edit** moves the server to another security policy (`transfer:UpdateServer`), picked from a list.
+- **API Gateway custom domain names**: the domain's endpoint type, certificate, status and TLS security policy. **Edit** changes the security policy (`apigateway:PATCH`). Moving from `TLS_1_0` or `TLS_1_2` to one of the `SecurityPolicy_` policies also sets the endpoint access mode to `BASIC`, which those policies need. Regional and private domains take the `SecurityPolicy_TLS13_` names and edge-optimized domains the `_EDGE` names. Custom domains aren't deleted from Infrawrench.
+- **EC2 key pairs and IAM server certificates**: listed with their key type or key algorithm, and deletable (`ec2:DeleteKeyPair`, `iam:DeleteServerCertificate`). Infrawrench never downloads a private key, and it reads a server certificate only to work out its key algorithm.
 - **Read-only manifest view** for most resources.
 
 ![DynamoDB detail page showing the Schema & indexes tab with a primary key section, an attribute definitions table, and the global secondary index pills with their build status](https://agent-assets.infrawrench.com/docs-screenshots/plugins/aws/dynamodb-schema-indexes.png)
@@ -264,3 +268,19 @@ The [dependency graph](../features/dependency-graph.md) draws your VPC wiring ex
 **DB subnet groups** are listed as their own resource. Aurora, DocumentDB and Neptune clusters link to their DB subnet group, which links to its VPC and each subnet it spans. Open the group to see every database that shares it.
 
 ![Dependency graph showing an Aurora cluster linked to a DB subnet group, which fans out to a VPC and two subnets](https://agent-assets.infrawrench.com/docs-screenshots/plugins/aws/dependency-graph-aurora-subnet-group.png)
+
+## Quantum readiness
+
+The quantum readiness inventory reads:
+
+- **Certificates**: the key algorithm of each ACM certificate and each IAM server certificate.
+- **KMS keys**: the key spec of each customer managed key. `ML_DSA_` and `ML_KEM_` keys are post-quantum, RSA and elliptic-curve keys are not, and symmetric and HMAC keys aren't affected.
+- **Load balancers**: the TLS security policies of each HTTPS and TLS listener, with the key exchange groups each policy offers, so a `-PQ-` policy shows its hybrid groups.
+- **CloudFront**: each distribution's viewer security policy. CloudFront offers hybrid post-quantum key exchange on TLS 1.3 under every policy, so there is no setting to turn on; the policy only decides which older protocols viewers may still use.
+- **API Gateway custom domain names**: the security policy. The policies with `PQ` in the name offer hybrid key exchange; `TLS_1_0`, `TLS_1_2` and the other policies are read as classical only.
+- **Transfer Family servers**: the security policy as its SSH key exchange list for SFTP (the 2025 policies put three hybrid ML-KEM exchanges first; older ones, including the default `TransferSecurityPolicy-2024-01`, have none) and as its TLS suites for FTPS, plus the server's host key types. Host keys are RSA, ECDSA or Ed25519; AWS has no post-quantum host key type.
+- **EC2 key pairs**: the key type, `rsa` or `ed25519`. AWS doesn't report the size of an RSA key pair.
+
+Load balancer, CloudFront, API Gateway, App Runner and EKS hostnames and API Gateway custom domain names are listed as endpoints, and EC2 public DNS names and public SFTP servers as SSH endpoints.
+
+Some of this costs extra reads: one `DescribeListeners` call per load balancer, one `DescribeKey` per customer managed KMS key (plus `GetKeyRotationStatus` for symmetric keys), one `GetServerCertificate` per IAM server certificate, and one `DescribeServer` and one `ListHostKeys` per Transfer Family server. The policy template under **Check your permissions** includes them: `kms:ListKeys`, `kms:ListAliases`, `kms:DescribeKey`, `kms:GetKeyRotationStatus`, `iam:ListServerCertificates`, `iam:GetServerCertificate`, `transfer:ListServers`, `transfer:DescribeServer` and `transfer:ListHostKeys`. If you connected before these were added, copy the template again. A key whose key policy doesn't let your IAM user describe it is left out.

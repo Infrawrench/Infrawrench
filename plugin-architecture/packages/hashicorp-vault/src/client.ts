@@ -37,6 +37,7 @@ import type {
   VaultPkiRole,
   VaultSealStatus,
   VaultTokenInfo,
+  VaultTransitKey,
 } from "./mappers.js";
 import {
   hyphenSerial,
@@ -50,6 +51,7 @@ import {
   mapPkiRole,
   mapPolicy,
   mapToken,
+  mapTransitKey,
   SEP,
   splitId,
   trimSlash,
@@ -96,6 +98,50 @@ const AUTH_METHODS = [
   { id: "cert", label: "TLS certificates" },
   { id: "okta", label: "Okta" },
   { id: "radius", label: "RADIUS" },
+];
+
+/**
+ * Transit key types a new key can have. The post-quantum ones need Vault
+ * Enterprise; a Community server refuses them with its own message.
+ * https://developer.hashicorp.com/vault/api-docs/secret/transit#create-key
+ */
+const TRANSIT_KEY_TYPES = [
+  { id: "aes256-gcm96", label: "AES-256-GCM", description: "Encryption (the default)" },
+  { id: "aes128-gcm96", label: "AES-128-GCM", description: "Encryption" },
+  { id: "chacha20-poly1305", label: "ChaCha20-Poly1305", description: "Encryption" },
+  { id: "ed25519", label: "Ed25519", description: "Signing" },
+  { id: "ecdsa-p256", label: "ECDSA P-256", description: "Signing" },
+  { id: "ecdsa-p384", label: "ECDSA P-384", description: "Signing" },
+  { id: "ecdsa-p521", label: "ECDSA P-521", description: "Signing" },
+  { id: "rsa-2048", label: "RSA 2048", description: "Signing and encryption" },
+  { id: "rsa-3072", label: "RSA 3072", description: "Signing and encryption" },
+  { id: "rsa-4096", label: "RSA 4096", description: "Signing and encryption" },
+  { id: "hmac", label: "HMAC", description: "HMAC generation and verification" },
+  { id: "ml-dsa", label: "ML-DSA", description: "Post-quantum signing (Enterprise)" },
+  { id: "slh-dsa", label: "SLH-DSA", description: "Post-quantum signing (Enterprise)" },
+  {
+    id: "hybrid",
+    label: "Hybrid ML-DSA and elliptic curve",
+    description: "Signs with both a post-quantum and a classical key (Enterprise)",
+  },
+];
+
+const ML_DSA_SETS = [
+  { id: "44", label: "ML-DSA-44" },
+  { id: "65", label: "ML-DSA-65" },
+  { id: "87", label: "ML-DSA-87" },
+];
+
+const SLH_DSA_SETS = ["128s", "128f", "192s", "192f", "256s", "256f"].flatMap((set) => [
+  { id: `slh-dsa-sha2-${set}`, label: `SLH-DSA-SHA2-${set}` },
+  { id: `slh-dsa-shake-${set}`, label: `SLH-DSA-SHAKE-${set}` },
+]);
+
+const HYBRID_EC_TYPES = [
+  { id: "ecdsa-p256", label: "ECDSA P-256" },
+  { id: "ecdsa-p384", label: "ECDSA P-384" },
+  { id: "ecdsa-p521", label: "ECDSA P-521" },
+  { id: "ed25519", label: "Ed25519" },
 ];
 
 /**
@@ -332,6 +378,14 @@ export class VaultClient implements PluginClient {
     ).then((r) => r?.data ?? {});
   }
 
+  /** The `keys` map holds public keys for an asymmetric type; the mapper reads only creation times from it. */
+  private transitKey(mount: string, name: string): Promise<VaultTransitKey | undefined> {
+    return vaultFetch<{ data?: VaultTransitKey }>(
+      this.ctx,
+      `/${encodePath(mount)}/keys/${encodeURIComponent(name)}`,
+    ).then((r) => r?.data);
+  }
+
   private lease(id: string): Promise<VaultLease> {
     return vaultFetch<{ data?: VaultLease }>(this.ctx, "/sys/leases/lookup", {
       method: "PUT",
@@ -495,6 +549,27 @@ export class VaultClient implements PluginClient {
           },
         );
       }
+      case "vault-transit-key": {
+        // LIST gives names only, so the type costs one read a key.
+        const roots = (await this.mountsOfType("transit")).map((mount) => ({
+          mount,
+          path: `/${encodePath(mount)}/keys`,
+          idPrefix: `${accountId}:vault-transit-key:${mount}${SEP}`,
+        }));
+        const deadline = listDeadline();
+        return readWithinBudget(
+          await walkFolders(this.ctx, roots, deadline),
+          ({ root, key }) => `${root.idPrefix}${key}`,
+          deadline,
+          async ({ root, key }) =>
+            mapTransitKey(
+              accountId,
+              root.mount,
+              key,
+              await this.transitKey(root.mount, key).catch(detailAbsent),
+            ),
+        );
+      }
       case "vault-lease": {
         const deadline = listDeadline();
         const idPrefix = `${accountId}:vault-lease:`;
@@ -582,6 +657,12 @@ export class VaultClient implements PluginClient {
           return c.pem
             ? { ...r, resolvedOutputs: { ...r.resolvedOutputs, certificate: c.pem } }
             : r;
+        }
+        case "vault-transit-key": {
+          const { mount, rest } = splitId(id);
+          const key = await this.transitKey(mount, rest);
+          if (!key) throw notFound("transit key");
+          return mapTransitKey(accountId, mount, rest, key);
         }
         case "vault-lease":
           return mapLease(accountId, id, await this.lease(id));
@@ -1017,6 +1098,63 @@ export class VaultClient implements PluginClient {
               },
             ],
           };
+        case "vault-transit-key":
+          return {
+            fields: [
+              ...(await mountPicker("transit", "Transit engine")),
+              {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                placeholder: "orders",
+              },
+              {
+                key: "type",
+                label: "Type",
+                kind: "select",
+                required: true,
+                defaultValue: "aes256-gcm96",
+                options: TRANSIT_KEY_TYPES,
+                description: "Cannot be changed once the key exists.",
+              },
+              {
+                key: "mlDsaParameterSet",
+                label: "Parameter set",
+                kind: "select",
+                required: true,
+                defaultValue: "65",
+                options: ML_DSA_SETS,
+                showWhen: { fieldKey: "type", fieldValues: ["ml-dsa", "hybrid"] },
+              },
+              {
+                key: "slhDsaParameterSet",
+                label: "Parameter set",
+                kind: "select",
+                required: true,
+                defaultValue: "slh-dsa-sha2-128s",
+                options: SLH_DSA_SETS,
+                showWhen: { fieldKey: "type", fieldValue: "slh-dsa" },
+              },
+              {
+                key: "hybridKeyTypeEc",
+                label: "Elliptic curve algorithm",
+                kind: "select",
+                required: true,
+                defaultValue: "ecdsa-p256",
+                options: HYBRID_EC_TYPES,
+                showWhen: { fieldKey: "type", fieldValue: "hybrid" },
+              },
+              {
+                key: "autoRotatePeriod",
+                label: "Rotate automatically every",
+                kind: "text",
+                required: false,
+                placeholder: "720h",
+                description: "A duration of at least 1h. Leave empty for no automatic rotation.",
+              },
+            ],
+          };
         case "vault-audit-device":
           return {
             fields: [
@@ -1129,6 +1267,32 @@ export class VaultClient implements PluginClient {
           });
           return runPluginEffect(this.getResource(typeId, ref(`${mount}::${name}`), accountId));
         }
+        case "vault-transit-key": {
+          const name = text("name");
+          if (!mount || !name)
+            throw new Error("Vault plugin: pick a Transit engine and enter a name");
+          const type = text("type") || "aes256-gcm96";
+          await vaultFetch(this.ctx, `/${encodePath(mount)}/keys/${encodeURIComponent(name)}`, {
+            method: "POST",
+            body: {
+              type,
+              ...(type === "ml-dsa" || type === "hybrid"
+                ? { parameter_set: text("mlDsaParameterSet") || "65" }
+                : {}),
+              ...(type === "slh-dsa"
+                ? { parameter_set: text("slhDsaParameterSet") || "slh-dsa-sha2-128s" }
+                : {}),
+              ...(type === "hybrid"
+                ? {
+                    hybrid_key_type_pqc: "ml-dsa",
+                    hybrid_key_type_ec: text("hybridKeyTypeEc") || "ecdsa-p256",
+                  }
+                : {}),
+              ...(text("autoRotatePeriod") ? { auto_rotate_period: text("autoRotatePeriod") } : {}),
+            },
+          });
+          return runPluginEffect(this.getResource(typeId, ref(`${mount}::${name}`), accountId));
+        }
         case "vault-audit-device": {
           const type = text("type") || "file";
           const path = trimSlash(text("path")) || type;
@@ -1231,6 +1395,26 @@ export class VaultClient implements PluginClient {
           });
           break;
         }
+        case "vault-transit-key": {
+          const { mount, rest } = splitId(id);
+          const body: Record<string, unknown> = {};
+          if (has("minDecryptionVersion"))
+            body["min_decryption_version"] =
+              numberField(fields["minDecryptionVersion"], "Min decryption version") ?? 0;
+          if (has("minEncryptionVersion"))
+            body["min_encryption_version"] =
+              numberField(fields["minEncryptionVersion"], "Min encryption version") ?? 0;
+          if (has("deletionAllowed")) body["deletion_allowed"] = bool(fields["deletionAllowed"]);
+          if (has("autoRotatePeriod"))
+            body["auto_rotate_period"] =
+              numberField(fields["autoRotatePeriod"], "Auto-rotate period") ?? 0;
+          await vaultFetch(
+            this.ctx,
+            `/${encodePath(mount)}/keys/${encodeURIComponent(rest)}/config`,
+            { method: "POST", body },
+          );
+          break;
+        }
         default:
           throw new Error(`Vault plugin: "${typeId}" cannot be edited from Infrawrench`);
       }
@@ -1266,6 +1450,12 @@ export class VaultClient implements PluginClient {
         case "vault-pki-role": {
           const { mount, rest } = splitId(id);
           await del(`/${encodePath(mount)}/roles/${encodeURIComponent(rest)}`);
+          return;
+        }
+        case "vault-transit-key": {
+          // Vault refuses unless Deletion Allowed is on, and says so.
+          const { mount, rest } = splitId(id);
+          await del(`/${encodePath(mount)}/keys/${encodeURIComponent(rest)}`);
           return;
         }
         case "vault-lease":
@@ -1310,6 +1500,15 @@ export class VaultClient implements PluginClient {
             method: "POST",
             body: { serial_number: rest },
           });
+          return;
+        }
+        case "vault-transit-key:rotate": {
+          const { mount, rest } = splitId(id);
+          await vaultFetch(
+            this.ctx,
+            `/${encodePath(mount)}/keys/${encodeURIComponent(rest)}/rotate`,
+            { method: "POST" },
+          );
           return;
         }
         case "vault-lease:renew":

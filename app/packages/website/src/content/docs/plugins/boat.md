@@ -87,3 +87,7 @@ Use an API key with the `ci` preset: it can create sandboxes and read and delete
 - A sandbox's size only changes when it resumes or forks. Stop it and resume it on the new size.
 - boat shows a webhook's signing secret once. Infrawrench keeps it for webhooks created or rotated here.
 - boat doesn't publish a Terraform provider, so there's no Terraform export.
+
+## Quantum readiness
+
+Sandbox hostnames are listed as endpoints in the quantum readiness inventory.

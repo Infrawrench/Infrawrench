@@ -60,9 +60,31 @@ export function k8sApiForKind(kind: string): { plural: string; namespaced: boole
       return { plural: "resourcequotas", namespaced: true };
     case "LimitRange":
       return { plural: "limitranges", namespaced: true };
+    // cert-manager (cert-manager.io/v1), when its CRDs are installed.
+    case "Certificate":
+      return { plural: "certificates", namespaced: true };
+    case "Issuer":
+      return { plural: "issuers", namespaced: true };
+    case "ClusterIssuer":
+      return { plural: "clusterissuers", namespaced: false };
     default:
       return null;
   }
+}
+
+/** cert-manager's API group and version. Served only where its CRDs are installed. */
+export const CERT_MANAGER_API = "/apis/cert-manager.io/v1";
+
+/**
+ * Did this call fail because the API is not served? A CustomResourceDefinition
+ * that was never installed answers 404 (a JSON `Status` with reason
+ * `NotFound`) on its group, its version and every list path. The fetcher and
+ * the host driver word the failure differently, so match the status code or
+ * the reason wherever it appears, as `metrics-api.ts` does.
+ */
+export function isApiNotServed(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /\b404\b/.test(message) || /NotFound/i.test(message);
 }
 
 export function k8sKindForType(typeId: string): string {
@@ -89,6 +111,8 @@ export function k8sKindForType(typeId: string): string {
       return "Secret";
     case "k8s-namespace":
       return "Namespace";
+    case "k8s-certificate":
+      return "Certificate";
     default:
       return typeId;
   }
@@ -129,6 +153,8 @@ function k8sApiPath(typeId: string): {
       return { prefix: "/api/v1", plural: "secrets", namespaced: true };
     case "k8s-namespace":
       return { prefix: "/api/v1", plural: "namespaces", namespaced: false };
+    case "k8s-certificate":
+      return { prefix: CERT_MANAGER_API, plural: "certificates", namespaced: true };
     default:
       throw new Error(`Unknown resource type for manifest: ${typeId}`);
   }

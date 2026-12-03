@@ -1,0 +1,2 @@
+#include <openssl/rsa.h>
+int sign(void) { return RSA_sign(NID_sha256, digest, 32, sig, &siglen, rsa); }

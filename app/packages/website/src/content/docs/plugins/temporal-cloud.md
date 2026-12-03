@@ -49,3 +49,7 @@ Temporal Cloud only reports the latest minute, so history builds up while the na
 - You can't turn off API key authentication on a namespace with no mTLS CA certificate, since no client could connect.
 - [Export to Terraform](../features/terraform-export.md) writes `temporalio/temporalcloud` resources for namespaces, users, service accounts, Nexus endpoints and connectivity rules.
 - The Temporal status page feeds [provider status](../features/provider-status.md) by region.
+
+## Quantum readiness
+
+Namespace hostnames are listed as endpoints in the quantum readiness inventory.

@@ -1,0 +1,3 @@
+package main
+import "crypto/mlkem"
+var dk, _ = mlkem.GenerateKey768()

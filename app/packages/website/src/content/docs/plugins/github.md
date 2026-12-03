@@ -31,6 +31,8 @@ Each account covers one **organization** or one **enterprise**, and opens on its
   Each budget shows this month's spend against it. You can edit the amount, the stop-usage setting, the alerts and (for user budgets) the expiry, or delete it. Capacity runway tracks the month's spend against each budget that stops usage when reached.
 
 - **Cost centres** (enterprise accounts): each cost centre with its users, organizations, repositories and enterprise teams, and this month's spend. Create, rename and delete them, and edit the member lists to move members in or out.
+- **Deploy keys** (organization accounts): every SSH deploy key on the organization's repositories, with its repository, key type, read or write access, who added it, when it was last used and whether a policy has disabled it. A key that can push is flagged on the Posture tab, and keys older than a year show up as due for rotation. Delete a key to revoke it; adding one stays in the repository's settings on GitHub, since that needs the new public key.
+- **Member SSH keys** (organization accounts): the public SSH keys of each member, by key type and fingerprint. These are the keys GitHub publishes for every user. Members manage them in their own GitHub settings, so the list is read only.
 
 ![GitHub billing account page showing this month's net, gross and discount totals, the product and SKU table, and the premium requests by model table](https://agent-assets.infrawrench.com/docs-screenshots/plugins/github/billing-account.png)
 
@@ -43,6 +45,8 @@ On github.com, **Connect with GitHub** on the add-account form signs you in to G
 - Enterprise: Enterprise billing (read and write), for enterprise accounts
 
 You still need to be an organization owner or billing manager, and the App must be installed on the organization or enterprise whose bill you want to read. After you approve, the host is set to `github.com` and the **Organization or enterprise** picker lists the installations you can see (it's filled in for you when there's only one). Write permissions are only used when you act, for example deleting a cache, removing a seat or editing a budget.
+
+The App doesn't ask for repository Administration, so **Deploy keys** stays empty on an app connection. Use a token with that permission if you want them.
 
 On an enterprise, the connection covers billing, budgets and cost centres. GitHub doesn't allow app connections to read enterprise Copilot seats or larger runners, so those lists stay empty. Use a classic token if you need them.
 
@@ -80,8 +84,10 @@ A token works the same on web, desktop and local mode.
 | Codespaces             | Organization: Organization codespaces (write to stop and delete)            |
 | Secret scanning alerts | Repository: Secret scanning alerts (write to close alerts after a rotation) |
 | Dependabot alerts      | Repository: Dependabot alerts (read)                                        |
+| Deploy keys            | Repository: Administration (read; write to delete), Metadata (read)         |
+| Member SSH keys        | Organization: Members (read)                                                |
 
-A classic token works too, with `admin:org`, `manage_billing:copilot`, `repo` and `codespace` (plus `security_events` for Dependabot alerts).
+A classic token works too, with `admin:org`, `manage_billing:copilot`, `repo` and `codespace` (plus `security_events` for Dependabot alerts). Deploy keys are read only on repositories the token's owner administers.
 
 **For an enterprise**, use a classic token, because fine-grained tokens can't reach enterprise data. It needs `manage_billing:enterprise` (billing, budgets, cost centres), `manage_billing:copilot` or `read:enterprise` (Copilot seats and metrics), and `manage_runners:enterprise` (larger runners).
 
@@ -132,6 +138,14 @@ On top of the billing permissions, you need:
 If the token is refused, the account shows a permission gap with the steps above, not zero vulnerabilities.
 
 Findings belong to a **repository** (`owner/name`), not a running workload, so they appear in the vulnerability inventory without links to pods or functions. GitHub only reports the vulnerable range, not the installed version, so that column stays empty. Up to 100,000 open alerts are read per account, and past that the read fails and the alerts from the last read stay.
+
+## Quantum readiness
+
+The quantum readiness inventory reads the type of every deploy key and member SSH key (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`) from its public key. Only that first word is kept: the key itself is never stored. Every type GitHub's API documents today (RSA, ECDSA, Ed25519 and their security-key variants) is quantum-vulnerable.
+
+- Deploy keys are found in two steps: one request per hundred repositories asks which ones have a deploy key, and only those repositories are then read. A repository the token can't administer is skipped without failing the rest.
+- Up to 100 public keys are read per member.
+- GitHub has no API for an organization's SSH certificate authorities, so those aren't listed. Enterprise accounts list neither kind of key: add the organization as its own account.
 
 ## Tips and limits
 

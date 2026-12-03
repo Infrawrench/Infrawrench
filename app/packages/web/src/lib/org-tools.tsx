@@ -21,6 +21,7 @@ import {
   GraphIcon,
   ExpiryIcon,
   PostureIcon,
+  QuantumIcon,
   VulnerabilitiesIcon,
   ComplianceIcon,
   AccessReviewIcon,
@@ -173,6 +174,12 @@ export function useOrgTools(orgId: string | undefined): SidebarToolDef[] {
       label: gt("Posture"),
       icon: <PostureIcon />,
       onClick: () => void navigate({ to: "/org/$orgId/posture", params: { orgId: orgId! } }),
+    },
+    {
+      key: "crypto",
+      label: gt("Quantum readiness"),
+      icon: <QuantumIcon />,
+      onClick: () => void navigate({ to: "/org/$orgId/crypto", params: { orgId: orgId! } }),
     },
     {
       key: "vulnerabilities",

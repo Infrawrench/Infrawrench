@@ -20,6 +20,7 @@ import { LocalEnvironmentDiffHandlers } from "./handlers/local-environment-diff"
 import { LocalExpiringHandlers } from "./handlers/local-expiring";
 import { LocalExtendedSupportHandlers } from "./handlers/local-extended-support";
 import { LocalOrphansHandlers } from "./handlers/local-orphans";
+import { LocalCryptoHandlers } from "./handlers/local-crypto";
 import { LocalPostureHandlers } from "./handlers/local-posture";
 import { ShellCommandHandlers } from "./handlers/shell-command";
 import { SshHandlers } from "./handlers/ssh";
@@ -50,6 +51,7 @@ const DesktopRpcHandlers = Layer.mergeAll(
   LocalExtendedSupportHandlers,
   LocalOrphansHandlers,
   LocalPostureHandlers,
+  LocalCryptoHandlers,
   SshHandlers,
   CloudAuthHandlers,
   CloudChatHandlers,

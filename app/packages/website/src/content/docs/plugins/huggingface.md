@@ -94,3 +94,7 @@ Incidents from status.huggingface.co are matched to your resources: Hub and Git 
 - A job's command runs under `/bin/sh -c`, so type it as you would in a shell. Leave it empty to use the image's entrypoint.
 - Revoking a member token only removes its access to the organization. It keeps working for the owner's personal repositories.
 - Endpoint security levels match Hugging Face's `public`, `authenticated` (shown as Protected in Hugging Face's own console) and `private` (AWS PrivateLink).
+
+## Quantum readiness
+
+Inference Endpoint and Space hostnames are listed as endpoints in the quantum readiness inventory.

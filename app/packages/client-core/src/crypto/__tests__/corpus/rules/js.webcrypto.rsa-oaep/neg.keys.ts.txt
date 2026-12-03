@@ -1,0 +1,2 @@
+const subtle = globalThis.crypto.subtle;
+// const key = await subtle.generateKey({ name: "RSA-OAEP", modulusLength: 4096, publicExponent, hash: "SHA-256" }, true, ["encrypt"]);

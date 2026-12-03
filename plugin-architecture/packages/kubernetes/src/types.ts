@@ -267,6 +267,37 @@ export interface K8sIngress {
   status: { loadBalancer?: { ingress?: Array<{ ip?: string; hostname?: string }> } };
 }
 
+/** A cert-manager `Certificate` (`cert-manager.io/v1`). */
+export interface CertManagerCertificate {
+  metadata: K8sMeta;
+  spec?: {
+    commonName?: string;
+    dnsNames?: string[];
+    secretName?: string;
+    duration?: string;
+    renewBefore?: string;
+    isCA?: boolean;
+    issuerRef?: { name?: string; kind?: string; group?: string };
+    privateKey?: {
+      algorithm?: string;
+      size?: number;
+      rotationPolicy?: string;
+      encoding?: string;
+    };
+  };
+  status?: {
+    conditions?: Array<{ type?: string; status?: string; reason?: string; message?: string }>;
+    notBefore?: string;
+    notAfter?: string;
+    renewalTime?: string;
+  };
+}
+
+/** A cert-manager `Issuer` or `ClusterIssuer`, as far as a picker needs it. */
+export interface CertManagerIssuer {
+  metadata: K8sMeta;
+}
+
 export interface K8sConfigMap {
   metadata: K8sMeta;
   data?: Record<string, string>;

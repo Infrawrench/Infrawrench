@@ -20,6 +20,7 @@ Namespaced resources (create, view, edit, delete):
 - Secrets
 - Jobs
 - CronJobs
+- Certificates ([cert-manager](https://cert-manager.io) `cert-manager.io/v1`), on clusters where cert-manager is installed
 
 Cluster-scoped:
 
@@ -98,6 +99,7 @@ Workloads with no measurements read **unknown** instead of 0% and sort last. The
 - **Log tail** on pods, with follow and grep.
 - **Secret import** from other plugins (drag a cloud resource onto a cluster).
 - **Service picker on create**: when you create an Ingress (Backend Service) or a StatefulSet (Headless Service Name), pick an existing Service from a searchable list instead of typing its name. The list only shows Services in the namespace you picked.
+- **cert-manager Certificates**: each Certificate shows whether it's ready, its issuer, its DNS names, the Secret it writes to, when it expires and renews, and the private key it asks for. Certificates also appear on the [expiry radar](../features/expiry-radar.md). When you create one, pick the Issuer or ClusterIssuer from a list of the cluster's issuers and choose the key algorithm (RSA 2048 or 4096, ECDSA P-256 or P-384, Ed25519). An Issuer only signs certificates in its own namespace, so pick a ClusterIssuer or an Issuer in the certificate's namespace. To change a certificate afterwards, including its key algorithm, edit its manifest. A cluster without cert-manager simply lists no Certificates.
 - **Cost and efficiency in the pane**: namespaces are sorted by cost, and every pod, deployment, statefulset and daemonset shows its daily cost and efficiency. Badly over-requested workloads are flagged amber, and a banner calls out unattached volumes, claims that never bound and anything that couldn't be priced.
 
 ## Just-in-time access
@@ -169,7 +171,14 @@ Choosing the target checks the connection's permissions with access reviews and 
 - In the web app, terminals and port forwards go through Infrawrench's servers. Long sessions are fine, but heavy streaming over days (a continuous log tail, say) may reconnect.
 - **Through an SSH tunnel**: in the cloud app, a connection with an [SSH tunnel](../features/ssh-tunnels.md) reaches its cluster through it. The `server` of the cluster behind the tunnel is pointed at the tunnel and gets a `tls-server-name`, so its certificate is still checked, and the rest of the kubeconfig is left as it is. A connection reached that way can't be lent to CI jobs.
 - RBAC applies. If the kubeconfig has limited permissions, some resource types are hidden and some actions fail. Cost allocation needs `list` on nodes and pods cluster-wide. Without it the workload list still works, just without cost. Storage and load-balancer costs also need `list` on `persistentvolumeclaims` and `services`. Each works on its own, so a kubeconfig that can list pods but not PVCs still gets full compute costs, with storage shown as unavailable, not zero.
+- **Certificates need `list` on `certificates` in the `cert-manager.io` API group**, cluster-wide. Viewing or editing one needs `get` and `update`, creating one needs `create` plus `list` on `issuers` and `clusterissuers` for the issuer list, and deleting one needs `delete`. Without `list` the Certificates list reports the refusal; it doesn't show as empty.
 - **Network costs need `get` on `nodes/proxy`** or the cloud account's VPC flow logs. Without either, the cluster shows no network figures and says why. Nothing else is affected.
 - **How full a volume is isn't measured.** Storage is priced on provisioned size, which is what you're billed for.
 - **PersistentVolumeClaims and load balancers show up in cost, not the sidebar.** You'll find them in the cluster's cost tables and its **Storage & load balancers** tab, not as entries with their own detail pages.
 - Cost history starts the day you connect the account. There's one snapshot per day and nothing earlier.
+
+## Quantum readiness
+
+The quantum readiness inventory reads the public key algorithm of each TLS Secret's certificate (`tls.crt`). The private key (`tls.key`) is never read, and neither value is stored. Ingress hosts are listed as endpoints.
+
+Each cert-manager Certificate is listed with the private key its manifest asks for (`spec.privateKey`). A Certificate that names no algorithm gets RSA 2048, which is what cert-manager generates by default, and a missing size means 2048 for RSA and 256 for ECDSA. Only the Certificate object is read for this, never the Secret it writes to. `MLDSA` (ML-DSA, with size 44, 65 or 87 as the parameter set) is read as post-quantum. cert-manager has it on its main branch behind the `MLDSAPrivateKeys` feature gate and in no release yet, so released versions only issue RSA, ECDSA and Ed25519 keys. A Certificate's DNS names aren't probed as endpoints: the public ones are already listed on the Ingress they serve, and the rest are mostly names inside the cluster.

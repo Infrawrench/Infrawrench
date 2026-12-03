@@ -76,3 +76,7 @@ Scaleway projects feed [cost graphs & budgets](../features/cloud-costs.md) with 
 
 - The API key's IAM principal needs the **BillingReadOnly** permission set.
 - Costs only cover the account's default project, so organization-level discounts aren't included.
+
+## Quantum readiness
+
+Kapsule Cluster, Serverless Container and Serverless Function hostnames are listed as endpoints in the quantum readiness inventory.

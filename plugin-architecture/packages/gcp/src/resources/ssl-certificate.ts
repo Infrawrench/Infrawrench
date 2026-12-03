@@ -12,6 +12,12 @@ export const SslCertificateResourceType = rt({
     f("status", "Status", { showcase: true, required: false }),
     f("domains", "Domains", { required: false }),
     f("expireTime", "Expires", { showcase: true, required: false }),
+    f("keyAlgorithm", "Key Algorithm", {
+      required: false,
+      editable: false,
+      description: "Public key algorithm of the certificate, read from the certificate itself",
+      crypto: { role: "certificate-key" },
+    }),
   ],
   outputs: [o("dnsRecords", "DNS Records"), o("domains", "Domains")],
   expiryFields: [

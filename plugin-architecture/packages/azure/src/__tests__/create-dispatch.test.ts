@@ -120,6 +120,11 @@ const CASES: Array<{
     urlFragment: "Microsoft.KeyVault/vaults/v1",
   },
   {
+    typeId: "azure-key-vault-key",
+    fields: { vault: "rg1/v1", name: "k1", keyKind: "EC-P-384", protection: "software" },
+    urlFragment: "Microsoft.KeyVault/vaults/v1/keys/k1?api-version=2023-07-01",
+  },
+  {
     typeId: "azure-container-registry",
     fields: { ...BASE, name: "acr1" },
     urlFragment: "Microsoft.ContainerRegistry/registries/acr1",

@@ -1,4 +1,5 @@
 import { f, o, rt } from "@infrawrench/plugin-base";
+import { CLOUDFRONT_VIEWER_POLICY_GROUPS } from "../crypto-values.js";
 
 export const CloudFrontDistributionResourceType = rt({
   name: "CloudFront Distribution",
@@ -6,7 +7,18 @@ export const CloudFrontDistributionResourceType = rt({
   description: "An Amazon CloudFront CDN distribution",
   fields: [
     f("distributionId", "Distribution ID"),
-    f("domainName", "Domain Name"),
+    f("domainName", "Domain Name", { crypto: { role: "endpoint" } }),
+    f("aliases", "Alternate Domain Names", {
+      required: false,
+      description: "Comma-separated alternate domain names (CNAMEs) the distribution answers for",
+      crypto: { role: "endpoint" },
+    }),
+    f("minimumProtocolVersion", "Security Policy", {
+      required: false,
+      description:
+        "The viewer security policy. CloudFront offers hybrid post-quantum key exchange on TLS 1.3 under every policy; the policy decides which older protocols viewers may still use",
+      crypto: { role: "tls-policy", values: CLOUDFRONT_VIEWER_POLICY_GROUPS },
+    }),
     f("status", "Status", { showcase: true }),
     f("enabled", "Enabled", { kind: "boolean" }),
     f("comment", "Comment", { required: false }),

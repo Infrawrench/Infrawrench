@@ -453,6 +453,7 @@ function isKindNamespaced(kind: string): boolean {
     case "ClusterRole":
     case "ClusterRoleBinding":
     case "IngressClass":
+    case "ClusterIssuer":
       return false;
     default:
       return true;

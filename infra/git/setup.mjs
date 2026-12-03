@@ -261,8 +261,9 @@ const steps = {
   },
 
   /**
-   * The push event queue, the review queue and where a message goes after
-   * its retries. The consumers (batch size, retries, the dead letter queue)
+   * The push event queue, the review queue, the jobs queue, the static
+   * checks' queue and where a message goes after its retries. The list is
+   * read from the Worker's wrangler.jsonc, so a queue added there is made here. The consumers (batch size, retries, the dead letter queue)
    * are the Worker's wrangler.jsonc, attached by `wrangler deploy`; the
    * queues only have to exist by then.
    */

@@ -88,3 +88,7 @@ GitLab.com accounts report their subscription seats to Seats, which flags member
 - [Provider status](../features/provider-status.md) follows [status.gitlab.com](https://status.gitlab.com), which only covers GitLab.com.
 - [Export to Terraform](../features/terraform-export.md) writes `gitlabhq/gitlab` resources for groups, projects, variables, schedules, protected branches, deploy keys and tokens, environments, webhooks, releases and memberships, with variable values and public keys as Terraform variables.
 - Bastion egress allows `gitlab.com` and the host of a self-managed instance, as long as it resolves to public addresses.
+
+## Quantum readiness
+
+The quantum readiness inventory reads each deploy key's type (`ssh-ed25519`, `ssh-rsa`) from its public key. The key itself isn't stored.

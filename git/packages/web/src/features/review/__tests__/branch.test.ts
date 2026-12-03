@@ -11,6 +11,7 @@ import {
   defaultSelection,
   diffFrom,
   diffNotice,
+  groupFindings,
   instructionFor,
   isLive,
   lineKey,
@@ -21,6 +22,7 @@ import {
   seenOn,
   showsFindings,
   sortFindings,
+  staticCheckLabel,
 } from "../branch";
 
 const state = (fields: Partial<BranchPageState>): BranchPageState =>
@@ -229,6 +231,39 @@ describe("findings", () => {
       "fixed",
     ]);
     expect(openBySeverity(list)).toBe("1 must fix, 1 note");
+  });
+});
+
+describe("findings by source", () => {
+  it("keeps static checks, review agents and CI apart, in that order, each sorted", () => {
+    const groups = groupFindings([
+      finding({ id: "agent-note", reviewerKind: "general", severity: "note" }),
+      finding({ id: "ci", reviewerKind: "ci:lint/eslint" }),
+      finding({ id: "static-fixed", reviewerKind: "static:crypto", status: "fixed" }),
+      finding({ id: "agent-must", reviewerKind: "security", severity: "must_fix" }),
+      finding({ id: "static-open", reviewerKind: "static:crypto" }),
+      finding({ id: "own", reviewerKind: "licenses", severity: "note" }),
+    ]);
+    expect(groups.map((group) => [group.label, group.findings.map((item) => item.id)])).toEqual([
+      ["Static checks", ["static-open", "static-fixed"]],
+      ["Review agents", ["agent-must", "agent-note", "own"]],
+      ["CI", ["ci"]],
+    ]);
+  });
+
+  it("leaves out a source with nothing", () => {
+    expect(
+      groupFindings([finding({ reviewerKind: "static:crypto" })]).map((group) => group.source),
+    ).toEqual(["static"]);
+    expect(groupFindings([])).toEqual([]);
+  });
+
+  it("labels a static finding with its check, never a model", () => {
+    expect(staticCheckLabel("static:crypto")).toBe("Cryptography");
+    // A check a newer server runs is named as it is.
+    expect(staticCheckLabel("static:licenses")).toBe("licenses");
+    expect(staticCheckLabel("general")).toBeNull();
+    expect(staticCheckLabel("ci:lint/eslint")).toBeNull();
   });
 });
 

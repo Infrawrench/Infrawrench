@@ -543,4 +543,136 @@ describe("listSecrets", () => {
     });
     expect(secrets[1]!.fields["type"]).toBe("Opaque");
   });
+
+  it("reads a TLS secret's certificate key algorithm and nothing of its key", async () => {
+    // base64 of a self-signed P-256 certificate made for this test.
+    const crt =
+      "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJiRENDQVJLZ0F3SUJBZ0lVQ0gvOUxqN0l4THFrV1R0Q3pBVFZocXdLSHYwd0NnWUlLb1pJemowRUF3SXcKSERFYU1CZ0dBMVVFQXd3UmNESTFOaTVsZUdGdGNHeGxMblJsYzNRd0hoY05Nall4TWpBek1UUXpOak00V2hjTgpNell4TVRNd01UUXpOak00V2pBY01Sb3dHQVlEVlFRRERCRndNalUyTG1WNFlXMXdiR1V1ZEdWemREQlpNQk1HCkJ5cUdTTTQ5QWdFR0NDcUdTTTQ5QXdFSEEwSUFCSVFLNS9yNW4rWklHcE1CMDFuRFJGZS9rKzVxNU9iTldxSmoKbzZUQkVxSFRsOUFhcElzYlh6alNkWHJOZU51L3lGUml1VjdIZWVCTzlVSXovNnZqcHpDak1qQXdNQjBHQTFVZApEZ1FXQkJReWphV3BIaG8xdVZyZDJtV00xazg2VWdwa0pEQVBCZ05WSFJNQkFmOEVCVEFEQVFIL01Bb0dDQ3FHClNNNDlCQU1DQTBnQU1FVUNJSGo3eEIrcEdLUlF2VEJ4SlROOVRDSjNjdWFJRGl4NVc4TTVWVW1Fa3V4dkFpRUEKMmtDcXdFeHJsTHp0TW5iR3E4a25wczk1SzArWGRmUk5WWStIWHJRaWt2az0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=";
+    // Stands in for a private key. The lister must never decode or keep it.
+    const key = btoa("-----BEGIN PRIVATE KEY-----\nNOT-A-REAL-KEY\n-----END PRIVATE KEY-----");
+    const ctx = ctxFor({
+      "/api/v1/secrets": {
+        items: [
+          {
+            metadata: meta("site-tls", "prod"),
+            type: "kubernetes.io/tls",
+            data: { "tls.crt": crt, "tls.key": key },
+          },
+          {
+            metadata: meta("broken-tls", "prod"),
+            type: "kubernetes.io/tls",
+            data: { "tls.crt": "bm90IGEgY2VydA==", "tls.key": key },
+          },
+          // Not a TLS secret: its data is never looked at, whatever the key is called.
+          { metadata: meta("opaque", "prod"), type: "Opaque", data: { "tls.crt": crt } },
+        ],
+      },
+    });
+    const secrets = await listers.listSecrets(ctx, "a");
+    expect(secrets[0]!.fields["certificateKeyAlgorithm"]).toBe("ECDSA-P256");
+    expect(secrets[1]!.fields["certificateKeyAlgorithm"]).toBe("");
+    expect(secrets[2]!.fields).not.toHaveProperty("certificateKeyAlgorithm");
+    const stored = JSON.stringify(secrets);
+    expect(stored).not.toContain(crt);
+    expect(stored).not.toContain(key);
+    expect(stored).not.toContain("NOT-A-REAL-KEY");
+    expect(stored).not.toContain("BEGIN");
+  });
+});
+
+describe("listCertificates", () => {
+  const path = "/apis/cert-manager.io/v1/certificates";
+  const failing = (message: string): ListerContext => ({
+    k8sFetch: vi.fn(async () => {
+      throw new Error(message);
+    }) as unknown as ListerContext["k8sFetch"],
+  });
+
+  it("lists nothing when cert-manager's CRDs are not installed", async () => {
+    // The fetcher's wording and the host driver's: both are a 404.
+    const fromFetcher = failing(
+      `K8s API error 404 at https://c${path}: {"kind":"Status","reason":"NotFound","code":404}`,
+    );
+    expect(await listers.listCertificates(fromFetcher, "a")).toEqual([]);
+    const fromDriver = failing("HTTP-Code: 404 Message: Unknown API Status Code!");
+    expect(await listers.listCertificates(fromDriver, "a")).toEqual([]);
+  });
+
+  it("fails on a refused read instead of reporting no certificates", async () => {
+    const forbidden = failing(
+      `K8s API error 403 at https://c${path}: certificates.cert-manager.io is forbidden`,
+    );
+    await expect(listers.listCertificates(forbidden, "a")).rejects.toThrow(/403/);
+  });
+
+  it("maps a certificate and derives the key it asks for", async () => {
+    const ctx = ctxFor({
+      [path]: {
+        items: [
+          {
+            metadata: meta("web", "prod"),
+            spec: {
+              commonName: "a.example.com",
+              dnsNames: ["a.example.com", "b.example.com"],
+              secretName: "web-tls",
+              duration: "2160h",
+              renewBefore: "360h",
+              issuerRef: { name: "letsencrypt", kind: "ClusterIssuer", group: "cert-manager.io" },
+              privateKey: { algorithm: "ECDSA", size: 384, rotationPolicy: "Always" },
+            },
+            status: {
+              conditions: [
+                { type: "Issuing", status: "False" },
+                { type: "Ready", status: "True", reason: "Ready", message: "Up to date" },
+              ],
+              notAfter: "2027-03-01T00:00:00Z",
+              renewalTime: "2027-02-01T00:00:00Z",
+            },
+          },
+          { metadata: meta("sys", "kube-system"), spec: { secretName: "x" } },
+        ],
+      },
+    });
+    const certs = await listers.listCertificates(ctx, "a");
+    expect(certs).toHaveLength(1);
+    expect(certs[0]!.id).toBe("a:k8s-certificate:prod:web");
+    expect(certs[0]!.parentResourceId).toBe("a:k8s-namespace:prod");
+    expect(certs[0]!.fields).toEqual({
+      name: "web",
+      namespace: "prod",
+      ready: "True",
+      readyMessage: "Ready: Up to date",
+      commonName: "a.example.com",
+      dnsNames: "a.example.com, b.example.com",
+      issuer: "ClusterIssuer/letsencrypt",
+      secret: "prod/web-tls",
+      keyAlgorithm: "ECDSA-P384",
+      privateKeyAlgorithm: "ECDSA",
+      privateKeySize: 384,
+      rotationPolicy: "Always",
+      duration: "2160h",
+      renewBefore: "360h",
+      notAfter: "2027-03-01T00:00:00Z",
+      renewalTime: "2027-02-01T00:00:00Z",
+    });
+  });
+
+  it("reads a certificate with no privateKey as RSA 2048, and no status as Unknown", async () => {
+    const ctx = ctxFor({
+      [path]: {
+        items: [
+          { metadata: meta("bare", "prod"), spec: { secretName: "s", issuerRef: { name: "ca" } } },
+        ],
+      },
+    });
+    const [c] = await listers.listCertificates(ctx, "a");
+    expect(c!.fields).toMatchObject({
+      keyAlgorithm: "RSA-2048",
+      privateKeyAlgorithm: "",
+      issuer: "Issuer/ca",
+      ready: "Unknown",
+      notAfter: "",
+    });
+    expect(c!.fields).not.toHaveProperty("privateKeySize");
+  });
 });

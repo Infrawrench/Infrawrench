@@ -55,3 +55,7 @@ URL and TCP monitors, check groups, dashboards, maintenance windows, private loc
 
 - **Run all checks** on a group runs at most 100 member checks.
 - Change a check's type, request or script in Checkly or with the Checkly CLI.
+
+## Quantum readiness
+
+Dashboard and Status Page hostnames are listed as endpoints in the quantum readiness inventory.

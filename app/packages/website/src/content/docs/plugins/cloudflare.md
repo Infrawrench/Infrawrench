@@ -307,3 +307,7 @@ An AI Gateway can be an [AI attribution](../features/ai-attribution.md) source. 
 - The token needs **Account · AI Gateway:Read**, and log collection must be on for the gateway.
 - Cached responses are skipped, since they never reach a provider's bill.
 - A gateway with more than 200,000 requests in a day is read up to that limit and the day is marked partial.
+
+## Quantum readiness
+
+The quantum readiness inventory reads each zone's origin compliance requirements (`pqh` means only hybrid post-quantum key agreement is accepted to your origin) and the signature algorithm of custom SSL certificates. Visitors already get hybrid post-quantum key agreement on TLS 1.3 at Cloudflare's edge, which is not a setting. Zone, custom hostname and load balancer hostnames are listed as endpoints. Reading the origin requirements takes one request per zone and needs **Zone Settings: Read**; without it the field is left empty.

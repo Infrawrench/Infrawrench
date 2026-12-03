@@ -16,6 +16,7 @@ import {
   changesTabTarget,
   expiringTabTarget,
   postureTabTarget,
+  cryptoTabTarget,
   vulnerabilitiesTabTarget,
   complianceTabTarget,
   accessReviewTabTarget,
@@ -76,6 +77,7 @@ export {
   changesTabTarget,
   expiringTabTarget,
   postureTabTarget,
+  cryptoTabTarget,
   vulnerabilitiesTabTarget,
   complianceTabTarget,
   accessReviewTabTarget,
@@ -210,6 +212,8 @@ export function getWorkspaceNavigateArgs(
       return { to: "/expiring", ...(replace ? { replace: true } : {}) };
     case "posture":
       return { to: "/posture", ...(replace ? { replace: true } : {}) };
+    case "crypto":
+      return { to: "/crypto", ...(replace ? { replace: true } : {}) };
     case "vulnerabilities":
       return { to: "/vulnerabilities", ...(replace ? { replace: true } : {}) };
     // `?framework=` is which framework the tab is on. Search passed
@@ -497,6 +501,9 @@ export function syncWorkspaceRouteFromPath(
   }
   if (segments[0] === "posture") {
     return postureTabTarget();
+  }
+  if (segments[0] === "crypto") {
+    return cryptoTabTarget();
   }
   if (segments[0] === "vulnerabilities") {
     return vulnerabilitiesTabTarget();

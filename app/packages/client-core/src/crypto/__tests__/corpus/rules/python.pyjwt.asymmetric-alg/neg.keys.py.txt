@@ -1,0 +1,6 @@
+import jwt
+# claims = jwt.decode(token, public_key, algorithms=["RS256"])
+def documented():
+    """Example:
+        claims = jwt.decode(token, public_key, algorithms=["RS256"])
+    """

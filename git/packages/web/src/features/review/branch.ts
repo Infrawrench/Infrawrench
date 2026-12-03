@@ -16,7 +16,18 @@ import type {
   TraceEntry,
   VersionDiff,
 } from "@infrawrench/git-contract";
-import { CI_AGENT_KIND, ciReviewerJob } from "@infrawrench/git-contract";
+import {
+  CI_AGENT_KIND,
+  FINDING_SOURCES,
+  FINDING_SOURCE_LABELS,
+  type FindingSource,
+  STATIC_CHECK_INFO,
+  STATIC_REVIEWER_PREFIX,
+  ciReviewerJob,
+  findingSourceOf,
+  isStaticReviewer,
+  staticCheckOf,
+} from "@infrawrench/git-contract";
 import { plural } from "../../lib/format";
 
 export type DiffMode = "whole" | "step" | "since";
@@ -190,6 +201,37 @@ export function sortFindings(findings: ReadonlyArray<ReviewFinding>): ReviewFind
       (a.path ?? "").localeCompare(b.path ?? "") ||
       (a.startLine ?? 0) - (b.startLine ?? 0),
   );
+}
+
+/** Findings of one source, in the order a branch page lists them. */
+export interface FindingGroup {
+  readonly source: FindingSource;
+  readonly label: string;
+  readonly findings: ReviewFinding[];
+}
+
+/**
+ * The findings by where they came from: the static checks', the review
+ * agents' (the forge's and any reviewer that reports through the API), and
+ * CI's. Each group sorted as {@link sortFindings} sorts; a source with
+ * nothing is left out. Static and AI findings are never mixed into one list.
+ */
+export function groupFindings(findings: ReadonlyArray<ReviewFinding>): FindingGroup[] {
+  const sorted = sortFindings(findings);
+  return FINDING_SOURCES.map((source) => ({
+    source,
+    label: FINDING_SOURCE_LABELS[source],
+    findings: sorted.filter((finding) => findingSourceOf(finding.reviewerKind) === source),
+  })).filter((group) => group.findings.length > 0);
+}
+
+/** What a static check's finding is labelled with: the check's name, never a model. */
+export function staticCheckLabel(reviewerKind: string): string | null {
+  if (!isStaticReviewer(reviewerKind)) return null;
+  const kind = staticCheckOf(reviewerKind);
+  return kind === null
+    ? reviewerKind.slice(STATIC_REVIEWER_PREFIX.length)
+    : STATIC_CHECK_INFO[kind].label;
 }
 
 /** `2 must fix, 1 should fix`: the open findings by severity. */

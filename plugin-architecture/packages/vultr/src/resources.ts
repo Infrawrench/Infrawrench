@@ -330,7 +330,7 @@ export const KubernetesClusterResourceType = rt({
       hidden: true,
       description: "Kubeconfig YAML for connecting to this cluster",
     }),
-    o("apiEndpoint", "API Endpoint", { hidden: true }),
+    o("apiEndpoint", "API Endpoint", { hidden: true, crypto: { role: "endpoint", port: 6443 } }),
     o("clusterId", "Cluster ID", { hidden: true }),
   ],
   dependsOn: [
@@ -934,7 +934,11 @@ export const SshKeyResourceType = rt({
   description: "A public SSH key stored in the Vultr account",
   fields: [
     f("name", "Name"),
-    f("publicKey", "Public Key", { required: false, editable: false }),
+    f("publicKey", "Public Key", {
+      required: false,
+      editable: false,
+      crypto: { role: "ssh-key" },
+    }),
     { ...created(), showcase: true },
   ],
   outputs: [o("sshKeyId", "SSH Key ID")],

@@ -49,3 +49,7 @@ Infrawrench signs in as a **machine identity** with Universal Auth:
 - Audit logs and the Metrics tab need an Infisical plan that includes audit logs, and an identity whose organization role can read them. The Metrics tab reads at most 5,000 events per time range.
 - Only shared secrets are listed. Personal overrides belong to individual users.
 - Infisical's status page doesn't separate US and EU incidents, so a status incident shows against every Infisical account.
+
+## Quantum readiness
+
+The quantum readiness inventory reads each certificate authority's key algorithm, including ML-DSA and SLH-DSA keys.

@@ -58,7 +58,11 @@ export const ClusterResourceType = rt({
     f("vpcId", "VPC", { required: false, editable: false }),
     f("vpcName", "VPC Name", { required: false, editable: false }),
     f("apiServerEndpoint", "API Server Endpoint", { required: false, editable: false }),
-    f("publicEndpoint", "Public Endpoint", { required: false, editable: false }),
+    f("publicEndpoint", "Public Endpoint", {
+      required: false,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
     f("podCidrName", "Pod CIDR Prefix", { required: false, editable: false }),
     f("serviceCidrName", "Service CIDR Prefix", { required: false, editable: false }),
     f("internalLbCidrNames", "Internal Load Balancer Prefixes", {

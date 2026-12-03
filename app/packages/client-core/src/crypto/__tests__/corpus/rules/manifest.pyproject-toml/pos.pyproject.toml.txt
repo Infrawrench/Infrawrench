@@ -1,0 +1,6 @@
+[project]
+name = "corpus"
+dependencies = [
+  "requests>=2",
+  "paramiko>=3.4",
+]

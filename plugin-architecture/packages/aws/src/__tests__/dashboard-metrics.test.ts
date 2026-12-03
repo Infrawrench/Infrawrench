@@ -144,6 +144,7 @@ describe("fetchMetricSeries dispatch", () => {
     ["target-group", {}, { targetGroupArn: "y:targetgroup/tg/d" }, "tg"],
     ["route53-health-check", { healthCheckId: "hc" }, {}, "hc"],
     ["backup-vault", { backupVaultName: "v" }, {}, "v"],
+    ["transfer-server", { serverId: "s-1" }, {}, "s-1"],
   ];
 
   for (const [typeId, fields, ro, ext] of cases) {

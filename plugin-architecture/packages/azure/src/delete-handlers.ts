@@ -12,6 +12,8 @@
  */
 import type { Client as GraphClient } from "@microsoft/microsoft-graph-client";
 import type { ResourceInstance } from "@infrawrench/plugin-base";
+import { FRONT_DOOR_API_VERSION } from "./front-door-tls.js";
+import { frontDoorChildPath } from "./front-door-update.js";
 import { ARM, AZURE_ARM_SPECS, type ArmResourceSpec, type AzureHttpContext } from "./shared.js";
 
 const DELETE_SPECS: Record<string, ArmResourceSpec> = {
@@ -19,6 +21,14 @@ const DELETE_SPECS: Record<string, ArmResourceSpec> = {
   // Deleting a SQL database needs the three-part rg/server/database externalId,
   // so it is built by hand below rather than from a provider/api-version pair.
   "azure-sql-database": { provider: "", apiVersion: "" },
+  // So are a Front Door profile's endpoints and custom domains (rg/profile/name).
+  "azure-front-door-endpoint": { provider: "", apiVersion: "" },
+  "azure-front-door-domain": { provider: "", apiVersion: "" },
+};
+
+const FRONT_DOOR_CHILDREN: Record<string, "afdEndpoints" | "customDomains"> = {
+  "azure-front-door-endpoint": "afdEndpoints",
+  "azure-front-door-domain": "customDomains",
 };
 
 interface DeleteContext extends AzureHttpContext {
@@ -59,6 +69,15 @@ export async function deleteAzureResource(
     const [rg, server, db] = parts;
     await ctx.del(
       `${ARM}/subscriptions/${ctx.subscriptionId}/resourceGroups/${rg}/providers/Microsoft.Sql/servers/${server}/databases/${db}?api-version=2023-05-01-preview`,
+    );
+    return;
+  }
+
+  const frontDoorChild = FRONT_DOOR_CHILDREN[typeId];
+  if (frontDoorChild) {
+    // externalId is rg/profile/name
+    await ctx.del(
+      `${ARM}${frontDoorChildPath(ctx.subscriptionId, frontDoorChild, externalId)}?api-version=${FRONT_DOOR_API_VERSION}`,
     );
     return;
   }

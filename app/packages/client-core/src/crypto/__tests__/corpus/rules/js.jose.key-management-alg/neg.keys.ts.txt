@@ -1,0 +1,2 @@
+import { CompactEncrypt } from "jose";
+// const jwe = await new CompactEncrypt(data).setProtectedHeader({ alg: "RSA-OAEP-256", enc: "A256GCM" }).encrypt(key);

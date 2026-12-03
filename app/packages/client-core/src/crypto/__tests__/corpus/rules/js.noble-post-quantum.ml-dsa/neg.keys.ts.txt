@@ -1,0 +1,2 @@
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa";
+// const signature = ml_dsa65.sign(secretKey, message);

@@ -34,7 +34,10 @@ export const TenantResourceType = rt({
     f("dashboardCount", "Dashboards", { kind: "number", required: false, editable: false }),
     f("sloCount", "SLOs", { kind: "number", required: false, editable: false }),
   ],
-  outputs: [o("url", "Tenant URL"), o("promUrl", "Prometheus API URL")],
+  outputs: [
+    o("url", "Tenant URL", { crypto: { role: "endpoint" } }),
+    o("promUrl", "Prometheus API URL"),
+  ],
   accountRoot: true,
   supportsRestQuery: true,
   iconKey: "account",

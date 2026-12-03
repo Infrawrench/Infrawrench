@@ -79,3 +79,7 @@ Railway tokens have no scopes to check, so opting the connection in reads the wo
 - Changes to a service's settings take effect on its next deploy. Use **Redeploy** to apply them now.
 - Adding a TCP proxy redeploys the service, since Railway only turns on a new proxy at deploy time.
 - There's no official Railway Terraform provider, so Export to Terraform isn't offered.
+
+## Quantum readiness
+
+Service and Domain hostnames are listed as endpoints in the quantum readiness inventory.

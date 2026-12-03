@@ -9,8 +9,10 @@ import { fieldBool, fieldNumber, fieldString, tf } from "@infrawrench/plugin-bas
  * Terraform mapping for the official `hashicorp/vault` provider (5.x,
  * registry docs read 2026-10): `vault_mount` and `vault_auth_backend` (import
  * by path), `vault_policy` (by name; the HCL comes from the cached `policy`
- * output), `vault_audit` (by path) and `vault_pki_secret_backend_role`
- * (import `<mount>/roles/<name>`). KV secret values are never exported:
+ * output), `vault_audit` (by path), `vault_pki_secret_backend_role`
+ * (import `<mount>/roles/<name>`) and `vault_transit_secret_backend_key`
+ * (import `<mount>/keys/<name>`; the resource describes the key, never its
+ * material). KV secret values are never exported:
  * Terraform would write them into state in plain text.
  */
 const list = (raw: string) =>
@@ -36,6 +38,7 @@ export const vaultTerraformExport: TerraformExportCapability = {
     "vault-policy",
     "vault-audit-device",
     "vault-pki-role",
+    "vault-transit-key",
   ],
   mapResource(resource): TerraformExportResult | null {
     const s = (k: string) => fieldString(resource, k);
@@ -144,6 +147,46 @@ export const vaultTerraformExport: TerraformExportCapability = {
             name: `${mount}_${name}`,
             attributes,
             importId: `${mount}/roles/${name}`,
+          },
+        };
+      }
+      case "vault-transit-key": {
+        const mount = s("mount");
+        const name = s("name");
+        const type = s("type");
+        // A managed key needs the name of the external key, which Vault does not return.
+        if (!mount || !name || !type || type === "managed_key") return null;
+        const attributes: Record<string, TerraformValue> = {
+          backend: tf.str(mount),
+          name: tf.str(name),
+          type: tf.str(type),
+        };
+        if (s("parameterSet")) attributes["parameter_set"] = tf.str(s("parameterSet"));
+        if (s("hybridKeyTypePqc"))
+          attributes["hybrid_key_type_pqc"] = tf.str(s("hybridKeyTypePqc"));
+        if (s("hybridKeyTypeEc")) attributes["hybrid_key_type_ec"] = tf.str(s("hybridKeyTypeEc"));
+        const flags: Record<string, string> = {
+          deletionAllowed: "deletion_allowed",
+          exportable: "exportable",
+          allowPlaintextBackup: "allow_plaintext_backup",
+          derived: "derived",
+          convergentEncryption: "convergent_encryption",
+        };
+        for (const [field, attr] of Object.entries(flags)) {
+          if (fieldBool(resource, field)) attributes[attr] = tf.bool(true);
+        }
+        const minDecryption = fieldNumber(resource, "minDecryptionVersion");
+        if (minDecryption) attributes["min_decryption_version"] = tf.num(minDecryption);
+        const minEncryption = fieldNumber(resource, "minEncryptionVersion");
+        if (minEncryption) attributes["min_encryption_version"] = tf.num(minEncryption);
+        const rotate = fieldNumber(resource, "autoRotatePeriod");
+        if (rotate) attributes["auto_rotate_period"] = tf.num(rotate);
+        return {
+          resource: {
+            type: "vault_transit_secret_backend_key",
+            name: `${mount}_${name}`,
+            attributes,
+            importId: `${mount}/keys/${name}`,
           },
         };
       }

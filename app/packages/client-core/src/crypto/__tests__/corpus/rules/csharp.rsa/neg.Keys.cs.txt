@@ -1,0 +1,2 @@
+using System.Security.Cryptography;
+// class Keys { RSA Make() { return RSA.Create(2048); } }

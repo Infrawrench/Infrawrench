@@ -709,3 +709,102 @@ export async function findPullRequestCommentByMarker(
   }
   return null;
 }
+
+// --- Whole trees, for the cryptography inventory's default-branch scan ---
+//
+//   git data      GET /repos/{o}/{r}/git/trees/{sha}?recursive=1
+//                 GET /repos/{o}/{r}/git/blobs/{sha}
+//   contents      GET /repos/{o}/{r}/tarball/{ref}
+//                 all three need `contents: read`
+
+export interface GithubTreeBlob {
+  path: string;
+  /** The blob's object id. */
+  sha: string;
+  /** Bytes, as the tree listing states it. */
+  size: number;
+}
+
+/**
+ * Every regular file of a commit's tree with its blob id and size. Symbolic
+ * links (mode 120000) and submodules are left out: neither is a file's
+ * content. `truncated` is GitHub saying the listing is not the whole tree
+ * (past 100,000 entries or 7 MB).
+ */
+export async function listTreeBlobs(
+  installationId: number,
+  repo: string,
+  sha: string,
+): Promise<{ entries: GithubTreeBlob[]; truncated: boolean }> {
+  const body = await call<{
+    tree?: Array<{ path?: string; type?: string; mode?: string; sha?: string; size?: number }>;
+    truncated?: boolean;
+  }>(
+    { installationId, what: "read the repository tree", permission: "contents" },
+    `${repoPath(repo)}/git/trees/${encodeURIComponent(sha)}?recursive=1`,
+  );
+  const entries: GithubTreeBlob[] = [];
+  for (const e of body?.tree ?? []) {
+    if (e.type !== "blob" || e.mode === "120000") continue;
+    if (typeof e.path !== "string" || typeof e.sha !== "string") continue;
+    entries.push({ path: e.path, sha: e.sha, size: typeof e.size === "number" ? e.size : 0 });
+  }
+  return { entries, truncated: Boolean(body?.truncated) };
+}
+
+/** One blob's bytes by object id. Null when GitHub no longer has it. */
+export async function getBlobBytes(
+  installationId: number,
+  repo: string,
+  sha: string,
+): Promise<Uint8Array | null> {
+  const body = await call<{ content?: string; encoding?: string }>(
+    { installationId, what: "read a file", permission: "contents" },
+    `${repoPath(repo)}/git/blobs/${encodeURIComponent(sha)}`,
+    { allow404: true },
+  );
+  if (!body || typeof body.content !== "string") return null;
+  if (body.encoding === "base64") {
+    return new Uint8Array(Buffer.from(body.content.replace(/\n/g, ""), "base64"));
+  }
+  return new TextEncoder().encode(body.content);
+}
+
+/**
+ * A commit's tree as a gzip-compressed tar stream: one request for a whole
+ * repository, where reading it blob by blob would spend the installation's
+ * hourly request budget on a single scan. The caller owns the stream and the
+ * `signal` that ends it.
+ */
+export async function openTarball(
+  installationId: number,
+  repo: string,
+  sha: string,
+  signal: AbortSignal,
+): Promise<ReadableStream<Uint8Array>> {
+  let res: Response;
+  try {
+    res = await githubInstallationFetch(
+      installationId,
+      `${repoPath(repo)}/tarball/${encodeURIComponent(sha)}`,
+      { signal },
+    );
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new GithubApiError(
+      `Could not reach GitHub to download the repository: ${reason}`,
+      installationId,
+    );
+  }
+  if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 403) forgetInstallationToken(installationId);
+    throw new GithubApiError(
+      `GitHub refused to download the repository (HTTP ${res.status})`,
+      installationId,
+      res.status,
+      res.status === 403 ? "contents" : null,
+    );
+  }
+  return res.body as ReadableStream<Uint8Array>;
+}

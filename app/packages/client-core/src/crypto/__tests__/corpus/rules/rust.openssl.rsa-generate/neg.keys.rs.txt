@@ -1,0 +1,2 @@
+use openssl::rsa::Rsa;
+// fn make() { let key = Rsa::generate(2048); }

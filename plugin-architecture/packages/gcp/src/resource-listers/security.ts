@@ -187,6 +187,7 @@ export async function listKmsKeys(
             const fullName = String(key["name"]);
             const keyName = fullName.split("/").pop() ?? "";
             const primary = key["primary"] as Record<string, unknown> | undefined;
+            const versionTemplate = key["versionTemplate"] as Record<string, unknown> | undefined;
             return {
               id: ctx.id(accountId, "kms-key", fullName),
               pluginId: "gcp",
@@ -198,7 +199,9 @@ export async function listKmsKeys(
                 keyRing: krShort,
                 location: loc.locationId,
                 purpose: String(key["purpose"] ?? ""),
-                algorithm: String(primary?.["algorithm"] ?? ""),
+                // Only a symmetric key has a primary version. Every other
+                // purpose says what it makes in its version template.
+                algorithm: String(primary?.["algorithm"] ?? versionTemplate?.["algorithm"] ?? ""),
                 protectionLevel: String(primary?.["protectionLevel"] ?? ""),
                 state: String(primary?.["state"] ?? ""),
                 rotationPeriod: String(key["rotationPeriod"] ?? ""),

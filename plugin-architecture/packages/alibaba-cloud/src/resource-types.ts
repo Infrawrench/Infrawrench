@@ -483,7 +483,10 @@ export const AlbResourceType = rt({
     f("payType", "Billing", { required: false, editable: false }),
     { ...createdField, showcase: true },
   ],
-  outputs: [o("dnsName", "DNS Name", { dnsValue: "hostname" }), o("id", "Load Balancer ID")],
+  outputs: [
+    o("dnsName", "DNS Name", { dnsValue: "hostname", crypto: { role: "endpoint" } }),
+    o("id", "Load Balancer ID"),
+  ],
   dependsOn: [vpcDep],
   iconKey: "load-balancer",
   supportsUpdate: true,

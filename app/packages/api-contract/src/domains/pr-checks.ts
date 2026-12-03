@@ -14,7 +14,13 @@
  */
 import { Schema } from "effect";
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api";
-import { PR_CHECK_LIMITS, PR_CHECK_THRESHOLD_CONCLUSIONS } from "@infrawrench/client-core";
+import {
+  CRYPTO_NEW_CLASSICAL_SEVERITIES,
+  CRYPTO_USAGES,
+  PR_CHECK_LIMITS,
+  PR_CHECK_THRESHOLD_CONCLUSIONS,
+  QUANTUM_STATUSES,
+} from "@infrawrench/client-core";
 import { maxLength, minLength, pattern } from "../schemas";
 import { InvalidRequestMessage, RequiredPermission, SuccessDescription } from "../http/annotations";
 import { withApiDefaults } from "../http/api-defaults";
@@ -162,6 +168,48 @@ const PrCheckChange = Schema.Struct({
   ),
 }).annotate({ identifier: "PrCheckChange" });
 
+const CryptoSeverity = Schema.Literals(CRYPTO_NEW_CLASSICAL_SEVERITIES);
+
+const PrCheckCryptoSection = Schema.Struct({
+  severity: CryptoSeverity.annotate({
+    description: "The organization's severity for newly introduced classical cryptography.",
+  }),
+  introduced: Schema.Array(
+    Schema.Struct({
+      assetKey: Schema.String,
+      path: Schema.String,
+      line: Schema.Int,
+      algorithm: Schema.String.annotate({ examples: ["RSA-2048", "ECDSA P-256"] }),
+      usage: Schema.Literals(CRYPTO_USAGES),
+      status: Schema.Literals(QUANTUM_STATUSES),
+      ruleId: Schema.String,
+      title: Schema.String,
+      severity: CryptoSeverity.annotate({
+        description:
+          "The organization's severity for what is quantum-vulnerable; `note` for an algorithm " +
+          "that could not be read and for a dependency signal.",
+      }),
+      leakedPrivateKey: Schema.Boolean.annotate({
+        description: "A private key committed in the pull request. Its type and place only.",
+      }),
+    }),
+  ).annotate({ description: "Most severe first. Capped; `introducedCount` is not." }),
+  introducedCount: Schema.Int,
+  filesScanned: Schema.Int,
+  capsHit: Schema.Array(Schema.String).annotate({
+    description:
+      "Caps the section ran into: `changes`, `file-count`, `file-size`, `assets-per-file`, " +
+      "`findings`. Empty when every changed file the scanner has rules for was read.",
+  }),
+  skippedCounts: Schema.Record(Schema.String, Schema.Int),
+}).annotate({
+  identifier: "PrCheckCryptoSection",
+  description:
+    "The cryptography section: RSA and elliptic-curve cryptography the pull request " +
+    "introduces, found by static analysis of the changed files. Absent when the organization " +
+    "turned the section off, and on checks made before it existed.",
+});
+
 const PrCheckReport = Schema.Struct({
   generatedAt: IsoDateTime,
   files: Schema.Array(
@@ -189,6 +237,7 @@ const PrCheckReport = Schema.Struct({
   }),
   notes: Schema.Array(Schema.String),
   truncated: Schema.Boolean,
+  crypto: Schema.optionalKey(PrCheckCryptoSection),
 }).annotate({ identifier: "PrCheckReport" });
 
 const Conclusion = Schema.Literals(["success", "neutral", "failure"]).annotate({

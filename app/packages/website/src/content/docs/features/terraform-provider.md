@@ -4,7 +4,7 @@ description: Manage Infrawrench's own configuration as Terraform resources, incl
 sidebar_order: 7
 ---
 
-The Infrawrench Terraform provider lets you manage **Infrawrench's own configuration** in Terraform: cost allocation and reporting, monitoring, the service catalog, lifecycle governance, connected accounts and access control, alert delivery, and Infrawrench Hosting projects. There are 92 resources and 11 data sources, and each one gets its own plan, drift detection and `terraform import`.
+The Infrawrench Terraform provider lets you manage **Infrawrench's own configuration** in Terraform: cost allocation and reporting, monitoring, the service catalog, lifecycle governance, connected accounts and access control, alert delivery, and Infrawrench Hosting. There are 94 resources and 11 data sources, and each one gets its own plan, drift detection and `terraform import`.
 
 Use it if your team already keeps infrastructure in Terraform and wants the rest of its platform setup to go through the same pull requests and reviews, with a plan that shows exactly what will change.
 
@@ -81,6 +81,7 @@ Outside cost, each area uses the same permission as its page in the app:
 - `freezes:write` for change freezes
 - `bastions:write`, `ssh-keys:write`, `apikeys:write` and `team:role:write` for the access resources
 - `org:settings:write` for alert routing, Slack, Teams, the weekly digest and the GitHub issue settings (which read with `github-issues:read`)
+- `org:settings:write` for the quantum readiness settings and endpoints (the endpoints read with `resources:read`)
 
 The full table is in the provider's README.
 
@@ -524,6 +525,8 @@ Only use them with a state backend you'd trust with any other secret: encrypted,
 | `infrawrench_idle_finding_settings`        | [Idle resource](./idle-resources.md) rules, thresholds and lookback window                    |
 | `infrawrench_posture_alert_settings`       | Whether [posture findings](./posture-checks.md) notify                                        |
 | `infrawrench_vulnerability_alert_settings` | Which [vulnerability findings](./vulnerabilities.md) notify, and from what severity           |
+| `infrawrench_crypto_settings`              | [Quantum readiness](./quantum-readiness.md): whether endpoints are probed, review severity    |
+| `infrawrench_crypto_endpoint`              | An endpoint added by hand for [quantum readiness](./quantum-readiness.md#endpoint-probes)     |
 | `infrawrench_compliance_control`           | A [compliance](./compliance.md) control's applicability, justification, owner and notes       |
 | `infrawrench_compliance_pack_schedule`     | Scheduled [evidence pack](./compliance.md) delivery to email, Slack or Teams                  |
 | `infrawrench_session_recording_settings`   | [Session recording](./session-recording.md) and retention                                     |

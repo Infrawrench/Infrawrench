@@ -47,7 +47,7 @@ export const NodeBalancerResourceType = rt({
   outputs: [
     o("ipv4", "IPv4", { dnsValue: "ipv4" }),
     o("ipv6", "IPv6", { dnsValue: "ipv6" }),
-    o("hostname", "Hostname", { dnsValue: "hostname" }),
+    o("hostname", "Hostname", { dnsValue: "hostname", crypto: { role: "endpoint" } }),
   ],
   dependsOn: [
     { fieldKey: "lkeClusterId", targetTypeId: "lke-cluster", label: "serves" },

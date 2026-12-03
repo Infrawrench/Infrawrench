@@ -67,6 +67,7 @@ import type {
   TreeListing,
 } from "@infrawrench/git-contract";
 import type { TerraformSnapshot } from "@infrawrench/git-terraform";
+import type { CryptoAsset } from "@infrawrench/client-core";
 import type { SecretMode, SecretObject } from "@infrawrench/client-core/git-secret-files";
 import type { GitEventActor } from "../env";
 import type { SecretLookup, SecretState, StoredSecrets } from "./do/secrets";
@@ -88,6 +89,45 @@ export interface TerraformFiles {
   /** The commit's root tree: what a scan is cached by. */
   readonly treeOid: string;
   readonly snapshot: TerraformSnapshot;
+}
+
+/** A file as the cryptography scanner is given it: a path and the blob there. */
+export interface CryptoFileRef {
+  readonly path: string;
+  readonly oid: string;
+}
+
+/** What `cryptoTree` answers: the files of a commit the scanner would read. */
+export interface CryptoTree {
+  readonly commitOid: string;
+  readonly treeOid: string;
+  /** By path. */
+  readonly files: readonly CryptoFileRef[];
+  /** Files left out, by the scanner's reason. A directory never entered counts once. */
+  readonly skippedCounts: Readonly<Record<string, number>>;
+  /** The walk stopped before it had seen every directory. */
+  readonly truncated: boolean;
+}
+
+/** What `cryptoChanges` answers: the files a version changed that the scanner would read. */
+export interface CryptoChanges {
+  readonly files: ReadonlyArray<
+    CryptoFileRef & {
+      /** The blob the file had before: its own path's, or a rename's source. Null for a new file. */
+      readonly before: CryptoFileRef | null;
+    }
+  >;
+  readonly skippedCounts: Readonly<Record<string, number>>;
+  /** The list of changes stopped at a limit. */
+  readonly truncated: boolean;
+}
+
+/** One blob's scan (`scanCryptoFile`), as the file at `path`. */
+export interface CryptoBlobScan extends CryptoFileRef {
+  readonly assets: readonly CryptoAsset[];
+  /** The scanner's reason when the blob was not read, or read only in part. */
+  readonly skipped: string | null;
+  readonly bytes: number;
 }
 
 /** Which repository a reader is for. */
@@ -581,6 +621,33 @@ export interface RepoReader {
    */
   terraformFiles(input: { readonly ref: RefInput }): Promise<TerraformFiles>;
 
+  // The cryptography scanner's reads (`queries/crypto.ts`). Git objects only:
+  // a secret file is its committed pointer or skeleton here, never its plaintext.
+
+  /** The files at a ref the scanner would read, by path, with their blob ids. */
+  cryptoTree(input: {
+    readonly ref: RefInput;
+    readonly maxFiles?: number | undefined;
+  }): Promise<CryptoTree>;
+
+  /**
+   * The files changed from `baseOid` to `headOid` that the scanner would
+   * read. Both are commit ids from the forge's own version rows, read as
+   * given. `baseOid` null: every file of the head is new.
+   */
+  cryptoChanges(input: {
+    readonly baseOid: string | null;
+    readonly headOid: string;
+  }): Promise<CryptoChanges>;
+
+  /**
+   * Scans blobs, each as the file at its path. Answers a prefix of `files`,
+   * in order: ask again for what is left.
+   */
+  cryptoScan(input: {
+    readonly files: readonly CryptoFileRef[];
+  }): Promise<{ readonly results: readonly CryptoBlobScan[] }>;
+
   /** A path's newest commit, and at the root how many commits the ref has. */
   latestCommit(input: { readonly ref: RefInput; readonly path: string }): Promise<LatestCommit>;
 
@@ -823,6 +890,9 @@ export const unavailableRepoReader: RepoReader = {
   latestCommit: refuse,
   languages: refuse,
   terraformFiles: refuse,
+  cryptoTree: refuse,
+  cryptoChanges: refuse,
+  cryptoScan: refuse,
   readme: refuse,
   listCommits: refuse,
   commits: refuse,

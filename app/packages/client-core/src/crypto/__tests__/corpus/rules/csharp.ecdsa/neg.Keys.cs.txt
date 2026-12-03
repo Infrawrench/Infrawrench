@@ -1,0 +1,2 @@
+using System.Security.Cryptography;
+// class Keys { ECDsa Make() { return ECDsa.Create(ECCurve.NamedCurves.nistP256); } }

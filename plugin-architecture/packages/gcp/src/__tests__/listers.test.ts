@@ -507,6 +507,32 @@ describe("networking listers", () => {
     const [r] = await listers.listSslCertificates(ctx, ACCT, PROJ);
     expect(r!.fields.domains).toBe("a.com, b.com");
   });
+
+  it("listSslCertificates reads the key algorithm out of the certificate", async () => {
+    // A self-signed P-256 certificate made for this test; public material only.
+    const certificate = `-----BEGIN CERTIFICATE-----
+MIIBbDCCARKgAwIBAgIUCH/9Lj7IxLqkWTtCzATVhqwKHv0wCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRcDI1Ni5leGFtcGxlLnRlc3QwHhcNMjYxMjAzMTQzNjM4WhcN
+MzYxMTMwMTQzNjM4WjAcMRowGAYDVQQDDBFwMjU2LmV4YW1wbGUudGVzdDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABIQK5/r5n+ZIGpMB01nDRFe/k+5q5ObNWqJj
+o6TBEqHTl9AapIsbXzjSdXrNeNu/yFRiuV7HeeBO9UIz/6vjpzCjMjAwMB0GA1Ud
+DgQWBBQyjaWpHho1uVrd2mWM1k86UgpkJDAPBgNVHRMBAf8EBTADAQH/MAoGCCqG
+SM49BAMCA0gAMEUCIHj7xB+pGKRQvTBxJTN9TCJ3cuaIDix5W8M5VUmEkuxvAiEA
+2kCqwExrlLztMnbGq8knps95K0+XdfRNVY+HXrQikvk=
+-----END CERTIFICATE-----`;
+    const ctx = makeCtx({
+      paginate: () => [
+        { name: "own", type: "SELF_MANAGED", certificate },
+        { name: "pending", managed: { domains: ["a.com"], status: "PROVISIONING" } },
+      ],
+    });
+    const [own, pending] = await listers.listSslCertificates(ctx, ACCT, PROJ);
+    expect(own!.fields.keyAlgorithm).toBe("ECDSA-P256");
+    // Nothing issued yet: empty, never a guess.
+    expect(pending!.fields.keyAlgorithm).toBe("");
+    // The certificate itself is not stored.
+    expect(JSON.stringify(own)).not.toContain("BEGIN CERTIFICATE");
+  });
 });
 
 describe("storage listers", () => {
@@ -831,6 +857,34 @@ describe("security listers", () => {
     expect(k!.fields.keyRing).toBe("kr1");
     expect(k!.fields.algorithm).toBe("GOOGLE_SYMMETRIC_ENCRYPTION");
     expect(k!.parentResourceId).toContain("kms-key-ring");
+  });
+
+  it("listKmsKeys reads an asymmetric key's algorithm from its version template", async () => {
+    const ring = `projects/${PROJ}/locations/us/keyRings/kr1`;
+    const ctx = makeCtx({
+      paginate: (url) => {
+        if (url.endsWith("/locations"))
+          return [{ name: `projects/${PROJ}/locations/us`, locationId: "us" }];
+        if (url.endsWith("/keyRings")) return [{ name: ring }];
+        if (url.endsWith("/cryptoKeys"))
+          return [
+            // Asymmetric keys have no primary version.
+            {
+              name: `${ring}/cryptoKeys/signer`,
+              purpose: "ASYMMETRIC_SIGN",
+              versionTemplate: { algorithm: "PQ_SIGN_ML_DSA_65", protectionLevel: "SOFTWARE" },
+            },
+            {
+              name: `${ring}/cryptoKeys/kem`,
+              purpose: "KEY_ENCAPSULATION",
+              versionTemplate: { algorithm: "KEM_ECDH_P256" },
+            },
+          ];
+        return [];
+      },
+    });
+    const keys = await listers.listKmsKeys(ctx, ACCT, PROJ);
+    expect(keys.map((k) => k.fields.algorithm)).toEqual(["PQ_SIGN_ML_DSA_65", "KEM_ECDH_P256"]);
   });
 });
 

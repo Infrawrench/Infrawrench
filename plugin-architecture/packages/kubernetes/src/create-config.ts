@@ -1,8 +1,8 @@
 import type { CreateResourceConfig } from "@infrawrench/plugin-base";
 
-import type { K8sList, K8sNamespace } from "./types.js";
+import type { CertManagerIssuer, K8sList, K8sNamespace } from "./types.js";
 import { SYSTEM_NAMESPACES } from "./resource-listers.js";
-import type { K8sFetch } from "./shared.js";
+import { CERT_MANAGER_API, type K8sFetch } from "./shared.js";
 
 /**
  * Build the create-resource form schema for a given k8s resource type. The
@@ -400,5 +400,114 @@ export async function getCreateConfig(
     return { fields };
   }
 
+  if (typeId === "k8s-certificate") {
+    const parentNamespace = parentIsNamespace
+      ? (parentResourceId?.split(":").slice(2).join(":") ?? "")
+      : "";
+    const fields: CreateResourceConfig["fields"] = [
+      { key: "name", label: "Certificate Name", kind: "text", required: true },
+    ];
+    if (!parentIsNamespace) fields.push(await namespaceField());
+    fields.push(
+      {
+        key: "issuer",
+        label: "Issuer",
+        kind: "select",
+        required: true,
+        description:
+          "A ClusterIssuer signs for any namespace; an Issuer only for certificates in its own",
+        options: await certificateIssuerOptions(k8sFetch, parentNamespace),
+      },
+      {
+        key: "dnsNames",
+        label: "DNS Names",
+        kind: "string-list",
+        required: true,
+        description: "Hostnames the certificate covers, e.g. app.example.com",
+      },
+      {
+        key: "secretName",
+        label: "Secret Name",
+        kind: "text",
+        required: false,
+        description:
+          "Secret the certificate is written to. Defaults to the certificate name plus -tls",
+      },
+      {
+        key: "keyAlgorithm",
+        label: "Key Algorithm",
+        kind: "select",
+        required: true,
+        defaultValue: CERTIFICATE_KEY_OPTIONS[0]!.id,
+        options: CERTIFICATE_KEY_OPTIONS.map(({ id, label }) => ({ id, label })),
+      },
+    );
+    return { fields };
+  }
+
   throw new Error(`No create config for type "${typeId}"`);
+}
+
+/**
+ * The private keys the create form offers, each as cert-manager's
+ * `spec.privateKey` pair. RSA 2048 is first because it is what cert-manager
+ * generates when a manifest names nothing. `MLDSA` is left out: it is behind a
+ * feature gate on cert-manager's main branch and in no release, so a form
+ * offering it would fail on every released version. It can still be set in
+ * the manifest editor.
+ */
+export const CERTIFICATE_KEY_OPTIONS: ReadonlyArray<{
+  id: string;
+  label: string;
+  algorithm: string;
+  size?: number;
+}> = [
+  { id: "RSA-2048", label: "RSA 2048", algorithm: "RSA", size: 2048 },
+  { id: "RSA-4096", label: "RSA 4096", algorithm: "RSA", size: 4096 },
+  { id: "ECDSA-P256", label: "ECDSA P-256", algorithm: "ECDSA", size: 256 },
+  { id: "ECDSA-P384", label: "ECDSA P-384", algorithm: "ECDSA", size: 384 },
+  { id: "Ed25519", label: "Ed25519", algorithm: "Ed25519" },
+];
+
+/**
+ * Every issuer a new Certificate could name: ClusterIssuers, then Issuers
+ * (those of one namespace when the form is opened under it). The id is
+ * `ClusterIssuer:<name>` or `Issuer:<namespace>:<name>`, which `createResource`
+ * splits again. A cluster without cert-manager, or a role that may not list
+ * issuers, yields no options rather than failing the form.
+ */
+async function certificateIssuerOptions(
+  k8sFetch: K8sFetch,
+  namespace: string,
+): Promise<{ id: string; label: string }[]> {
+  const list = async (path: string): Promise<CertManagerIssuer[]> => {
+    try {
+      return (await k8sFetch<K8sList<CertManagerIssuer>>(path)).items ?? [];
+    } catch {
+      return [];
+    }
+  };
+  const [clusterIssuers, issuers] = await Promise.all([
+    list(`${CERT_MANAGER_API}/clusterissuers`),
+    list(
+      namespace
+        ? `${CERT_MANAGER_API}/namespaces/${encodeURIComponent(namespace)}/issuers`
+        : `${CERT_MANAGER_API}/issuers`,
+    ),
+  ]);
+  const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCompare(b.label);
+  return [
+    ...clusterIssuers
+      .map((i) => ({
+        id: `ClusterIssuer:${i.metadata.name}`,
+        label: `${i.metadata.name} (ClusterIssuer)`,
+      }))
+      .sort(byLabel),
+    ...issuers
+      .map((i) => ({
+        id: `Issuer:${i.metadata.namespace ?? "default"}:${i.metadata.name}`,
+        label: `${i.metadata.name} (Issuer in ${i.metadata.namespace ?? "default"})`,
+      }))
+      .sort(byLabel),
+  ];
 }

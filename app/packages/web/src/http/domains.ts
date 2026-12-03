@@ -49,6 +49,7 @@ import { accessReviewDomain } from "./domains/access-review/index";
 import { credentialHygieneDomain } from "./domains/credential-hygiene/index";
 import { jitAccessDomain } from "./domains/jit-access/index";
 import { accessRequestsDomain } from "./domains/access-requests/index";
+import { cryptoDomain } from "./domains/crypto/index";
 import { postureDomain } from "./domains/posture/index";
 import { wallboardDomain } from "./domains/wallboard/index";
 import { expiringDomain } from "./domains/expiring/index";
@@ -229,6 +230,7 @@ export const DOMAINS: readonly Domain[] = [
   jitAccessDomain,
   accessRequestsDomain,
   postureDomain,
+  cryptoDomain,
   wallboardDomain,
   expiringDomain,
   extendedSupportDomain,

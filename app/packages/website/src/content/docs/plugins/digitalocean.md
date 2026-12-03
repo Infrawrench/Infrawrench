@@ -330,3 +330,7 @@ DigitalOcean accounts feed [cost graphs & budgets](../features/cloud-costs.md) w
 
 - Your API token needs the `billing:read` scope, plus `account:read`.
 - DigitalOcean's daily figures are nightly estimates and can differ slightly from the month-end invoice. Data is available from December 2025 onward.
+
+## Quantum readiness
+
+App, CDN Endpoint, Dedicated Inference and Agent hostnames are listed as endpoints in the quantum readiness inventory.

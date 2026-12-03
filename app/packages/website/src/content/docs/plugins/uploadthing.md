@@ -44,3 +44,7 @@ In the UploadThing dashboard, open **API Keys**. Paste **either** value into the
 - **Content type** only shows on a file's own page.
 - **Downloading a private file works**, even though its plain `ufs.sh` URL returns 403, because each download gets a short-lived signed URL first.
 - You can't move files between apps, and a file's key never changes. Renaming only changes the display name.
+
+## Quantum readiness
+
+App hostnames are listed as endpoints in the quantum readiness inventory.

@@ -32,7 +32,7 @@ export const CloudFunctionResourceType = rt({
     f("concurrency", "Concurrency", { required: false }),
   ],
   outputs: [
-    o("url", "Trigger URL"),
+    o("url", "Trigger URL", { crypto: { role: "endpoint" } }),
     o("serviceUrl", "Cloud Run Service URL"),
     o("cloudRunServiceName", "Cloud Run Service Name"),
   ],

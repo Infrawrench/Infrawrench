@@ -27,7 +27,7 @@ export const AIServicesAccountResourceType = rt({
     f("managedIdentities", "Managed Identities", { required: false }),
   ],
   outputs: [
-    o("endpoint", "Endpoint"),
+    o("endpoint", "Endpoint", { crypto: { role: "endpoint" } }),
     o("apiKey", "API Key", { sensitive: true }),
     o("resourceId", "Resource ID", { hidden: true }),
   ],

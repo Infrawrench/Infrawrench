@@ -30,6 +30,82 @@ describe("awsTerraformExport", () => {
     });
   });
 
+  it("maps a KMS key with its spec and rotation", () => {
+    expect(
+      awsTerraformExport.mapResource(
+        resource("kms-key", {
+          keyId: "1234abcd",
+          alias: "app",
+          keySpec: "RSA_4096",
+          keyUsage: "SIGN_VERIFY",
+          rotationEnabled: false,
+        }),
+      ),
+    ).toMatchObject({
+      resource: {
+        type: "aws_kms_key",
+        importId: "1234abcd",
+        attributes: {
+          customer_master_key_spec: { value: "RSA_4096" },
+          key_usage: { value: "SIGN_VERIFY" },
+        },
+      },
+    });
+  });
+
+  it("maps a Transfer Family server with its security policy", () => {
+    expect(
+      awsTerraformExport.mapResource(
+        resource("transfer-server", {
+          serverId: "s-01234567890abcdef",
+          protocols: "SFTP, FTPS",
+          securityPolicy: "TransferSecurityPolicy-2025-03",
+        }),
+      ),
+    ).toMatchObject({
+      resource: {
+        type: "aws_transfer_server",
+        attributes: {
+          security_policy_name: { value: "TransferSecurityPolicy-2025-03" },
+          protocols: { items: [{ value: "SFTP" }, { value: "FTPS" }] },
+        },
+      },
+    });
+  });
+
+  it("maps an API Gateway custom domain, private ones by name and id", () => {
+    expect(
+      awsTerraformExport.mapResource(
+        resource("api-gateway-domain", {
+          domainName: "api.example.com",
+          endpointType: "REGIONAL",
+          certificateArn: "arn:aws:acm:us-east-1:123456789012:certificate/abc",
+          securityPolicy: "SecurityPolicy_TLS13_1_2_PQ_2025_09",
+        }),
+      ),
+    ).toMatchObject({
+      resource: {
+        type: "aws_api_gateway_domain_name",
+        importId: "api.example.com",
+        attributes: {
+          security_policy: { value: "SecurityPolicy_TLS13_1_2_PQ_2025_09" },
+          regional_certificate_arn: {
+            value: "arn:aws:acm:us-east-1:123456789012:certificate/abc",
+          },
+        },
+      },
+    });
+    expect(
+      awsTerraformExport.mapResource(
+        resource("api-gateway-domain", {
+          domainName: "internal.example.com",
+          endpointType: "PRIVATE",
+          domainNameId: "a1b2c3",
+        }),
+      )?.resource.importId,
+    ).toBe("internal.example.com/a1b2c3");
+  });
+
   it("maps a VPC with its CIDR", () => {
     expect(
       awsTerraformExport.mapResource(resource("vpc", { name: "main", cidrBlock: "10.0.0.0/16" })),

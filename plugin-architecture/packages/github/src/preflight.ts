@@ -27,13 +27,14 @@ import type {
 import type { NoSlashString } from "@infrawrench/plugin-base";
 import type { DotcomApi, GhecApi, GitHubContext } from "./api.js";
 import { dotcomApi, ghecApi, ownerSegment, statusOf } from "./api.js";
+import { probeDeployKeys, probeMemberKeys } from "./ssh-keys.js";
 
 const perm = (id: string, label: string) => ({ id, label });
 
 interface CapabilityProbe {
   capability: PreflightCapability;
   /** What to ask, per owner kind; an owner kind with none cannot have this capability. */
-  org?: (api: DotcomApi, org: NoSlashString) => Promise<object | undefined>;
+  org?: (api: DotcomApi, org: NoSlashString, ctx: GitHubContext) => Promise<object | undefined>;
   enterprise?: (api: GhecApi, enterprise: NoSlashString) => Promise<object | undefined>;
 }
 
@@ -201,6 +202,29 @@ const PROBES: CapabilityProbe[] = [
   },
   {
     capability: {
+      id: "deploy-keys",
+      label: "Deploy keys",
+      description:
+        "List the deploy keys on the organization's repositories with their key type, for quantum readiness and access reviews; remove a key with write access. Only repositories the token administers are read. Organizations only.",
+      requiredPermissions: [
+        perm("administration:read", "Repository: Administration (read)"),
+        perm("metadata:read", "Repository: Metadata (read)"),
+      ],
+    },
+    org: (_api, _org, ctx) => probeDeployKeys(ctx),
+  },
+  {
+    capability: {
+      id: "member-ssh-keys",
+      label: "Member SSH keys",
+      description:
+        "List the public SSH keys of the organization's members with their key type, for quantum readiness. Organizations only.",
+      requiredPermissions: [perm("members:read", "Organization: Members (read)")],
+    },
+    org: (_api, _org, ctx) => probeMemberKeys(ctx),
+  },
+  {
+    capability: {
       id: "cost-centers",
       product: "costs",
       label: "Cost centres",
@@ -234,7 +258,7 @@ async function probe(ctx: GitHubContext, p: CapabilityProbe): Promise<PreflightC
   }
   try {
     const slug = ownerSegment(ctx.owner);
-    await (isOrg ? p.org?.(dotcomApi(ctx), slug) : p.enterprise?.(ghecApi(ctx), slug));
+    await (isOrg ? p.org?.(dotcomApi(ctx), slug, ctx) : p.enterprise?.(ghecApi(ctx), slug));
     return { capabilityId: id, status: "ok" };
   } catch (err) {
     const status = statusOf(err);

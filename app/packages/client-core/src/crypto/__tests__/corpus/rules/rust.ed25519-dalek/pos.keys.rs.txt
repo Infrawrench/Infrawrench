@@ -1,0 +1,2 @@
+use ed25519_dalek::SigningKey;
+fn make() { let key = SigningKey::generate(&mut rng); }

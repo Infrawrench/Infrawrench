@@ -95,6 +95,7 @@ describe("effect/cli: routing", () => {
       "cost-visibility",
       "costs",
       "credits",
+      "crypto",
       "currency",
       "dashboards",
       "declared-incidents",

@@ -65,3 +65,7 @@ ClickHouse Cloud organizations show up in [cost graphs & budgets](../features/cl
 
 - **Credits**: active prepaid and trial credit balances appear in the credit runway view, with the amount granted and the expiry date of each balance. This needs billing view access on the API key.
 - **Quotas**: organization quotas that report usage (services, Managed Postgres services, API keys) appear in the quota view. ClickHouse Cloud only publishes a few quotas, so the list is partial.
+
+## Quantum readiness
+
+Service hostnames are listed as endpoints in the quantum readiness inventory.

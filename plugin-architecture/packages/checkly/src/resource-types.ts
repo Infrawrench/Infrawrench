@@ -243,7 +243,7 @@ export const DashboardResourceType = rt({
     f("isPrivate", "Private", { kind: "boolean", required: false, editable: false }),
     f("url", "URL", { required: false, editable: false }),
   ],
-  outputs: [o("url", "Dashboard URL")],
+  outputs: [o("url", "Dashboard URL", { crypto: { role: "endpoint" } })],
   dnsServiceHosts: [
     {
       id: "dashboard-subdomain",
@@ -274,7 +274,7 @@ export const StatusPageResourceType = rt({
     f("isPrivate", "Private", { kind: "boolean", required: false, editable: false }),
     f("createdAt", "Created", { showcase: true, required: false, editable: false }),
   ],
-  outputs: [o("url", "Status Page URL")],
+  outputs: [o("url", "Status Page URL", { crypto: { role: "endpoint" } })],
   supportsUpdate: true,
   supportsDelete: true,
   iconKey: "dashboard",

@@ -76,7 +76,7 @@ export const ClusterResourceType = rt({
     f("error", "Last Error", { required: false, editable: false }),
   ],
   outputs: [
-    o("url", "REST URL"),
+    o("url", "REST URL", { crypto: { role: "endpoint" } }),
     o("grpcHost", "gRPC Host"),
     o("apiKey", "API Key", {
       sensitive: true,

@@ -1,0 +1,2 @@
+global
+    ssl-default-bind-curves X25519:P-256

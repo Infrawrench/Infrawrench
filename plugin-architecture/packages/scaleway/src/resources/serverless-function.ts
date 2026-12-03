@@ -30,7 +30,7 @@ export const ServerlessFunctionResourceType = rt({
     f("errorMessage", "Error", { required: false, editable: false }),
     f("namespaceId", "Namespace", { required: false, editable: false }),
   ],
-  outputs: [o("endpoint", "Endpoint URL")],
+  outputs: [o("endpoint", "Endpoint URL", { crypto: { role: "endpoint" } })],
   // Edit = `PATCH /functions/{id}`: handler, scaling bounds and memory.
   supportsUpdate: true,
   // CPU, memory and instance count from Cockpit (needs the Cockpit token).

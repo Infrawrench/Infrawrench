@@ -1,0 +1,6 @@
+import rsa
+# signature = rsa.sign(message, private_key, "SHA-256")
+def documented():
+    """Example:
+        signature = rsa.sign(message, private_key, "SHA-256")
+    """
