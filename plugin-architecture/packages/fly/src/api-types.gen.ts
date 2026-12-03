@@ -678,6 +678,7 @@ export interface components {
             /** @enum {string} */
             fstype?: "ext4" | "raw";
             name?: string;
+            prefer_host_features?: string[];
             region?: string;
             require_unique_zone?: boolean;
             size_gb?: number;
@@ -1272,6 +1273,7 @@ export interface components {
             host_status?: "ok" | "unknown" | "unreachable";
             id: string;
             name?: string;
+            preferred_host_features_matched?: boolean;
             region?: string;
             required_host_features?: string[];
             size_gb?: number;
