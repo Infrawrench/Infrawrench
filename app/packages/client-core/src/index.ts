@@ -1088,6 +1088,8 @@ export * from "./network-flows";
 export * from "./network-flow-reports";
 export * from "./ai-attribution";
 export * from "./iac";
+// The cryptography inventory: classifier, asset model, CBOM and the static scanner.
+export * from "./crypto";
 export * from "./jira";
 export * from "./linear";
 export * from "./issue-filing";

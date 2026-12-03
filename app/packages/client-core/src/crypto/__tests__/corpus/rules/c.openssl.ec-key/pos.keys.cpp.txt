@@ -1,0 +1,2 @@
+#include <openssl/ec.h>
+EC_KEY *make() { return EC_KEY_new_by_curve_name(NID_X9_62_prime256v1); }

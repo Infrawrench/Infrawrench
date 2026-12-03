@@ -1,0 +1,4 @@
+resource "example_certificate" "site" {
+  domain_name   = "corpus.test"
+  key_algorithm = "RSA_2048"
+}

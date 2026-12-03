@@ -1,0 +1,2 @@
+using System.Security.Cryptography;
+class Keys { DSA Make() { return DSA.Create(); } }

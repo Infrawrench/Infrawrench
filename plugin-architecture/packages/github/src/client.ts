@@ -66,6 +66,13 @@ import { verifyGitHubCredentials } from "./preflight.js";
 import { listSecretScanningAlerts, resolveSecretScanningAlert } from "./secret-scanning.js";
 import { fetchDependabotFindings } from "./vulnerabilities.js";
 import {
+  fetchDeployKeys,
+  fetchMemberKeys,
+  mapDeployKey,
+  mapMemberKey,
+  splitDeployKeyId,
+} from "./ssh-keys.js";
+import {
   PRODUCTS,
   budgetProductOptions,
   normalizeId,
@@ -105,7 +112,7 @@ const MEMO_TTL_MS = 60_000;
 /** A form's list: 10,000 choices is more than anyone scrolls, and missing some is harmless. */
 const PICKER_MAX_PAGES = 100;
 
-const ORG_ONLY = new Set(["runner", "actions-cache", "codespace"]);
+const ORG_ONLY = new Set(["runner", "actions-cache", "codespace", "deploy-key", "member-ssh-key"]);
 const ENTERPRISE_ONLY = new Set(["cost-center"]);
 
 const SEAT_SKU: Record<string, string> = {
@@ -287,6 +294,16 @@ export class GitHubClient implements PluginClient {
           return this.scoped(() => this.listBudgets(accountId));
         case "cost-center":
           return this.scoped(() => this.listCostCenters(accountId));
+        case "deploy-key":
+          return this.scoped(async () =>
+            (await fetchDeployKeys(this.ctx)).map(({ repository, key }) =>
+              mapDeployKey(accountId, repository, key),
+            ),
+          );
+        case "member-ssh-key":
+          return this.scoped(async () =>
+            (await fetchMemberKeys(this.ctx)).map((key) => mapMemberKey(accountId, key)),
+          );
         default:
           throw new Error(`GitHub plugin: unknown resource type "${typeId}"`);
       }
@@ -1265,6 +1282,15 @@ export class GitHubClient implements PluginClient {
         case "cost-center":
           await deleteCostCenter(this.ctx, id);
           return;
+        case "deploy-key": {
+          // https://docs.github.com/en/rest/deploy-keys/deploy-keys#delete-a-deploy-key
+          const { repository, keyId } = splitDeployKeyId(id);
+          if (!/^\d+$/.test(keyId)) {
+            throw new Error(`GitHub plugin: "${keyId}" is not a deploy key id.`);
+          }
+          await repoApi(this.ctx, repository).delete(`/keys/${unencodedSegment(keyId)}`);
+          return;
+        }
         default:
           throw new Error(`GitHub plugin: "${typeId}" cannot be deleted from Infrawrench`);
       }

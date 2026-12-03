@@ -37,7 +37,10 @@ export const ClassicELBResourceType = rt({
       description: "Protocol:port to instance protocol:port, comma-separated",
     }),
   ],
-  outputs: [o("dnsName", "DNS Name"), o("canonicalHostedZoneId", "Hosted Zone ID")],
+  outputs: [
+    o("dnsName", "DNS Name", { crypto: { role: "endpoint" } }),
+    o("canonicalHostedZoneId", "Hosted Zone ID"),
+  ],
   dependsOn: [
     { fieldKey: "vpcId", targetTypeId: "vpc", label: "in VPC" },
     { fieldKey: "subnetIds", targetTypeId: "subnet", label: "in subnet" },

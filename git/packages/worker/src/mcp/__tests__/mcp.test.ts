@@ -231,6 +231,7 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "list_t3_threads",
       "set_branch_agent",
       "disconnect_branch_agent",
+      "list_crypto_assets",
     ]);
     for (const tool of tools) {
       expect(tool.name).toMatch(/^[a-z][a-z0-9_]*$/);
@@ -257,6 +258,7 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "list_t3_environments",
       "list_t3_models",
       "list_t3_threads",
+      "list_crypto_assets",
     ]);
     // What cannot simply be put back says so, and nothing else does.
     const destructive = tools
@@ -874,6 +876,30 @@ describe("the tools", () => {
       `PUT ${PAGE_PATH}/ready-when-checks-pass`,
     ]);
     expect(bodies).toEqual([{ enabled: true }, { enabled: false }]);
+  });
+
+  it("list_crypto_assets reads the inventory through the API", async () => {
+    const asset = { key: "ca1_x", path: "src/keys.ts", line: 2, algorithm: "RSA" };
+    const scan = { id: "s1", status: "done", commitOid: "a".repeat(40) };
+    const { call, sent } = await setup({
+      "GET /api/repos/acme/infra/crypto": { scan, counts: { total: 1 }, latestScan: null },
+      "GET /api/repos/acme/infra/crypto/assets": { items: [asset], nextCursor: "50" },
+    });
+    const result = await call("list_crypto_assets", {
+      repository: "acme/infra",
+      status: "vulnerable",
+      path: "src/",
+    });
+    expect(result.structuredContent).toEqual({
+      assets: [asset],
+      nextCursor: "50",
+      counts: { total: 1 },
+      scan,
+    });
+    expect(sent().sort()).toEqual([
+      "GET /api/repos/acme/infra/crypto",
+      "GET /api/repos/acme/infra/crypto/assets?status=vulnerable&path=src%2F&limit=50",
+    ]);
   });
 
   it("list_findings and report_finding speak the findings API", async () => {

@@ -199,7 +199,10 @@ export const SshKeyResourceType = rt({
   name: "SSH Key",
   id: "ssh-key",
   description: "An SSH public key that can be installed on new instances",
-  fields: [f("name", "Name"), f("publicKey", "Public Key", { required: false })],
+  fields: [
+    f("name", "Name"),
+    f("publicKey", "Public Key", { required: false, crypto: { role: "ssh-key" } }),
+  ],
   iconKey: "key",
   supportsCreate: true,
 });

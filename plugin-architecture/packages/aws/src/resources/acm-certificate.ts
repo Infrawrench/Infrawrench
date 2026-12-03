@@ -1,4 +1,5 @@
 import { f, o, rt } from "@infrawrench/plugin-base";
+import { ACM_KEY_ALGORITHMS } from "../crypto-values.js";
 
 export const ACMCertificateResourceType = rt({
   name: "ACM Certificate",
@@ -28,7 +29,10 @@ export const ACMCertificateResourceType = rt({
     f("issuer", "Issuer", { required: false }),
     f("notBefore", "Valid From", { required: false }),
     f("notAfter", "Valid Until", { required: false }),
-    f("keyAlgorithm", "Key Algorithm", { required: false }),
+    f("keyAlgorithm", "Key Algorithm", {
+      required: false,
+      crypto: { role: "certificate-key", values: ACM_KEY_ALGORITHMS },
+    }),
     f("subjectAlternativeNames", "SANs", { required: false }),
     f("inUseBy", "In Use By", { kind: "number", required: false }),
     f("inUseByArns", "In Use By (ARNs)", {

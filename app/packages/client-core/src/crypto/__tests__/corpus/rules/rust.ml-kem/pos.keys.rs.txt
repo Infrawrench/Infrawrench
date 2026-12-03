@@ -1,0 +1,2 @@
+use ml_kem::KemCore;
+fn make() { let pair = ml_kem::MlKem768::generate(&mut rng); }

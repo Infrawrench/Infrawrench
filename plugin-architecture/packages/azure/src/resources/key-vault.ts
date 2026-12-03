@@ -14,7 +14,7 @@ export const KeyVaultResourceType = rt({
     f("enablePurgeProtection", "Purge Protection", { kind: "boolean", required: false }),
     f("enableRbacAuthorization", "RBAC Auth", { kind: "boolean", required: false }),
   ],
-  outputs: [o("vaultUri", "Vault URI")],
+  outputs: [o("vaultUri", "Vault URI", { crypto: { role: "endpoint" } })],
   dependsOn: [
     { fieldKey: "resourceGroup", targetTypeId: "azure-resource-group", label: "in resource group" },
   ],

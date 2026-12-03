@@ -1,0 +1,3 @@
+package main
+import "crypto/rsa"
+var sig, _ = rsa.SignPKCS1v15(random, key, crypto.SHA256, digest)

@@ -155,13 +155,14 @@ In the diff, click the button beside a line's number to comment on it, or drag i
 
 A repository's administrator can turn on review agents in its settings. From then on, each push to an open branch is read by the reviewers the repository chose:
 
-| Reviewer      | What it looks for                                                                                              |
-| ------------- | -------------------------------------------------------------------------------------------------------------- |
-| **General**   | Whether the change is correct. Also whether the authoring agent's own account matches the diff and the checks. |
-| **Security**  | What the change makes exploitable, and how.                                                                    |
-| **Tests**     | Whether the tests exercise what changed, and whether CI ran them.                                              |
-| **Terraform** | What the plan would destroy, replace or expose.                                                                |
-| **Intent**    | Whether the change does what the branch's description asked for.                                               |
+| Reviewer         | What it looks for                                                                                                                   |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| **General**      | Whether the change is correct. Also whether the authoring agent's own account matches the diff and the checks.                      |
+| **Security**     | What the change makes exploitable, and how.                                                                                         |
+| **Tests**        | Whether the tests exercise what changed, and whether CI ran them.                                                                   |
+| **Terraform**    | What the plan would destroy, replace or expose.                                                                                     |
+| **Intent**       | Whether the change does what the branch's description asked for.                                                                    |
+| **Cryptography** | What the RSA and elliptic-curve cryptography in the change protects and how to migrate it. See [below](#the-cryptography-reviewer). |
 
 A reviewer leaves findings on the lines they are about, each **must fix**, **should fix** or a **note**, with its evidence: the code, a command that reproduces it, or the failing check and its log line. A finding with no evidence is shown folded, as a question. Reviewers never approve or merge.
 
@@ -171,6 +172,28 @@ A reviewer leaves findings on the lines they are about, each **must fix**, **sho
 - A branch proposed from a fork is not reviewed on its own: someone with write access asks for the review.
 
 Review agents run for repositories an organization owns, and what they use counts toward that organization's [AI usage](../team-and-billing/billing-and-plans.md#ai-usage). A repository in a personal namespace gets them once its owner [connects the namespace to an organization](./git-getting-started.md#where-your-own-repositories-run), and they count toward that organization's usage in the same way. When the organization has reached its AI budget for the month, a review is skipped and says so. A reviewer of your own can report findings through the API under its own name, in any repository: its findings are listed on the branch's page whether or not review agents are turned on.
+
+#### The cryptography reviewer
+
+The **Cryptography** reviewer works on top of the [cryptography check](#static-checks), which has already listed what the version introduces. It is asked only when a version has such a finding or changes a file the check reads, and it does two things:
+
+- It assesses each of the check's findings: whether the code is real, a test, documentation or vendored, what the key protects and for how long, whether the algorithm is set in configuration or written into the code, and one concrete step to migrate it. An assessment is a finding of its own that names the check's finding it is about.
+- It looks in the changed files for uses the check missed, such as a wrapper around a cryptography library or an algorithm read from an environment variable. Each one quotes a line of the file, and the forge checks that the quoted text is on that line before it records anything. These are marked as found by a model at confidence **possible**, and are never must fix.
+
+It cannot change, downgrade or dismiss one of the check's findings. When it calls a use a test fixture, that is shown as a note beside the check's finding, which stays where it was. Like every reviewer it is off until an administrator turns it on, runs on your organization's AI usage, and does not run by itself on a branch proposed from a fork.
+
+### Static checks
+
+A static check reads each version of a branch with no model. It costs nothing and does not depend on review agents: it runs for every repository, a personal one included, on every push to a branch that has a page, and on a branch proposed from a fork. Its findings are listed on the branch's page under **Static checks**, apart from **Review agents** and **CI**, and behave like any other finding: a must fix holds the merge, and you dismiss one with a reason.
+
+The first check is **Cryptography**. It finds the RSA and elliptic-curve cryptography (RSA, Diffie-Hellman, ECDSA, ECDH, Ed25519, X25519) that a version introduces compared with the branch's base: key generation and signing calls, TLS and SSH settings, certificates and keys in the tree, and the algorithm set on a Terraform resource. Each finding names the algorithm, what it is used for and its [quantum status](./quantum-readiness.md#statuses).
+
+- What the repository already uses is not reported on every branch. It is in the repository's [Cryptography tab](#cryptography).
+- A finding the next push no longer has is marked fixed in that version. Moving code within a file, or renaming the file, is not a new finding.
+- A private key committed to the branch is reported by its type and where it is. Nothing of the key is shown.
+- Hybrid and post-quantum cryptography is not reported.
+
+An administrator sets the check's severity under **Settings**, **Review**, **Static checks**: **Note**, **Should fix** (the default) or **Must fix**. A dependency on a cryptography library, and an algorithm the check could not read, are always notes. The same place turns the check off; a repository with the check off is not scanned for its Cryptography tab either.
 
 ### Notes from CI
 
@@ -268,6 +291,26 @@ The same record is on the default branch, where the code is:
 Blame marks a line only when it can tell the line is the one the finding was about. A finding whose lines have changed since is counted in the file's header instead, and listed under **Review history**.
 
 Thirty days after a branch is merged or deleted, the commits of its versions stop being kept. The versions stay in the strip with everything recorded on them. The newest version of a merged branch still shows the whole change, read from the commit it was merged as. An older version's own diff says that its commits are no longer kept.
+
+## Cryptography
+
+A repository's **Cryptography** tab is an inventory of the public-key cryptography on its default branch: each use by file and line, with its algorithm, what it is used for, its [quantum status](./quantum-readiness.md#statuses) and its [priority](./quantum-readiness.md#priorities), counts by status and by priority, and the NIST dates with their source. It is the [cryptography check's](#static-checks) scanner run over the whole tree, with no model.
+
+- A push to the default branch scans it again, reading only the files that changed. Anyone with write access can press **Scan now**.
+- The page says what a scan left out: the limits it reached and how many files it did not read, by reason (too large, binary, generated, lockfiles, dependency directories).
+- **Dismiss** sets a use aside with a reason, and **Restore** brings it back. A dismissal is remembered when the code moves or the branch is scanned again. Both need write access.
+- **CBOM** downloads the inventory as a [CycloneDX](https://cyclonedx.org/capabilities/cbom/) 1.7 cryptography bill of materials. It holds algorithms, sizes and places, and no key.
+- Anyone who can read the repository can read its inventory. For a private repository, nobody else can tell that it has one.
+
+Your profile and each organization have a **Cryptography** tab too, listing the repositories you can read with their counts.
+
+### Assess with AI
+
+**Assess with AI** asks a model to read the code around the quantum-vulnerable uses and the ones the scanner could not read, and to say for each: whether the code is real, a test, documentation or vendored, what the key protects and for how long, whether the algorithm is set in configuration or written into the code, and a step to migrate it. It needs write access, and review agents turned on for the repository; what it uses counts toward the organization's [AI usage](../team-and-billing/billing-and-plans.md#ai-usage).
+
+An assessment is shown under the use it is about, marked **AI**, with the model and the date. It never changes the inventory: a use a model calls a test fixture is still listed, still counted and still in the CBOM, and only a person dismisses it.
+
+While review agents are on, each scan of the default branch is followed by an assessment of the uses that have none yet, so a push is assessed for what it adds. An administrator turns that off under **Settings**, **Review**, **Review agents**, **Assess the cryptography inventory**; the button still works. A fork is never assessed by itself, only when someone presses the button there. A run reads a bounded number of files, so a large inventory is assessed over several runs, the most urgent uses first: pressing the button again continues with the uses that have no assessment, and once every use has one it assesses them all again.
 
 ## Protected branches
 

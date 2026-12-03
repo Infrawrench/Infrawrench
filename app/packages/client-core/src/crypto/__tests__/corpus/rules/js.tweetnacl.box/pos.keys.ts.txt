@@ -1,0 +1,2 @@
+import nacl from "tweetnacl";
+const boxed = nacl.box(message, nonce, theirPublicKey, mySecretKey);

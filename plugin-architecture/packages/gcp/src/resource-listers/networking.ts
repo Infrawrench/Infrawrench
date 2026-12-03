@@ -1,4 +1,4 @@
-import type { ResourceInstance } from "@infrawrench/plugin-base";
+import { certificateKeyAlgorithm, type ResourceInstance } from "@infrawrench/plugin-base";
 import { paginateAggregated, type ListerContext } from "./shared.js";
 
 export async function listVpcNetworks(
@@ -334,6 +334,9 @@ export async function listSslCertificates(
         status: status ?? "ACTIVE",
         domains: domains?.join(", ") ?? "",
         expireTime: String(cert["expireTime"] ?? ""),
+        // The API has no key type field; `certificate` is the PEM chain, leaf
+        // first. A managed certificate still provisioning has none yet.
+        keyAlgorithm: certificateKeyAlgorithm(String(cert["certificate"] ?? "")) ?? "",
       },
       resolvedOutputs: {},
       secretStates: [],

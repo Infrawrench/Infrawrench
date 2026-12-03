@@ -38,6 +38,7 @@ import { sshKeyTools } from "./ssh-keys";
 import { sshHostKeyTools } from "./ssh-host-keys";
 import { linuxAppTools } from "./linux-apps";
 import { vulnerabilityTools } from "./vulnerabilities";
+import { cryptoTools } from "./crypto";
 import { ciTools } from "./ci";
 import { envFileTools } from "./env-files";
 import { forProduct } from "./products";
@@ -86,6 +87,7 @@ export async function getToolRegistry(): Promise<ToolDefinition[]> {
     ...linuxAppTools(),
     ...envFileTools(),
     ...forProduct("security", vulnerabilityTools()),
+    ...forProduct("security", cryptoTools()),
     ...forProduct("delivery", ciTools()),
     ...(await perPluginCreateTools()),
   ];

@@ -325,6 +325,91 @@ export const CostCenterResourceType = rt({
   iconKey: "folder",
 });
 
+/**
+ * `GET /repos/{owner}/{repo}/keys`, for the repositories GraphQL reports a
+ * deploy key on. GitHub returns no key type, so the lister keeps the first
+ * word of the public key and nothing else of it.
+ */
+export const DeployKeyResourceType = rt({
+  name: "Deploy Key",
+  id: "deploy-key",
+  description:
+    "An SSH deploy key on one of the organization's repositories: key type, read or write access, who added it and when it was last used. Remove it when nothing uses it any more.",
+  fields: [
+    f("title", "Title", { editable: false }),
+    f("repository", "Repository", { showcase: true, editable: false }),
+    f("keyType", "Key Type", {
+      showcase: true,
+      required: false,
+      editable: false,
+      description: "The SSH key type, read from the public key (ssh-ed25519, ssh-rsa)",
+      crypto: { role: "ssh-key" },
+    }),
+    f("writeAccess", "Write Access", { kind: "boolean", required: false, editable: false }),
+    f("verified", "Verified", { kind: "boolean", required: false, editable: false }),
+    f("enabled", "Enabled", {
+      kind: "boolean",
+      required: false,
+      editable: false,
+      description: "Off when an organization or enterprise policy disables deploy keys.",
+    }),
+    f("addedBy", "Added By", { required: false, editable: false }),
+    f("lastUsed", "Last Used", { required: false, editable: false }),
+    f("createdAt", "Created", { showcase: true, required: false, editable: false }),
+  ],
+  outputs: [o("keyId", "Key ID")],
+  supportsDelete: true,
+  expiryFields: [
+    {
+      fieldKey: "createdAt",
+      from: "created",
+      kind: "ssh-key",
+      label: "Deploy key age",
+      maxAgeDays: 365,
+    },
+  ],
+  principalRole: { role: "key", lastUsedKey: "lastUsed", adminIndicatorKey: "writeAccess" },
+  postureChecks: [
+    {
+      id: "github-deploy-key-write",
+      title: "Deploy key can push",
+      severity: "low",
+      category: "credential-age",
+      conditions: [{ fieldKey: "writeAccess", when: "truthy" }],
+      reason:
+        "This key can write to the repository, and GitHub deploy keys do not expire. Whoever holds the private key can push code without a user account.",
+    },
+  ],
+  iconKey: "key",
+  pinnable: false,
+});
+
+/**
+ * GraphQL `organization.membersWithRole.nodes.publicKeys`: the public list
+ * `GET /users/{username}/keys` returns. Only the key type and the fingerprint
+ * are kept.
+ */
+export const MemberSshKeyResourceType = rt({
+  name: "Member SSH Key",
+  id: "member-ssh-key",
+  description:
+    "A public SSH key of a member of the organization, the kind used to push and pull over SSH: key type and fingerprint. Members manage their own keys in their GitHub settings.",
+  fields: [
+    f("login", "Member", { showcase: true, editable: false }),
+    f("keyType", "Key Type", {
+      showcase: true,
+      required: false,
+      editable: false,
+      description: "The SSH key type, read from the public key (ssh-ed25519, ssh-rsa)",
+      crypto: { role: "ssh-key" },
+    }),
+    f("fingerprint", "Fingerprint (SHA256)", { required: false, editable: false }),
+  ],
+  outputs: [o("fingerprint", "Fingerprint")],
+  iconKey: "key",
+  pinnable: false,
+});
+
 export const RESOURCE_TYPES: ResourceTypeDefinition[] = [
   BillingAccountResourceType,
   CopilotSeatResourceType,
@@ -334,4 +419,6 @@ export const RESOURCE_TYPES: ResourceTypeDefinition[] = [
   CodespaceResourceType,
   BudgetResourceType,
   CostCenterResourceType,
+  DeployKeyResourceType,
+  MemberSshKeyResourceType,
 ];

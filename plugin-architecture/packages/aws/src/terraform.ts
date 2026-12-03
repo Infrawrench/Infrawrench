@@ -45,6 +45,9 @@ export const awsTerraformExport: TerraformExportCapability = {
     "sns-topic",
     "route53-hosted-zone",
     "efs-file-system",
+    "kms-key",
+    "transfer-server",
+    "api-gateway-domain",
   ],
   mapResource(resource): TerraformExportResult | null {
     switch (resource.resourceTypeId) {
@@ -231,6 +234,87 @@ export const awsTerraformExport: TerraformExportCapability = {
             name,
             attributes,
             importId: resource.externalId,
+          },
+        };
+      }
+      case "kms-key": {
+        const keyId = fieldString(resource, "keyId") || resource.externalId;
+        if (!keyId) return null;
+        const name = fieldString(resource, "alias") || resource.displayName;
+        const attributes: Record<string, TerraformValue> = {};
+        const description = fieldString(resource, "description");
+        if (description) attributes["description"] = tf.str(description);
+        const keyUsage = fieldString(resource, "keyUsage");
+        if (keyUsage) attributes["key_usage"] = tf.str(keyUsage);
+        const keySpec = fieldString(resource, "keySpec");
+        if (keySpec) attributes["customer_master_key_spec"] = tf.str(keySpec);
+        if (fieldBool(resource, "rotationEnabled"))
+          attributes["enable_key_rotation"] = tf.bool(true);
+        if (fieldBool(resource, "multiRegion")) attributes["multi_region"] = tf.bool(true);
+        return {
+          resource: {
+            type: "aws_kms_key",
+            name,
+            attributes,
+            importId: keyId,
+            comments: ["The key policy and aliases (aws_kms_alias) are managed separately."],
+          },
+        };
+      }
+      case "transfer-server": {
+        const serverId = fieldString(resource, "serverId") || resource.externalId;
+        if (!serverId) return null;
+        const attributes: Record<string, TerraformValue> = {};
+        const protocols = splitIds(fieldString(resource, "protocols"));
+        if (protocols.length > 0) attributes["protocols"] = tf.list(protocols);
+        const endpointType = fieldString(resource, "endpointType");
+        if (endpointType) attributes["endpoint_type"] = tf.str(endpointType);
+        const securityPolicy = fieldString(resource, "securityPolicy");
+        if (securityPolicy) attributes["security_policy_name"] = tf.str(securityPolicy);
+        const domain = fieldString(resource, "domain");
+        if (domain) attributes["domain"] = tf.str(domain);
+        const identityProvider = fieldString(resource, "identityProviderType");
+        if (identityProvider) attributes["identity_provider_type"] = tf.str(identityProvider);
+        const certificate = fieldString(resource, "certificateArn");
+        if (certificate) attributes["certificate"] = tf.str(certificate);
+        return {
+          resource: {
+            type: "aws_transfer_server",
+            name: serverId,
+            attributes,
+            importId: serverId,
+            comments: [
+              "VPC endpoint details, the identity provider's settings, the logging role and host keys are not in the stored state.",
+            ],
+          },
+        };
+      }
+      case "api-gateway-domain": {
+        const domainName = fieldString(resource, "domainName");
+        if (!domainName) return null;
+        const attributes: Record<string, TerraformValue> = { domain_name: tf.str(domainName) };
+        const endpointType = fieldString(resource, "endpointType");
+        const certificate = fieldString(resource, "certificateArn");
+        if (certificate) {
+          attributes[endpointType === "REGIONAL" ? "regional_certificate_arn" : "certificate_arn"] =
+            tf.str(certificate);
+        }
+        const securityPolicy = fieldString(resource, "securityPolicy");
+        if (securityPolicy) attributes["security_policy"] = tf.str(securityPolicy);
+        const accessMode = fieldString(resource, "endpointAccessMode");
+        if (accessMode) attributes["endpoint_access_mode"] = tf.str(accessMode);
+        if (endpointType) {
+          attributes["endpoint_configuration"] = tf.block({
+            types: tf.list([tf.str(endpointType)]),
+          });
+        }
+        const domainNameId = fieldString(resource, "domainNameId");
+        return {
+          resource: {
+            type: "aws_api_gateway_domain_name",
+            name: domainName,
+            attributes,
+            importId: domainNameId ? `${domainName}/${domainNameId}` : domainName,
           },
         };
       }

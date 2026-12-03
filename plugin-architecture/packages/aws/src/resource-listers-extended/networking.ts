@@ -2,6 +2,7 @@ import type { ResourceInstance } from "@infrawrench/plugin-base";
 import { ensureArray } from "../xml.js";
 import { describeEc2Items, joinIds, type ListerContext } from "../resource-listers.js";
 import { collectPages, tokenParam } from "../paginate.js";
+import { rethrowUnlessRowUnreadable } from "../aws-errors.js";
 
 /**
  * Every page of an ELBv2 Describe action. `PageSize` is 1-400; the request
@@ -30,11 +31,69 @@ function describeElbv2(
   });
 }
 
+/** How many `DescribeListeners` calls run at once. */
+const LISTENER_CONCURRENCY = 5;
+
+/**
+ * The TLS policies of a load balancer's HTTPS and TLS listeners, distinct and
+ * comma-separated; empty when it has none. `DescribeListeners` takes one load
+ * balancer per call, so this is one call per balancer: the policy is what
+ * fixes the key exchange groups the balancer offers, which nothing in
+ * `DescribeLoadBalancers` says.
+ *
+ * `undefined` when this credential may not read the listeners, which leaves
+ * the field out rather than storing "no TLS listeners".
+ */
+async function listenerSslPolicies(
+  ctx: ListerContext,
+  loadBalancerArn: string,
+): Promise<string | undefined> {
+  try {
+    const listeners = await collectPages(async (marker) => {
+      const data = await ctx.ec2Query<Record<string, unknown>>(
+        "elasticloadbalancing",
+        "DescribeListeners",
+        "2015-12-01",
+        { LoadBalancerArn: loadBalancerArn, PageSize: "400", ...tokenParam("Marker", marker) },
+      );
+      const result = (data["DescribeListenersResult"] ?? data) as Record<string, unknown>;
+      return {
+        items: ensureArray(
+          (result["Listeners"] as Record<string, unknown> | undefined)?.["member"],
+        ) as Record<string, unknown>[],
+        next: result["NextMarker"],
+      };
+    });
+    const names = new Set<string>();
+    for (const listener of listeners) {
+      const policy = String(listener["SslPolicy"] ?? "");
+      if (policy) names.add(policy);
+    }
+    return [...names].sort().join(", ");
+  } catch (err) {
+    rethrowUnlessRowUnreadable(err);
+    return undefined;
+  }
+}
+
 export async function listALBs(ctx: ListerContext, accountId: string): Promise<ResourceInstance[]> {
   const lbs = await describeElbv2(ctx, "DescribeLoadBalancers", "LoadBalancers");
 
+  // Gateway load balancers have no TLS listeners, so they are not asked.
+  const sslPolicies = new Map<string, string | undefined>();
+  const withListeners = lbs
+    .filter((lb) => String(lb["Type"] ?? "application") !== "gateway")
+    .map((lb) => String(lb["LoadBalancerArn"] ?? ""))
+    .filter(Boolean);
+  for (let i = 0; i < withListeners.length; i += LISTENER_CONCURRENCY) {
+    const batch = withListeners.slice(i, i + LISTENER_CONCURRENCY);
+    const found = await Promise.all(batch.map((arn) => listenerSslPolicies(ctx, arn)));
+    batch.forEach((arn, index) => sslPolicies.set(arn, found[index]));
+  }
+
   return lbs.map((lb) => {
     const name = String(lb["LoadBalancerName"] ?? "");
+    const policies = sslPolicies.get(String(lb["LoadBalancerArn"] ?? ""));
     const azs = ensureArray(
       (lb["AvailabilityZones"] as Record<string, unknown> | undefined)?.["member"],
     ) as Record<string, unknown>[];
@@ -67,6 +126,7 @@ export async function listALBs(ctx: ListerContext, accountId: string): Promise<R
         // Read by the idle rule: a balancer younger than the lookback window
         // has not had the chance to take traffic.
         createdTime: String(lb["CreatedTime"] ?? ""),
+        ...(policies === undefined ? {} : { sslPolicies: policies }),
       },
       resolvedOutputs: {
         dnsName: String(lb["DNSName"] ?? ""),

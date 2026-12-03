@@ -592,6 +592,53 @@ describe("simple ARM list mappers", () => {
       expectField: ["httpListenerCount", 2],
     },
     {
+      name: "listAppGateways (a predefined TLS policy)",
+      fn: listers.listAppGateways,
+      urlPart: "applicationGateways",
+      item: {
+        id: "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/applicationGateways/gw1",
+        name: "gw1",
+        properties: {
+          sslPolicy: { policyType: "Predefined", policyName: "AppGwSslPolicy20170401S" },
+          defaultPredefinedSslPolicy: "AppGwSslPolicy20220101",
+        },
+      },
+      expectField: ["sslPolicy", "AppGwSslPolicy20170401S"],
+    },
+    {
+      name: "listAppGateways (a custom TLS policy)",
+      fn: listers.listAppGateways,
+      urlPart: "applicationGateways",
+      item: {
+        id: "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/applicationGateways/gw1",
+        name: "gw1",
+        properties: { sslPolicy: { policyType: "CustomV2", minProtocolVersion: "TLSv1_3" } },
+      },
+      expectField: ["sslPolicy", "CustomV2"],
+    },
+    {
+      name: "listAppGateways (the default TLS policy)",
+      fn: listers.listAppGateways,
+      urlPart: "applicationGateways",
+      item: {
+        id: "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/applicationGateways/gw1",
+        name: "gw1",
+        properties: { defaultPredefinedSslPolicy: "AppGwSslPolicy20220101" },
+      },
+      expectField: ["sslPolicy", "AppGwSslPolicy20220101"],
+    },
+    {
+      name: "listAppGateways (no TLS policy reported)",
+      fn: listers.listAppGateways,
+      urlPart: "applicationGateways",
+      item: {
+        id: "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/applicationGateways/gw1",
+        name: "gw1",
+        properties: {},
+      },
+      expectField: ["sslPolicy", ""],
+    },
+    {
       name: "listLogAnalyticsWorkspaces",
       fn: listers.listLogAnalyticsWorkspaces,
       urlPart: "OperationalInsights/workspaces",

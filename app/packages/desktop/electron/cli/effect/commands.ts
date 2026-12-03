@@ -90,6 +90,7 @@ export const COMMAND_LOADERS = {
   seats: () => import("../commands/seats").then((m) => m.seats),
   diff: () => import("../commands/diff").then((m) => m.diff),
   posture: () => import("../commands/posture").then((m) => m.posture),
+  crypto: () => import("../commands/crypto").then((m) => m.crypto),
   prices: () => import("../commands/prices").then((m) => m.prices),
   "pr-check": () => import("../commands/pr-check").then((m) => m.prCheck),
   env: () => import("../commands/env-files").then((m) => m.env),

@@ -91,6 +91,7 @@ export const EKSClusterResourceType = rt({
     o("endpoint", "API Endpoint", {
       hidden: true,
       description: "HTTPS endpoint for the Kubernetes API server",
+      crypto: { role: "endpoint" },
     }),
     o("certificateAuthority", "Certificate Authority", {
       hidden: true,

@@ -65,3 +65,7 @@ Vercel teams feed [cost graphs & budgets](../features/cloud-costs.md) with daily
 
 - Your access token works as long as its team role can view billing (Owner, Member, Developer, Security, Billing, or Enterprise Viewer).
 - Credits show as negative amounts. Taxes and one-off purchases are included.
+
+## Quantum readiness
+
+Project hostnames are listed as endpoints in the quantum readiness inventory.

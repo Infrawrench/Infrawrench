@@ -1,0 +1,6 @@
+import rsa
+# public_key, private_key = rsa.newkeys(2048)
+def documented():
+    """Example:
+        public_key, private_key = rsa.newkeys(2048)
+    """

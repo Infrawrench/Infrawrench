@@ -29,6 +29,12 @@ import { AppServiceResourceType } from "./resources/app-service.js";
 import { AppServicePlanResourceType } from "./resources/app-service-plan.js";
 import { ContainerInstanceResourceType } from "./resources/container-instance.js";
 import { KeyVaultResourceType } from "./resources/key-vault.js";
+import { KeyVaultKeyResourceType } from "./resources/key-vault-key.js";
+import {
+  FrontDoorDomainResourceType,
+  FrontDoorEndpointResourceType,
+  FrontDoorProfileResourceType,
+} from "./resources/front-door.js";
 import { RedisCacheResourceType } from "./resources/redis-cache.js";
 import { ServiceBusNamespaceResourceType } from "./resources/service-bus.js";
 import { ContainerRegistryResourceType } from "./resources/container-registry.js";
@@ -222,6 +228,10 @@ const resourceTypes: ResourceTypeDefinition[] = [
   ContainerAppJobResourceType,
   ManagedRedisResourceType,
   AIServicesAccountResourceType,
+  KeyVaultKeyResourceType,
+  FrontDoorProfileResourceType,
+  FrontDoorEndpointResourceType,
+  FrontDoorDomainResourceType,
 ];
 
 export const plugin = definePlugin({

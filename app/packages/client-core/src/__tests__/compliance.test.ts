@@ -5,11 +5,14 @@ import {
   compliancePackPeriodFor,
   compliancePeriodDays,
   computeComplianceControls,
+  cryptoEvidenceGaps,
+  cryptoEvidenceIsEmpty,
   getEvidenceSource,
   leakedCredentialEvidenceGaps,
   parseCompliancePeriod,
   registerEvidenceSource,
   scorecardEvidenceGaps,
+  summarizeCryptoEvidence,
   summarizeLeakedCredentialEvidence,
   summarizeScorecardEvidence,
   summarizeVulnerabilityEvidence,
@@ -17,6 +20,7 @@ import {
   validateComplianceControlSetting,
   vulnerabilityEvidenceGaps,
   type ComplianceFrameworkDefinition,
+  type CryptoAssetRow,
   type EvidenceSourceResult,
   type LeakedSecret,
   type Scorecard,
@@ -628,5 +632,135 @@ describe("summarizeLeakedCredentialEvidence", () => {
     expect(leakedCredentialEvidenceGaps(summary)).toEqual([
       "1 secret scanner(s) failed their most recent read",
     ]);
+  });
+});
+
+describe("summarizeCryptoEvidence", () => {
+  const endpoints = {
+    total: 3,
+    byStatus: { vulnerable: 1, unknown: 0, hybrid: 1, pq: 0, unreachable: 1, "not-probed": 0 },
+    discoveredOmitted: 2,
+  };
+  const asset = (n: number, over: Partial<CryptoAssetRow> = {}): CryptoAssetRow => ({
+    key: `ca1_${String(n).padStart(40, "0")}`,
+    label: "RSA-2048",
+    source: "infrastructure",
+    location: {
+      kind: "resource",
+      pluginId: "aws",
+      accountId: "a1",
+      resourceTypeId: "kms-key",
+      resourceId: `r${n}`,
+      field: "keySpec",
+      displayName: `key-${n}`,
+    },
+    algorithm: "RSA",
+    keySize: 2048,
+    usage: "stored-key",
+    status: "vulnerable",
+    priority: 2,
+    confidence: "confirmed",
+    ruleId: "infrastructure.stored-key",
+    detail: {},
+    ...over,
+  });
+  const exchange = (n: number, over: Partial<CryptoAssetRow> = {}) =>
+    asset(n, {
+      source: "endpoint",
+      label: "X25519",
+      algorithm: "X25519",
+      usage: "key-exchange",
+      priority: 1,
+      location: { kind: "endpoint", host: "api.example.com", port: 443, protocol: "tls" },
+      ...over,
+    });
+  const dismissal = (n: number) => ({
+    assetKey: `ca1_${String(n).padStart(40, "0")}`,
+    dismissedAt: "2026-11-20T00:00:00.000Z",
+    dismissedBy: "Ada",
+    reason: "decommissioned in January",
+  });
+
+  it("is a gap while a vulnerable priority 1 asset is neither migrated nor accepted", () => {
+    const summary = summarizeCryptoEvidence({
+      assets: [exchange(1), asset(2), asset(3, { status: "unknown" })],
+      dismissed: [],
+      endpoints,
+      probingEnabled: true,
+    });
+    expect(summary.vulnerablePriority1).toBe(1);
+    expect(summary.unknown).toBe(1);
+    expect(summary.counts.bySource).toEqual({ infrastructure: 2, endpoint: 1, "held-key": 0 });
+    expect(cryptoEvidenceGaps(summary)).toEqual([
+      "1 quantum-vulnerable key exchange or encryption asset(s) are neither migrated nor accepted",
+    ]);
+  });
+
+  it("passes once that asset is accepted, and lists who accepted it and why", () => {
+    const summary = summarizeCryptoEvidence({
+      assets: [asset(2), asset(3, { status: "unknown" })],
+      dismissed: [exchange(1, { dismissal: dismissal(1) })],
+      endpoints,
+      probingEnabled: true,
+    });
+    expect(cryptoEvidenceGaps(summary)).toEqual([]);
+    expect(summary.accepted).toBe(1);
+    expect(summary.acceptedVulnerablePriority1).toBe(1);
+    expect(summary.records.map((r) => [r.decision, r.location])).toEqual([
+      ["open", "aws kms-key key-2 (keySpec)"],
+      ["open", "aws kms-key key-3 (keySpec)"],
+      ["accepted", "tls://api.example.com:443"],
+    ]);
+    expect(summary.records[2]).toMatchObject({
+      acceptedBy: "Ada",
+      acceptedReason: "decommissioned in January",
+    });
+  });
+
+  it("does not count lower priorities, hybrids or unknowns as gaps", () => {
+    const summary = summarizeCryptoEvidence({
+      assets: [
+        asset(1, { priority: 2 }),
+        asset(2, { priority: 3, usage: "ssh-user-key" }),
+        exchange(3, { status: "hybrid", priority: 4 }),
+        exchange(4, { status: "unknown" }),
+      ],
+      dismissed: [],
+      endpoints,
+      probingEnabled: false,
+    });
+    expect(cryptoEvidenceGaps(summary)).toEqual([]);
+    expect(summary.endpoints).toEqual({
+      total: 3,
+      hybridOrPq: 1,
+      vulnerable: 1,
+      unreachable: 1,
+      notProbed: 0,
+      discoveredOmitted: 2,
+    });
+    expect(summary.timeline).toEqual({
+      source: "NIST IR 8547",
+      deprecatedAfter: 2030,
+      disallowedAfter: 2035,
+    });
+  });
+
+  it("says when there is nothing to inventory", () => {
+    const none = { ...endpoints, total: 0 };
+    const empty = summarizeCryptoEvidence({
+      assets: [],
+      dismissed: [],
+      endpoints: none,
+      probingEnabled: true,
+    });
+    expect(cryptoEvidenceIsEmpty(empty)).toBe(true);
+    expect(cryptoEvidenceGaps(empty)).toEqual([]);
+    const probedOnly = summarizeCryptoEvidence({
+      assets: [],
+      dismissed: [],
+      endpoints,
+      probingEnabled: true,
+    });
+    expect(cryptoEvidenceIsEmpty(probedOnly)).toBe(false);
   });
 });

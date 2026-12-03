@@ -88,3 +88,7 @@ Projects, branches and API keys export to the official `supabase/supabase` provi
 - Disks can only grow, and only once every six hours.
 - Paused projects still show up, but their functions, keys, buckets and Auth settings are hidden until you restore them.
 - SSO providers, read replicas and the backup schedule depend on your plan.
+
+## Quantum readiness
+
+Project hostnames are listed as endpoints in the quantum readiness inventory. The algorithm of each JWT signing key is read for it too.

@@ -451,6 +451,95 @@ describeGit("the reader, with git as the judge", () => {
     expect(again).toEqual(read);
   });
 
+  it("lists, diffs and scans what the cryptography scanner reads", async () => {
+    const dir = join(tempDir("crypto-files"), "repo");
+    await git(["init", "-q", "-b", "main", dir]);
+    const put = (path: string, text: string | Buffer) => {
+      mkdirSync(join(dir, path, ".."), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    };
+    const commit = async (message: string) => {
+      await git(["add", "-A", "-f"], { cwd: dir });
+      await git(
+        ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", message],
+        { cwd: dir },
+      );
+      return gitOut(["rev-parse", "HEAD"], { cwd: dir });
+    };
+    const rsa =
+      'import { generateKeyPairSync } from "node:crypto";\nexport const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });\n';
+    const ecdh =
+      'import { createECDH } from "node:crypto";\nexport const ecdh = createECDH("prime256v1");\n';
+    put("src/keys.ts", rsa);
+    put("deploy/setup.sh", "#!/bin/sh\necho ready\n");
+    put("node_modules/pkg/index.js", ecdh);
+    put("vendor/lib/keys.ts", rsa);
+    put("pnpm-lock.yaml", "lockfileVersion: 9\n");
+    put("logo.png", Buffer.from([137, 80, 78, 71, 0, 1, 2]));
+    const first = await commit("keys");
+    const repo = await hub.open("repo-crypto");
+    await git(["push", "-q", repo.url, "main"], { cwd: dir });
+    const reader = hub.reader("repo-crypto");
+
+    const tree = await reader.cryptoTree({ ref: undefined });
+    expect(tree.commitOid).toBe(first);
+    expect(tree.treeOid).toBe(await gitOut(["rev-parse", "HEAD^{tree}"], { cwd: dir }));
+    expect(tree.truncated).toBe(false);
+    expect(tree.files.map((file) => file.path)).toEqual(["deploy/setup.sh", "src/keys.ts"]);
+    expect(tree.files[1]!.oid).toBe(await gitOut(["rev-parse", "HEAD:src/keys.ts"], { cwd: dir }));
+    // A directory the scanner never enters counts once; the rest by the scanner's reason.
+    expect(tree.skippedCounts).toEqual({ "excluded-directory": 2, lockfile: 1, unsupported: 1 });
+    // Past the cap the files are counted, not listed.
+    const capped = await reader.cryptoTree({ ref: first, maxFiles: 1 });
+    expect(capped.files).toHaveLength(1);
+    expect(capped.skippedCounts["file-cap"]).toBe(1);
+
+    const { results } = await reader.cryptoScan({ files: tree.files });
+    expect(results.map((result) => [result.path, result.skipped, result.assets.length])).toEqual([
+      ["deploy/setup.sh", null, 0],
+      ["src/keys.ts", null, 1],
+    ]);
+    expect(results[1]!.assets[0]).toMatchObject({
+      source: "static",
+      algorithm: "RSA",
+      keySize: 2048,
+      status: "vulnerable",
+      location: { kind: "file", path: "src/keys.ts", line: 2 },
+    });
+
+    // A second commit: a file renamed, one added, one deleted, one the scanner does not read.
+    await git(["mv", "src/keys.ts", "src/pair.ts"], { cwd: dir });
+    put("src/ecdh.ts", ecdh);
+    put("notes.bin", Buffer.from([0, 1, 2, 3]));
+    await git(["rm", "-q", "deploy/setup.sh"], { cwd: dir });
+    const second = await commit("more");
+    await git(["push", "-q", repo.url, "main"], { cwd: dir });
+    const changes = await reader.cryptoChanges({ baseOid: first, headOid: second });
+    expect(changes.truncated).toBe(false);
+    expect(changes.files).toEqual([
+      {
+        path: "src/ecdh.ts",
+        oid: await gitOut(["rev-parse", "HEAD:src/ecdh.ts"], { cwd: dir }),
+        before: null,
+      },
+      {
+        path: "src/pair.ts",
+        oid: tree.files[1]!.oid,
+        before: { path: "src/keys.ts", oid: tree.files[1]!.oid },
+      },
+    ]);
+    expect(changes.skippedCounts).toEqual({ unsupported: 1 });
+    // No shared history: every file of the head is new.
+    const whole = await reader.cryptoChanges({ baseOid: null, headOid: second });
+    expect(whole.files.map((file) => [file.path, file.before])).toEqual([
+      ["src/ecdh.ts", null],
+      ["src/pair.ts", null],
+    ]);
+    await expect(
+      reader.cryptoChanges({ baseOid: first, headOid: "f".repeat(40) }),
+    ).rejects.toMatchObject({ code: "ref_not_found" });
+  });
+
   it("restates the contract's raw URL for names that need encoding", async () => {
     const odd = await hub.open("repo-odd");
     const dir = await initRepo("odd");

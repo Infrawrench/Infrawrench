@@ -281,6 +281,26 @@ COMMANDS
   posture dismiss     accept a finding as a known risk; it leaves the list and the daily alerts
                       <resourceId> <ruleId> [--reason <text>]   (ids from posture --json)
   posture restore     put a dismissed finding back   <resourceId> <ruleId>
+  crypto              quantum readiness: where RSA, Diffie-Hellman and elliptic-curve cryptography
+                      is used across synced resources, held keys and probed endpoints, most
+                      urgent first   [--status vulnerable|unknown|hybrid|pq|not-affected]
+                      [--priority 1-4] [--source infrastructure|endpoint|held-key]
+                      [--dismissed] [--limit 100]   (cloud only)
+  crypto summary      counts by status, priority and source, and the endpoints probed
+  crypto cbom         the inventory as a CycloneDX 1.7 CBOM   [--out file.cdx.json]
+  crypto dismiss      accept an asset as a known risk   <assetKey> [--reason <text>]
+                      (keys from crypto --json)
+  crypto restore      put a dismissed asset back   <assetKey>
+  crypto endpoints    the TLS and SSH endpoints your organization probes, and what each negotiated
+  crypto endpoints add <host[:port]>
+                      add one to probe   [--ssh] [--port <n>]
+  crypto endpoints remove <id|host[:port]>
+  crypto scan [path]  scan a working tree on this machine with the scanner the forge runs: findings
+                      by status with path:line   [--cbom file.cdx.json]
+                      [--fail-on vulnerable[,unknown]] exits 1 for CI (no sign-in, nothing uploaded)
+  crypto probe <host[:port]>
+                      probe a TLS or SSH endpoint from this machine, internal hosts included:
+                      version, key exchange, hybrid support   [--ssh] [--port <n>] [--timeout <s>]
   leaks               leaked credentials: secrets GitHub/GitLab secret scanning found in code,
                       what each matched (an account, a stored secret) and the scanners' state
                       [--status open|rotated|dismissed|resolved|all] [--account <id|name>]

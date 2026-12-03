@@ -104,6 +104,8 @@ export const paths = {
    * backend's (`terraformStatePath` in the contract).
    */
   infrastructure: (repo: RepoRef) => `${repositoryPath(repo)}/infrastructure`,
+  /** The Cryptography page: the default branch's inventory. */
+  cryptography: (repo: RepoRef) => `${repositoryPath(repo)}/cryptography`,
   repoSettings: (repo: RepoRef, section?: string) =>
     `${repositoryPath(repo)}/settings${section === undefined ? "" : `/${seg(section)}`}`,
 

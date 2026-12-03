@@ -54,6 +54,7 @@ Every control is mapped to one or more **evidence sources**, each built from dat
 | Incidents and postmortems | Declared incidents, time to mitigate and resolve, and whether each resolved incident has notes or a follow-up issue | Period   |
 | Service scorecards        | Every service graded against your scorecards: score, level reached, and each failing check with its reason          | Snapshot |
 | Leaked credentials        | Credentials found committed to code, when each was rotated or dismissed and why, time to rotate, and what is open   | Period   |
+| Cryptography inventory    | Where public-key cryptography is used, each asset's quantum status and priority, and the risks accepted             | Snapshot |
 
 **Snapshot** sources show your organization as it stands when the status is generated. The period you pick doesn't filter them, and the evidence pack says so. **Period** sources are filtered to the dates you choose.
 
@@ -82,6 +83,14 @@ The leaked-credential source answers what an auditor asks about secret handling:
 - **Is anything open too long?** Critical leaks still open more than 24 hours after Infrawrench first saw them. Like the vulnerability targets, 24 hours is a common target, not a framework requirement, and it's printed next to the figures.
 
 An overdue critical leak, or a scanner whose last read failed, counts as a gap. A leak the scanner reports as inactive and that matches nothing in Infrawrench is reported as a figure. The pack never contains a secret value or any part of one, not even the masked hint you see on screen. This source supports SOC 2 CC6.1, CC7.3 and CC7.4, and ISO 27001 5.17, 5.25, 5.26 and 8.12. See [Leaked credentials](./leaked-credentials.md).
+
+### Cryptography inventory
+
+The cryptography source shows that you know where public-key cryptography is used and that the part most exposed to a future quantum computer has been dealt with. It is the [Quantum readiness](./quantum-readiness.md) inventory at the time the status is generated: every asset with its algorithm, status, priority and source, the endpoints probed, and each accepted risk with who accepted it, when and why.
+
+One thing counts as a gap: an asset that is quantum-vulnerable, is priority 1 (key exchange or encryption, where traffic recorded today can be decrypted later), and has not been dismissed. Migrating it or dismissing it with a reason clears the gap. Vulnerable certificates and signing keys, assets whose algorithm could not be read, and endpoints a probe could not reach are reported as figures. Neither framework names an algorithm, so the evidence is that the inventory exists and its most urgent part was reviewed.
+
+Your organization's SSH keys are left out of this source, because it is read with `resources:read` and their names need `ssh-keys:read`. They are priority 3, so leaving them out never changes whether there is a gap. This source supports SOC 2 CC6.1 and CC6.7, and ISO 27001 8.24.
 
 ## Read a control's status
 

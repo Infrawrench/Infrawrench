@@ -71,3 +71,7 @@ Opting in reads the consumer key's access rules and names each call they don't a
 OVHcloud accounts feed [cost graphs & budgets](../features/cloud-costs.md) from your bills plus current unbilled usage: pre-tax amounts on bill dates, broken down by service.
 
 - Your consumer key needs access rules for `GET /me/bill*` and `GET /me/consumption*`. Without the consumption rule, you still get invoiced history but not the current-period preview.
+
+## Quantum readiness
+
+Managed Kubernetes and Container Registry hostnames are listed as endpoints in the quantum readiness inventory.

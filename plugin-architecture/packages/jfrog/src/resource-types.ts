@@ -43,7 +43,10 @@ export const PlatformResourceType = rt({
     }),
     f("fileStoreTotalBytes", "File Store Capacity (bytes)", { ...ro, kind: "number" }),
   ],
-  outputs: [o("baseUrl", "Platform URL"), o("artifactoryUrl", "Artifactory URL")],
+  outputs: [
+    o("baseUrl", "Platform URL", { crypto: { role: "endpoint" } }),
+    o("artifactoryUrl", "Artifactory URL"),
+  ],
   supportsMetrics: true,
   supportsDelete: false,
   iconKey: "server",

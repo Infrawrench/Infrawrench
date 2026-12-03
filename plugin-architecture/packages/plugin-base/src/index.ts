@@ -407,6 +407,8 @@ export {
 // Posture checks: declarative security-exposure rules over already-synced
 // fields, the security sibling of `orphanRule`. The workspace-wide aggregation
 // lives in `@infrawrench/client-core` (`computePostureFindings`).
+export type { CryptoFieldFlag, CryptoFieldRole } from "./crypto.js";
+export { certificateKeyAlgorithm } from "./certificate-key.js";
 export { evaluatePostureRule, evaluatePostureCondition, parsePostureInstant } from "./posture.js";
 export type {
   PostureCheckRule,

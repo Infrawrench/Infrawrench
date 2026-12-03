@@ -56,3 +56,7 @@ A workspace access token (Premium) also works. Leave the email empty and type th
 - [Provider status](../features/provider-status.md) follows [bitbucket.status.atlassian.com](https://bitbucket.status.atlassian.com).
 - There's no official Terraform provider for Bitbucket Cloud, so these resources aren't part of [Export to Terraform](../features/terraform-export.md).
 - Bastion egress allows `api.bitbucket.org` and Amazon S3, where finished step logs are stored.
+
+## Quantum readiness
+
+The quantum readiness inventory reads the key type of repository and project deploy keys.

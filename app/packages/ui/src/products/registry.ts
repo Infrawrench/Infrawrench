@@ -73,6 +73,7 @@ export const PRODUCTS: readonly ProductDef[] = [
     name: PRODUCT_NAMES.security,
     tools: [
       "posture",
+      "crypto",
       "vulnerabilities",
       "compliance",
       "access-review",

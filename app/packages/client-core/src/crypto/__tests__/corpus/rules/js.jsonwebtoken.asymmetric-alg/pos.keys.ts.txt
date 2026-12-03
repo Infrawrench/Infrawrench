@@ -1,0 +1,2 @@
+import jwt from "jsonwebtoken";
+const claims = jwt.verify(token, publicKey, { algorithms: ["RS256"] });

@@ -58,7 +58,10 @@ export const EC2InstanceResourceType = rt({
   outputs: [
     o("publicIp", "Public IP", { dnsValue: "ipv4" }),
     o("privateIp", "Private IP"),
-    o("publicDns", "Public DNS", { dnsValue: "hostname" }),
+    o("publicDns", "Public DNS", {
+      dnsValue: "hostname",
+      crypto: { role: "endpoint", port: 22, protocol: "ssh" },
+    }),
   ],
   // Dependency-graph edges. The host can guess `vpc-…` ids on its own, but
   // saying which type each field points at makes the edge exact and lets it

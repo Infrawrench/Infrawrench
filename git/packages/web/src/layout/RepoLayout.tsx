@@ -124,6 +124,12 @@ function tabsFor(repository: Repository, repo: RepoRef): LinkTab[] {
       match: section("infrastructure"),
     });
   }
+  tabs.push({
+    label: "Cryptography",
+    href: paths.cryptography(repo),
+    icon: <Icon name="key" />,
+    match: section("cryptography"),
+  });
   if (repository.viewer.canAdminister) {
     tabs.push({
       label: "Settings",

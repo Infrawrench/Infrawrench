@@ -1,0 +1,2 @@
+#include <openssl/dh.h>
+int make(DH *dh) { return DH_generate_key(dh); }

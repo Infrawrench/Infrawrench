@@ -191,6 +191,7 @@
       { "binding": "EVENTS", "queue": "infrawrench-git-events" },
       { "binding": "REVIEWS", "queue": "infrawrench-git-reviews" },
       { "binding": "JOBS", "queue": "infrawrench-git-jobs" },
+      { "binding": "STATIC", "queue": "infrawrench-git-static" },
     ],
     "consumers": [
       {
@@ -219,6 +220,20 @@
         "max_batch_timeout": 1,
         "max_concurrency": 4,
         "max_retries": 2,
+        "dead_letter_queue": "infrawrench-git-events-dlq",
+      },
+      // Static checks and cryptography inventory scans
+      // (`src/static-checks/queue.ts`): one a batch, since a first scan of a
+      // large tree reads for minutes. Apart from the review queue, so a slow
+      // model run never delays a static result. The row a message names
+      // holds the state and the lease, and the two-minute sweep sends what
+      // nothing finished again.
+      {
+        "queue": "infrawrench-git-static",
+        "max_batch_size": 1,
+        "max_batch_timeout": 1,
+        "max_concurrency": 8,
+        "max_retries": 3,
         "dead_letter_queue": "infrawrench-git-events-dlq",
       },
     ],

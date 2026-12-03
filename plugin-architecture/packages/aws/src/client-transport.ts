@@ -89,6 +89,12 @@ const SERVICE_BINDINGS: Record<string, ServiceBinding> = {
   wafv2: { clientKey: "wafv2", signingName: "wafv2" },
 };
 
+/**
+ * Services called by hand with no SDK client in the bundle: their host is
+ * `<service>.<region>.amazonaws.com` and they sign under their own name.
+ */
+const NO_CLIENT_SERVICES = new Set(["servicequotas", "kms", "transfer"]);
+
 interface ResolvedEndpoint {
   host: string;
   signingName: string;
@@ -103,7 +109,7 @@ interface ResolvedEndpoint {
  */
 async function resolveEndpoint(creds: AwsCredentials, service: string): Promise<ResolvedEndpoint> {
   // No SDK client in the bundle to ask, and nothing unusual about its host or signing name.
-  if (service === "servicequotas") {
+  if (NO_CLIENT_SERVICES.has(service)) {
     return {
       host: legacyHost(service, creds.region),
       signingName: service,

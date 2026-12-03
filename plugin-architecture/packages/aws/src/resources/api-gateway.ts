@@ -12,7 +12,10 @@ export const APIGatewayResourceType = rt({
     f("routeCount", "Routes", { showcase: true, kind: "number", required: false }),
     f("createdDate", "Created", { required: false }),
   ],
-  outputs: [o("apiEndpoint", "API Endpoint"), o("apiId", "API ID")],
+  outputs: [
+    o("apiEndpoint", "API Endpoint", { crypto: { role: "endpoint" } }),
+    o("apiId", "API ID"),
+  ],
   supportsCreate: true,
   supportsMetrics: true,
   iconKey: "api",

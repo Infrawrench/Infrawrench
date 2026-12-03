@@ -68,6 +68,10 @@ import {
   cloudArmorCreateResourceHandlers,
 } from "./cloud-armor-create-handlers.js";
 import {
+  sslPolicyCreateConfigHandlers,
+  sslPolicyCreateResourceHandlers,
+} from "./ssl-policy-handlers.js";
+import {
   cloudBuildCreateConfigHandlers,
   cloudBuildCreateResourceHandlers,
 } from "./cloud-build-create-handlers.js";
@@ -98,6 +102,7 @@ const createConfigHandlers: Record<
   ...bigtableCreateConfigHandlers,
   ...cloudRunCreateConfigHandlers,
   ...cloudArmorCreateConfigHandlers,
+  ...sslPolicyCreateConfigHandlers,
   ...cloudBuildCreateConfigHandlers,
   ...cloudFunctionsCreateConfigHandlers,
 };
@@ -129,6 +134,7 @@ const createResourceHandlers: Record<
   ...bigtableCreateResourceHandlers,
   ...cloudRunCreateResourceHandlers,
   ...cloudArmorCreateResourceHandlers,
+  ...sslPolicyCreateResourceHandlers,
   ...cloudBuildCreateResourceHandlers,
   ...cloudFunctionsCreateResourceHandlers,
 };

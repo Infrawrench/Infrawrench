@@ -126,8 +126,8 @@ export const DeploymentType = rt({
       required: false,
       description: "ISO timestamp when Convex deletes the deployment. Empty means never.",
     }),
-    f("deploymentUrl", "Deployment URL", ro),
-    f("siteUrl", "HTTP Actions URL", ro),
+    f("deploymentUrl", "Deployment URL", { ...ro, crypto: { role: "endpoint" } }),
+    f("siteUrl", "HTTP Actions URL", { ...ro, crypto: { role: "endpoint" } }),
     f("previewIdentifier", "Preview Identifier", ro),
     f("lastDeployAt", "Last Deploy", ro),
     f("createdAt", "Created At", { ...ro, showcase: true }),
@@ -289,7 +289,7 @@ export const CustomDomainType = rt({
   description:
     "A custom domain serving a deployment's API (convex.cloud) or HTTP actions (convex.site)",
   fields: [
-    f("domain", "Domain", { showcase: true }),
+    f("domain", "Domain", { showcase: true, crypto: { role: "endpoint" } }),
     f("deploymentName", "Deployment"),
     f("requestDestination", "Serves", { kind: "enum", enumValues: ["convexCloud", "convexSite"] }),
     f("verified", "Verified", { kind: "boolean", required: false }),

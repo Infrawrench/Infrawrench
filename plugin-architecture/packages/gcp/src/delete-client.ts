@@ -536,6 +536,36 @@ export async function deleteResource(
     return;
   }
 
+  if (typeId === "ssl-policy") {
+    const resource = await ctx.getResource(typeId, resourceId, accountId);
+    // `global/sslPolicies/{name}` or `regions/{region}/sslPolicies/{name}`.
+    const path = String(resource.externalId ?? "");
+    if (!/^(global|regions\/[^/]+)\/sslPolicies\/[^/]+$/.test(path)) {
+      throw new Error("Cannot determine SSL policy for deletion");
+    }
+    const res = await hostedFetch(
+      ctx,
+      `https://compute.googleapis.com/compute/v1/projects/${p}/${path}`,
+      { method: "DELETE", headers: { Authorization: `Bearer ${tok}` } },
+    );
+    if (!res.ok) throw new Error(`GCP Compute API ${res.status}: ${await res.text()}`);
+    return;
+  }
+
+  if (typeId === "certificate-manager-certificate") {
+    const resource = await ctx.getResource(typeId, resourceId, accountId);
+    const fullName = String(resource.externalId ?? "");
+    if (!/^projects\/[^/]+\/locations\/[^/]+\/certificates\/[^/]+$/.test(fullName)) {
+      throw new Error("Cannot determine certificate for deletion");
+    }
+    const res = await hostedFetch(ctx, `https://certificatemanager.googleapis.com/v1/${fullName}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${tok}` },
+    });
+    if (!res.ok) throw new Error(`Certificate Manager API ${res.status}: ${await res.text()}`);
+    return;
+  }
+
   if (typeId === "cloud-dns-zone") {
     const resource = await ctx.getResource(typeId, resourceId, accountId);
     const name = String(resource.externalId ?? resource.fields["name"] ?? "");

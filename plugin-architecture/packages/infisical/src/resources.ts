@@ -276,6 +276,30 @@ export const MachineIdentityResourceType = rt({
   iconKey: "robot",
 });
 
+/**
+ * Infisical's certificate authority key algorithms. The classical ones use
+ * names of their own; the ML-DSA and SLH-DSA ones are already the standard
+ * names and map to themselves.
+ */
+const CA_KEY_ALGORITHMS: Record<string, string> = {
+  RSA_2048: "RSA-2048",
+  RSA_3072: "RSA-3072",
+  RSA_4096: "RSA-4096",
+  EC_prime256v1: "ECDSA-P256",
+  EC_secp384r1: "ECDSA-P384",
+  EC_secp521r1: "ECDSA-P521",
+  ...Object.fromEntries(
+    [
+      "ML-DSA-44",
+      "ML-DSA-65",
+      "ML-DSA-87",
+      ...["SHA2", "SHAKE"].flatMap((hash) =>
+        ["128f", "128s", "192f", "192s", "256f", "256s"].map((set) => `SLH-DSA-${hash}-${set}`),
+      ),
+    ].map((name) => [name, name]),
+  ),
+};
+
 export const CertificateAuthorityResourceType = rt({
   name: "Certificate Authority",
   id: "certificate-authority",
@@ -289,7 +313,11 @@ export const CertificateAuthorityResourceType = rt({
     f("caType", "Type", { required: false, editable: false }),
     f("status", "Status", { showcase: true, required: false, editable: false }),
     f("commonName", "Common Name", { required: false, editable: false }),
-    f("keyAlgorithm", "Key Algorithm", { required: false, editable: false }),
+    f("keyAlgorithm", "Key Algorithm", {
+      required: false,
+      editable: false,
+      crypto: { role: "certificate-key", values: CA_KEY_ALGORITHMS },
+    }),
     f("serialNumber", "Serial Number", { required: false, editable: false }),
     f("notBefore", "Valid From", { required: false, editable: false }),
     f("notAfter", "Expires", { required: false, editable: false }),

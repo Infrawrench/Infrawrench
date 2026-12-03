@@ -63,6 +63,7 @@ export const KapsuleClusterResourceType = rt({
     o("clusterUrl", "Cluster URL", {
       hidden: true,
       description: "HTTPS endpoint for the Kubernetes API server",
+      crypto: { role: "endpoint" },
     }),
     o("nodeHourlyRates", "Node Hourly Rates", {
       hidden: true,

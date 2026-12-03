@@ -790,3 +790,100 @@ func TestJitPolicyTargetNamesRoundTrip(t *testing.T) {
 		t.Errorf("lists are always sent, never omitted: an omitted list on a PUT reads as everyone")
 	}
 }
+
+// The update route counts host, port or protocol in the body as a retarget,
+// refuses one for a discovered endpoint whatever the values, and resets the
+// port when a host arrives without one.
+func TestCryptoEndpointUpdateSendsTheTargetOnlyWhenItMoved(t *testing.T) {
+	state := cryptoEndpointResourceModel{
+		ID:       types.StringValue("e1"),
+		Host:     types.StringValue("api.example.com"),
+		Port:     types.Int64Value(443),
+		Protocol: types.StringValue("tls"),
+		Enabled:  types.BoolValue(true),
+	}
+
+	t.Run("turning it off sends enabled alone", func(t *testing.T) {
+		plan := state
+		plan.Enabled = types.BoolValue(false)
+		got := cryptoEndpointUpdateFrom(plan, state)
+		if got.Host != nil || got.Port != nil || got.Protocol != nil {
+			t.Errorf("an unchanged target must be left out: %+v", got)
+		}
+		if got.Enabled == nil || *got.Enabled {
+			t.Errorf("enabled lost: %+v", got)
+		}
+	})
+
+	t.Run("a new port carries all three", func(t *testing.T) {
+		plan := state
+		plan.Port = types.Int64Value(8443)
+		got := cryptoEndpointUpdateFrom(plan, state)
+		if got.Host == nil || *got.Host != "api.example.com" ||
+			got.Port == nil || *got.Port != 8443 ||
+			got.Protocol == nil || *got.Protocol != "tls" {
+			t.Errorf("a retarget must carry host, port and protocol: %+v", got)
+		}
+		if got.Enabled == nil || !*got.Enabled {
+			t.Errorf("enabled lost: %+v", got)
+		}
+	})
+}
+
+func TestCryptoEndpointStateMapping(t *testing.T) {
+	got := cryptoEndpointStateFrom(&iw.CryptoEndpoint{
+		ID: "e1", Host: "git.example.com", Port: 22, Protocol: "ssh",
+		Origin: "manual", Enabled: false, Status: "not-probed",
+	})
+	want := cryptoEndpointResourceModel{
+		ID:       types.StringValue("e1"),
+		Host:     types.StringValue("git.example.com"),
+		Port:     types.Int64Value(22),
+		Protocol: types.StringValue("ssh"),
+		Enabled:  types.BoolValue(false),
+		Origin:   types.StringValue("manual"),
+		Status:   types.StringValue("not-probed"),
+	}
+	if got != want {
+		t.Errorf("state = %+v, want %+v", got, want)
+	}
+	if cryptoEndpointDefaultPort("ssh") != 22 || cryptoEndpointDefaultPort("tls") != 443 {
+		t.Error("default ports must be the server's: 22 for ssh, 443 for tls")
+	}
+}
+
+// The host is validated to the form the server stores, because the route
+// normalises anything else and the stored value would then differ from the
+// configured one on every plan.
+func TestCryptoEndpointHostPattern(t *testing.T) {
+	for _, host := range []string{
+		"api.example.com", "localhost", "10.0.0.5", "a-b.c_d.example", "2001:db8::1", "::1",
+	} {
+		if !cryptoEndpointHostPattern.MatchString(host) {
+			t.Errorf("%q should be accepted", host)
+		}
+	}
+	for _, host := range []string{
+		"", "API.example.com", "https://api.example.com", "api.example.com:8443",
+		"api.example.com/path", "api.example.com.", "*.example.com", "-a.example.com",
+		"a-.example.com", "[2001:db8::1]", "a b",
+	} {
+		if cryptoEndpointHostPattern.MatchString(host) {
+			t.Errorf("%q should be refused", host)
+		}
+	}
+}
+
+func TestCryptoSettingsStateMapping(t *testing.T) {
+	got := cryptoSettingsStateFrom("org_01TEST", &iw.CryptoSettings{
+		ProbingEnabled: false, DefaultNewClassicalSeverity: "must-fix",
+	})
+	want := cryptoSettingsResourceModel{
+		ID:                          types.StringValue("org_01TEST"),
+		ProbingEnabled:              types.BoolValue(false),
+		DefaultNewClassicalSeverity: types.StringValue("must-fix"),
+	}
+	if got != want {
+		t.Errorf("state = %+v, want %+v", got, want)
+	}
+}

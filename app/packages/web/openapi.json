@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Infrawrench API",
-    "version": "1.137.0",
+    "version": "1.138.0",
     "description": "REST API for the Infrawrench cloud SaaS. Plugin and resource type IDs are enumerated from the live plugin registry at spec-build time, so this document always matches what the running server actually accepts.",
     "license": {
       "name": "BUSL-1.1",
@@ -207,6 +207,10 @@
     {
       "name": "Vulnerabilities",
       "description": "CVE findings read from each connected provider's own scanner and joined to what is actually running: a finding in an image names the pods, tasks and functions running that digest. Marked against the CISA Known Exploited Vulnerabilities catalog. A provider with no scanner contributes nothing rather than a clean result."
+    },
+    {
+      "name": "Quantum readiness",
+      "description": "The inventory of public-key cryptography in the organization's infrastructure: the algorithms its synced resources use, the keys Infrawrench holds for it, and what its endpoints negotiate when probed. Each asset has a quantum status (`vulnerable`, `hybrid`, `pq`, `not-affected`, `unknown`) and a priority. Computed from stored state; an algorithm that could not be read is `unknown`, never safe."
     },
     {
       "name": "Incidents",
@@ -419,6 +423,9 @@
     },
     {
       "name": "Posture checks"
+    },
+    {
+      "name": "Quantum readiness: GitHub repositories"
     },
     {
       "name": "Expiry radar"
@@ -732,6 +739,7 @@
           "anti-affinity-group",
           "api",
           "api-gateway",
+          "api-gateway-domain",
           "api-key",
           "api-token",
           "apm-application",
@@ -778,8 +786,12 @@
           "azure-dns-zone",
           "azure-event-hub",
           "azure-firewall",
+          "azure-front-door",
+          "azure-front-door-domain",
+          "azure-front-door-endpoint",
           "azure-function-app",
           "azure-key-vault",
+          "azure-key-vault-key",
           "azure-load-balancer",
           "azure-log-analytics",
           "azure-managed-identity",
@@ -841,6 +853,7 @@
           "build",
           "burn-alert",
           "byok-credential",
+          "ca-pool",
           "cache-rule",
           "cached-content",
           "capella-allowed-cidr",
@@ -865,6 +878,7 @@
           "cerebras-model-version",
           "certificate",
           "certificate-authority",
+          "certificate-manager-certificate",
           "ch-api-key",
           "ch-backup",
           "ch-clickpipe",
@@ -1084,6 +1098,7 @@
           "dyno",
           "ebs-volume",
           "ec2-instance",
+          "ec2-key-pair",
           "ecr-repository",
           "ecs-instance",
           "ecs-service",
@@ -1189,6 +1204,7 @@
           "hybrid-environment",
           "hyperdrive",
           "iam-role",
+          "iam-server-certificate",
           "iam-user",
           "image",
           "incident",
@@ -1248,6 +1264,7 @@
           "jfrog-xray-watch",
           "job",
           "jwt-template",
+          "k8s-certificate",
           "k8s-cluster",
           "k8s-configmap",
           "k8s-cronjob",
@@ -1315,6 +1332,7 @@
           "marker-setting",
           "media-asset",
           "member",
+          "member-ssh-key",
           "memcached-instance",
           "memorystore-memcached",
           "memorystore-redis",
@@ -1720,6 +1738,7 @@
           "ssh-key",
           "ssh-target",
           "ssl-certificate",
+          "ssl-policy",
           "ssm-parameter",
           "stack",
           "stack-output",
@@ -1789,6 +1808,7 @@
           "training-project",
           "transcript",
           "transcription",
+          "transfer-server",
           "transformation",
           "trigger",
           "trusted-origin",
@@ -1842,6 +1862,7 @@
           "vault-pki-role",
           "vault-policy",
           "vault-token",
+          "vault-transit-key",
           "vcn",
           "vector-store",
           "vectorize-index",
@@ -29432,6 +29453,1849 @@
         ],
         "additionalProperties": false
       },
+      "CodeCryptoSettings": {
+        "type": "object",
+        "properties": {
+          "prCheckEnabled": {
+            "type": "boolean",
+            "description": "Whether pull request checks carry the cryptography section: annotations for the RSA and elliptic-curve cryptography a pull request introduces, at `defaultNewClassicalSeverity`."
+          }
+        },
+        "required": [
+          "prCheckEnabled"
+        ],
+        "additionalProperties": false
+      },
+      "CodeCryptoSettingsUpdate": {
+        "type": "object",
+        "properties": {
+          "prCheckEnabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CryptoDismissal": {
+        "type": "object",
+        "properties": {
+          "assetKey": {
+            "type": "string"
+          },
+          "dismissedAt": {
+            "type": "string",
+            "description": "When the asset was accepted.",
+            "format": "date-time"
+          },
+          "dismissedBy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Display name or email of whoever accepted it; null when unknown."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The operator's note, when they left one."
+          }
+        },
+        "required": [
+          "assetKey",
+          "dismissedAt",
+          "dismissedBy",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "CodeCryptoDismissalCreate": {
+        "type": "object",
+        "properties": {
+          "repositoryId": {
+            "type": "string",
+            "format": "uuid",
+            "examples": [
+              "00000000-0000-0000-0000-000000000000"
+            ]
+          },
+          "assetKey": {
+            "type": "string",
+            "description": "An asset's `key`, as the asset list returns it.",
+            "pattern": "^ca1_[0-9a-f]{40}$"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "repositoryId",
+          "assetKey"
+        ],
+        "additionalProperties": false
+      },
+      "CodeCryptoAssetList": {
+        "type": "object",
+        "properties": {
+          "assets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CodeCryptoAsset"
+            },
+            "description": "Most urgent first: priority, then status, then place. At most `limit`."
+          },
+          "totalCount": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "counts": {
+            "$ref": "#/components/schemas/CryptoAssetCounts"
+          },
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "assets",
+          "totalCount",
+          "counts",
+          "generatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoAssetCounts": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "byStatus": {
+            "type": "object",
+            "properties": {
+              "vulnerable": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "hybrid": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "pq": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "not-affected": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "unknown": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "vulnerable",
+              "hybrid",
+              "pq",
+              "not-affected",
+              "unknown"
+            ],
+            "additionalProperties": false
+          },
+          "byPriority": {
+            "type": "object",
+            "properties": {
+              "1": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "2": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "3": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "4": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "1",
+              "2",
+              "3",
+              "4"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "total",
+          "byStatus",
+          "byPriority"
+        ],
+        "additionalProperties": false
+      },
+      "CodeCryptoAsset": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The asset's stable identity, which a dismissal is recorded against: the file, the rule, the algorithm and the matched call, not the line, so code moving above it leaves it the same asset."
+          },
+          "label": {
+            "type": "string",
+            "examples": [
+              "RSA-2048",
+              "ECDSA P-256"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "static"
+            ],
+            "description": "Found by static analysis. A model's assessment is never mixed in."
+          },
+          "repositoryId": {
+            "type": "string",
+            "format": "uuid",
+            "examples": [
+              "00000000-0000-0000-0000-000000000000"
+            ]
+          },
+          "repo": {
+            "type": "string"
+          },
+          "commitSha": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "The file at that commit on GitHub, at the line."
+          },
+          "location": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "column": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "line",
+              "column"
+            ],
+            "additionalProperties": false
+          },
+          "algorithm": {
+            "type": "string"
+          },
+          "keySize": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "curve": {
+            "type": "string"
+          },
+          "usage": {
+            "type": "string",
+            "enum": [
+              "key-exchange",
+              "encryption",
+              "signature",
+              "certificate",
+              "stored-key",
+              "ssh-host-key",
+              "ssh-user-key",
+              "library"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/QuantumStatus"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/CryptoPriority"
+          },
+          "confidence": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "likely",
+              "possible"
+            ]
+          },
+          "ruleId": {
+            "type": "string",
+            "description": "The scanner rule that matched."
+          },
+          "detail": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "What the scanner knows beyond the common fields: the matched call (`match`, at most 200 characters), the language, `leakedPrivateKey` for a committed private key. Never a key and never more of the file than the match."
+          },
+          "dismissal": {
+            "$ref": "#/components/schemas/CryptoDismissal"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "source",
+          "repositoryId",
+          "repo",
+          "commitSha",
+          "url",
+          "location",
+          "algorithm",
+          "usage",
+          "status",
+          "priority",
+          "confidence",
+          "ruleId",
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoPriority": {
+        "type": "number",
+        "enum": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "description": "1: key exchange and encryption (what is recorded today is decrypted later). 2: long-lived signing roots, certificates, SSH host keys and stored keys. 3: short-lived authentication signatures. 4: inventory signals, and everything already hybrid or post-quantum."
+      },
+      "QuantumStatus": {
+        "type": "string",
+        "enum": [
+          "vulnerable",
+          "hybrid",
+          "pq",
+          "not-affected",
+          "unknown"
+        ],
+        "description": "`vulnerable`: RSA, DSA, Diffie-Hellman and elliptic-curve algorithms. `hybrid`: a classical and a post-quantum algorithm together. `pq`: post-quantum only. `not-affected`: symmetric ciphers and hashes. `unknown`: the algorithm could not be read, which is never counted as safe."
+      },
+      "CodeCryptoRepository": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "examples": [
+              "00000000-0000-0000-0000-000000000000"
+            ]
+          },
+          "installationId": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "The GitHub App installation the repository is read through."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`.",
+            "examples": [
+              "acme/api"
+            ]
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "A repository that is off stays listed, keeps its last scan and is not rescanned."
+          },
+          "defaultBranch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "counts": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CryptoAssetCounts"
+              },
+              {
+                "description": "Live assets of the newest finished scan. Dismissed assets are not in it."
+              }
+            ]
+          },
+          "dismissedCount": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "leakedPrivateKeys": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "Private keys committed to the repository, among the live assets. Each is recorded by type and place only."
+          },
+          "lastScan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CodeCryptoScan"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest finished scan, which the counts are of. Null before the first."
+          },
+          "runningScan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CodeCryptoScan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scanRequestedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set between a scan being asked for and the scanner starting it."
+          },
+          "lastError": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the last look at the repository, or its last scan, failed."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "installationId",
+          "repo",
+          "enabled",
+          "defaultBranch",
+          "counts",
+          "dismissedCount",
+          "leakedPrivateKeys",
+          "lastScan",
+          "runningScan",
+          "scanRequestedAt",
+          "lastError",
+          "createdAt"
+        ],
+        "additionalProperties": false
+      },
+      "CodeCryptoScan": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "examples": [
+              "00000000-0000-0000-0000-000000000000"
+            ]
+          },
+          "commitSha": {
+            "type": "string",
+            "description": "The commit that was scanned."
+          },
+          "branch": {
+            "type": "string"
+          },
+          "scannerVersion": {
+            "type": "string",
+            "description": "The scanner's version. A repository is scanned again when it changes."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "done",
+              "failed"
+            ]
+          },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "push",
+              "manual"
+            ],
+            "description": "`push`: the default branch moved or the scanner changed. `manual`: somebody asked."
+          },
+          "filesScanned": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "assetsCount": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "capsHit": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The caps the scan ran into, so a capped scan never reads as a complete one: `file-count`, `file-size`, `total-bytes`, `assets-per-file`, `tree` (GitHub truncated the tree listing) and `assets` (more were found than a scan keeps). Empty when the scan read everything."
+          },
+          "skippedCounts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "description": "Every file left out, by reason: `unsupported`, `excluded-directory`, `lockfile`, `too-large`, `binary`, `generated`, `asset-cap`, `file-cap`, `total-bytes-cap`, `unread`."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finishedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "commitSha",
+          "branch",
+          "scannerVersion",
+          "status",
+          "trigger",
+          "filesScanned",
+          "assetsCount",
+          "capsHit",
+          "skippedCounts",
+          "error",
+          "startedAt",
+          "finishedAt"
+        ],
+        "additionalProperties": false
+      },
+      "CodeCryptoRepositoryUpdate": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CodeCryptoRepositoryCreate": {
+        "type": "object",
+        "properties": {
+          "installationId": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "One of the organization's connected GitHub App installations."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`.",
+            "maxLength": 201
+          }
+        },
+        "required": [
+          "installationId",
+          "repo"
+        ],
+        "additionalProperties": false
+      },
+      "CodeCryptoRepositoryList": {
+        "type": "object",
+        "properties": {
+          "appConfigured": {
+            "type": "boolean",
+            "description": "Whether this server has a GitHub App. Without one nothing is scanned."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CodeCryptoRepository"
+            }
+          },
+          "limits": {
+            "type": "object",
+            "properties": {
+              "maxRepositories": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "scanNowCooldownSeconds": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "maxRepositories",
+              "scanNowCooldownSeconds"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "appConfigured",
+          "repositories",
+          "limits"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoForgeLink": {
+        "type": "object",
+        "properties": {
+          "connected": {
+            "type": "boolean",
+            "description": "Whether the organization has a namespace on git.infrawrench.com."
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The namespace's Cryptography page on the forge. Null when not connected, or when the caller lacks `git:read`."
+          }
+        },
+        "required": [
+          "connected",
+          "url"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoSettings": {
+        "type": "object",
+        "properties": {
+          "probingEnabled": {
+            "type": "boolean",
+            "description": "Whether endpoints are probed at all, on schedule or by hand."
+          },
+          "defaultNewClassicalSeverity": {
+            "type": "string",
+            "enum": [
+              "note",
+              "should-fix",
+              "must-fix"
+            ],
+            "description": "How severe RSA or elliptic-curve cryptography a change introduces is in a review, unless a repository says otherwise."
+          }
+        },
+        "required": [
+          "probingEnabled",
+          "defaultNewClassicalSeverity"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoSettingsUpdate": {
+        "type": "object",
+        "properties": {
+          "probingEnabled": {
+            "type": "boolean"
+          },
+          "defaultNewClassicalSeverity": {
+            "type": "string",
+            "enum": [
+              "note",
+              "should-fix",
+              "must-fix"
+            ],
+            "description": "How severe RSA or elliptic-curve cryptography a change introduces is in a review, unless a repository says otherwise."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CryptoEndpoint": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "examples": [
+              "00000000-0000-0000-0000-000000000000"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tls",
+              "ssh"
+            ]
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "manual",
+              "discovered"
+            ],
+            "description": "`manual`: added by hand. `discovered`: read from a synced resource, or an SSH host the organization already connects to."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "A disabled endpoint is listed and never probed."
+          },
+          "resource": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "pluginId": {
+                    "type": "string"
+                  },
+                  "accountId": {
+                    "type": "string"
+                  },
+                  "resourceTypeId": {
+                    "type": "string"
+                  },
+                  "resourceId": {
+                    "type": "string"
+                  },
+                  "field": {
+                    "type": "string"
+                  },
+                  "displayName": {
+                    "type": "string"
+                  },
+                  "count": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991,
+                    "description": "How many resources name this endpoint; this is the first of them."
+                  }
+                },
+                "required": [
+                  "pluginId",
+                  "accountId",
+                  "resourceTypeId",
+                  "resourceId",
+                  "field",
+                  "displayName",
+                  "count"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/CryptoEndpointStatus"
+          },
+          "latestProbe": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CryptoEndpointProbe"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "port",
+          "protocol",
+          "origin",
+          "enabled",
+          "resource",
+          "createdAt",
+          "createdBy",
+          "status",
+          "latestProbe"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoEndpointProbe": {
+        "type": "object",
+        "properties": {
+          "checkedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "tlsVersion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "negotiatedGroup": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The key exchange group an ordinary handshake negotiated, when it could be read."
+          },
+          "hybridSupported": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unconfirmed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the server accepts a hybrid key exchange. `unconfirmed`: it answered with a classical group in a way that does not rule a hybrid out. Null when the probe could not test it."
+          },
+          "pqOnlySupported": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "certificate": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "algorithm": {
+                    "type": "string"
+                  },
+                  "keySize": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "curve": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "algorithm",
+                  "keySize",
+                  "curve"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The leaf certificate's public key. The certificate is not kept."
+          },
+          "ssh": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "banner": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "kexAlgorithms": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "hostKeyAlgorithms": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "banner",
+                  "kexAlgorithms",
+                  "hostKeyAlgorithms"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errorClass": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the probe did not finish; null when it did.",
+            "examples": [
+              "blocked-address",
+              "refused",
+              "timeout",
+              "dns"
+            ]
+          }
+        },
+        "required": [
+          "checkedAt",
+          "tlsVersion",
+          "negotiatedGroup",
+          "hybridSupported",
+          "pqOnlySupported",
+          "certificate",
+          "ssh",
+          "errorClass"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoEndpointStatus": {
+        "type": "string",
+        "enum": [
+          "vulnerable",
+          "unknown",
+          "hybrid",
+          "pq",
+          "unreachable",
+          "not-probed"
+        ],
+        "description": "The key exchange the latest probe found. `unreachable`: the probe did not get through (a private address, a refused connection, a timeout), which says nothing about the endpoint's cryptography. `not-probed`: no probe has run yet."
+      },
+      "CryptoEndpointUpdate": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "A hostname, `host:port`, or an `https://` URL (only its host and port are kept).",
+            "examples": [
+              "api.example.com",
+              "bastion.example.com:2222"
+            ],
+            "maxLength": 2048
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Defaults to 443 for `tls` and 22 for `ssh`. A port in `host` wins."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tls",
+              "ssh"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CryptoEndpointCreate": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "A hostname, `host:port`, or an `https://` URL (only its host and port are kept).",
+            "examples": [
+              "api.example.com",
+              "bastion.example.com:2222"
+            ],
+            "maxLength": 2048
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Defaults to 443 for `tls` and 22 for `ssh`. A port in `host` wins."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tls",
+              "ssh"
+            ]
+          }
+        },
+        "required": [
+          "host"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoEndpointList": {
+        "type": "object",
+        "properties": {
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CryptoEndpoint"
+            }
+          },
+          "probingEnabled": {
+            "type": "boolean"
+          },
+          "discoveredOmitted": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "limits": {
+            "type": "object",
+            "properties": {
+              "manualPerOrganization": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "discoveredPerOrganization": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "probeIntervalHours": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "probeNowCooldownSeconds": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "manualPerOrganization",
+              "discoveredPerOrganization",
+              "probeIntervalHours",
+              "probeNowCooldownSeconds"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "endpoints",
+          "probingEnabled",
+          "discoveredOmitted",
+          "limits"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoDismissalCreate": {
+        "type": "object",
+        "properties": {
+          "assetKey": {
+            "type": "string",
+            "description": "An asset's `key`, as the asset list returns it.",
+            "pattern": "^ca1_[0-9a-f]{40}$"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "Why this asset is acceptable. Trimmed; an empty note is stored as none.",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "assetKey"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoAssetList": {
+        "type": "object",
+        "properties": {
+          "assets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CryptoAsset"
+            },
+            "description": "Most urgent first: priority, then status, then location. At most `limit`."
+          },
+          "totalCount": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "How many assets match the filters, before `limit`."
+          },
+          "counts": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CryptoInventoryCounts"
+              },
+              {
+                "description": "Counts of the matching assets, before `limit`."
+              }
+            ]
+          },
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "assets",
+          "totalCount",
+          "counts",
+          "generatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoInventoryCounts": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "byStatus": {
+            "type": "object",
+            "properties": {
+              "vulnerable": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "hybrid": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "pq": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "not-affected": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "unknown": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "vulnerable",
+              "hybrid",
+              "pq",
+              "not-affected",
+              "unknown"
+            ],
+            "additionalProperties": false
+          },
+          "byPriority": {
+            "type": "object",
+            "properties": {
+              "1": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "2": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "3": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "4": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "1",
+              "2",
+              "3",
+              "4"
+            ],
+            "additionalProperties": false
+          },
+          "bySource": {
+            "type": "object",
+            "properties": {
+              "infrastructure": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "endpoint": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "held-key": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "infrastructure",
+              "endpoint",
+              "held-key"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "total",
+          "byStatus",
+          "byPriority",
+          "bySource"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoAsset": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The asset's stable identity, which a dismissal is recorded against. Made of where the asset is and the algorithm it uses, so a key rotated to another algorithm is a new asset."
+          },
+          "label": {
+            "type": "string",
+            "description": "The algorithm with what sizes it.",
+            "examples": [
+              "RSA-2048",
+              "ECDSA P-256",
+              "X25519MLKEM768"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/CryptoInventorySource"
+          },
+          "location": {
+            "$ref": "#/components/schemas/CryptoAssetLocation"
+          },
+          "algorithm": {
+            "type": "string"
+          },
+          "keySize": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "Key size in bits."
+          },
+          "curve": {
+            "type": "string"
+          },
+          "usage": {
+            "type": "string",
+            "enum": [
+              "key-exchange",
+              "encryption",
+              "signature",
+              "certificate",
+              "stored-key",
+              "ssh-host-key",
+              "ssh-user-key",
+              "library"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/QuantumStatus"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/CryptoPriority"
+          },
+          "confidence": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "likely",
+              "possible"
+            ]
+          },
+          "ruleId": {
+            "type": "string",
+            "description": "What produced the asset.",
+            "examples": [
+              "infrastructure.tls-policy",
+              "endpoint.tls-key-exchange",
+              "held-key.ssh-keys"
+            ]
+          },
+          "detail": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "What the source knows beyond the common fields: the provider's own word for a policy (`value`), the groups it offers (`list`), a fingerprint, a `note`. Scalars only, and never a key, a certificate or a secret."
+          },
+          "dismissal": {
+            "$ref": "#/components/schemas/CryptoDismissal"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "source",
+          "location",
+          "algorithm",
+          "usage",
+          "status",
+          "priority",
+          "confidence",
+          "ruleId",
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoAssetLocation": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "resource"
+                ]
+              },
+              "pluginId": {
+                "type": "string"
+              },
+              "accountId": {
+                "type": "string"
+              },
+              "resourceTypeId": {
+                "type": "string"
+              },
+              "resourceId": {
+                "type": "string"
+              },
+              "field": {
+                "type": "string",
+                "description": "The flagged field or output the value was read from."
+              },
+              "displayName": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "pluginId",
+              "accountId",
+              "resourceTypeId",
+              "resourceId"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "endpoint"
+                ]
+              },
+              "host": {
+                "type": "string"
+              },
+              "port": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "protocol": {
+                "type": "string",
+                "enum": [
+                  "tls",
+                  "ssh"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "host",
+              "port",
+              "protocol"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "held-key"
+                ]
+              },
+              "store": {
+                "type": "string",
+                "description": "Which store holds the key: `ssh-keys`, `trusted-ssh-hosts`, `ssh-tunnels`."
+              },
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "store",
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "CryptoInventorySource": {
+        "type": "string",
+        "enum": [
+          "infrastructure",
+          "endpoint",
+          "held-key"
+        ],
+        "description": "`infrastructure`: a synced resource's field its plugin flags. `endpoint`: what an endpoint negotiated in a probe. `held-key`: a key Infrawrench holds for the organization."
+      },
+      "CryptoSummary": {
+        "type": "object",
+        "properties": {
+          "counts": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CryptoInventoryCounts"
+              },
+              {
+                "description": "Live assets. Dismissed assets are counted in `dismissedCount` only."
+              }
+            ]
+          },
+          "dismissedCount": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "endpoints": {
+            "type": "object",
+            "properties": {
+              "total": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "byStatus": {
+                "type": "object",
+                "properties": {
+                  "vulnerable": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "unknown": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "hybrid": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "pq": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "unreachable": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "not-probed": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": [
+                  "vulnerable",
+                  "unknown",
+                  "hybrid",
+                  "pq",
+                  "unreachable",
+                  "not-probed"
+                ],
+                "additionalProperties": false
+              },
+              "discoveredOmitted": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991,
+                "description": "Discovered endpoints past the organization's cap, which are not kept or probed."
+              }
+            },
+            "required": [
+              "total",
+              "byStatus",
+              "discoveredOmitted"
+            ],
+            "additionalProperties": false
+          },
+          "probingEnabled": {
+            "type": "boolean"
+          },
+          "timeline": {
+            "$ref": "#/components/schemas/CryptoTimeline"
+          },
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "counts",
+          "dismissedCount",
+          "endpoints",
+          "probingEnabled",
+          "timeline",
+          "generatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "CryptoTimeline": {
+        "type": "object",
+        "properties": {
+          "nist": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "published": {
+                    "type": "string",
+                    "description": "ISO date, or year and month."
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "doi": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "title",
+                  "published",
+                  "url",
+                  "doi"
+                ],
+                "additionalProperties": false
+              },
+              "deprecatedAfter": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "disallowedAfter": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "milestones": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "year": {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    "action": {
+                      "type": "string",
+                      "enum": [
+                        "deprecated",
+                        "disallowed"
+                      ]
+                    },
+                    "scope": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "year",
+                    "action",
+                    "scope"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "source",
+              "deprecatedAfter",
+              "disallowedAfter",
+              "milestones"
+            ],
+            "additionalProperties": false,
+            "description": "NIST IR 8547 (final, 27 October 2026): quantum-vulnerable public-key cryptography is deprecated after 2030 and disallowed after 2035, whatever the key size."
+          },
+          "usFederal": {
+            "$ref": "#/components/schemas/CryptoDeadlineSet"
+          },
+          "cnsa": {
+            "$ref": "#/components/schemas/CryptoDeadlineSet"
+          }
+        },
+        "required": [
+          "nist",
+          "usFederal",
+          "cnsa"
+        ],
+        "additionalProperties": false,
+        "description": "The published deadlines, each with the document it comes from."
+      },
+      "CryptoDeadlineSet": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "published": {
+                "type": "string",
+                "description": "ISO date, or year and month."
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title",
+              "published",
+              "url"
+            ],
+            "additionalProperties": false
+          },
+          "scope": {
+            "type": "string",
+            "description": "Who the dates bind."
+          },
+          "milestones": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "date": {
+                  "type": "string"
+                },
+                "action": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "date",
+                "action"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "source",
+          "scope",
+          "milestones"
+        ],
+        "additionalProperties": false
+      },
       "WallboardResponse": {
         "type": "object",
         "properties": {
@@ -46563,6 +48427,9 @@
           },
           "truncated": {
             "type": "boolean"
+          },
+          "crypto": {
+            "$ref": "#/components/schemas/PrCheckCryptoSection"
           }
         },
         "required": [
@@ -46575,6 +48442,137 @@
           "truncated"
         ],
         "additionalProperties": false
+      },
+      "PrCheckCryptoSection": {
+        "type": "object",
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": [
+              "note",
+              "should-fix",
+              "must-fix"
+            ],
+            "description": "The organization's severity for newly introduced classical cryptography."
+          },
+          "introduced": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "assetKey": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "line": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "algorithm": {
+                  "type": "string",
+                  "examples": [
+                    "RSA-2048",
+                    "ECDSA P-256"
+                  ]
+                },
+                "usage": {
+                  "type": "string",
+                  "enum": [
+                    "key-exchange",
+                    "encryption",
+                    "signature",
+                    "certificate",
+                    "stored-key",
+                    "ssh-host-key",
+                    "ssh-user-key",
+                    "library"
+                  ]
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "vulnerable",
+                    "hybrid",
+                    "pq",
+                    "not-affected",
+                    "unknown"
+                  ]
+                },
+                "ruleId": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string",
+                  "enum": [
+                    "note",
+                    "should-fix",
+                    "must-fix"
+                  ],
+                  "description": "The organization's severity for what is quantum-vulnerable; `note` for an algorithm that could not be read and for a dependency signal."
+                },
+                "leakedPrivateKey": {
+                  "type": "boolean",
+                  "description": "A private key committed in the pull request. Its type and place only."
+                }
+              },
+              "required": [
+                "assetKey",
+                "path",
+                "line",
+                "algorithm",
+                "usage",
+                "status",
+                "ruleId",
+                "title",
+                "severity",
+                "leakedPrivateKey"
+              ],
+              "additionalProperties": false
+            },
+            "description": "Most severe first. Capped; `introducedCount` is not."
+          },
+          "introducedCount": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "filesScanned": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "capsHit": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Caps the section ran into: `changes`, `file-count`, `file-size`, `assets-per-file`, `findings`. Empty when every changed file the scanner has rules for was read."
+          },
+          "skippedCounts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        "required": [
+          "severity",
+          "introduced",
+          "introducedCount",
+          "filesScanned",
+          "capsHit",
+          "skippedCounts"
+        ],
+        "additionalProperties": false,
+        "description": "The cryptography section: RSA and elliptic-curve cryptography the pull request introduces, found by static analysis of the changed files. Absent when the organization turned the section off, and on checks made before it existed."
       },
       "PrCheckChange": {
         "type": "object",
@@ -59748,6 +61746,7 @@
               "changes",
               "expiring",
               "posture",
+              "crypto",
               "vulnerabilities",
               "compliance",
               "access-review",
@@ -106645,6 +108644,1414 @@
         },
         "x-required-permission": "org:settings:write",
         "operationId": "putOrgOrgIdPostureSettings"
+      }
+    },
+    "/api/org/{orgId}/crypto": {
+      "get": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The inventory's counts and the timeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoSummary"
+                }
+              }
+            }
+          }
+        },
+        "description": "Counts of the organization's public-key cryptography by quantum status, priority and source, the state of its endpoints, and the published deadlines with their sources. Computed from already-synced resource state, the keys Infrawrench holds and the latest endpoint probes; no provider API calls are made. `unknown` is its own bucket and is never folded into another.\n\n_Requires permission: `resources:read`._",
+        "summary": "Summarize the cryptography inventory",
+        "x-required-permission": "resources:read",
+        "operationId": "getOrgOrgIdCrypto"
+      }
+    },
+    "/api/org/{orgId}/crypto/assets": {
+      "get": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/CryptoInventorySource"
+            },
+            "required": false
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/QuantumStatus"
+            },
+            "required": false
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "2",
+                "3",
+                "4"
+              ],
+              "description": "Only this priority."
+            },
+            "required": false
+          },
+          {
+            "name": "accountId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "description": "Only assets on this account's resources."
+            },
+            "required": false
+          },
+          {
+            "name": "dismissed",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "description": "`true` lists the dismissed assets in place of the live ones."
+            },
+            "required": false
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching assets, most urgent first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoAssetList"
+                }
+              }
+            }
+          }
+        },
+        "description": "Every place the inventory found public-key cryptography, most urgent first. Each asset names its source and is never merged with another source's. Assets the organization dismissed are left out unless `dismissed=true`, which lists those instead, each with its dismissal. SSH keys the organization holds are included only for a caller with `ssh-keys:read`.\n\n_Requires permission: `resources:read`._",
+        "summary": "List cryptography assets",
+        "x-required-permission": "resources:read",
+        "operationId": "getOrgOrgIdCryptoAssets"
+      }
+    },
+    "/api/org/{orgId}/crypto/dismissals": {
+      "post": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The recorded dismissal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoDismissal"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Accept an asset. It leaves the list and the counts, keeps being computed, and is reported under `dismissed=true` for as long as it exists. Idempotent: dismissing an already-dismissed asset rewrites the note and the author. Audit-logged.\n\n_Requires permission: `resources:write`._",
+        "summary": "Dismiss a cryptography asset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CryptoDismissalCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "resources:write",
+        "operationId": "postOrgOrgIdCryptoDismissals"
+      },
+      "delete": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "assetKey",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "description": "An asset's `key`, as the asset list returns it.",
+              "pattern": "^ca1_[0-9a-f]{40}$"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The dismissal was removed"
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Undo a dismissal, putting the asset back on the list.\n\n_Requires permission: `resources:write`._",
+        "summary": "Restore a dismissed cryptography asset",
+        "x-required-permission": "resources:write",
+        "operationId": "deleteOrgOrgIdCryptoDismissals"
+      }
+    },
+    "/api/org/{orgId}/crypto/endpoints": {
+      "get": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The organization's endpoints",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoEndpointList"
+                }
+              }
+            }
+          }
+        },
+        "description": "The endpoints probes go to, each with what its latest probe saw. Only the organization's own: hostnames its synced resources expose, SSH hosts it already connects to, and endpoints an admin added.\n\n_Requires permission: `resources:read`._",
+        "summary": "List probed endpoints",
+        "x-required-permission": "resources:read",
+        "operationId": "getOrgOrgIdCryptoEndpoints"
+      },
+      "post": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The added endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoEndpoint"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Add one of the organization's own endpoints by hand. Probes connect only to public addresses, checked on the address actually connected to, send no credentials and read nothing past the handshake. An endpoint discovery already found becomes a manual one. Audit-logged.\n\n_Requires permission: `org:settings:write`._",
+        "summary": "Add an endpoint to probe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CryptoEndpointCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "org:settings:write",
+        "operationId": "postOrgOrgIdCryptoEndpoints"
+      }
+    },
+    "/api/org/{orgId}/crypto/endpoints/{endpointId}": {
+      "put": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "endpointId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoEndpoint"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "A manual endpoint can be pointed at another host, port or protocol, which drops what was seen at the old one. A discovered endpoint can only be turned on or off. Audit-logged.\n\n_Requires permission: `org:settings:write`._",
+        "summary": "Edit or turn off an endpoint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CryptoEndpointUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "org:settings:write",
+        "operationId": "putOrgOrgIdCryptoEndpointsEndpointId"
+      },
+      "delete": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "endpointId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Remove an endpoint added by hand, with its probes. A discovered endpoint answers 409: the next discovery would find it again, so turn it off instead. Audit-logged.\n\n_Requires permission: `org:settings:write`._",
+        "summary": "Remove a manual endpoint",
+        "x-required-permission": "org:settings:write",
+        "operationId": "deleteOrgOrgIdCryptoEndpointsEndpointId"
+      }
+    },
+    "/api/org/{orgId}/crypto/endpoints/{endpointId}/probe": {
+      "post": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "endpointId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The endpoint with its new probe",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoEndpoint"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Run the TLS or SSH handshake against one listed endpoint and return it with what the probe saw. A probe that does not get through is a result with an `errorClass`, not an error. Answers 409 while probing is off, for a disabled endpoint, and within a minute of the endpoint's last probe.\n\n_Requires permission: `resources:write`._",
+        "summary": "Probe an endpoint now",
+        "x-required-permission": "resources:write",
+        "operationId": "postOrgOrgIdCryptoEndpointsEndpointIdProbe"
+      }
+    },
+    "/api/org/{orgId}/crypto/settings": {
+      "get": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Quantum readiness settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoSettings"
+                }
+              }
+            }
+          }
+        },
+        "description": "An organization that never saved reads the shipped defaults: probing on, newly introduced classical cryptography a `should-fix`.\n\n_Requires permission: `org:settings:write`._",
+        "summary": "Get the quantum readiness settings",
+        "x-required-permission": "org:settings:write",
+        "operationId": "getOrgOrgIdCryptoSettings"
+      },
+      "put": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Turning probing off stops scheduled probes and refuses probes asked for by hand. What earlier probes saw stays in the inventory. Audit-logged.\n\n_Requires permission: `org:settings:write`._",
+        "summary": "Update the quantum readiness settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CryptoSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "org:settings:write",
+        "operationId": "putOrgOrgIdCryptoSettings"
+      }
+    },
+    "/api/org/{orgId}/crypto/cbom": {
+      "get": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A CycloneDX CBOM document",
+            "content": {
+              "application/vnd.cyclonedx+json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "description": "The inventory as a CycloneDX 1.7 cryptography bill of materials. Every asset is in it, dismissed ones included: a dismissal is the organization's decision about an asset, not a statement that it is gone. What the scanner found in listed GitHub repositories is in it too, each file named `github.com/<owner>/<name>/<path>`; past 50,000 of those the rest are left out and the `X-Infrawrench-Code-Assets-Omitted` response header says how many. No key, certificate or secret is in the document.\n\n_Requires permission: `resources:read`._",
+        "summary": "Export the inventory as a CycloneDX CBOM",
+        "x-required-permission": "resources:read",
+        "operationId": "getOrgOrgIdCryptoCbom"
+      }
+    },
+    "/api/org/{orgId}/crypto/forge": {
+      "get": {
+        "tags": [
+          "Quantum readiness"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The forge link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoForgeLink"
+                }
+              }
+            }
+          }
+        },
+        "description": "Where the organization's repositories' cryptography inventory is shown: its namespace's Cryptography page on git.infrawrench.com. A link only. The forge decides who reads each repository, so this API never counts or lists what is behind it.\n\n_Requires permission: `resources:read`._",
+        "summary": "Link to the code inventory on git.infrawrench.com",
+        "x-required-permission": "resources:read",
+        "operationId": "getOrgOrgIdCryptoForge"
+      }
+    },
+    "/api/org/{orgId}/crypto/code/repositories": {
+      "get": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The listed repositories",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeCryptoRepositoryList"
+                }
+              }
+            }
+          }
+        },
+        "description": "The GitHub repositories the organization listed for cryptography scanning, each with the counts of its newest finished scan and that scan's caps and skipped files. A scan reads the default branch through the organization's GitHub App installation with static analysis only; nothing from a repository is run and no file content is stored.\n\n_Requires permission: `resources:read`._",
+        "summary": "List scanned GitHub repositories",
+        "x-required-permission": "resources:read",
+        "operationId": "getOrgOrgIdCryptoCodeRepositories"
+      },
+      "post": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The listed repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeCryptoRepository"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "The installation has to be one the organization connected. The first scan is asked for at once. Answers 409 for a repository already on the list. Audit-logged.\n\n_Requires permission: `org:settings:write`._",
+        "summary": "List a GitHub repository for scanning",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeCryptoRepositoryCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "org:settings:write",
+        "operationId": "postOrgOrgIdCryptoCodeRepositories"
+      }
+    },
+    "/api/org/{orgId}/crypto/code/repositories/{repositoryId}": {
+      "put": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "repositoryId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeCryptoRepository"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Turn scanning of a repository on or off",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeCryptoRepositoryUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "org:settings:write",
+        "operationId": "putOrgOrgIdCryptoCodeRepositoriesRepositoryId",
+        "description": "_Requires permission: `org:settings:write`._"
+      },
+      "delete": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "repositoryId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Removes the repository with its scans. Its dismissals are kept by the repository's name, so they apply again if it is listed again. Audit-logged.\n\n_Requires permission: `org:settings:write`._",
+        "summary": "Take a repository off the list",
+        "x-required-permission": "org:settings:write",
+        "operationId": "deleteOrgOrgIdCryptoCodeRepositoriesRepositoryId"
+      }
+    },
+    "/api/org/{orgId}/crypto/code/repositories/{repositoryId}/scan": {
+      "post": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "repositoryId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The repository, with the scan asked for",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeCryptoRepository"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Asks for a scan of the default branch's head. The scan is queued, not run by this request: the scanner starts it within a minute, and the repository's `runningScan` and `lastScan` say how it went. Answers 409 for a repository that is off, while a scan is already waiting or running, and within a minute of its last scan.\n\n_Requires permission: `resources:write`._",
+        "summary": "Scan a repository now",
+        "x-required-permission": "resources:write",
+        "operationId": "postOrgOrgIdCryptoCodeRepositoriesRepositoryIdScan"
+      }
+    },
+    "/api/org/{orgId}/crypto/code/assets": {
+      "get": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "repositoryId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": false
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/QuantumStatus"
+            },
+            "required": false
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "2",
+                "3",
+                "4"
+              ]
+            },
+            "required": false
+          },
+          {
+            "name": "usage",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "key-exchange",
+                "encryption",
+                "signature",
+                "certificate",
+                "stored-key",
+                "ssh-host-key",
+                "ssh-user-key",
+                "library"
+              ]
+            },
+            "required": false
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "description": "Only files whose path starts with this.",
+              "maxLength": 1024
+            },
+            "required": false
+          },
+          {
+            "name": "dismissed",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "description": "`true` lists the dismissed assets in place of the live ones."
+            },
+            "required": false
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching assets, most urgent first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeCryptoAssetList"
+                }
+              }
+            }
+          }
+        },
+        "description": "The assets of each listed repository's newest finished scan, most urgent first. Every one is a static finding. A committed private key is listed by its type and its place, with `detail.leakedPrivateKey`; nothing of the key is stored.\n\n_Requires permission: `resources:read`._",
+        "summary": "List cryptography found in GitHub repositories",
+        "x-required-permission": "resources:read",
+        "operationId": "getOrgOrgIdCryptoCodeAssets"
+      }
+    },
+    "/api/org/{orgId}/crypto/code/dismissals": {
+      "post": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The recorded dismissal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CryptoDismissal"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Accept an asset in a repository. It leaves the list and the counts and stays dismissed through later scans. Idempotent. Audit-logged.\n\n_Requires permission: `resources:write`._",
+        "summary": "Dismiss a code asset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeCryptoDismissalCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "resources:write",
+        "operationId": "postOrgOrgIdCryptoCodeDismissals"
+      },
+      "delete": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "repositoryId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "assetKey",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "description": "An asset's `key`, as the asset list returns it.",
+              "pattern": "^ca1_[0-9a-f]{40}$"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The dismissal was removed"
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Restore a dismissed code asset",
+        "x-required-permission": "resources:write",
+        "operationId": "deleteOrgOrgIdCryptoCodeDismissals",
+        "description": "_Requires permission: `resources:write`._"
+      }
+    },
+    "/api/org/{orgId}/crypto/code/settings": {
+      "get": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Code scanning settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeCryptoSettings"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Get the code scanning settings",
+        "x-required-permission": "org:settings:write",
+        "operationId": "getOrgOrgIdCryptoCodeSettings",
+        "description": "_Requires permission: `org:settings:write`._"
+      },
+      "put": {
+        "tags": [
+          "Quantum readiness: GitHub repositories"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeCryptoSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Audit-logged.\n\n_Requires permission: `org:settings:write`._",
+        "summary": "Update the code scanning settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeCryptoSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "org:settings:write",
+        "operationId": "putOrgOrgIdCryptoCodeSettings"
       }
     },
     "/api/org/{orgId}/wallboard": {

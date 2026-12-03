@@ -21,6 +21,7 @@ import { Route as ComplianceRouteImport } from './routes/compliance'
 import { Route as CostCanvasesRouteImport } from './routes/cost-canvases'
 import { Route as CostReportsRouteImport } from './routes/cost-reports'
 import { Route as CostsRouteImport } from './routes/costs'
+import { Route as CryptoRouteImport } from './routes/crypto'
 import { Route as DeliveryRouteImport } from './routes/delivery'
 import { Route as DnsRouteImport } from './routes/dns'
 import { Route as EnvFilesRouteImport } from './routes/env-files'
@@ -118,6 +119,11 @@ const CostReportsRoute = CostReportsRouteImport.update({
 const CostsRoute = CostsRouteImport.update({
   id: '/costs',
   path: '/costs',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CryptoRoute = CryptoRouteImport.update({
+  id: '/crypto',
+  path: '/crypto',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DeliveryRoute = DeliveryRouteImport.update({
@@ -325,6 +331,7 @@ export interface FileRoutesByFullPath {
   '/cost-canvases': typeof CostCanvasesRoute
   '/cost-reports': typeof CostReportsRoute
   '/costs': typeof CostsRoute
+  '/crypto': typeof CryptoRoute
   '/delivery': typeof DeliveryRoute
   '/dns': typeof DnsRoute
   '/env-files': typeof EnvFilesRoute
@@ -377,6 +384,7 @@ export interface FileRoutesByTo {
   '/cost-canvases': typeof CostCanvasesRoute
   '/cost-reports': typeof CostReportsRoute
   '/costs': typeof CostsRoute
+  '/crypto': typeof CryptoRoute
   '/delivery': typeof DeliveryRoute
   '/dns': typeof DnsRoute
   '/env-files': typeof EnvFilesRoute
@@ -430,6 +438,7 @@ export interface FileRoutesById {
   '/cost-canvases': typeof CostCanvasesRoute
   '/cost-reports': typeof CostReportsRoute
   '/costs': typeof CostsRoute
+  '/crypto': typeof CryptoRoute
   '/delivery': typeof DeliveryRoute
   '/dns': typeof DnsRoute
   '/env-files': typeof EnvFilesRoute
@@ -484,6 +493,7 @@ export interface FileRouteTypes {
     | '/cost-canvases'
     | '/cost-reports'
     | '/costs'
+    | '/crypto'
     | '/delivery'
     | '/dns'
     | '/env-files'
@@ -536,6 +546,7 @@ export interface FileRouteTypes {
     | '/cost-canvases'
     | '/cost-reports'
     | '/costs'
+    | '/crypto'
     | '/delivery'
     | '/dns'
     | '/env-files'
@@ -588,6 +599,7 @@ export interface FileRouteTypes {
     | '/cost-canvases'
     | '/cost-reports'
     | '/costs'
+    | '/crypto'
     | '/delivery'
     | '/dns'
     | '/env-files'
@@ -641,6 +653,7 @@ export interface RootRouteChildren {
   CostCanvasesRoute: typeof CostCanvasesRoute
   CostReportsRoute: typeof CostReportsRoute
   CostsRoute: typeof CostsRoute
+  CryptoRoute: typeof CryptoRoute
   DeliveryRoute: typeof DeliveryRoute
   DnsRoute: typeof DnsRoute
   EnvFilesRoute: typeof EnvFilesRoute
@@ -765,6 +778,13 @@ declare module '@tanstack/react-router' {
       path: '/costs'
       fullPath: '/costs'
       preLoaderRoute: typeof CostsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/crypto': {
+      id: '/crypto'
+      path: '/crypto'
+      fullPath: '/crypto'
+      preLoaderRoute: typeof CryptoRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/delivery': {
@@ -1049,6 +1069,7 @@ const rootRouteChildren: RootRouteChildren = {
   CostCanvasesRoute: CostCanvasesRoute,
   CostReportsRoute: CostReportsRoute,
   CostsRoute: CostsRoute,
+  CryptoRoute: CryptoRoute,
   DeliveryRoute: DeliveryRoute,
   DnsRoute: DnsRoute,
   EnvFilesRoute: EnvFilesRoute,

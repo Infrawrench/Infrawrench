@@ -225,6 +225,18 @@ export const API_ROUTES = {
     remove: ["DELETE", "/api/repos/:owner/:repo/chats/:chatId"],
     stopContainer: ["POST", "/api/repos/:owner/:repo/chats/:chatId/container/stop"],
   },
+  crypto: {
+    get: ["GET", "/api/repos/:owner/:repo/crypto"],
+    listAssets: ["GET", "/api/repos/:owner/:repo/crypto/assets"],
+    cbom: ["GET", "/api/repos/:owner/:repo/crypto/cbom"],
+    scan: ["POST", "/api/repos/:owner/:repo/crypto/scan"],
+    assess: ["POST", "/api/repos/:owner/:repo/crypto/assessments"],
+    dismiss: ["POST", "/api/repos/:owner/:repo/crypto/dismissals"],
+    restore: ["DELETE", "/api/repos/:owner/:repo/crypto/dismissals/:assetKey"],
+  },
+  cryptoLists: {
+    listForNamespace: ["GET", "/api/namespaces/:namespace/crypto"],
+  },
   issueImports: {
     list: ["GET", "/api/repos/:owner/:repo/issue-imports"],
     create: ["POST", "/api/repos/:owner/:repo/issue-imports"],

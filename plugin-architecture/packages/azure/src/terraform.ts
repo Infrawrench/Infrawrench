@@ -50,6 +50,7 @@ export const azureTerraformExport: TerraformExportCapability = {
     "azure-container-app-environment",
     "azure-managed-redis",
     "azure-ai-services",
+    "azure-front-door",
   ],
   mapResource(resource): TerraformExportResult | null {
     switch (resource.resourceTypeId) {
@@ -172,6 +173,24 @@ export const azureTerraformExport: TerraformExportCapability = {
             type: "azurerm_dns_zone",
             name,
             attributes: { name: tf.str(name), resource_group_name: tf.str(resourceGroup) },
+            importId: resource.externalId,
+          },
+        };
+      }
+      case "azure-front-door": {
+        const name = fieldString(resource, "name") || resource.displayName;
+        const resourceGroup = fieldString(resource, "resourceGroup");
+        const sku = fieldString(resource, "sku");
+        if (!name || !resourceGroup || !sku) return null;
+        return {
+          resource: {
+            type: "azurerm_cdn_frontdoor_profile",
+            name,
+            attributes: {
+              name: tf.str(name),
+              resource_group_name: tf.str(resourceGroup),
+              sku_name: tf.str(sku),
+            },
             importId: resource.externalId,
           },
         };

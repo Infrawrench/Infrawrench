@@ -4,13 +4,11 @@ import { NamespacePage } from "../../features/namespace/NamespacePage";
 function NamespaceRoute() {
   const { owner } = Route.useParams();
   const { tab } = Route.useSearch();
-  return (
-    <NamespacePage key={owner} slug={owner} tab={tab === "stars" ? "stars" : "repositories"} />
-  );
+  return <NamespacePage key={owner} slug={owner} tab={tab ?? "repositories"} />;
 }
 
 export const Route = createFileRoute("/$owner/")({
   component: NamespaceRoute,
-  validateSearch: (search: Record<string, unknown>): { tab?: "stars" } =>
-    search.tab === "stars" ? { tab: "stars" } : {},
+  validateSearch: (search: Record<string, unknown>): { tab?: "stars" | "cryptography" } =>
+    search.tab === "stars" || search.tab === "cryptography" ? { tab: search.tab } : {},
 });

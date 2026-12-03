@@ -1,0 +1,2 @@
+use openssl::ec::EcKey;
+// fn make() { let key = EcKey::generate(&group); }

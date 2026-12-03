@@ -1,22 +1,55 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import type { ReviewSettingsUpdate } from "@infrawrench/git-contract";
+import {
+  CRYPTO_CHECK_SEVERITIES,
+  type CryptoCheckSeverity,
+  CryptoReviewOptions,
+  DEFAULT_CRYPTO_CHECK_SEVERITY,
+  DEFAULT_CRYPTO_REVIEW_OPTIONS,
+  REVIEW_POINT_INFO,
+  type ReviewSettingsUpdate,
+  type ReviewerKind,
+  STATIC_CHECK_INFO,
+  type StaticCheckKind,
+} from "@infrawrench/git-contract";
+import { Schema } from "effect";
 import { api } from "../../api/client";
 import { queries, queryClient } from "../../api/queries";
 import { Badge } from "../../components/Badge";
 import { Button } from "../../components/Button";
-import { Checkbox } from "../../components/forms";
+import { Checkbox, Select } from "../../components/forms";
 import { Panel } from "../../components/Panel";
 import { SettingsRow, SettingsSection } from "../../components/SideNav";
 import { InlineError, QueryView } from "../../components/states";
 import { useRepoRef, useRepository } from "../../layout/RepoLayout";
 
-/** What the forge's own reviewers are called on the page. Any other is shown by its name. */
-const REVIEWER_LABEL: Record<string, string> = {
-  general: "General",
-  security: "Security",
-  tests: "Tests",
-  terraform: "Terraform",
-  intent: "Intent",
+/** What the page says of a reviewer: the contract's for the forge's own, and its name alone for any other. */
+const reviewerInfo = (kind: string): { readonly label: string; readonly description?: string } =>
+  Object.hasOwn(REVIEW_POINT_INFO, kind)
+    ? REVIEW_POINT_INFO[kind as ReviewerKind]
+    : { label: kind };
+
+/** What the page says of a static check: the contract's, and its name alone for one this build does not know. */
+const staticCheckInfo = (
+  kind: string,
+): { readonly label: string; readonly description?: string } =>
+  Object.hasOwn(STATIC_CHECK_INFO, kind)
+    ? STATIC_CHECK_INFO[kind as StaticCheckKind]
+    : { label: kind };
+
+/** The `crypto` reviewer's `assessInventory`, as the server sent it or its default. */
+const assessesInventory = (options: Readonly<Record<string, unknown>>): boolean => {
+  const stored: unknown = options["crypto"] ?? {};
+  const decoded = Schema.decodeUnknownOption(CryptoReviewOptions)(stored);
+  return (
+    (decoded._tag === "Some" ? decoded.value.assessInventory : undefined) ??
+    DEFAULT_CRYPTO_REVIEW_OPTIONS.assessInventory
+  );
+};
+
+const CRYPTO_SEVERITY_LABEL: Readonly<Record<CryptoCheckSeverity, string>> = {
+  note: "Note",
+  "should-fix": "Should fix",
+  "must-fix": "Must fix",
 };
 
 function Switch({
@@ -56,7 +89,10 @@ function Switch({
  * How a repository's branches are reviewed: whether each gets a page at its
  * first push, whether review agents read each version and which, whether a
  * must-fix finding holds a merge, and whether a page's merge conflicts and
- * failing checks are sent to its agent.
+ * failing checks are sent to its agent; and which static checks run on
+ * every version, with their options. The static checks are rendered from the
+ * contract's `STATIC_CHECK_INFO`, so a new one needs nothing here but its
+ * own options, if it has any.
  */
 export function ReviewSettingsPage() {
   const repo = useRepoRef();
@@ -121,6 +157,66 @@ export function ReviewSettingsPage() {
               ) : null}
             </Panel>
           </SettingsSection>
+          <SettingsSection title="Static checks">
+            <Panel className="divide-y divide-border">
+              {[...new Set([...current.availableStaticChecks, ...current.staticChecks])].map(
+                (kind) => (
+                  <SettingsRow
+                    key={kind}
+                    title={staticCheckInfo(kind).label}
+                    detail={staticCheckInfo(kind).description}
+                  >
+                    <Switch
+                      label={staticCheckInfo(kind).label}
+                      on={current.staticChecks.includes(kind)}
+                      busy={saving("staticChecks")}
+                      disabled={locked}
+                      onChange={(next) =>
+                        change.mutate({
+                          staticChecks: next
+                            ? [...current.staticChecks, kind]
+                            : current.staticChecks.filter((item) => item !== kind),
+                        })
+                      }
+                    />
+                  </SettingsRow>
+                ),
+              )}
+              {current.availableStaticChecks.includes("crypto") ? (
+                <SettingsRow
+                  title="Severity of new RSA and elliptic-curve cryptography"
+                  detail="What a finding is raised at when a version introduces it"
+                >
+                  <Select
+                    aria-label="Severity of new RSA and elliptic-curve cryptography"
+                    className="w-36"
+                    disabled={
+                      locked || change.isPending || !current.staticChecks.includes("crypto")
+                    }
+                    value={
+                      current.staticCheckOptions.crypto?.newClassicalSeverity ??
+                      DEFAULT_CRYPTO_CHECK_SEVERITY
+                    }
+                    onChange={(event) =>
+                      change.mutate({
+                        staticCheckOptions: {
+                          crypto: {
+                            newClassicalSeverity: event.target.value as CryptoCheckSeverity,
+                          },
+                        },
+                      })
+                    }
+                  >
+                    {CRYPTO_CHECK_SEVERITIES.map((severity) => (
+                      <option key={severity} value={severity}>
+                        {CRYPTO_SEVERITY_LABEL[severity]}
+                      </option>
+                    ))}
+                  </Select>
+                </SettingsRow>
+              ) : null}
+            </Panel>
+          </SettingsSection>
           <SettingsSection title="Review agents">
             <Panel className="divide-y divide-border">
               <SettingsRow title="Review each version">
@@ -132,6 +228,22 @@ export function ReviewSettingsPage() {
                   onChange={(next) => change.mutate({ reviewAgentsEnabled: next })}
                 />
               </SettingsRow>
+              {current.availableReviewerKinds.includes("crypto") ? (
+                <SettingsRow
+                  title="Assess the cryptography inventory"
+                  detail="After each scan of the default branch, for what is new in it"
+                >
+                  <Switch
+                    label="Assess the cryptography inventory"
+                    on={assessesInventory(current.reviewPointOptions)}
+                    busy={saving("reviewPointOptions")}
+                    disabled={locked || !current.reviewAgentsEnabled}
+                    onChange={(next) =>
+                      change.mutate({ reviewPointOptions: { crypto: { assessInventory: next } } })
+                    }
+                  />
+                </SettingsRow>
+              ) : null}
               <fieldset
                 disabled={locked || !current.reviewAgentsEnabled || change.isPending}
                 className="px-3 py-2.5 disabled:opacity-60"
@@ -143,9 +255,9 @@ export function ReviewSettingsPage() {
                 <ul className="grid gap-2 sm:grid-cols-3">
                   {[...new Set([...current.availableReviewerKinds, ...current.reviewerKinds])].map(
                     (kind) => (
-                      <li key={kind}>
+                      <li key={kind} title={reviewerInfo(kind).description}>
                         <Checkbox
-                          label={REVIEWER_LABEL[kind] ?? kind}
+                          label={reviewerInfo(kind).label}
                           checked={current.reviewerKinds.includes(kind)}
                           onChange={(event) =>
                             change.mutate({

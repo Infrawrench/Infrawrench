@@ -1,7 +1,9 @@
 package iw
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 )
 
@@ -355,3 +357,69 @@ func TestDefaultGithubIssueSettingsMarshal(t *testing.T) {
 
 func strptr(s string) *string { return &s }
 func intptr(i int64) *int64   { return &i }
+
+// A cryptography endpoint is read by listing: the listing holds discovered
+// endpoints too, and an id that is gone must surface as a 404 so Terraform
+// plans to recreate it.
+func TestGetCryptoEndpointListsAndFilters(t *testing.T) {
+	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/org/org_01TEST/crypto/endpoints" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"endpoints":[
+			{"id":"e1","host":"api.example.com","port":443,"protocol":"tls","origin":"discovered",
+			 "enabled":true,"resource":{"pluginId":"aws","accountId":"a1","resourceTypeId":"alb",
+			 "resourceId":"r1","field":"dnsName","displayName":"edge","count":2},
+			 "createdAt":"2026-12-01T00:00:00.000Z","createdBy":null,"status":"hybrid",
+			 "latestProbe":{"checkedAt":"2026-12-02T00:00:00.000Z","tlsVersion":"TLSv1.3",
+			 "negotiatedGroup":"X25519MLKEM768","hybridSupported":"yes","pqOnlySupported":false,
+			 "certificate":{"algorithm":"ECDSA","keySize":256,"curve":"P-256"},"ssh":null,"errorClass":null}},
+			{"id":"e2","host":"git.example.com","port":22,"protocol":"ssh","origin":"manual",
+			 "enabled":false,"resource":null,"createdAt":"2026-12-01T00:00:00.000Z","createdBy":"Ada",
+			 "status":"not-probed","latestProbe":null}
+		],"probingEnabled":true,"discoveredOmitted":0,"limits":{}}`))
+	})
+
+	found, err := client.GetCryptoEndpoint(context.Background(), "e2")
+	if err != nil {
+		t.Fatalf("GetCryptoEndpoint: %v", err)
+	}
+	if found.Host != "git.example.com" || found.Port != 22 || found.Protocol != "ssh" ||
+		found.Origin != "manual" || found.Enabled || found.Status != "not-probed" {
+		t.Errorf("endpoint decoded wrongly: %+v", found)
+	}
+
+	probed, err := client.GetCryptoEndpoint(context.Background(), "e1")
+	if err != nil {
+		t.Fatalf("GetCryptoEndpoint: %v", err)
+	}
+	if probed.Resource == nil || probed.Resource.Count != 2 || probed.LatestProbe == nil ||
+		probed.LatestProbe.Certificate == nil || *probed.LatestProbe.Certificate.KeySize != 256 {
+		t.Errorf("probe or resource lost: %+v", probed)
+	}
+
+	if _, err := client.GetCryptoEndpoint(context.Background(), "gone"); !IsNotFound(err) {
+		t.Fatalf("expected a synthesised 404, got %v", err)
+	}
+}
+
+// The update route treats any of host, port or protocol as a retarget, so an
+// `enabled`-only change must put nothing else on the wire, and the create
+// route's optional keys must be absent rather than null.
+func TestCryptoEndpointBodiesOmitWhatIsNotSet(t *testing.T) {
+	off := false
+	got := decode(t, CryptoEndpointUpdate{Enabled: &off})
+	if len(got) != 1 || got["enabled"] != false {
+		t.Errorf("an enabled-only update must be exactly {enabled}, got %v", got)
+	}
+
+	created := decode(t, CryptoEndpointCreate{Host: "api.example.com"})
+	if len(created) != 1 || created["host"] != "api.example.com" {
+		t.Errorf("a create with defaults must be exactly {host}, got %v", created)
+	}
+
+	settings := decode(t, CryptoSettingsUpdate{ProbingEnabled: &off})
+	if len(settings) != 1 || settings["probingEnabled"] != false {
+		t.Errorf("a partial settings update must carry only what was set, got %v", settings)
+	}
+}

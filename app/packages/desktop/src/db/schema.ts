@@ -425,3 +425,20 @@ ALTER TABLE agent_sessions ADD COLUMN t3_policy_restart_pending INTEGER NOT NULL
 `;
 
 MIGRATIONS.push(AGENT_T3_POLICY_RESTART_PENDING_MIGRATION);
+
+// Accepted cryptography assets: "that RSA key is retired in March". Keyed by
+// the asset's key (`cryptoAssetKey`, which holds where the asset is and its
+// algorithm), like the cloud's `crypto_dismissals`: an asset is recomputed
+// from stored fields on every read and has no row of its own. No author and
+// no sync_version, for the reasons `posture_dismissals` has neither.
+const CRYPTO_DISMISSALS_MIGRATION = `
+CREATE TABLE IF NOT EXISTS crypto_dismissals (
+  id TEXT PRIMARY KEY,
+  asset_key TEXT NOT NULL UNIQUE,
+  reason TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`;
+
+MIGRATIONS.push(CRYPTO_DISMISSALS_MIGRATION);

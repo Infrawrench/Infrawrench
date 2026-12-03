@@ -38,6 +38,7 @@ export const InstanceResourceType = rt({
   ],
   outputs: [
     o("frontendApiUrl", "Frontend API URL", {
+      crypto: { role: "endpoint" },
       description: "The Clerk Frontend API host your app's publishable key points at.",
     }),
     o("instanceId", "Instance ID"),
@@ -146,10 +147,17 @@ export const DomainResourceType = rt({
       description: "Serve the Frontend API through your own proxy.",
     }),
     f("frontendApiUrl", "Frontend API URL", { required: false, editable: false }),
-    f("accountsPortalUrl", "Account Portal", { required: false, editable: false }),
+    f("accountsPortalUrl", "Account Portal", {
+      required: false,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
     f("dnsRecords", "DNS Records", { required: false, editable: false }),
   ],
-  outputs: [o("frontendApiUrl", "Frontend API URL"), o("name", "Domain")],
+  outputs: [
+    o("frontendApiUrl", "Frontend API URL", { crypto: { role: "endpoint" } }),
+    o("name", "Domain"),
+  ],
   supportsCreate: true,
   supportsUpdate: true,
   supportsDelete: true,

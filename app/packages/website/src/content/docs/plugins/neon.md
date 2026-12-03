@@ -124,3 +124,7 @@ Neon organizations feed [cost graphs & budgets](../features/cloud-costs.md) with
 - Free tier Neon projects have branch limits, so watch for quota warnings.
 - New branches take a few seconds to be ready before they show in the sidebar.
 - Object storage, functions and the AI gateway belong to a branch, so the same bucket name can exist on two branches independently.
+
+## Quantum readiness
+
+Data API and Function hostnames are listed as endpoints in the quantum readiness inventory.

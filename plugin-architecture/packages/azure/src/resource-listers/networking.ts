@@ -406,6 +406,18 @@ export async function listAppGateways(
     const sslCerts = props?.["sslCertificates"] as Array<Record<string, unknown>> | undefined;
     const firstFrontend = frontendIps?.[0];
     const frontendProps = firstFrontend?.["properties"] as Record<string, unknown> | undefined;
+    // A predefined policy has a name; a custom one only a type. With neither
+    // set, gateways created through API 2023-02-01 or later report the default
+    // they run on in `defaultPredefinedSslPolicy`.
+    const sslPolicy = props?.["sslPolicy"] as Record<string, unknown> | undefined;
+    const sslPolicyName = String(
+      sslPolicy?.["policyName"] ||
+        (sslPolicy?.["policyType"] && sslPolicy["policyType"] !== "Predefined"
+          ? sslPolicy["policyType"]
+          : "") ||
+        props?.["defaultPredefinedSslPolicy"] ||
+        "",
+    );
 
     return {
       id: ctx.id(accountId, "azure-app-gateway", `${rg}/${name}`),
@@ -436,6 +448,7 @@ export async function listAppGateways(
             extractVaultName(String(propsOf(cert)?.["keyVaultSecretId"] ?? "")),
           ),
         ),
+        sslPolicy: sslPolicyName,
       },
       resolvedOutputs: {
         frontendIp: String(frontendProps?.["privateIPAddress"] ?? ""),

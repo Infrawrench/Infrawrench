@@ -111,6 +111,7 @@ const WebGraphPanel = lazyPanel(() => import("./WebGraphPanel").then((m) => m.We
 const WebChangesPanel = lazyPanel(() => import("./WebChangesPanel").then((m) => m.WebChangesPanel));
 const WebExpiryPanel = lazyPanel(() => import("./WebExpiryPanel").then((m) => m.WebExpiryPanel));
 const WebPosturePanel = lazyPanel(() => import("./WebPosturePanel").then((m) => m.WebPosturePanel));
+const WebCryptoPanel = lazyPanel(() => import("./WebCryptoPanel").then((m) => m.WebCryptoPanel));
 const WebVulnerabilitiesPanel = lazyPanel(() =>
   import("./WebVulnerabilitiesPanel").then((m) => m.WebVulnerabilitiesPanel),
 );
@@ -682,6 +683,26 @@ function renderPanel(tab: WorkspaceTab, orgId: string, navigate: ReturnType<type
                   item.resourceId,
                   item.pluginId,
                   item.resourceTypeId,
+                ),
+              ),
+            )
+          }
+        />
+      );
+    case "crypto":
+      return (
+        <WebCryptoPanel
+          // Keyed by org so switching org remounts and refetches.
+          key={orgId}
+          orgId={orgId}
+          openResource={(resource) =>
+            void navigate(
+              getWorkspaceNavigateArgs(
+                resourceTabTarget(
+                  resource.accountId,
+                  resource.resourceId,
+                  resource.pluginId,
+                  resource.resourceTypeId,
                 ),
               ),
             )

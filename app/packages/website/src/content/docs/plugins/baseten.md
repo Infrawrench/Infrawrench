@@ -68,3 +68,7 @@ Training GPU capacity appears on the [quota radar](../features/quota-radar.md): 
 ## Sleep schedules and status
 
 Put deployments and environments on a [sleep schedule](../features/sleep-schedules.md): stopping deactivates them, starting activates them. Incidents from Baseten's [status page](https://status.baseten.co) show in [provider status](../features/provider-status.md), so a Dedicated Inference, Model APIs or Training incident shows next to the affected resources.
+
+## Quantum readiness
+
+Model hostnames are listed as endpoints in the quantum readiness inventory.

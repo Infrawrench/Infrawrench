@@ -67,3 +67,7 @@ Paperspace API keys carry no scopes, so opting in only checks that the key can r
 - You can't read a startup script back after saving it. The edit form only changes the script when you type a new one.
 - Deployments are read-only here, apart from delete. Edit their spec through Paperspace's deployment config files.
 - There's no Terraform export, since the Paperspace Terraform provider only supports the retired API.
+
+## Quantum readiness
+
+Deployment hostnames are listed as endpoints in the quantum readiness inventory.

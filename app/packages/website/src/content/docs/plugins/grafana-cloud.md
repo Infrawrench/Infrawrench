@@ -81,3 +81,7 @@ Stacks export to the official `grafana/grafana` provider as `grafana_cloud_stack
 - **Unconnected stacks still chart usage** when the token has `billing-metrics:read`.
 - **Provisioned alert rules** (from files or Terraform) can be paused here, but provisioning may overwrite the change the next time it runs.
 - **Provider status** follows status.grafana.com. Regional incidents are matched to the stacks in that region.
+
+## Quantum readiness
+
+Stack hostnames are listed as endpoints in the quantum readiness inventory.

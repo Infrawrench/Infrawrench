@@ -6,6 +6,7 @@ import type { RunningImageDeclaration } from "./vulnerabilities.js";
 import type { ExtendedSupportDeclaration } from "./extended-support.js";
 import type { EquivalenceDeclaration, SizingRole } from "./equivalence.js";
 import type { CapacityMetricDeclaration, CapacityUsageDeclaration } from "./capacity.js";
+import type { CryptoFieldFlag } from "./crypto.js";
 
 export type { AssociationSource };
 
@@ -81,6 +82,13 @@ export interface FieldDefinition {
    * actually stores.
    */
   usage?: CapacityUsageDeclaration;
+  /**
+   * This value names public-key cryptography the resource uses (a key
+   * algorithm, a TLS policy, an SSH key, a hostname to probe), for the
+   * quantum readiness inventory. See {@link CryptoFieldFlag}. Only declare it
+   * on a value the lister actually stores.
+   */
+  crypto?: CryptoFieldFlag;
 }
 
 export interface ResourceOutput {
@@ -118,6 +126,12 @@ export interface ResourceOutput {
    * {@link FieldDefinition.usage}. Ignored on sensitive outputs.
    */
   usage?: CapacityUsageDeclaration;
+  /**
+   * This output names public-key cryptography the resource uses, or is a
+   * hostname to probe; see {@link FieldDefinition.crypto}. Ignored on
+   * sensitive outputs.
+   */
+  crypto?: CryptoFieldFlag;
 }
 
 /**

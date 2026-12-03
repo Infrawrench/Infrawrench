@@ -49,7 +49,7 @@ export const TenantResourceType = rt({
     }),
   ],
   outputs: [
-    o("domain", "Tenant Domain"),
+    o("domain", "Tenant Domain", { crypto: { role: "endpoint" } }),
     o("issuer", "Issuer URL", {
       description: "https://{domain}/, the `iss` of tokens this tenant mints.",
     }),
@@ -339,7 +339,10 @@ export const CustomDomainResourceType = rt({
         "Self-managed certificates behind a proxy: which header carries the real client IP.",
     }),
   ],
-  outputs: [o("domain", "Domain"), o("originDomainName", "CNAME Target")],
+  outputs: [
+    o("domain", "Domain", { crypto: { role: "endpoint" } }),
+    o("originDomainName", "CNAME Target"),
+  ],
   expiryFields: [
     {
       fieldKey: "certificateRenewsBefore",

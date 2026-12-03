@@ -62,3 +62,7 @@ Confluent keeps a year of cost history, and data can take up to 72 hours to arri
 
 - [Provider status](../features/provider-status.md) follows status.confluent.cloud. Incidents that name a region (for example "AWS us-east-1" or "Azure East US") are matched to your resources in that region. The rest apply to every Confluent resource.
 - [Export to Terraform](../features/terraform-export.md) writes `confluentinc/confluent` resources for environments, Kafka clusters, Flink compute pools and service accounts, each with its import id.
+
+## Quantum readiness
+
+Kafka Cluster, ksqlDB Cluster and Schema Registry hostnames are listed as endpoints in the quantum readiness inventory.

@@ -1,0 +1,3 @@
+package main
+import "crypto/rsa"
+var sealed, _ = rsa.EncryptOAEP(hash, random, pub, msg, nil)

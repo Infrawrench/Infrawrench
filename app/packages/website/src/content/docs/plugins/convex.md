@@ -65,3 +65,7 @@ Incidents from `status.convex.dev` are shown for all Convex resources. The statu
 - Convex doesn't report whether a deployment is paused, so the detail page offers both Pause and Unpause.
 - Moving a deployment to another project, data export and import, and backups aren't available here.
 - There is no official Terraform provider for Convex, so there is no Terraform export.
+
+## Quantum readiness
+
+Deployment and Custom Domain hostnames are listed as endpoints in the quantum readiness inventory.

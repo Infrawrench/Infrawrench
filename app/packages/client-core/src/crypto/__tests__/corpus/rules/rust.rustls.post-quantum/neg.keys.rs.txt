@@ -1,0 +1,2 @@
+use rustls::ClientConfig;
+// fn install() { rustls_post_quantum::provider().install_default().unwrap(); }

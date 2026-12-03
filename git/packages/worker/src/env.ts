@@ -60,11 +60,16 @@ export interface GitLanguagesEvent {
 
 export type GitEvent = GitPushEvent | GitLanguagesEvent;
 
-/** What waits on `infrawrench-git-reviews`: a review run's id (`review/queue.ts`). */
-export interface GitReviewMessage {
-  readonly type: "review";
-  readonly runId: string;
-}
+/**
+ * What waits on `infrawrench-git-reviews` (`review/queue.ts`): work that
+ * asks a model. A review run's id (a row of `git_review_runs`), or an AI
+ * assessment of a cryptography inventory (a row of
+ * `git_crypto_assessment_runs`, `review/crypto-assessment.ts`). A message
+ * names its row and nothing else.
+ */
+export type GitReviewMessage =
+  | { readonly type: "review"; readonly runId: string }
+  | { readonly type: "crypto-assessment"; readonly runId: string };
 
 /**
  * What waits on `infrawrench-git-jobs`: work that talks to another host and
@@ -79,6 +84,16 @@ export type GitJobMessage =
   | { readonly type: "mirror"; readonly mirrorId: string }
   | { readonly type: "issue-import"; readonly importId: string }
   | { readonly type: "t3-launch"; readonly pullRequestId: string };
+
+/**
+ * What waits on `infrawrench-git-static` (`static-checks/queue.ts`): a
+ * version's static checks (a row of `git_static_runs`) or a scan of the
+ * default branch for the cryptography inventory (a row of
+ * `git_crypto_scans`). A message names its row and nothing else.
+ */
+export type GitStaticMessage =
+  | { readonly type: "static-run"; readonly runId: string }
+  | { readonly type: "crypto-scan"; readonly scanId: string };
 
 /** A Rate Limiting binding, as much of it as is used. */
 export interface RateLimit {
@@ -117,6 +132,13 @@ export interface Env {
    * then waits for the sweep (`jobs/sweep.ts`), which runs what is due itself.
    */
   readonly JOBS?: Queue<GitJobMessage>;
+  /**
+   * Producer for `infrawrench-git-static` (`static-checks/queue.ts`): static
+   * checks and cryptography inventory scans. Absent under tests and until
+   * the queue is made: the rows then wait for the sweep, which runs a few
+   * itself.
+   */
+  readonly STATIC?: Queue<GitStaticMessage>;
   /**
    * The built UI (`../web/dist`), served for everything the Worker does not
    * route itself. Absent under tests and before the UI is built.

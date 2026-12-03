@@ -70,3 +70,7 @@ In Netlify, go to **User settings > Applications > Personal access tokens > New 
 - Secret environment variable values are write-only, need a specific deploy context rather than "All contexts", and can't be used in the local development context.
 - Netlify DB is created in the site's functions region.
 - Netlify's API can't read build logs, so deploy logs stay in the Netlify dashboard.
+
+## Quantum readiness
+
+Site hostnames are listed as endpoints in the quantum readiness inventory.

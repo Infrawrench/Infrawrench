@@ -16,6 +16,7 @@ export const COMMANDS = { editPolicy: "edit-policy" } as const;
 
 const str = (v: unknown): string => (v === undefined || v === null ? "" : String(v));
 const TTL_FIELDS = new Set(["defaultLeaseTtl", "maxLeaseTtl"]);
+const PERIOD_FIELDS = new Set(["autoRotatePeriod"]);
 
 function fieldsNode(r: ResourceInstance, skip: string[] = []): SchemaNode {
   const def = RESOURCE_TYPES.find((t) => t.id === r.resourceTypeId);
@@ -25,6 +26,8 @@ function fieldsNode(r: ResourceInstance, skip: string[] = []): SchemaNode {
     if (skip.includes(key) || value === "") continue;
     let text = typeof value === "boolean" ? (value ? "Yes" : "No") : String(value);
     if (TTL_FIELDS.has(key) && typeof value === "number") text = ttlText(value) ?? text;
+    if (PERIOD_FIELDS.has(key) && typeof value === "number")
+      text = value === 0 ? "Off" : (ttlText(value) ?? text);
     items.push({ key: labels.get(key) ?? camelToTitle(key), value: text });
   }
   return { kind: "key-value-list", items };
@@ -242,6 +245,23 @@ export function renderVaultDetail(r: ResourceInstance, address: string): DetailV
               ],
       };
     }
+    case "vault-transit-key":
+      return {
+        title: r.displayName,
+        subtitle: joinSubtitle("Transit key", `${str(f["mount"])}/`, f["keyAlgorithm"]),
+        sections: [section("Key", [fieldsNode(r)])],
+        headerActions: [
+          // A managed key rotates to another key in the external KMS, which has to be named.
+          ...(f["type"] !== undefined && f["type"] !== "managed_key"
+            ? [
+                pluginAction("Rotate", "rotate", "Key rotated", {
+                  confirm:
+                    "Add a new version of this key? New requests use it; older versions keep decrypting and verifying until the minimum decryption version is raised.",
+                }),
+              ]
+            : []),
+        ],
+      };
     case "vault-lease":
       return {
         title: r.displayName,

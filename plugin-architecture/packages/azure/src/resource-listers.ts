@@ -38,6 +38,12 @@ export {
 } from "./resource-listers/container-apps.js";
 export { listAIServicesAccounts } from "./resource-listers/ai.js";
 export { listStorageAccounts, listKeyVaults } from "./resource-listers/storage.js";
+export { listKeyVaultKeys } from "./resource-listers/key-vault-keys.js";
+export {
+  listFrontDoorProfiles,
+  listFrontDoorEndpoints,
+  listFrontDoorDomains,
+} from "./resource-listers/front-door.js";
 export { listServiceBusNamespaces, listEventHubNamespaces } from "./resource-listers/messaging.js";
 export { listDNSZones, listPrivateDNSZones } from "./resource-listers/dns.js";
 export {

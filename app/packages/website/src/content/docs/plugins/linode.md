@@ -107,3 +107,7 @@ Opting in reads the token's scopes from Linode's answer: it needs `linodes:read_
 - The current month's breakdown is priced from what exists now, at list rates. Only the total comes from Linode. Charges with no resource behind them (transfer overage, deleted resources) are grouped into one line until the invoice arrives.
 - You can't change the plan of a Linode that's an LKE worker node. Change the node pool instead.
 - Firewall rules are edited one at a time. Terraform export includes a firewall's policies but not its rules.
+
+## Quantum readiness
+
+NodeBalancer hostnames are listed as endpoints in the quantum readiness inventory.

@@ -333,7 +333,15 @@ describe("an API switched off in the project", () => {
       errors: [{ reason: "accessNotConfigured", domain: "usageLimits" }],
     },
   });
-  const TYPES = ["kms-key-ring", "kms-key", "vertex-ai-endpoint", "cloud-build-trigger"];
+  const TYPES = [
+    "kms-key-ring",
+    "kms-key",
+    "vertex-ai-endpoint",
+    "cloud-build-trigger",
+    "certificate-manager-certificate",
+    "ca-pool",
+    "certificate-authority",
+  ];
 
   describe.each(TYPES)("%s", (typeId) => {
     it.each([

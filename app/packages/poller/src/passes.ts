@@ -66,6 +66,7 @@ import {
 import { runQueryMonitorPass } from "@infrawrench/server-core/query-monitors/pass";
 import { runBusinessMetricImportPass } from "@infrawrench/server-core/cost/metric-import-pass";
 import { runProbePass } from "@infrawrench/server-core/probes/pass";
+import { runCryptoEndpointPass } from "@infrawrench/server-core/crypto/pass";
 import { pruneHeartbeatPings, runHeartbeatPass } from "@infrawrench/server-core/heartbeats/pass";
 import {
   pruneRevnuCheckoutHandoffs,
@@ -972,6 +973,26 @@ export const PASSES: readonly Pass[] = [
     name: "probes",
     runtime: "edge",
     run: guarded("[poller] probe tick failed:", () => runProbePass({ limit: 8 })),
+  },
+
+  // Quantum readiness endpoints: keeps each organisation's discovered
+  // endpoints in step with its synced resources, then runs the TLS or SSH
+  // handshake against the ones that are due (at most once a day each, a daily
+  // cap per organisation, nothing while the organisation has probing off).
+  // Gateway: a probe is a raw TCP connection, through the egress guard.
+  {
+    kind: "periodic",
+    name: "crypto-endpoints",
+    runtime: "gateway",
+    minIntervalMs: 60_000,
+    run: guarded("[crypto] endpoint tick failed:", async () => {
+      const outcome = await runCryptoEndpointPass();
+      if (outcome.discovered || outcome.probed || outcome.errors) {
+        console.log(
+          `[crypto] discovered for ${outcome.discovered} orgs, probed ${outcome.probed} endpoints, ${outcome.errors} errors`,
+        );
+      }
+    }),
   },
 
   // Heartbeat monitors: flip heartbeats whose ping is past its deadline to

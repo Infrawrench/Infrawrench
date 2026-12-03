@@ -48,7 +48,10 @@ export const GenAiAgentResourceType = rt({
     f("deploymentUrl", "Deployment URL", { required: false, editable: false }),
   ],
   outputs: [
-    o("deploymentUrl", "Deployment URL", { description: "Public chatbot URL for this agent" }),
+    o("deploymentUrl", "Deployment URL", {
+      description: "Public chatbot URL for this agent",
+      crypto: { role: "endpoint" },
+    }),
     o("agentEndpoint", "Agent Endpoint", {
       description: "OpenAI-compatible base URL for this agent's inference endpoint",
     }),

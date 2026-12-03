@@ -244,6 +244,25 @@ const cases: Case[] = [
     errorMsg: "GCP Compute API",
   },
   {
+    type: "ssl-policy",
+    resource: { externalId: "global/sslPolicies/pol" },
+    urlContains: "/projects/proj/global/sslPolicies/pol",
+    errorMsg: "GCP Compute API",
+  },
+  {
+    type: "ssl-policy",
+    resource: { externalId: "regions/us-east1/sslPolicies/pol" },
+    urlContains: "/projects/proj/regions/us-east1/sslPolicies/pol",
+    errorMsg: "GCP Compute API",
+  },
+  {
+    type: "certificate-manager-certificate",
+    resource: { externalId: "projects/proj/locations/global/certificates/c1" },
+    urlContains:
+      "certificatemanager.googleapis.com/v1/projects/proj/locations/global/certificates/c1",
+    errorMsg: "Certificate Manager API",
+  },
+  {
     type: "cloud-dns-zone",
     resource: { externalId: "z1" },
     urlContains: "/managedZones/z1",

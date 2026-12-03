@@ -19,6 +19,8 @@ import { HttpApiBuilder } from "effect/http-api";
 import {
   GitApi,
   REVIEWER_KINDS,
+  STATIC_CHECK_KINDS,
+  type StaticCheckOptions,
   badRequest,
   conflict,
   isValidRefName,
@@ -37,6 +39,13 @@ import {
   updateReviewSettings,
 } from "../../db/review";
 import { connectAgent, prepareAgent } from "../../review/agent-connect";
+import { acceptsReviewPointOptions, allReviewPointOptions } from "../../review/points";
+import {
+  acceptsStaticCheckOptions,
+  enabledStaticChecks,
+  isStaticCheckKind,
+  staticCheckOptionsOf,
+} from "../../static-checks/index";
 import { threadState } from "../../t3/work";
 import { RepoReaderError } from "../../repo/reader";
 import { mintAgentToken } from "../agent-token";
@@ -231,7 +240,56 @@ const settingsView = (settings: ReviewSettingsValue) => ({
   conflictsToAgent: settings.conflictsToAgent,
   ciFailuresToAgent: settings.ciFailuresToAgent,
   availableReviewerKinds: [...REVIEWER_KINDS],
+  staticChecks: enabledStaticChecks(settings.staticChecks),
+  availableStaticChecks: [...STATIC_CHECK_KINDS],
+  // Each check's options as a run would read them: what is stored over its defaults.
+  staticCheckOptions: Object.fromEntries(
+    STATIC_CHECK_KINDS.map((kind) => [
+      kind,
+      staticCheckOptionsOf(kind, settings.staticCheckOptions),
+    ]),
+  ) as StaticCheckOptions,
+  // Each point's options as a run would read them: what is stored over its defaults.
+  reviewPointOptions: allReviewPointOptions(settings.reviewPointOptions),
 });
+
+/** The static checks a settings update names, as stored. 400 for a kind this server does not run. */
+const chosenStaticChecks = (kinds: readonly string[]): string[] => {
+  const unknown = kinds.find((kind) => !isStaticCheckKind(kind));
+  if (unknown !== undefined) throw badRequest(`There is no static check \`${unknown}\``);
+  return [...new Set(kinds)];
+};
+
+/** A settings update's static check options laid over what is stored. 400 for options a check refuses. */
+const mergedStaticCheckOptions = (
+  stored: Readonly<Record<string, unknown>>,
+  update: Readonly<Record<string, unknown>>,
+): Record<string, unknown> => {
+  const next: Record<string, unknown> = { ...stored };
+  for (const [kind, value] of Object.entries(update)) {
+    if (value === undefined) continue;
+    if (!isStaticCheckKind(kind) || !acceptsStaticCheckOptions(kind, value)) {
+      throw badRequest(`The static check \`${kind}\` does not take those options`);
+    }
+    next[kind] = value;
+  }
+  return next;
+};
+
+/** The same for review points: a point with no options Schema takes none. */
+const mergedReviewPointOptions = (
+  stored: Readonly<Record<string, unknown>>,
+  update: Readonly<Record<string, unknown>>,
+): Record<string, unknown> => {
+  const next: Record<string, unknown> = { ...stored };
+  for (const [kind, value] of Object.entries(update)) {
+    if (!acceptsReviewPointOptions(kind, value)) {
+      throw badRequest(`The reviewer \`${kind}\` does not take those options`);
+    }
+    next[kind] = value;
+  }
+  return next;
+};
 
 export const ReviewSettingsHandlers = HttpApiBuilder.group(GitApi, "reviewSettings", (handlers) =>
   handlers
@@ -241,11 +299,34 @@ export const ReviewSettingsHandlers = HttpApiBuilder.group(GitApi, "reviewSettin
     )
     .handle(
       "update",
-      repoOp(async (cx, { payload }) =>
-        settingsView(
+      repoOp(async (cx, { payload }) => {
+        const stored =
+          payload.staticCheckOptions !== undefined || payload.reviewPointOptions !== undefined
+            ? await getReviewSettings(cx.repo.repository.id)
+            : null;
+        return settingsView(
           await updateReviewSettings(
             cx.repo.repository.id,
             {
+              ...(payload.staticChecks !== undefined
+                ? { staticChecks: chosenStaticChecks(payload.staticChecks) }
+                : {}),
+              ...(payload.staticCheckOptions !== undefined && stored
+                ? {
+                    staticCheckOptions: mergedStaticCheckOptions(
+                      stored.staticCheckOptions,
+                      payload.staticCheckOptions,
+                    ),
+                  }
+                : {}),
+              ...(payload.reviewPointOptions !== undefined && stored
+                ? {
+                    reviewPointOptions: mergedReviewPointOptions(
+                      stored.reviewPointOptions,
+                      payload.reviewPointOptions,
+                    ),
+                  }
+                : {}),
               ...(payload.reviewAgentsEnabled !== undefined
                 ? { reviewAgentsEnabled: payload.reviewAgentsEnabled }
                 : {}),
@@ -264,7 +345,7 @@ export const ReviewSettingsHandlers = HttpApiBuilder.group(GitApi, "reviewSettin
             },
             cx.userId,
           ),
-        ),
-      ),
+        );
+      }),
     ),
 );

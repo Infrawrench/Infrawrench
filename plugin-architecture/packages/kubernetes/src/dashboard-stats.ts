@@ -243,6 +243,16 @@ export async function fetchDashboardStats(
           : []),
         { label: "Namespace", value: String(f["namespace"] ?? "") },
       ];
+    case "k8s-certificate":
+      return [
+        {
+          label: "Ready",
+          value: String(f["ready"] || "Unknown"),
+          ...(f["ready"] === "True" ? {} : { variant: "status-degraded" as const }),
+        },
+        ...(f["keyAlgorithm"] ? [{ label: "Key", value: String(f["keyAlgorithm"]) }] : []),
+        { label: "Namespace", value: String(f["namespace"] ?? "") },
+      ];
     case "k8s-secret":
       return [
         { label: "Type", value: String(f["type"] ?? "Opaque") },

@@ -1,0 +1,3 @@
+package main
+import "github.com/golang-jwt/jwt/v5"
+var token = jwt.NewWithClaims(jwt.SigningMethodRS256, claims)

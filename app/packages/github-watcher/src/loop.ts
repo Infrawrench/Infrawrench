@@ -6,6 +6,7 @@ import { getBranchHeadSha, isGithubAppConfigured } from "@infrawrench/server-cor
 import { TickLoop } from "@infrawrench/server-core/tick-loop";
 import { runPrCheckPass } from "@infrawrench/server-core/pr-checks/pass";
 import { runDoraGithubPass } from "@infrawrench/server-core/dora/github-pass";
+import { runCodeCryptoPass } from "@infrawrench/server-core/code-crypto/pass";
 
 const TICK_MS = 30_000;
 
@@ -46,10 +47,41 @@ interface LoopOptions {
  * check run on each new head commit of an open pull request in a repository
  * the org enabled them on. The third pass feeds DORA metrics: commit times and
  * GitHub deployments (`dora/github-pass`).
+ *
+ * The cryptography pass (`code-crypto/pass`) keeps an inventory of the
+ * public-key cryptography on the default branch of each repository an org
+ * listed, rescanning when the branch's head moves. A scan of a large
+ * repository downloads its archive and can take minutes, so this pass is the
+ * one that does not hold the tick: it is started by a tick and left running,
+ * and a tick that finds it still running starts nothing.
  */
 export class GithubWatcher extends TickLoop {
+  /** The cryptography pass in flight, when there is one. */
+  private cryptoPass: Promise<void> | null = null;
+
   constructor(options: LoopOptions = {}) {
     super("github-watcher", options.tickMs ?? TICK_MS);
+  }
+
+  /**
+   * Start the cryptography pass unless the last one is still going. Not
+   * awaited by the tick: a git trigger or a pull request check must not wait
+   * behind a repository being read. The pass claims its work with leases, so
+   * one cut off by a shutdown is picked up again when they run out.
+   */
+  private startCryptoPass(): void {
+    if (this.cryptoPass) return;
+    this.cryptoPass = runCodeCryptoPass()
+      .then(() => undefined)
+      .catch((e) => console.error("[github-watcher] cryptography pass failed:", e))
+      .finally(() => {
+        this.cryptoPass = null;
+      });
+  }
+
+  /** Resolves when the cryptography pass in flight, if any, has finished. For tests and shutdown. */
+  async cryptoPassSettled(): Promise<void> {
+    await this.cryptoPass;
   }
 
   protected async runTick(): Promise<void> {
@@ -59,6 +91,8 @@ export class GithubWatcher extends TickLoop {
     await runPrCheckPass().catch((e) => console.error("[github-watcher] pr-check pass failed:", e));
     // DORA: commit times for lead time, and deployments other tools made.
     await runDoraGithubPass();
+    // Quantum readiness: the default-branch cryptography inventory.
+    this.startCryptoPass();
   }
 
   private async workflowPass(): Promise<void> {

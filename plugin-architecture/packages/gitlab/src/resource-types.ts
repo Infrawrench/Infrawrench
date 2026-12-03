@@ -445,6 +445,12 @@ export const DeployKeyResourceType = rt({
     f("title", "Title"),
     f("canPush", "Write Access", { kind: "boolean", required: false }),
     f("fingerprint", "Fingerprint (SHA256)", { required: false, editable: false }),
+    f("keyType", "Key Type", {
+      required: false,
+      editable: false,
+      description: "The SSH key type, read from the public key (ssh-ed25519, ssh-rsa)",
+      crypto: { role: "ssh-key" },
+    }),
     f("expiresAt", "Expires", { showcase: true, required: false, editable: false }),
     { ...projectRef, showcase: true },
     f("createdAt", "Created", { showcase: true, required: false, editable: false }),

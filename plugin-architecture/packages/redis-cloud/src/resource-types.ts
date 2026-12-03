@@ -183,7 +183,11 @@ const DatabaseType = rt({
       required: false,
       description: "Set a new password for the default user. Leave blank to keep the current one.",
     }),
-    f("publicEndpoint", "Public Endpoint", { required: false, editable: false }),
+    f("publicEndpoint", "Public Endpoint", {
+      required: false,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
     f("privateEndpoint", "Private Endpoint", { required: false, editable: false }),
     f("alerts", "Alerts", { required: false, editable: false }),
     f("backupEnabled", "Remote Backup", { kind: "boolean", required: false, editable: false }),

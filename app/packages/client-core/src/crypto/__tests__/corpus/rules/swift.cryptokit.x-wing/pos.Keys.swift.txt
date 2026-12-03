@@ -1,0 +1,2 @@
+import CryptoKit
+let key = try XWingMLKEM768X25519.PrivateKey()

@@ -1,0 +1,3 @@
+package main
+import "crypto/ed25519"
+var pub, priv, _ = ed25519.GenerateKey(random)

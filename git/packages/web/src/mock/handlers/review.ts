@@ -1071,6 +1071,13 @@ export default defineMockHandlers({
       if (payload.ciFailuresToAgent !== undefined) {
         settings.ciFailuresToAgent = payload.ciFailuresToAgent;
       }
+      if (payload.staticChecks !== undefined) settings.staticChecks = [...payload.staticChecks];
+      if (payload.staticCheckOptions !== undefined) {
+        settings.staticCheckOptions = {
+          ...settings.staticCheckOptions,
+          ...payload.staticCheckOptions,
+        };
+      }
       return presentSettings(repo);
     },
   },

@@ -225,6 +225,8 @@ func (p *infrawrenchProvider) Resources(_ context.Context) []func() resource.Res
 		NewIdleFindingSettingsResource,
 		NewPostureAlertSettingsResource,
 		NewVulnerabilityAlertSettingsResource,
+		NewCryptoSettingsResource,
+		NewCryptoEndpointResource,
 		NewComplianceControlResource,
 		NewCompliancePackScheduleResource,
 		NewSessionRecordingSettingsResource,

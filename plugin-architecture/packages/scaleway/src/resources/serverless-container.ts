@@ -55,7 +55,7 @@ export const ServerlessContainerResourceType = rt({
     f("errorMessage", "Error", { required: false, editable: false }),
     f("namespaceId", "Namespace", { required: false, editable: false }),
   ],
-  outputs: [o("endpoint", "Endpoint URL")],
+  outputs: [o("endpoint", "Endpoint URL", { crypto: { role: "endpoint" } })],
   // Edit = `PATCH /containers/{id}`: image, scaling bounds and limits.
   supportsUpdate: true,
   // CPU, memory and instance count from Cockpit (needs the Cockpit token).

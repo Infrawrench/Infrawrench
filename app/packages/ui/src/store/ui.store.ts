@@ -27,6 +27,8 @@ export type WorkspaceTabTarget =
   | { kind: "changes" }
   | { kind: "expiring" }
   | { kind: "posture" }
+  /** Quantum readiness: the inventory of public-key cryptography. Single-instance. */
+  | { kind: "crypto" }
   /** Scanner-reported vulnerabilities, joined to what is running. Single-instance. */
   | { kind: "vulnerabilities" }
   /**
@@ -214,6 +216,8 @@ export function getWorkspaceTabId(target: WorkspaceTabTarget): string {
       return "expiring";
     case "posture":
       return "posture";
+    case "crypto":
+      return "crypto";
     case "vulnerabilities":
       return "vulnerabilities";
     case "compliance":
@@ -337,6 +341,8 @@ export function getWorkspaceTabFallbackTitle(target: WorkspaceTabTarget): string
       return "Expiring";
     case "posture":
       return "Posture";
+    case "crypto":
+      return "Quantum readiness";
     case "vulnerabilities":
       return "Vulnerabilities";
     case "compliance":
@@ -427,6 +433,7 @@ export function workspaceTabTargetsEqual(a: WorkspaceTabTarget, b: WorkspaceTabT
     case "changes":
     case "expiring":
     case "posture":
+    case "crypto":
     case "vulnerabilities":
     case "access-review":
     case "jit-access":

@@ -1,5 +1,5 @@
 import type { AwsCredentials } from "./auth.js";
-import { hostForService, queryPostCall } from "./client-transport.js";
+import { hostForService, jsonCall, queryPostCall } from "./client-transport.js";
 import { fetchSigned } from "./signed-request.js";
 
 /**
@@ -130,4 +130,104 @@ export async function modifyServerlessCache(
   params: Record<string, string>,
 ): Promise<void> {
   await queryPostCall(creds, "elasticache", "ModifyServerlessCache", "2015-02-02", params);
+}
+
+/** One KMS call an edit turns into: the JSON 1.1 target and its body. */
+export interface KmsKeyCall {
+  target: string;
+  body: Record<string, unknown>;
+}
+
+/**
+ * The KMS calls for an edited key: `UpdateKeyDescription` for the description
+ * and `EnableKeyRotation` / `DisableKeyRotation` for the rotation switch
+ * (https://docs.aws.amazon.com/kms/latest/APIReference/API_EnableKeyRotation.html).
+ * KMS refuses rotation on anything but a symmetric encryption key, and says so.
+ */
+export function buildKmsKeyUpdate(keyId: string, fields: Record<string, string>): KmsKeyCall[] {
+  const calls: KmsKeyCall[] = [];
+  if (fields["description"] !== undefined) {
+    calls.push({
+      target: "TrentService.UpdateKeyDescription",
+      body: { KeyId: keyId, Description: fields["description"] },
+    });
+  }
+  const rotation = fields["rotationEnabled"];
+  if (rotation === "true" || rotation === "false") {
+    calls.push({
+      target:
+        rotation === "true" ? "TrentService.EnableKeyRotation" : "TrentService.DisableKeyRotation",
+      body: { KeyId: keyId },
+    });
+  }
+  return calls;
+}
+
+export async function updateKmsKey(
+  creds: AwsCredentials,
+  keyId: string,
+  fields: Record<string, string>,
+): Promise<void> {
+  for (const call of buildKmsKeyUpdate(keyId, fields)) {
+    await jsonCall(creds, "kms", call.target, call.body);
+  }
+}
+
+/**
+ * Transfer Family `UpdateServer`, for the one thing edited here: the security
+ * policy (https://docs.aws.amazon.com/transfer/latest/APIReference/API_UpdateServer.html).
+ */
+export async function updateTransferServer(
+  creds: AwsCredentials,
+  serverId: string,
+  fields: Record<string, string>,
+): Promise<void> {
+  const policy = fields["securityPolicy"];
+  if (!policy) return;
+  await jsonCall(creds, "transfer", "TransferService.UpdateServer", {
+    ServerId: serverId,
+    SecurityPolicyName: policy,
+  });
+}
+
+/**
+ * The patch for API Gateway `UpdateDomainName`
+ * (https://docs.aws.amazon.com/apigateway/latest/api/API_UpdateDomainName.html).
+ * The `SecurityPolicy_*` policies need an endpoint access mode, so a domain
+ * moving to one from `TLS_1_0` or `TLS_1_2` gets `BASIC`, the mode that
+ * changes nothing else about who can connect.
+ */
+export function buildApiGatewayDomainPatch(
+  fields: Record<string, string>,
+  current: Record<string, unknown>,
+): { op: string; path: string; value: string }[] {
+  const policy = fields["securityPolicy"];
+  if (!policy) return [];
+  const ops = [{ op: "replace", path: "/securityPolicy", value: policy }];
+  if (policy.startsWith("SecurityPolicy_") && !current["endpointAccessMode"]) {
+    ops.push({ op: "replace", path: "/endpointAccessMode", value: "BASIC" });
+  }
+  return ops;
+}
+
+export async function updateApiGatewayDomain(
+  creds: AwsCredentials,
+  fields: Record<string, string>,
+  current: Record<string, unknown>,
+): Promise<void> {
+  const patchOperations = buildApiGatewayDomainPatch(fields, current);
+  if (patchOperations.length === 0) return;
+  const domainName = String(current["domainName"] ?? "");
+  if (!domainName) throw new Error("Cannot determine the domain name");
+  const domainNameId = String(current["domainNameId"] ?? "");
+  const host = hostForService(creds, "apigateway");
+  const query = domainNameId ? `?domainNameId=${encodeURIComponent(domainNameId)}` : "";
+  await fetchSigned({
+    method: "PATCH",
+    url: `https://${host}/domainnames/${encodeURIComponent(domainName)}${query}`,
+    headers: { Host: host, "Content-Type": "application/json" },
+    body: JSON.stringify({ patchOperations }),
+    service: "apigateway",
+    credentials: creds,
+  });
 }

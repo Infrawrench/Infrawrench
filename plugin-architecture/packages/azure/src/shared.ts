@@ -129,6 +129,7 @@ export const AZURE_ARM_SPECS: Record<string, ArmResourceSpec> = {
     apiVersion: "2023-01-31",
   },
   "azure-firewall": { provider: "Microsoft.Network/azureFirewalls", apiVersion: "2023-09-01" },
+  "azure-front-door": { provider: "Microsoft.Cdn/profiles", apiVersion: "2026-07-01" },
   "azure-container-app": { provider: "Microsoft.App/containerApps", apiVersion: "2025-07-01" },
   "azure-container-app-environment": {
     provider: "Microsoft.App/managedEnvironments",

@@ -125,8 +125,16 @@ const ServiceType = rt({
     f("repository", "Repository", { showcase: true, required: false, editable: false }),
     f("branch", "Branch", { showcase: true, required: false, editable: false }),
     f("buildServiceId", "Deploys From Build Service", { required: false, editable: false }),
-    f("publicUrls", "Public URLs", { required: false, editable: false }),
-    f("customDomains", "Custom Domains", { required: false, editable: false }),
+    f("publicUrls", "Public URLs", {
+      required: false,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
+    f("customDomains", "Custom Domains", {
+      required: false,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
     f("disabledCI", "CI Disabled", { kind: "boolean", required: false, editable: false }),
     f("disabledCD", "CD Disabled", { kind: "boolean", required: false, editable: false }),
     f("tags", "Tags", { required: false, editable: false }),

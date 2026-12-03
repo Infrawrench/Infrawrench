@@ -16,7 +16,8 @@ Connect an Azure subscription to browse, create and manage its resources.
 - **AI**: Azure AI Foundry, Azure OpenAI and Azure AI services accounts, with their model deployments.
 - **Storage**: Storage accounts (Blob, File, Queue, Table).
 - **Networking**: VNets, Subnets, NSGs, Load Balancers, NAT gateways, Application gateways, Public IPs.
-- **Security**: Key Vault (keys, secrets, certificates).
+- **Front Door**: Front Door Standard and Premium profiles, their endpoints and their custom domains. Classic CDN profiles aren't listed.
+- **Security**: Key Vaults and the keys in them. A key shows its type, size or curve, whether it is HSM backed, its expiry and whether it rotates automatically. Key material is never read.
 
 ## Connect your account
 
@@ -28,9 +29,11 @@ Connect an Azure subscription to browse, create and manage its resources.
 
 ## What you can do
 
-- **Create resources**: 26 resource types from the create form: container apps, resource groups, VMs (the form creates the VNet, NIC, public IP and an NSG if you don't pick existing ones), managed disks, VNets (with a default subnet), NSGs, public IPs, load balancers, AKS clusters, storage accounts, SQL Database (on a new or existing server), Cosmos DB, PostgreSQL and MySQL flexible servers, Redis Cache, App Service, Function Apps, container instances, container registries, Key Vaults, Service Bus and Event Hub namespaces, Log Analytics workspaces, managed identities, DNS zones, and Entra ID app registrations (which also create the matching service principal).
+- **Create resources**: 27 resource types from the create form: container apps, resource groups, VMs (the form creates the VNet, NIC, public IP and an NSG if you don't pick existing ones), managed disks, VNets (with a default subnet), NSGs, public IPs, load balancers, AKS clusters, storage accounts, SQL Database (on a new or existing server), Cosmos DB, PostgreSQL and MySQL flexible servers, Redis Cache, App Service, Function Apps, container instances, container registries, Key Vaults, Key Vault keys (pick the vault, an RSA size or an elliptic curve, and software or HSM protection), Service Bus and Event Hub namespaces, Log Analytics workspaces, managed identities, DNS zones, and Entra ID app registrations (which also create the matching service principal).
 - **Start, stop and restart** from the detail page header. The buttons match the resource's current state. This works on VMs (stop deallocates, restart reboots), AKS clusters, App Service and Function Apps, container instances, PostgreSQL and MySQL flexible servers, application gateways, and container apps. Container Apps jobs get a **Run now** button that starts one execution.
 - **Sleep schedules** for every type above except jobs. See [Sleep schedules](../features/sleep-schedules.md). Each one uses the stop that halts compute billing, and the confirmation tells you what keeps billing.
+- **Edit a Front Door custom domain's key exchange policy**: choose Standard, Enhanced or Custom from the domain's **Edit** form. Custom takes the groups to offer. The rest of the domain's TLS settings are left as they are.
+- **Delete** from the detail page. Key Vault keys are the exception: Azure only deletes a key through the vault itself.
 - **SSH terminal** on Linux VMs.
 - **SQL editor** on Azure SQL Database.
 - **File browser** on Blob Storage.
@@ -103,6 +106,7 @@ Every resource type has a **Metrics** tab from Azure Monitor, except resource gr
 - **Messaging**: Service Bus active, dead-lettered and scheduled messages, server and user errors, throttling, send latency and namespace CPU and memory. Event Hubs requests, errors, throttling, quota-exceeded errors, connections and Capture bytes and backlog.
 - **Networking**: application gateway requests, failures, healthy hosts, total and backend response time, client RTT and capacity units. Load balancer SNAT connections and ports. NAT gateway dropped packets. Firewall health, throughput, SNAT port utilization and latency. Public IP DDoS status. DNS zone record-set and virtual network link counts.
 - **Storage, registries and vaults**: storage server latency and availability. Container registry pulls and pushes (total and successful), data transfer and task run time. Key Vault API results and availability.
+- **Front Door profiles**: requests and origin requests, total and origin latency, 4XX and 5XX percentages, origin health, byte hit ratio, data in and out, and WAF requests.
 - **Log Analytics workspaces**: ingestion volume and time, query count, failed queries and query availability.
 
 Container instances, container apps and Container Apps environments also have a **Logs** tab. For a container instance, it shows the selected container's recent output with timestamps. Azure keeps those logs only while the group is running.
@@ -151,7 +155,9 @@ With **Lend its credentials to jobs** switched on, a job that names the connecti
 ## Tips and limits
 
 - One account connects to one subscription. For tenants with several subscriptions, add one Infrawrench account per subscription.
-- To use Key Vault, the service principal needs an access policy or RBAC role on the vault itself. The subscription role isn't enough.
+- To use Key Vault, the service principal needs an access policy or RBAC role on the vault itself. The subscription role isn't enough. Listing keys is the exception: it goes through the management API, so **Reader** on the subscription is enough. Creating a key needs **Contributor** or **Key Vault Contributor**.
+- A key's type, size and curve take one extra read per key, within the same 1,000 requests a poll as the other details below.
+- Editing or deleting Front Door resources needs **CDN Profile Contributor** or **Contributor**.
 - Some details take an extra read per resource: a VM's network addresses, an app registration's service principal, and the databases and deployments under Managed Redis and AI services. Each list makes at most 1,000 requests a poll, so on a very large subscription every resource is listed but only some get those details each time. Infrawrench starts from a different resource each poll, so the rest fill in over the next few, and a detail it could not read keeps its last value. If Azure starts throttling, the filling stops for that poll.
 - SQL databases are the exception, since they can only be found by reading each server. A subscription with more SQL servers than fit in one poll fails that list with an error rather than showing part of it.
 
@@ -229,3 +235,15 @@ Azure accounts show **open container image vulnerabilities** found by **Microsof
 - **Only open findings** are listed.
 - **Linked to running resources.** Each finding names the image as `<registry login server>/<repository>` with its digest. It's matched against running **Container Apps** (every container and init container), **Container Apps jobs**, **Container Instances** groups, and **App Service** and **Function Apps** running a custom container (`DOCKER|` image). AKS workloads are matched through the Kubernetes integration.
 - **Limits.** Up to 50,000 recommendations are read per subscription. Past that, the source shows an error and keeps the findings it last read. Defender doesn't rescan images that haven't been pushed or pulled in 30 days and aren't running in a monitored cluster, so their findings can be out of date.
+
+## Quantum readiness
+
+The quantum readiness inventory reads these from your Azure account:
+
+- **Key Vault keys.** Each key's algorithm, from its type and size or curve: RSA 2048 to 4096, and elliptic curve P-256, P-384, P-521 and P-256K. All of them are quantum-vulnerable. Key Vault offers no post-quantum key type today, so there is nothing to migrate a key to inside the vault yet. Symmetric keys aren't affected.
+- **Front Door custom domains and endpoints.** The key exchange groups each one offers to clients. Front Door's **Standard** policy, the default for every domain, offers the hybrid post-quantum groups `SecP256r1MLKEM768` and `X25519MLKEM768` next to the classical ones, and **Enhanced** offers `SecP256r1MLKEM768`. A **Custom** policy shows exactly the groups you chose, so one with only classical groups shows as vulnerable. Default `azurefd.net` domains always use Standard. Hybrid groups are only negotiated on TLS 1.3, so a client limited to TLS 1.2 still gets a classical exchange.
+- **Application Gateways.** Each gateway's TLS policy. Azure documents no post-quantum key exchange for Application Gateway, so a predefined policy shows the classical key exchanges its cipher suites allow, and a custom policy shows as unknown.
+
+Front Door endpoint and custom domain hostnames are listed as endpoints, along with App Service, Function App, Container App, AKS, Key Vault, Cosmos DB, AI Services, Storage, Service Bus, Event Hubs and Redis hostnames, and VM FQDNs as SSH endpoints.
+
+To move a Front Door domain off a classical-only custom policy, open the domain, choose **Edit** and set the key exchange policy to Standard.

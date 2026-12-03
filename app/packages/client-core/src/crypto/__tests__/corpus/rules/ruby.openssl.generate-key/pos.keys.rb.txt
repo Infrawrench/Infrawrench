@@ -1,0 +1,2 @@
+require "openssl"
+key = OpenSSL::PKey.generate_key("ED25519")

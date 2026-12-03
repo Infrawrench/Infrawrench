@@ -2,7 +2,7 @@
 // what it refuses and leaves out, the Node stand-in for `electron`, and the
 // built bundle itself, run on plain Node.
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -175,6 +175,36 @@ describe("the standalone bundle", () => {
     expect(whoami.stdout).toContain("Not signed in");
     const orgs = cli("orgs");
     expect(orgs.status).toBe(1);
+  });
+
+  // `crypto scan` and `crypto probe` are local: no session, no desktop app,
+  // only the bundled scanner and `node:net`/`node:tls`.
+  it("scans a working tree and probes an endpoint signed out", () => {
+    const tree = mkdtempSync(path.join(os.tmpdir(), "iw-cli-scan-"));
+    try {
+      writeFileSync(
+        path.join(tree, "keys.ts"),
+        'import { createECDH } from "node:crypto";\nconst ecdh = createECDH("prime256v1");\n',
+      );
+      const scan = cli("crypto", "scan", tree, "--json", "--fail-on", "vulnerable");
+      expect(scan.status).toBe(1);
+      const result = JSON.parse(scan.stdout) as {
+        assets: { status: string; location: { path: string; line: number } }[];
+      };
+      expect(result.assets.map((a) => [a.location.path, a.location.line, a.status])).toEqual([
+        ["keys.ts", 2, "vulnerable"],
+      ]);
+    } finally {
+      rmSync(tree, { recursive: true, force: true });
+    }
+    // Port 1 on loopback: refused at once, and the probe says so rather than throwing.
+    const probe = cli("crypto", "probe", "127.0.0.1:1", "--timeout", "2", "--json");
+    expect(probe.status).toBe(1);
+    expect((JSON.parse(probe.stdout) as { status: string }).status).toBe("unreachable");
+    // The organization's inventory still needs a session.
+    const inventory = cli("crypto");
+    expect(inventory.status).toBe(1);
+    expect(inventory.stderr).toContain("infrawrench login");
   });
 
   it("carries no provider SDK and no local workspace", () => {

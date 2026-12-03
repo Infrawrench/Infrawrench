@@ -1,0 +1,2 @@
+import CryptoKit
+let key = try MLKEM768.PrivateKey()

@@ -66,7 +66,7 @@ const ROOT_README_PATHS = [".infrawrench/README.md", "docs/README.md"];
 const SIZE_PROBES_AT_ONCE = 24;
 
 /** Sizes of blobs, each a small read of its pack entry's header, several at a time. */
-async function sizesOf(
+export async function sizesOf(
   session: Session,
   oids: readonly ObjectId[],
 ): Promise<Map<ObjectId, number>> {

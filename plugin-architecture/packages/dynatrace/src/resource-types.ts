@@ -38,8 +38,8 @@ export const EnvironmentResourceType = rt({
     f("grail", "DQL Available", { kind: "boolean", required: false, editable: false }),
   ],
   outputs: [
-    o("url", "Environment URL"),
-    o("platformUrl", "Platform URL"),
+    o("url", "Environment URL", { crypto: { role: "endpoint" } }),
+    o("platformUrl", "Platform URL", { crypto: { role: "endpoint" } }),
     o("environmentId", "Environment ID"),
   ],
   accountRoot: true,

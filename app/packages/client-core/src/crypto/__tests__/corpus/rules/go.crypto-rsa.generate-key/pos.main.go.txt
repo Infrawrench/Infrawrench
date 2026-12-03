@@ -1,0 +1,6 @@
+package main
+import (
+	"crypto/rand"
+	"crypto/rsa"
+)
+var key, _ = rsa.GenerateKey(rand.Reader, 2048)

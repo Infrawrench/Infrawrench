@@ -6,7 +6,11 @@ export const CustomHostnameResourceType = rt({
   id: "custom-hostname",
   description: "A custom hostname (SSL for SaaS) on a Cloudflare zone",
   fields: [
-    f("hostname", "Hostname", { showcase: true, editable: false }),
+    f("hostname", "Hostname", {
+      showcase: true,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
     f("status", "Status", { showcase: true, editable: false }),
     f("sslStatus", "SSL Status", { required: false, editable: false }),
     f("sslMethod", "SSL Method", { required: false }),

@@ -76,3 +76,7 @@ Lambda's roles can't be checked without using them, so opting a connection in tr
 - An instance can only mount filesystems and use firewall rulesets from its own region.
 - Lambda limits the API to about one request per second, and launches to one every 12 seconds.
 - Lambda doesn't publish an official Terraform provider, so there's no Terraform export.
+
+## Quantum readiness
+
+SSH key public keys are read for the quantum readiness inventory.

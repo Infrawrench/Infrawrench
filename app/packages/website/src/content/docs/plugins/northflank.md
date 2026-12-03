@@ -68,3 +68,7 @@ Northflank builds aren't offered as a `build` kind. A build runs your commands a
 - Plan, image and networking details for services and addons fill in the first time you open the resource or refresh it.
 - Runtime variable values are never shown here, only their names. Setting variables restarts the workload.
 - Northflank has no official Terraform provider, so Export to Terraform isn't available.
+
+## Quantum readiness
+
+Service hostnames are listed as endpoints in the quantum readiness inventory.

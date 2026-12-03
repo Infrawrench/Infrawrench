@@ -1,0 +1,6 @@
+import rsa
+# sealed = rsa.encrypt(message, public_key)
+def documented():
+    """Example:
+        sealed = rsa.encrypt(message, public_key)
+    """

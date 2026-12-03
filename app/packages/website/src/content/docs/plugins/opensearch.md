@@ -78,3 +78,7 @@ Requests are signed the same way the AWS SDK signs them, so any IAM policy on th
 - **Only force-merge read-only indices.** Force-merge is destructive on indices that are still being written to. You'll be asked to confirm first.
 - **Search shows up to 10 hits.** For deeper exploration, use OpenSearch Dashboards (Kibana).
 - **SigV4 only works with AWS endpoints.** Other clusters reject signed requests. Use `basic` or `apiKey` instead.
+
+## Quantum readiness
+
+OpenSearch Cluster hostnames are listed as endpoints in the quantum readiness inventory.

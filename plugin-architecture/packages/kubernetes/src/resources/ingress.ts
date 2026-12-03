@@ -11,7 +11,7 @@ export const IngressResourceType = rt({
     f("name", "Name"),
     f("namespace", "Namespace", { showcase: true }),
     f("ingressClassName", "Ingress Class", { required: false }),
-    f("hosts", "Hosts", { required: false }),
+    f("hosts", "Hosts", { required: false, crypto: { role: "endpoint" } }),
     f("address", "Address", { showcase: true, required: false }),
     f("services", "Backend Services", {
       required: false,

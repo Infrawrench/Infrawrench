@@ -67,7 +67,7 @@ export const ContainerAppResourceType = rt({
     f("managedIdentities", "Managed Identities", { required: false, editable: false }),
   ],
   outputs: [
-    o("fqdn", "FQDN"),
+    o("fqdn", "FQDN", { crypto: { role: "endpoint" } }),
     o("url", "URL"),
     o("latestRevisionFqdn", "Latest Revision FQDN", { hidden: true }),
     o("outboundIpAddresses", "Outbound IPs"),

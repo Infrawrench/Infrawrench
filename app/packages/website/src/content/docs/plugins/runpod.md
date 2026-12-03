@@ -85,3 +85,7 @@ Runpod has no call that says what a key may do, so opting a connection in reads 
 - Pods and endpoints show the fields Runpod still reports, so host machine IDs are gone. Utilization and host maintenance details need a key Runpod's GraphQL API accepts, as does the readme on templates.
 - Only environment variable names are shown, not values, so secrets in them stay in Runpod.
 - Utilization (GPU, GPU memory, CPU, memory) is a current snapshot, not a history. Runpod doesn't provide metrics history.
+
+## Quantum readiness
+
+Pod and Serverless Endpoint hostnames are listed as endpoints in the quantum readiness inventory. SSH key public keys are read for it too.

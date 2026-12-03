@@ -21,6 +21,7 @@ export const DedicatedInferenceResourceType = rt({
   ],
   outputs: [
     o("publicEndpointUrl", "Public Endpoint URL", {
+      crypto: { role: "endpoint" },
       description: "Public HTTPS endpoint for inference requests",
     }),
     o("privateEndpointUrl", "Private Endpoint URL", {

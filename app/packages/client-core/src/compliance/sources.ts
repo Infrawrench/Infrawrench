@@ -11,9 +11,9 @@
  *
  * Adding a source is three edits: an entry here, an evaluator on the server,
  * and the control mappings in whichever framework files it supports. That is
- * the extension point later features plug into (service scorecards and
- * leaked credentials joined that way), deliberately without touching the
- * status computation.
+ * the extension point later features plug into (service scorecards, leaked
+ * credentials and the cryptography inventory joined that way), deliberately
+ * without touching the status computation.
  */
 
 /** Stable id of an evidence source. Open-ended so integration can add more. */
@@ -35,6 +35,7 @@ export const BUILTIN_EVIDENCE_SOURCE_IDS = [
   "scorecards",
   "leaked-credentials",
   "offboarding",
+  "crypto-inventory",
 ] as const;
 export type BuiltinEvidenceSourceId = (typeof BUILTIN_EVIDENCE_SOURCE_IDS)[number];
 
@@ -189,6 +190,15 @@ export const EVIDENCE_SOURCES: Record<BuiltinEvidenceSourceId, EvidenceSourceDef
     kind: "period",
     permission: "resources:read",
     surface: "Posture > Leaked credentials",
+  },
+  "crypto-inventory": {
+    id: "crypto-inventory",
+    label: "Cryptography inventory",
+    description:
+      "Where public-key cryptography is used across synced resources, held keys and probed endpoints: each asset's algorithm, quantum status and migration priority, the quantum-vulnerable key exchange and encryption still open, and the risks accepted with who accepted them and why.",
+    kind: "snapshot",
+    permission: "resources:read",
+    surface: "Quantum readiness",
   },
 };
 

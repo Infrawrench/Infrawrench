@@ -372,7 +372,7 @@ export const SksClusterResourceType = rt({
       hidden: true,
       description: "Admin kubeconfig (valid 30 days)",
     }),
-    o("apiEndpoint", "API Endpoint", { hidden: true }),
+    o("apiEndpoint", "API Endpoint", { hidden: true, crypto: { role: "endpoint" } }),
     o("clusterId", "Cluster ID", { hidden: true }),
     o("clusterRef", "Cluster Reference", { hidden: true }),
   ],

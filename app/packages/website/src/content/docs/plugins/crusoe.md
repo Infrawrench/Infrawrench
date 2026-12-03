@@ -92,3 +92,7 @@ Crusoe has no call that checks a permission without using it, so opting in reads
 - A VM's dynamic public IP changes when you stop and start it again.
 - Crusoe doesn't report which image a VM was created from, so fill in the image field in Terraform exports by hand.
 - Disks can only grow. Crusoe doesn't shrink a disk.
+
+## Quantum readiness
+
+VM external DNS names are listed as SSH endpoints in the quantum readiness inventory. SSH key public keys are read for it too.

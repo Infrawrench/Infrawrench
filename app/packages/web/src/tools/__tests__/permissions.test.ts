@@ -193,6 +193,7 @@ describe("the organization's app policy", () => {
     expect(product("list_ci_runs")).toBe("delivery");
     expect(product("start_ci_run")).toBe("delivery");
     expect(product("dismiss_vulnerability")).toBe("security");
+    expect(product("list_crypto_assets")).toBe("security");
     // `./generic` is mixed: its app tools say so on the definition.
     expect(product("list_posture_findings")).toBe("security");
     expect(product("diff_environments")).toBe("delivery");

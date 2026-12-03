@@ -27,6 +27,8 @@ function mapSSLCertificate(
       status,
       type: String(cert["type"] ?? ""),
       expiresOn: String(firstCert?.["expires_on"] ?? ""),
+      // A custom certificate carries it on the certificate, a pack on its first one.
+      signature: String(cert["signature"] ?? firstCert?.["signature"] ?? ""),
       zoneName,
     },
     resolvedOutputs: {},

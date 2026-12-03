@@ -36,3 +36,9 @@ export { ContainerAppEnvironmentResourceType } from "./resources/container-app-e
 export { ContainerAppJobResourceType } from "./resources/container-app-job.js";
 export { ManagedRedisResourceType } from "./resources/managed-redis.js";
 export { AIServicesAccountResourceType } from "./resources/ai-services.js";
+export { KeyVaultKeyResourceType } from "./resources/key-vault-key.js";
+export {
+  FrontDoorDomainResourceType,
+  FrontDoorEndpointResourceType,
+  FrontDoorProfileResourceType,
+} from "./resources/front-door.js";

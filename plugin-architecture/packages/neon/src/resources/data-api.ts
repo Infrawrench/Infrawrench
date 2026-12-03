@@ -13,7 +13,7 @@ export const NeonDataApiResourceType = rt({
     f("schemas", "Schemas", { required: false }),
     f("anonymousRole", "Anonymous Role", { required: false }),
   ],
-  outputs: [o("url", "URL")],
+  outputs: [o("url", "URL", { crypto: { role: "endpoint" } })],
   dependsOn: [
     { fieldKey: "projectId", targetTypeId: "neon-project", label: "in project" },
     { fieldKey: "branchId", targetTypeId: "neon-branch", label: "on branch" },

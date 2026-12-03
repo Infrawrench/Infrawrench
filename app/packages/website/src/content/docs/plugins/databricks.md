@@ -93,3 +93,7 @@ Databricks workspaces feed [cost graphs & budgets](../features/cloud-costs.md) w
 
 - The workspace must have Unity Catalog enabled. The token's principal needs `USE CATALOG system`, `SELECT` on the `system.billing` tables, and access to at least one SQL warehouse. A stopped warehouse will start automatically; the queries are tiny.
 - Dollars are DBUs × **list price**, so contract discounts aren't reflected. The cloud infrastructure under your clusters (for example EC2) is never included. That spend shows up in your AWS, Azure or GCP account.
+
+## Quantum readiness
+
+App hostnames are listed as endpoints in the quantum readiness inventory.

@@ -49,7 +49,7 @@ export const CloudRunServiceResourceType = rt({
       ],
     }),
   ],
-  outputs: [o("url", "Service URL")],
+  outputs: [o("url", "Service URL", { crypto: { role: "endpoint" } })],
   // The lister writes the revision template's service-account email into
   // `fields.serviceAccount`; service accounts are keyed by that same email.
   dependsOn: [

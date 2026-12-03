@@ -65,3 +65,7 @@ Databases, keyspaces, custom roles, streaming tenants and PCU groups export to t
 - Astra spend doesn't appear in cost graphs. Astra has no cost or usage API for ordinary organizations (consumption reports need an enterprise token).
 - A new database takes a few minutes to become active. Its collections appear once it is.
 - Streaming namespaces, topics, sinks and sources aren't listed yet.
+
+## Quantum readiness
+
+Database and Region hostnames are listed as endpoints in the quantum readiness inventory.

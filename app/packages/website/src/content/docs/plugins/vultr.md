@@ -80,3 +80,7 @@ Opting in reads the API user's permissions from the account: a user who isn't an
 - Container Registry, CDN, Serverless Inference, ISOs and organization and IAM settings aren't covered yet.
 - Manage load balancer forwarding rules on the load balancer page. The Terraform export lists them as a note, not as blocks.
 - Vultr doesn't publish a list of database engine versions, so the version picker offers the versions Vultr currently documents. Upgrades offer exactly what Vultr says is available for that cluster.
+
+## Quantum readiness
+
+Kubernetes Cluster hostnames are listed as endpoints in the quantum readiness inventory. SSH key public keys are read for it too.

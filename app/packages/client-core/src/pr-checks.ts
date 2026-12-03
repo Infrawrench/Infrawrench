@@ -2,6 +2,8 @@ import type { CloudFetch } from "./fetch";
 import type { BlastRadiusSeverity } from "./blast-radius";
 import { formatMonthlyDelta } from "./cost-estimate";
 import type { GithubPermissionLevel } from "./github-issues";
+import type { CryptoNewClassicalSeverity } from "./crypto/api";
+import type { CryptoUsage, QuantumStatus } from "./crypto/classify";
 
 /**
  * Pre-merge checks on infrastructure pull requests. Server contract:
@@ -197,7 +199,53 @@ export interface PrCheckReport {
   notes: string[];
   /** True when a cap stopped the analysis before every file or block. */
   truncated: boolean;
+  /**
+   * The cryptography section: RSA and elliptic-curve cryptography the pull
+   * request introduces, by the static scanner. Absent when the organisation
+   * turned the section off, and on reports stored before it existed.
+   */
+  crypto?: PrCheckCryptoSection;
 }
+
+/** One use of public-key cryptography a pull request introduces. */
+export interface PrCheckCryptoFinding {
+  /** The asset's `cryptoAssetKey`: the same use on a later commit is the same key. */
+  assetKey: string;
+  path: string;
+  line: number;
+  /** The algorithm with what sizes it, e.g. `RSA-2048`. */
+  algorithm: string;
+  usage: CryptoUsage;
+  status: QuantumStatus;
+  ruleId: string;
+  title: string;
+  /**
+   * What the finding is reported at: the organisation's severity for what is
+   * quantum-vulnerable, `note` for an algorithm that could not be read and
+   * for a dependency signal.
+   */
+  severity: CryptoNewClassicalSeverity;
+  /** A private key committed in the pull request. Its type and place only. */
+  leakedPrivateKey: boolean;
+}
+
+export interface PrCheckCryptoSection {
+  /** The organisation's severity for newly introduced classical cryptography. */
+  severity: CryptoNewClassicalSeverity;
+  /** Most severe first, then by path and line. Capped; `introducedCount` is not. */
+  introduced: PrCheckCryptoFinding[];
+  introducedCount: number;
+  filesScanned: number;
+  /** Caps the section ran into, so a capped scan never reads as a clean one. */
+  capsHit: string[];
+  /** Changed files left out, by the scanner's reason. */
+  skippedCounts: Record<string, number>;
+}
+
+/** Findings one report keeps. */
+export const PR_CHECK_CRYPTO_MAX_FINDINGS = 100;
+/** Changed files the cryptography section reads from one pull request. */
+export const PR_CHECK_CRYPTO_MAX_FILES = 100;
 
 export interface PrCheckRun {
   id: string;

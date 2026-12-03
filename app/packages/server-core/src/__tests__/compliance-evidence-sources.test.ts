@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import type { LeakedSecret, LeakedSecretListResponse } from "@infrawrench/client-core";
+import type {
+  CryptoAssetRow,
+  LeakedSecret,
+  LeakedSecretListResponse,
+} from "@infrawrench/client-core";
 
 vi.mock("../db/client", () => ({ db: {} }));
 vi.mock("../access-review/feed", () => ({ listAccessReview: vi.fn() }));
@@ -141,6 +145,34 @@ vi.mock("../service-catalog/store", () => ({
   ],
 }));
 
+const cryptoAsset = (n: number, over: Partial<CryptoAssetRow> = {}): CryptoAssetRow => ({
+  key: `ca1_${String(n).padStart(40, "0")}`,
+  label: "X25519",
+  source: "endpoint",
+  location: { kind: "endpoint", host: "api.example.com", port: 443, protocol: "tls" },
+  algorithm: "X25519",
+  usage: "key-exchange",
+  status: "vulnerable",
+  priority: 1,
+  confidence: "confirmed",
+  ruleId: "endpoint.tls-key-exchange",
+  detail: {},
+  ...over,
+});
+const cryptoInventory = (assets: CryptoAssetRow[], dismissed: CryptoAssetRow[]) => ({
+  assets,
+  dismissed,
+  endpoints: {
+    total: 1,
+    byStatus: { vulnerable: 1, unknown: 0, hybrid: 0, pq: 0, unreachable: 0, "not-probed": 0 },
+    discoveredOmitted: 0,
+  },
+  probingEnabled: true,
+  generatedAt: "2026-10-01T00:00:00.000Z",
+});
+const listCryptoInventory = vi.fn();
+vi.mock("../crypto/feed", () => ({ listCryptoInventory }));
+
 const { getEvidenceEvaluator } = await import("../compliance/evidence");
 
 const ctx = {
@@ -183,5 +215,60 @@ describe("scorecards evidence", () => {
     expect(metric("orgGrade")).toBe("B 84 on 2026-09-30");
     expect(metric("orgGradeLowest")).toBe("C 72 on 2026-08-01");
     expect(metric("orgGradeReadings")).toBe(2);
+  });
+});
+
+describe("crypto-inventory evidence", () => {
+  const evaluate = () => getEvidenceEvaluator("crypto-inventory")!(ctx);
+
+  it("is a gap while a vulnerable key exchange is neither migrated nor accepted", async () => {
+    listCryptoInventory.mockResolvedValue(
+      cryptoInventory(
+        [cryptoAsset(1), cryptoAsset(2, { usage: "certificate", priority: 2, label: "RSA-2048" })],
+        [],
+      ),
+    );
+    const out = await evaluate();
+    // Read without the organisation's SSH keys: the source's permission is resources:read.
+    expect(listCryptoInventory).toHaveBeenCalledWith("org-1", { includeSshKeys: false });
+    expect(out.result.status).toBe("gap");
+    expect(out.result.gaps).toEqual([
+      "1 quantum-vulnerable key exchange or encryption asset(s) are neither migrated nor accepted",
+    ]);
+    expect(out.result.itemCount).toBe(2);
+    expect(out.csv).toContain('"tls://api.example.com:443"');
+  });
+
+  it("passes once it is accepted, and the pack names who accepted it and why", async () => {
+    listCryptoInventory.mockResolvedValue(
+      cryptoInventory(
+        [cryptoAsset(2, { usage: "certificate", priority: 2, label: "RSA-2048" })],
+        [
+          cryptoAsset(1, {
+            dismissal: {
+              assetKey: `ca1_${"0".repeat(39)}1`,
+              dismissedAt: "2026-09-20T00:00:00.000Z",
+              dismissedBy: "Ada",
+              reason: "retired in January",
+            },
+          }),
+        ],
+      ),
+    );
+    const out = await evaluate();
+    expect(out.result.status).toBe("present");
+    expect(out.result.gaps).toEqual([]);
+    expect(out.result.metrics.find((x) => x.key === "accepted")?.value).toBe(1);
+    expect(out.csv).toContain('"accepted"');
+    expect(out.csv).toContain('"Ada"');
+    expect(out.csv).toContain('"retired in January"');
+  });
+
+  it("reports no data for an empty inventory, never a pass", async () => {
+    const empty = cryptoInventory([], []);
+    empty.endpoints.total = 0;
+    listCryptoInventory.mockResolvedValue(empty);
+    const out = await evaluate();
+    expect(out.result.status).toBe("no-data");
   });
 });

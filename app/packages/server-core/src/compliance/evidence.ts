@@ -22,12 +22,15 @@ import { and, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
 import {
   accessReviewToCsv,
+  cryptoEvidenceGaps,
+  cryptoEvidenceIsEmpty,
   getEvidenceSource,
   isServiceTier,
   LEAK_DISMISS_REASON_LABELS,
   LEAKED_SECRET_STATUSES,
   leakedCredentialEvidenceGaps,
   scorecardEvidenceGaps,
+  summarizeCryptoEvidence,
   summarizeLeakedCredentialEvidence,
   summarizeScorecardEvidence,
   summarizeVulnerabilityEvidence,
@@ -64,6 +67,7 @@ import { listVulnerabilities } from "../vulnerabilities/feed";
 import { listJitGrantIssues } from "../jit-access/service";
 import { getSessionRecordingSettings } from "../ssh-recording/settings";
 import { listLeakedSecrets } from "../leaked-secrets/store";
+import { listCryptoInventory } from "../crypto/feed";
 import { listScorecardRecords, listScorecardResults, scorecardToWire } from "../scorecards/store";
 import { listOrgScorecardTrend } from "../scorecards/org-snapshots";
 import { listServiceRecords } from "../service-catalog/store";
@@ -225,6 +229,95 @@ const posture: EvidenceEvaluator = async (ctx) => {
       ]),
     ),
     feed,
+  );
+};
+
+/**
+ * The cryptography inventory (quantum readiness). The rule is client-core's
+ * (`compliance/crypto-evidence.ts`): a gap while a quantum-vulnerable
+ * priority 1 asset is neither migrated nor accepted.
+ *
+ * The organisation's SSH keys are left out: the inventory names them only to
+ * a caller with `ssh-keys:read`, and this source is read with
+ * `resources:read`. They are priority 3, so leaving them out never changes
+ * whether the source shows a gap.
+ */
+const cryptoInventory: EvidenceEvaluator = async (ctx) => {
+  const inventory = await listCryptoInventory(ctx.organizationId, { includeSshKeys: false });
+  const summary = summarizeCryptoEvidence(inventory);
+  const gaps = cryptoEvidenceGaps(summary);
+  const { records, ...figures } = summary;
+  const empty = cryptoEvidenceIsEmpty(summary);
+  const { byStatus } = summary.counts;
+  return build(
+    "crypto-inventory",
+    empty ? "no-data" : gaps.length > 0 ? "gap" : "present",
+    empty
+      ? "No cryptography is inventoried: no synced resource states an algorithm and no endpoint is listed."
+      : `${summary.counts.total} cryptography asset(s) inventoried, ${byStatus.vulnerable} quantum-vulnerable; ${summary.vulnerablePriority1} of those are key exchange or encryption still open, ${summary.accepted} accepted.`,
+    [
+      m("assets", "Assets inventoried", summary.counts.total),
+      m("vulnerable", "Quantum-vulnerable", byStatus.vulnerable),
+      m(
+        "vulnerablePriority1",
+        "Quantum-vulnerable key exchange or encryption, open",
+        summary.vulnerablePriority1,
+      ),
+      m("hybrid", "Hybrid", byStatus.hybrid),
+      m("pq", "Post-quantum", byStatus.pq),
+      m("unknown", "Not classified", summary.unknown),
+      m("accepted", "Accepted risks", summary.accepted),
+      m("endpoints", "Endpoints listed", summary.endpoints.total),
+      m(
+        "endpointsHybrid",
+        "Endpoints with hybrid or post-quantum key exchange",
+        summary.endpoints.hybridOrPq,
+      ),
+      m(
+        "endpointsUnreachable",
+        "Endpoints the last probe did not reach",
+        summary.endpoints.unreachable,
+      ),
+      m("probing", "Endpoint probing", summary.probingEnabled ? "on" : "off"),
+      m(
+        "timeline",
+        `Deprecated after / disallowed after (${summary.timeline.source})`,
+        `${summary.timeline.deprecatedAfter} / ${summary.timeline.disallowedAfter}`,
+      ),
+    ],
+    gaps,
+    records.length,
+    toComplianceCsv(
+      [
+        "Decision",
+        "Status",
+        "Priority",
+        "Algorithm",
+        "Usage",
+        "Source",
+        "Location",
+        "Confidence",
+        "Asset key",
+        "Accepted at",
+        "Accepted by",
+        "Accepted reason",
+      ],
+      records.map((r) => [
+        r.decision,
+        r.status,
+        r.priority,
+        r.algorithm,
+        r.usage,
+        r.source,
+        r.location,
+        r.confidence,
+        r.key,
+        r.acceptedAt,
+        r.acceptedBy,
+        r.acceptedReason,
+      ]),
+    ),
+    { ...figures, assets: records, generatedAt: inventory.generatedAt },
   );
 };
 
@@ -1360,6 +1453,7 @@ const evaluators = new Map<EvidenceSourceId, EvidenceEvaluator>([
   ["scorecards", scorecardsSource],
   ["leaked-credentials", leakedCredentials],
   ["offboarding", offboardingSource],
+  ["crypto-inventory", cryptoInventory],
 ]);
 
 /**

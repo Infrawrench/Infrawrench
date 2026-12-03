@@ -13,6 +13,7 @@ import { SecretsGroup } from "./groups/secrets";
 import { NamespacesGroup } from "./groups/namespaces";
 import { BranchesGroup } from "./groups/branches";
 import { ChatsGroup } from "./groups/chats";
+import { CryptoGroup, CryptoListsGroup } from "./groups/crypto";
 import { RepositoriesGroup, RepositoryListsGroup } from "./groups/repositories";
 import {
   AgentsGroup,
@@ -59,6 +60,8 @@ export const GIT_API_GROUPS = [
   MirrorsGroup,
   SecretsGroup,
   ChatsGroup,
+  CryptoGroup,
+  CryptoListsGroup,
   IssueImportsGroup,
   AccountGroup,
   StatusesGroup,
@@ -93,6 +96,8 @@ export class GitApi extends withApiDefaults(
     .add(MirrorsGroup)
     .add(SecretsGroup)
     .add(ChatsGroup)
+    .add(CryptoGroup)
+    .add(CryptoListsGroup)
     .add(IssueImportsGroup)
     .add(AccountGroup)
     .add(StatusesGroup)
@@ -133,6 +138,9 @@ export class RepositorySettingsApi extends withApiDefaults(
     .add(MirrorsGroup)
     .add(SecretsGroup)
     .add(IssueImportsGroup),
+) {}
+export class CryptoApi extends withApiDefaults(
+  HttpApi.make("git-crypto").add(CryptoGroup).add(CryptoListsGroup),
 ) {}
 export class ChatsApi extends withApiDefaults(HttpApi.make("git-chats").add(ChatsGroup)) {}
 export class AccountApi extends withApiDefaults(HttpApi.make("git-account").add(AccountGroup)) {}

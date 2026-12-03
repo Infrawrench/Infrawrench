@@ -1,0 +1,2 @@
+import { ec as EC } from "elliptic";
+// const curve = new EC("secp256k1");

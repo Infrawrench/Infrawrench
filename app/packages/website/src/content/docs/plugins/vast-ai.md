@@ -71,3 +71,7 @@ Opting a connection in also reads the instance list and tries to destroy an inst
 - Volumes are local to one host machine. An instance can only use a volume on the machine it runs on.
 - Vast has no regions, only host locations, and no machine-readable incident feed, so there's no provider status.
 - Vast doesn't publish a Terraform provider, so there's no Terraform export.
+
+## Quantum readiness
+
+SSH key public keys are read for the quantum readiness inventory.

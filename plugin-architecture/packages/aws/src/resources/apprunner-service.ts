@@ -25,7 +25,10 @@ export const AppRunnerServiceResourceType = rt({
     f("cpu", "CPU", { required: false }),
     f("memory", "Memory", { required: false }),
   ],
-  outputs: [o("serviceUrl", "Service URL"), o("serviceArn", "Service ARN")],
+  outputs: [
+    o("serviceUrl", "Service URL", { crypto: { role: "endpoint" } }),
+    o("serviceArn", "Service ARN"),
+  ],
   iconKey: "service",
   supportsCreate: true,
   supportsMetrics: true,

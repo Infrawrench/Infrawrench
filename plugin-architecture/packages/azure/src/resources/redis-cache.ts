@@ -17,7 +17,7 @@ export const RedisCacheResourceType = rt({
     f("shardCount", "Shard Count", { showcase: true, kind: "number", required: false }),
   ],
   outputs: [
-    o("hostName", "Hostname"),
+    o("hostName", "Hostname", { crypto: { role: "endpoint", port: 6380 } }),
     o("port", "SSL Port"),
     o("primaryKey", "Primary Key", { sensitive: true }),
     o("connectionString", "Connection String", { sensitive: true }),

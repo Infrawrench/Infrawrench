@@ -521,6 +521,9 @@ export function mapDeployKey(accountId: string, project: Scope, k: GlDeployKey):
       title: k.title,
       canPush: k.can_push ?? false,
       fingerprint: k.fingerprint_sha256 ?? k.fingerprint,
+      // GitLab returns no key type: it is the first word of the public key
+      // (`ssh-ed25519 AAAA… comment`). Only that word is kept.
+      keyType: k.key?.trim().split(/\s+/)[0] || undefined,
       expiresAt: k.expires_at ?? undefined,
       project: project.path,
       createdAt: k.created_at,

@@ -16,6 +16,7 @@ import {
   changesTabTarget,
   expiringTabTarget,
   postureTabTarget,
+  cryptoTabTarget,
   vulnerabilitiesTabTarget,
   complianceTabTarget,
   accessReviewTabTarget,
@@ -255,6 +256,12 @@ export function getWorkspaceNavigateArgs(
     case "posture":
       return {
         to: "/org/$orgId/posture",
+        params: { orgId },
+        ...(replace ? { replace: true } : {}),
+      };
+    case "crypto":
+      return {
+        to: "/org/$orgId/crypto",
         params: { orgId },
         ...(replace ? { replace: true } : {}),
       };
@@ -721,6 +728,9 @@ export function syncWorkspaceRouteFromPath(
   }
   if (s[0] === "posture") {
     return postureTabTarget();
+  }
+  if (s[0] === "crypto") {
+    return cryptoTabTarget();
   }
   if (s[0] === "vulnerabilities") {
     return vulnerabilitiesTabTarget();

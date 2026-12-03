@@ -71,3 +71,7 @@ Monitors, monitor and heartbeat groups, heartbeats, status pages, status page se
 - Incidents from the last 30 days are listed.
 - Response times cover the last day.
 - Escalation policy steps are read-only here. Edit branching and multi-step policies in Better Stack.
+
+## Quantum readiness
+
+Status Page and Source (ingesting host) hostnames are listed as endpoints in the quantum readiness inventory.

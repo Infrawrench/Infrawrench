@@ -31,7 +31,7 @@ export const CosmosDBAccountResourceType = rt({
     }),
   ],
   outputs: [
-    o("documentEndpoint", "Document Endpoint"),
+    o("documentEndpoint", "Document Endpoint", { crypto: { role: "endpoint" } }),
     o("primaryKey", "Primary Key", { sensitive: true }),
     o("connectionString", "Connection String", { sensitive: true }),
   ],

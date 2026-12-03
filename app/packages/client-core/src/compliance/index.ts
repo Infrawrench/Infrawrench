@@ -6,3 +6,4 @@ export * from "./api";
 export * from "./vulnerability-evidence";
 export * from "./scorecard-evidence";
 export * from "./leaked-credential-evidence";
+export * from "./crypto-evidence";

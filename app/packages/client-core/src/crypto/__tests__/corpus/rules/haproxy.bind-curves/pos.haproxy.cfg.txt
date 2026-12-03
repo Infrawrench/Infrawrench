@@ -1,0 +1,2 @@
+frontend https
+    bind :443 ssl crt /etc/haproxy/site.pem curves X25519MLKEM768:X25519

@@ -81,3 +81,7 @@ Code Engine builds aren't offered as a `build` kind: a build run builds an image
 - Kubernetes Service kubeconfigs aren't offered here. Download one with `ibmcloud ks cluster config`.
 - Create clusters, databases and other service instances in the IBM Cloud console or catalog.
 - The [Terraform export](../features/terraform-export.md) covers resource groups, servers, volumes, VPCs, subnets, security groups, floating IPs, load balancers, and Code Engine projects and apps, for the `IBM-Cloud/ibm` provider.
+
+## Quantum readiness
+
+Load Balancer, Kubernetes Cluster and Code Engine App hostnames are listed as endpoints in the quantum readiness inventory.

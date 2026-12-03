@@ -1,0 +1,2 @@
+const subtle = globalThis.crypto.subtle;
+const key = await subtle.generateKey({ name: "ECDH", namedCurve: "P-384" }, true, ["deriveBits"]);

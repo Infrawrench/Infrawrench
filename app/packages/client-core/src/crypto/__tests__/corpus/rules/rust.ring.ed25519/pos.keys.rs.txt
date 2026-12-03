@@ -1,0 +1,2 @@
+use ring::signature::Ed25519KeyPair;
+fn make() { let pair = Ed25519KeyPair::from_pkcs8(bytes); }

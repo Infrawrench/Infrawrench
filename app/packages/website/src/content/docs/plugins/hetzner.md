@@ -106,3 +106,7 @@ Opting in needs a **Read & Write** token. A token can't tell what it may do, so 
 - The server type picker only offers types you can still order in at least one location. Since January 2026 the older CX22 to CX52 types and, in Europe and Singapore, CPX11 to CPX51 can't be ordered. Existing servers keep running and can still be resized.
 - Volumes can only grow. Primary and floating IPs must be unassigned before Hetzner lets you delete them.
 - Cost collection only uses a handful of requests per day from that same limit.
+
+## Quantum readiness
+
+SSH key public keys are read for the quantum readiness inventory.

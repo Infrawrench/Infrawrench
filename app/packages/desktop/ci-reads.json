@@ -4,6 +4,11 @@
       "files": ["app/packages/website/public/cli/install.sh"],
       "from": ["electron/__tests__/cli-install-script.test.ts"],
       "why": "Runs the standalone CLI's install script, which the website serves, against a fake release."
+    },
+    {
+      "files": ["app/packages/server-core/src/crypto/probe/driver.ts"],
+      "from": ["electron/__tests__/cli-crypto.test.ts"],
+      "why": "Asserts the CLI's copy of the endpoint probe's Node driver is byte for byte server-core's."
     }
   ]
 }

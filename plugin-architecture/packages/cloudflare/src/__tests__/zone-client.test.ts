@@ -53,6 +53,46 @@ describe("zone-client", () => {
     expect(out[0]!.resolvedOutputs.zoneId).toBe("z1");
   });
 
+  it("listZones stores each zone's origin compliance requirements", async () => {
+    const answers: Record<string, unknown> = {
+      // Enveloped, unwrapped, and a zone with no requirement set.
+      z1: { result: { id: "origin_tls_compliance_modes", value: ["pqh", "fips"] } },
+      z2: { id: "origin_tls_compliance_modes", value: ["pqh"] },
+      z3: { result: { id: "origin_tls_compliance_modes", value: [] } },
+    };
+    const get = vi.fn(async (path: string) => {
+      const zoneId = /\/zones\/([^/]+)\/settings\/origin_tls_compliance_modes$/.exec(path)?.[1];
+      if (zoneId === "z4") throw Object.assign(new Error("Forbidden"), { status: 403 });
+      return answers[zoneId ?? ""];
+    });
+    const api = zoneApi({
+      listZones: vi.fn(async () => ["z1", "z2", "z3", "z4"].map((id) => ({ ...ZONE, id }))),
+      cf: { get },
+    });
+    const out = await listZones(api, "acct");
+    expect(out.map((zone) => zone.fields["originTlsCompliance"])).toEqual([
+      "fips, pqh",
+      "pqh",
+      "none",
+      // The token may not read zone settings: left out, not stored as "none".
+      undefined,
+    ]);
+    expect(out[3]!.fields).not.toHaveProperty("originTlsCompliance");
+    expect(get).toHaveBeenCalledTimes(4);
+  });
+
+  it("listZones fails rather than drop the setting when Cloudflare throttles", async () => {
+    const throttled = Object.assign(new Error("Too many requests"), { status: 429 });
+    const api = zoneApi({
+      cf: {
+        get: vi.fn(async () => {
+          throw throttled;
+        }),
+      },
+    });
+    await expect(listZones(api, "acct")).rejects.toMatchObject({ cause: throttled });
+  });
+
   it("getZone fetches one zone", async () => {
     const api = zoneApi();
     const out = await getZone(api, "z1", "acct");

@@ -1,0 +1,2 @@
+use aws_lc_rs::kem;
+fn make() { let alg = &kem::ML_KEM_768; }

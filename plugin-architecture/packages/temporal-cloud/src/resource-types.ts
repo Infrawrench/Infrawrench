@@ -88,7 +88,7 @@ export const NamespaceResourceType = rt({
   outputs: [
     o("namespaceId", "Namespace ID"),
     o("grpcAddress", "gRPC Endpoint (API key)"),
-    o("mtlsGrpcAddress", "gRPC Endpoint (mTLS)"),
+    o("mtlsGrpcAddress", "gRPC Endpoint (mTLS)", { crypto: { role: "endpoint" } }),
     o("webAddress", "Web UI"),
   ],
   supportsCreate: true,

@@ -112,6 +112,9 @@ const DesktopExpiryPanel = lazyPanel(() =>
 const DesktopPosturePanel = lazyPanel(() =>
   import("@/components/DesktopPosturePanel").then((m) => m.DesktopPosturePanel),
 );
+const DesktopCryptoPanel = lazyPanel(() =>
+  import("@/components/DesktopCryptoPanel").then((m) => m.DesktopCryptoPanel),
+);
 const DesktopVulnerabilitiesPanel = lazyPanel(() =>
   import("@/components/DesktopVulnerabilitiesPanel").then((m) => m.DesktopVulnerabilitiesPanel),
 );
@@ -666,6 +669,26 @@ function renderPanel(
                   item.resourceId,
                   item.pluginId,
                   item.resourceTypeId,
+                ),
+              ),
+            )
+          }
+        />
+      );
+    case "crypto":
+      return (
+        <DesktopCryptoPanel
+          // Keyed by mode so switching org (or dropping to local) remounts
+          // and refetches rather than showing the previous mode's inventory.
+          key={activeCloudOrgId ?? "local"}
+          openResource={(resource) =>
+            void navigate(
+              getWorkspaceNavigateArgs(
+                resourceTabTarget(
+                  resource.accountId,
+                  resource.resourceId,
+                  resource.pluginId,
+                  resource.resourceTypeId,
                 ),
               ),
             )

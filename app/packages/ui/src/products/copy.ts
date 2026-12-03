@@ -85,6 +85,7 @@ export function useToolDescriptions(): Record<string, string> {
       runbooks: gt("Checklists you run step by step."),
       calendar: gt("Freezes, expiries, scheduled runs and incidents on one calendar."),
       posture: gt("Security checks across your accounts, ranked by severity."),
+      crypto: gt("Where RSA and elliptic-curve cryptography is used, most urgent first."),
       vulnerabilities: gt("Known vulnerabilities, next to what is running them."),
       compliance: gt("Controls, the evidence for them and the gaps."),
       "access-review": gt("Who has access to what, with stale and unowned access flagged."),

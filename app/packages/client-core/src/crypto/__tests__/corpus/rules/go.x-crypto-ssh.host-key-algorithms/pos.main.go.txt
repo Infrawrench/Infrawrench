@@ -1,0 +1,5 @@
+package main
+import "golang.org/x/crypto/ssh"
+var config = &ssh.ClientConfig{
+	HostKeyAlgorithms: []string{ssh.KeyAlgoED25519, ssh.KeyAlgoRSASHA256},
+}

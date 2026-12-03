@@ -840,7 +840,11 @@ export const SshKeyResourceType = rt({
   fields: [
     f("name", "Name"),
     f("fingerprint", "Fingerprint", { required: false, editable: false }),
-    f("publicKey", "Public Key", { required: false, editable: false }),
+    f("publicKey", "Public Key", {
+      required: false,
+      editable: false,
+      crypto: { role: "ssh-key" },
+    }),
     { ...created(), showcase: true },
   ],
   outputs: [o("sshKeyId", "SSH Key ID", { hidden: true })],

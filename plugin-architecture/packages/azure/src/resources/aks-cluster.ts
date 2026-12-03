@@ -89,7 +89,11 @@ export const AKSClusterResourceType = rt({
     f("managedIdentities", "Managed Identities", { required: false }),
   ],
   outputs: [
-    o("fqdn", "FQDN", { hidden: true, description: "API server FQDN" }),
+    o("fqdn", "FQDN", {
+      hidden: true,
+      description: "API server FQDN",
+      crypto: { role: "endpoint" },
+    }),
     o("kubeconfig", "Kubeconfig", {
       sensitive: true,
       hidden: true,

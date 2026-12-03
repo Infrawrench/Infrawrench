@@ -62,8 +62,10 @@ import { latestVersionNumbers, linkVersionsToPull, markBranchForPruning } from "
 import { addTimelineEvent, countThreads, listThreads } from "../../db/threads";
 import { getUser, userByUsername } from "../../db/users";
 import { announcePullRequest } from "../../events/ci";
+import { queueStaticForVersion } from "../../events/static";
 import { queuePullRequestPlans } from "../../events/terraform";
 import { titleOf } from "../../events/versions";
+import { describeError } from "../../http/log";
 import { type RepoReader, RepoReaderError } from "../../repo/reader";
 import { pageOr404, pageOrOpen } from "../branch-page";
 import { type RepoCx, locatorOf, repoOp } from "../context";
@@ -374,6 +376,12 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
         }
         // The pushes the branch has had so far are this page's versions.
         await linkVersionsToPull(head.repository.id, payload.head, created.pull.issueId);
+        // The static checks read the page's newest version: a fork's is first seen here, not at a push.
+        try {
+          await queueStaticForVersion(cx, created);
+        } catch (error) {
+          console.error(`[git] static checks could not be queued: ${describeError(error)}`);
+        }
         // CI fetches the head through this ref, a fork's included.
         await cx.git.setPullRef({
           number: created.thread.number,

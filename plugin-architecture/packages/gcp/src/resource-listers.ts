@@ -11,3 +11,4 @@ export * from "./resource-listers/security.js";
 export * from "./resource-listers/devops.js";
 export * from "./resource-listers/dns.js";
 export * from "./resource-listers/observability.js";
+export * from "./resource-listers/tls.js";

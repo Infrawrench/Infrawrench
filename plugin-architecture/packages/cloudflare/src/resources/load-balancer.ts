@@ -6,7 +6,7 @@ export const LoadBalancerResourceType = rt({
   id: "load-balancer",
   description: "A Cloudflare Load Balancer",
   fields: [
-    f("name", "Name"),
+    f("name", "Name", { crypto: { role: "endpoint" } }),
     f("fallbackPool", "Fallback Pool", { required: false }),
     f("defaultPools", "Default Pools", { required: false }),
     f("enabled", "Enabled", { kind: "boolean" }),

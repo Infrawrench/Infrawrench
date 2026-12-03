@@ -11,7 +11,11 @@ export const NetlifySiteResourceType = rt({
     f("url", "URL", { required: false, editable: false }),
     f("sslUrl", "SSL URL", { required: false, editable: false }),
     f("customDomain", "Custom Domain", { required: false, editable: false }),
-    f("domainAliases", "Domain Aliases", { required: false, editable: false }),
+    f("domainAliases", "Domain Aliases", {
+      required: false,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
     f("state", "State", { showcase: true, required: false, editable: false }),
     f("plan", "Plan", { showcase: true, required: false, editable: false }),
     f("repoUrl", "Repository", { required: false, editable: false }),
@@ -41,7 +45,7 @@ export const NetlifySiteResourceType = rt({
     o("siteId", "Site ID"),
     o("siteName", "Site Name"),
     o("url", "Site URL"),
-    o("sslUrl", "SSL URL"),
+    o("sslUrl", "SSL URL", { crypto: { role: "endpoint" } }),
     o("deployHook", "Deploy Hook URL", { sensitive: true }),
   ],
   // A Netlify DNS zone is identified by its domain name, which the zone lister

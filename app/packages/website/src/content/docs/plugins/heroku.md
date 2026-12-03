@@ -71,3 +71,7 @@ Heroku has no call that says what an API key may do, so opting the connection in
 - There's no Metrics tab, because Heroku's API doesn't share dyno metrics. Use a log drain or Heroku's own metrics.
 - Changing a config var restarts the app's dynos, just like in the dashboard.
 - Review apps are created by Heroku from your pipeline settings, not from Infrawrench.
+
+## Quantum readiness
+
+App and Domain hostnames are listed as endpoints in the quantum readiness inventory.

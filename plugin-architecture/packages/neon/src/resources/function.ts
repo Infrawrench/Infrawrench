@@ -20,7 +20,10 @@ export const NeonFunctionResourceType = rt({
     f("runtime", "Runtime", { showcase: true, required: false }),
     f("createdAt", "Created At", { showcase: true, required: false }),
   ],
-  outputs: [o("invocationUrl", "Invocation URL"), o("functionId", "Function ID")],
+  outputs: [
+    o("invocationUrl", "Invocation URL", { crypto: { role: "endpoint" } }),
+    o("functionId", "Function ID"),
+  ],
   dependsOn: [
     { fieldKey: "projectId", targetTypeId: "neon-project", label: "in project" },
     { fieldKey: "branchId", targetTypeId: "neon-branch", label: "on branch" },

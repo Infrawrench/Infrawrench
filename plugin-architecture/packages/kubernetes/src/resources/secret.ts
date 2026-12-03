@@ -16,6 +16,13 @@ export const SecretResourceType = rt({
     f("type", "Type", { showcase: true, required: false }),
     f("keys", "Keys", { required: false }),
     f("dataCount", "Data Entries", { showcase: true, kind: "number", required: false }),
+    f("certificateKeyAlgorithm", "Certificate Key Algorithm", {
+      required: false,
+      editable: false,
+      description:
+        "Public key algorithm of a TLS Secret's certificate (tls.crt). The private key is never read",
+      crypto: { role: "certificate-key" },
+    }),
   ],
   outputs: [],
   dependsOn: [

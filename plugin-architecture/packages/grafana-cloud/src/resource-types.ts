@@ -154,7 +154,7 @@ export const StackResourceType = rt({
     f("createdAt", "Created", { required: false, editable: false }),
   ],
   outputs: [
-    o("url", "Grafana URL"),
+    o("url", "Grafana URL", { crypto: { role: "endpoint" } }),
     o("prometheusUrl", "Prometheus URL"),
     o("prometheusUser", "Prometheus User ID"),
     o("lokiUrl", "Loki URL"),

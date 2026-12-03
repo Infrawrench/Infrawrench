@@ -25,6 +25,7 @@ import { Route as SettingsOrganisationsRouteImport } from './routes/settings.org
 import { Route as SettingsT3RouteImport } from './routes/settings.t3'
 import { Route as SettingsTokensRouteImport } from './routes/settings.tokens'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
+import { Route as OwnerRepoCryptographyRouteImport } from './routes/$owner/$repo/cryptography'
 import { Route as OwnerRepoSettingsRouteImport } from './routes/$owner/$repo/settings'
 import { Route as OwnerRepoStartRouteImport } from './routes/$owner/$repo/start'
 import { Route as OwnerRepoTagsRouteImport } from './routes/$owner/$repo/tags'
@@ -150,6 +151,11 @@ const SettingsTokensRoute = SettingsTokensRouteImport.update({
 const OwnerRepoIndexRoute = OwnerRepoIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoCryptographyRoute = OwnerRepoCryptographyRouteImport.update({
+  id: '/cryptography',
+  path: '/cryptography',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
 const OwnerRepoSettingsRoute = OwnerRepoSettingsRouteImport.update({
@@ -414,6 +420,7 @@ export interface FileRoutesByFullPath {
   '/settings/tokens': typeof SettingsTokensRoute
   '/$owner/': typeof OwnerIndexRoute
   '/settings/': typeof SettingsIndexRoute
+  '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRouteWithChildren
   '/$owner/$repo/start': typeof OwnerRepoStartRoute
   '/$owner/$repo/tags': typeof OwnerRepoTagsRoute
@@ -476,6 +483,7 @@ export interface FileRoutesByTo {
   '/settings/tokens': typeof SettingsTokensRoute
   '/$owner': typeof OwnerIndexRoute
   '/settings': typeof SettingsIndexRoute
+  '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
   '/$owner/$repo/start': typeof OwnerRepoStartRoute
   '/$owner/$repo/tags': typeof OwnerRepoTagsRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
@@ -539,6 +547,7 @@ export interface FileRoutesById {
   '/settings/tokens': typeof SettingsTokensRoute
   '/$owner/': typeof OwnerIndexRoute
   '/settings/': typeof SettingsIndexRoute
+  '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRouteWithChildren
   '/$owner/$repo/start': typeof OwnerRepoStartRoute
   '/$owner/$repo/tags': typeof OwnerRepoTagsRoute
@@ -605,6 +614,7 @@ export interface FileRouteTypes {
     | '/settings/tokens'
     | '/$owner/'
     | '/settings/'
+    | '/$owner/$repo/cryptography'
     | '/$owner/$repo/settings'
     | '/$owner/$repo/start'
     | '/$owner/$repo/tags'
@@ -667,6 +677,7 @@ export interface FileRouteTypes {
     | '/settings/tokens'
     | '/$owner'
     | '/settings'
+    | '/$owner/$repo/cryptography'
     | '/$owner/$repo/start'
     | '/$owner/$repo/tags'
     | '/$owner/$repo'
@@ -729,6 +740,7 @@ export interface FileRouteTypes {
     | '/settings/tokens'
     | '/$owner/'
     | '/settings/'
+    | '/$owner/$repo/cryptography'
     | '/$owner/$repo/settings'
     | '/$owner/$repo/start'
     | '/$owner/$repo/tags'
@@ -903,6 +915,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/$owner/$repo/'
       preLoaderRoute: typeof OwnerRepoIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/cryptography': {
+      id: '/$owner/$repo/cryptography'
+      path: '/cryptography'
+      fullPath: '/$owner/$repo/cryptography'
+      preLoaderRoute: typeof OwnerRepoCryptographyRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/$owner/$repo/settings': {
@@ -1309,6 +1328,7 @@ const OwnerRepoInfrastructureWorkspaceRouteWithChildren =
   )
 
 interface OwnerRepoRouteRouteChildren {
+  OwnerRepoCryptographyRoute: typeof OwnerRepoCryptographyRoute
   OwnerRepoSettingsRoute: typeof OwnerRepoSettingsRouteWithChildren
   OwnerRepoStartRoute: typeof OwnerRepoStartRoute
   OwnerRepoTagsRoute: typeof OwnerRepoTagsRoute
@@ -1343,6 +1363,7 @@ interface OwnerRepoRouteRouteChildren {
 }
 
 const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
+  OwnerRepoCryptographyRoute: OwnerRepoCryptographyRoute,
   OwnerRepoSettingsRoute: OwnerRepoSettingsRouteWithChildren,
   OwnerRepoStartRoute: OwnerRepoStartRoute,
   OwnerRepoTagsRoute: OwnerRepoTagsRoute,

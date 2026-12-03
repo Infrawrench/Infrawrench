@@ -52,3 +52,7 @@ Your plan's allowances (rows read and written, storage, embedded-replica sync, d
 Turso organizations feed [cost graphs & budgets](../features/cloud-costs.md) from your invoices: monthly organization totals, shown on invoice dates. Turso doesn't break dollars down per database.
 
 - Your existing platform API token is enough.
+
+## Quantum readiness
+
+Database Instance hostnames are listed as endpoints in the quantum readiness inventory.

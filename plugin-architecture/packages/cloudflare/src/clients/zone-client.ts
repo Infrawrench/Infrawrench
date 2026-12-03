@@ -1,10 +1,48 @@
 import type { ResourceInstance } from "@infrawrench/plugin-base";
 import type { CloudflareApi } from "./shared.js";
-import { withAuthErrorHint } from "./shared.js";
+import { refusedBesideAnswer, withAuthErrorHint } from "./shared.js";
 import { buildZoneSettingDescriptors, coerceZoneSettingValue } from "./zone-settings-meta.js";
 import type { Zone } from "cloudflare/resources/zones/zones";
 
-function mapZone(api: CloudflareApi, z: Zone, accountId: string): ResourceInstance {
+/**
+ * The zone's origin compliance requirements (`fips`, `pqh`), sorted and
+ * comma-separated, or `none` when the zone sets none. `pqh` makes Cloudflare
+ * accept only hybrid post-quantum key agreement with the origin; with none
+ * set it offers hybrid and classical and takes what the origin supports.
+ * https://developers.cloudflare.com/ssl/origin-configuration/automatic-key-exchange/
+ *
+ * One request per zone, since the setting is not on the zone. `undefined`
+ * when this token may not read zone settings, which leaves the field out
+ * rather than storing an answer nobody gave. A throttle or an outage throws,
+ * like any other read the zone list depends on.
+ */
+async function originTlsCompliance(
+  api: CloudflareApi,
+  zoneId: string,
+): Promise<string | undefined> {
+  let raw: unknown;
+  try {
+    raw = await api.cf.get<unknown, unknown>(
+      `/zones/${zoneId}/settings/origin_tls_compliance_modes`,
+    );
+  } catch (err) {
+    if (!refusedBesideAnswer(err)) throw err;
+    return undefined;
+  }
+  // The raw helper may hand back the envelope or the unwrapped setting.
+  const setting = (raw as { result?: unknown } | null)?.result ?? raw;
+  const value = (setting as { value?: unknown } | null)?.value;
+  if (!Array.isArray(value)) return undefined;
+  const modes = value.map((mode) => String(mode)).sort();
+  return modes.length > 0 ? modes.join(", ") : "none";
+}
+
+function mapZone(
+  api: CloudflareApi,
+  z: Zone,
+  accountId: string,
+  originCompliance?: string,
+): ResourceInstance {
   const nameservers = Array.isArray(z.name_servers) ? z.name_servers.join(", ") : "";
   // Cache account ID from zone data
   if (z.account?.id && !api.cfAccountId) {
@@ -23,6 +61,7 @@ function mapZone(api: CloudflareApi, z: Zone, accountId: string): ResourceInstan
       nameservers,
       type: String(z.type ?? "full"),
       paused: Boolean(z.paused),
+      ...(originCompliance === undefined ? {} : { originTlsCompliance: originCompliance }),
     },
     resolvedOutputs: {
       zoneId: z.id,
@@ -43,7 +82,7 @@ export async function listZones(
     async () => {
       const out: ResourceInstance[] = [];
       for (const z of await api.listZones()) {
-        out.push(mapZone(api, z, accountId));
+        out.push(mapZone(api, z, accountId, await originTlsCompliance(api, z.id)));
       }
       return out;
     },
@@ -58,7 +97,7 @@ export async function getZone(
   accountId: string,
 ): Promise<ResourceInstance> {
   const zone = await api.cf.zones.get({ zone_id: externalId });
-  return mapZone(api, zone, accountId);
+  return mapZone(api, zone, accountId, await originTlsCompliance(api, externalId));
 }
 
 export async function createZone(

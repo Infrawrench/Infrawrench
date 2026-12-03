@@ -10,7 +10,10 @@ export const SshKeyResourceType = rt({
     f("fingerprint", "Fingerprint", { required: false, editable: false }),
     f("publicKey", "Public Key", { required: false, editable: false }),
   ],
-  outputs: [o("sshKeyId", "SSH Key ID"), o("publicKey", "Public Key")],
+  outputs: [
+    o("sshKeyId", "SSH Key ID"),
+    o("publicKey", "Public Key", { crypto: { role: "ssh-key" } }),
+  ],
   // Edit = `PUT` on the object itself (name, plus the fields left editable).
   supportsUpdate: true,
   iconKey: "key",

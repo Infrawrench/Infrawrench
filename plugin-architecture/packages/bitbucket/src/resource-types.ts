@@ -353,7 +353,11 @@ export const WorkspaceWebhookResourceType = rt({
 const keyFields = [
   f("label", "Label"),
   f("comment", "Key Comment", { required: false, editable: false }),
-  f("keyType", "Key Type", { required: false, editable: false }),
+  f("keyType", "Key Type", {
+    required: false,
+    editable: false,
+    crypto: { role: "ssh-key" },
+  }),
   f("lastUsedAt", "Last Used", { showcase: true, required: false, editable: false }),
   f("createdAt", "Added", { showcase: true, required: false, editable: false }),
 ];

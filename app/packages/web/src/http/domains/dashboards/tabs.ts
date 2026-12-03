@@ -45,6 +45,7 @@ const ALWAYS_VALID_TAB_KINDS: ReadonlySet<string> = new Set([
   "changes",
   "expiring",
   "posture",
+  "crypto",
   "vulnerabilities",
   // `framework` only remembers which framework the tab was on.
   "compliance",

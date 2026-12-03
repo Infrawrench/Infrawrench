@@ -1,6 +1,7 @@
 import type { ResourceInstance } from "@infrawrench/plugin-base";
 
-import type { K8sFetch } from "./shared.js";
+import { CERTIFICATE_KEY_OPTIONS } from "./create-config.js";
+import { CERT_MANAGER_API, type K8sFetch } from "./shared.js";
 
 /**
  * Create a new resource of the given type via the K8s API. Each branch
@@ -487,6 +488,73 @@ export async function createResource(
       accountId,
       displayName: name,
       fields: { name, namespace, desiredNumberScheduled: 0, numberReady: 0, image },
+      resolvedOutputs: {},
+      secretStates: [],
+      parentResourceId: `${accountId}:k8s-namespace:${namespace}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  if (typeId === "k8s-certificate") {
+    // `ClusterIssuer:<name>` or `Issuer:<namespace>:<name>`, from the picker.
+    const [issuerKind, ...issuerRest] = (fields["issuer"] || "").split(":");
+    const issuerName = issuerRest[issuerRest.length - 1] ?? "";
+    if ((issuerKind !== "ClusterIssuer" && issuerKind !== "Issuer") || !issuerName) {
+      throw new Error("Pick the issuer that signs this certificate");
+    }
+    if (issuerKind === "Issuer" && issuerRest.length > 1 && issuerRest[0] !== namespace) {
+      throw new Error(
+        `Issuer ${issuerName} is in namespace ${issuerRest[0]} and can only sign certificates there. Pick a ClusterIssuer or an Issuer in ${namespace}`,
+      );
+    }
+    const dnsNames = (fields["dnsNames"] || "")
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    if (dnsNames.length === 0) throw new Error("Add at least one DNS name");
+    const secretName = fields["secretName"] || `${name}-tls`;
+    const key =
+      CERTIFICATE_KEY_OPTIONS.find((option) => option.id === fields["keyAlgorithm"]) ??
+      CERTIFICATE_KEY_OPTIONS[0]!;
+    await k8sFetch(`${CERT_MANAGER_API}/namespaces/${encodeURIComponent(namespace)}/certificates`, {
+      method: "POST",
+      body: JSON.stringify({
+        apiVersion: "cert-manager.io/v1",
+        kind: "Certificate",
+        metadata: {
+          name,
+          namespace,
+          labels: { "app.kubernetes.io/managed-by": "infrawrench" },
+        },
+        spec: {
+          secretName,
+          dnsNames,
+          issuerRef: { name: issuerName, kind: issuerKind, group: "cert-manager.io" },
+          privateKey: {
+            algorithm: key.algorithm,
+            ...(key.size !== undefined ? { size: key.size } : {}),
+          },
+        },
+      }),
+    });
+    return {
+      id: `${accountId}:k8s-certificate:${namespace}:${name}`,
+      pluginId: "kubernetes",
+      resourceTypeId: "k8s-certificate",
+      accountId,
+      displayName: name,
+      fields: {
+        name,
+        namespace,
+        ready: "Unknown",
+        dnsNames: dnsNames.join(", "),
+        issuer: `${issuerKind}/${issuerName}`,
+        secret: `${namespace}/${secretName}`,
+        keyAlgorithm: key.id,
+        privateKeyAlgorithm: key.algorithm,
+        ...(key.size !== undefined ? { privateKeySize: key.size } : {}),
+      },
       resolvedOutputs: {},
       secretStates: [],
       parentResourceId: `${accountId}:k8s-namespace:${namespace}`,

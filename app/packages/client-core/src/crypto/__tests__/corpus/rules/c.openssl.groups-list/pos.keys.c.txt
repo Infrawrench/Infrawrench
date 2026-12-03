@@ -1,0 +1,2 @@
+#include <openssl/ssl.h>
+int groups(SSL_CTX *ctx) { return SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768:X25519:P-256"); }

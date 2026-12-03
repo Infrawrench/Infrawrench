@@ -505,6 +505,13 @@ describe("getWorkspaceNavigateArgs", () => {
     });
   });
 
+  it("returns quantum readiness route args", () => {
+    expect(getWorkspaceNavigateArgs({ kind: "crypto" })).toEqual({
+      to: "/org/$orgId/crypto",
+      params: { orgId: "test-org" },
+    });
+  });
+
   it("returns vulnerabilities route args", () => {
     expect(getWorkspaceNavigateArgs({ kind: "vulnerabilities" })).toEqual({
       to: "/org/$orgId/vulnerabilities",
@@ -628,6 +635,10 @@ describe("syncWorkspaceRouteFromPath", () => {
 
   it("parses the org-scoped posture path", () => {
     expect(syncWorkspaceRouteFromPath("/org/test-org/posture")).toEqual({ kind: "posture" });
+  });
+
+  it("parses the org-scoped quantum readiness path", () => {
+    expect(syncWorkspaceRouteFromPath("/org/test-org/crypto")).toEqual({ kind: "crypto" });
   });
 
   it("parses the org-scoped vulnerabilities path", () => {

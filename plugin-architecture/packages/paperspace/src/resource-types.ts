@@ -259,7 +259,7 @@ export const DeploymentResourceType = rt({
     f("port", "Port", { kind: "number", required: false, editable: false }),
     f("createdAt", "Created", { required: false, editable: false }),
   ],
-  outputs: [o("endpointUrl", "Endpoint URL")],
+  outputs: [o("endpointUrl", "Endpoint URL", { crypto: { role: "endpoint" } })],
   dependsOn: [{ fieldKey: "projectId", targetTypeId: "project", label: "in project" }],
   parentTypeId: "project",
   showInSidebar: true,

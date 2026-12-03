@@ -31,6 +31,7 @@ export const OrgResourceType = rt({
   ],
   outputs: [
     o("orgUrl", "Org URL", {
+      crypto: { role: "endpoint" },
       description:
         "https://{subdomain}.okta.com, the issuer base for the org authorization server.",
     }),
@@ -304,7 +305,7 @@ export const DomainResourceType = rt({
     f("cnameTarget", "CNAME Target", { required: false, editable: false }),
     f("brandId", "Brand", { required: false, editable: false }),
   ],
-  outputs: [o("domain", "Domain")],
+  outputs: [o("domain", "Domain", { crypto: { role: "endpoint" } })],
   expiryFields: [
     {
       fieldKey: "certificateExpiration",

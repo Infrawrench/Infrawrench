@@ -1,0 +1,2 @@
+use ring::signature;
+// fn check() { let alg = &signature::RSA_PKCS1_2048_8192_SHA256; }

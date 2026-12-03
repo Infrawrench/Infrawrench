@@ -265,7 +265,11 @@ export const ServiceResourceType = rt({
     f("createdAt", "Created", { showcase: true, required: false, editable: false }),
     f("serviceId", "Service ID", { required: false, editable: false }),
   ],
-  outputs: [o("serviceId", "Service ID"), o("baseUrl", "Endpoint"), o("url", "Console URL")],
+  outputs: [
+    o("serviceId", "Service ID"),
+    o("baseUrl", "Endpoint", { crypto: { role: "endpoint" } }),
+    o("url", "Console URL"),
+  ],
   dependsOn: [
     { fieldKey: "projectId", targetTypeId: "project", label: "in" },
     { fieldKey: "cloudId", targetTypeId: "cloud", label: "runs on" },

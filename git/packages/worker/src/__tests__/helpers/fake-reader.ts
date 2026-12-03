@@ -9,6 +9,7 @@ import {
   type MergeInput,
   type ReaderBranch,
   type ReaderVersion,
+  type ReaderVersionDiff,
   type RepoLocator,
   type RepoReader,
   RepoReaderError,
@@ -16,6 +17,8 @@ import {
 } from "../../repo/reader";
 import type { RepoReaderFactory } from "../../repo/select";
 import { isTerraformScanFile } from "@infrawrench/git-terraform";
+import { classifyScanPath, scanCryptoFile } from "@infrawrench/client-core";
+import { FORGE_SCAN_OPTIONS } from "../../static-checks/scanner";
 
 const hex = (n: number): string => n.toString(16).padStart(40, "0");
 
@@ -57,6 +60,8 @@ export interface FakeStorage {
   lineShift: number;
   /** Commits `terraformFiles` was asked to read, in order. */
   readonly terraformReads: string[];
+  /** Paths `cryptoScan` read a blob for, in order: what the blob cache did not hold. */
+  readonly cryptoScans: string[];
   /** A new commit id, different every time. */
   nextOid(): string;
   /**
@@ -84,6 +89,8 @@ export const fakeStorage = (): FakeStorage => {
   const merges: MergeInput[] = [];
   const changedLines = new Set<string>();
   const terraformReads: string[] = [];
+  const cryptoScans: string[] = [];
+  const blobs = new Map<string, string>();
   const nextOid = () => hex(++counter);
 
   const repository = (id: string): FakeRepository => {
@@ -202,10 +209,12 @@ export const fakeStorage = (): FakeStorage => {
 
     const blob = (ref: string | undefined, path: string): FileBlob => {
       const resolved = resolve(ref);
-      const text = repo().files.get(path);
+      // A commit given files of its own is read as it was; any other reads the repository's.
+      const files = repo().filesAt.get(resolved.commitOid) ?? repo().files;
+      const text = files.get(path);
       if (text === undefined) {
         // A path that is a prefix of a file is a directory.
-        const isDirectory = [...repo().files.keys()].some((file) => file.startsWith(`${path}/`));
+        const isDirectory = [...files.keys()].some((file) => file.startsWith(`${path}/`));
         throw new RepoReaderError(isDirectory ? "not_a_file" : "path_not_found");
       }
       return {
@@ -228,6 +237,15 @@ export const fakeStorage = (): FakeStorage => {
     /** The files at a commit: its own when it has some, else the repository's. */
     const filesOf = (commitOid: string): Map<string, string> =>
       repo().filesAt.get(commitOid) ?? repo().files;
+
+    /** A blob id for a file's text: the same text, the same id. Remembered, so a scan can read it back. */
+    const blobOf = (text: string): string => {
+      let hash = 0x811c9dc5;
+      for (const ch of text) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619);
+      const oid = `${(hash >>> 0).toString(16)}${text.length.toString(16)}`.padStart(40, "b");
+      blobs.set(oid, text);
+      return oid;
+    };
 
     /** A tree id for a set of files: the same files, the same id. */
     const treeOf = (files: Map<string, string>): string => {
@@ -293,6 +311,66 @@ export const fakeStorage = (): FakeStorage => {
         repo().secretFiles.delete(path)
           ? { purged: ["a".repeat(64)], mode: "file" as const }
           : { purged: [], mode: null },
+      cryptoTree: async ({ ref, maxFiles }) => {
+        const { commitOid } = resolve(ref);
+        const files = filesOf(commitOid);
+        const skippedCounts: Record<string, number> = {};
+        const listed: { path: string; oid: string }[] = [];
+        for (const [path, text] of [...files].sort(([a], [b]) => (a < b ? -1 : 1))) {
+          const decision = classifyScanPath(path);
+          const reason = decision.scan
+            ? listed.length >= (maxFiles ?? 20_000)
+              ? "file-cap"
+              : null
+            : decision.reason;
+          if (reason !== null) skippedCounts[reason] = (skippedCounts[reason] ?? 0) + 1;
+          else listed.push({ path, oid: blobOf(text) });
+        }
+        return {
+          commitOid,
+          treeOid: treeOf(files),
+          files: listed,
+          skippedCounts,
+          truncated: false,
+        };
+      },
+      cryptoChanges: async ({ baseOid, headOid }) => {
+        const before = baseOid === null ? new Map<string, string>() : filesOf(baseOid);
+        const skippedCounts: Record<string, number> = {};
+        const changed = [];
+        for (const [path, text] of [...filesOf(headOid)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+          const was = before.get(path);
+          if (was === text) continue;
+          const decision = classifyScanPath(path);
+          if (!decision.scan) {
+            skippedCounts[decision.reason] = (skippedCounts[decision.reason] ?? 0) + 1;
+            continue;
+          }
+          changed.push({
+            path,
+            oid: blobOf(text),
+            before: was === undefined ? null : { path, oid: blobOf(was) },
+          });
+        }
+        return { files: changed, skippedCounts, truncated: false };
+      },
+      cryptoScan: async ({ files }) => ({
+        results: files.map((file) => {
+          cryptoScans.push(file.path);
+          const scan = scanCryptoFile(
+            { path: file.path, content: blobs.get(file.oid) ?? "" },
+            // As the storage scans: with the generated Terraform attribute map.
+            FORGE_SCAN_OPTIONS,
+          );
+          return {
+            path: file.path,
+            oid: file.oid,
+            assets: scan.assets,
+            skipped: scan.skipped ?? null,
+            bytes: scan.bytes,
+          };
+        }),
+      }),
       terraformFiles: async ({ ref }) => {
         const { commitOid } = resolve(ref);
         terraformReads.push(commitOid);
@@ -511,7 +589,7 @@ export const fakeStorage = (): FakeStorage => {
           nextCursor: null,
         };
       },
-      versionDiff: async ({ from, to, reachableOnly }) => {
+      versionDiff: async ({ from, to, reachableOnly }, options) => {
         if (reachableOnly === true) {
           // A commit is reachable here when a branch, a pull ref or a kept version points at it.
           const kept = new Set([
@@ -523,12 +601,36 @@ export const fakeStorage = (): FakeStorage => {
             if (!kept.has(oid)) throw new RepoReaderError("ref_not_found");
           }
         }
+        // Asked about one file: whether the version changed it, by the files kept for its commits.
+        const asked = options?.path;
+        const before =
+          asked === undefined || to.baseOid === null ? undefined : filesOf(to.baseOid).get(asked);
+        const after = asked === undefined ? undefined : repo().filesAt.get(to.tipOid)?.get(asked);
+        const changed = asked !== undefined && after !== undefined && after !== before;
         return {
           diff: {
             baseOid: from ? from.tipOid : to.baseOid,
             headOid: to.tipOid,
-            stats: { filesChanged: 0, additions: 0, deletions: 0 },
-            files: [],
+            stats: { filesChanged: changed ? 1 : 0, additions: 0, deletions: 0 },
+            files: changed
+              ? [
+                  {
+                    path: asked,
+                    oldPath: null,
+                    status: before === undefined ? "added" : "modified",
+                    oldMode: before === undefined ? null : "100644",
+                    newMode: "100644",
+                    oldOid: null,
+                    newOid: null,
+                    binary: false,
+                    additions: 0,
+                    deletions: 0,
+                    similarity: null,
+                    tooLarge: false,
+                    hunks: [],
+                  } as unknown as ReaderVersionDiff["diff"]["files"][number],
+                ]
+              : [],
             nextCursor: null,
           },
           rebased: from !== null && from.baseOid !== to.baseOid,
@@ -551,6 +653,7 @@ export const fakeStorage = (): FakeStorage => {
   const storage: FakeStorage = {
     readers,
     terraformReads,
+    cryptoScans,
     repositories,
     commits,
     conflicting,

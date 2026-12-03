@@ -1,0 +1,3 @@
+<?php
+use phpseclib3\Crypt\RSA;
+$key = RSA::createKey(2048);

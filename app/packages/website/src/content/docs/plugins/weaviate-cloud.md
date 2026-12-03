@@ -91,3 +91,7 @@ Weaviate keeps no history Infrawrench can read, so Infrawrench records current v
 - A backup restore fails if a collection in it still exists on the cluster. Delete or rename it first.
 - Multi-tenancy is fixed when a collection is created.
 - Weaviate shows a database user's key once. Users you create or rotate in Infrawrench keep their key here. Others don't.
+
+## Quantum readiness
+
+Cluster hostnames are listed as endpoints in the quantum readiness inventory.

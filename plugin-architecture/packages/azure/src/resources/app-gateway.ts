@@ -1,5 +1,23 @@
 import { f, o, rt } from "@infrawrench/plugin-base";
 
+/**
+ * Application Gateway's predefined TLS policies to the key exchanges their
+ * cipher suites allow, from the table at
+ * https://learn.microsoft.com/azure/application-gateway/application-gateway-ssl-policy-overview
+ * (read 2026-12-03). The policy fixes protocol versions and cipher suites
+ * only: Azure documents no curve list and no post-quantum group for
+ * Application Gateway, so these are families, not named groups. `RSA` is the
+ * `TLS_RSA_WITH_*` suites, where the certificate's key carries the exchange.
+ * A `Custom` or `CustomV2` policy is not in the table and reads as unknown.
+ */
+const APP_GATEWAY_SSL_POLICIES: Record<string, readonly string[]> = {
+  AppGwSslPolicy20150501: ["ECDHE", "DHE", "RSA"],
+  AppGwSslPolicy20170401: ["ECDHE", "RSA"],
+  AppGwSslPolicy20170401S: ["ECDHE", "RSA"],
+  AppGwSslPolicy20220101: ["ECDHE"],
+  AppGwSslPolicy20220101S: ["ECDHE"],
+};
+
 export const AppGatewayResourceType = rt({
   name: "Application Gateway",
   id: "azure-app-gateway",
@@ -34,6 +52,13 @@ export const AppGatewayResourceType = rt({
     f("keyVaults", "Certificate Key Vaults", {
       required: false,
       description: "Key Vaults the listener certificates are sourced from",
+    }),
+    f("sslPolicy", "TLS Policy", {
+      required: false,
+      editable: false,
+      description:
+        "The gateway's predefined TLS policy, the default one when none is set, or Custom or CustomV2",
+      crypto: { role: "tls-policy", values: APP_GATEWAY_SSL_POLICIES },
     }),
   ],
   outputs: [o("frontendIp", "Frontend IP")],

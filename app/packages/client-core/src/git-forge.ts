@@ -268,6 +268,19 @@ export function gitForgeUrl(forgeUrl: string, namespace: string, repository?: st
   return repository === undefined ? base : `${base}/${encodeURIComponent(repository)}`;
 }
 
+/**
+ * The query, on a namespace's page, that opens the forge's organisation-level
+ * Cryptography tab: the repositories the reader can see, each with its
+ * inventory. The app links here and shows nothing of it (the forge decides who
+ * reads what). The forge's namespace page reads the same `tab` value.
+ */
+export const GIT_FORGE_CRYPTOGRAPHY_QUERY = "tab=cryptography";
+
+/** A namespace's Cryptography tab on the forge. */
+export function gitForgeCryptographyUrl(forgeUrl: string, namespace: string): string {
+  return `${gitForgeUrl(forgeUrl, namespace)}?${GIT_FORGE_CRYPTOGRAPHY_QUERY}`;
+}
+
 /** `1.5 GiB`, `320 MiB`: binary units, since the limits are stated in GiB. */
 export function formatGitForgeBytes(bytes: number): string {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];

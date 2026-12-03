@@ -1,0 +1,8 @@
+{
+  "name": "corpus",
+  "description": "does not use node-forge",
+  "keywords": ["node-forge", "elliptic"],
+  "dependencies": {
+    "left-pad": "1.3.0"
+  }
+}

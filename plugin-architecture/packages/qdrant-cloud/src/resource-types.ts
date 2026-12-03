@@ -143,7 +143,10 @@ export const ClusterResourceType = rt({
     },
   ],
   outputs: [
-    o("url", "REST URL", { description: "Database REST endpoint, port 6333" }),
+    o("url", "REST URL", {
+      description: "Database REST endpoint, port 6333",
+      crypto: { role: "endpoint" },
+    }),
     o("grpcUrl", "gRPC URL", { description: "Database gRPC endpoint, port 6334" }),
     o("host", "Host"),
     o("clusterId", "Cluster ID"),

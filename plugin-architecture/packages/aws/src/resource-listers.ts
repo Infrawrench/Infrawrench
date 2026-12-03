@@ -1340,6 +1340,19 @@ export async function listCloudFrontDistributions(
       const marker = domain.indexOf(".s3");
       return marker > 0 ? domain.slice(0, marker) : "";
     });
+    // `<Aliases><Items><CNAME>…</CNAME></Items></Aliases>` and
+    // `<ViewerCertificate><MinimumProtocolVersion>` are both on the summary.
+    const aliases = ensureArray(
+      (
+        (dist["Aliases"] as Record<string, unknown> | undefined)?.["Items"] as
+          Record<string, unknown> | undefined
+      )?.["CNAME"],
+    ).map((cname) => String(cname ?? ""));
+    const minimumProtocolVersion = String(
+      (dist["ViewerCertificate"] as Record<string, unknown> | undefined)?.[
+        "MinimumProtocolVersion"
+      ] ?? "",
+    );
     return {
       id: ctx.id(accountId, "cloudfront-distribution", distId),
       pluginId: "aws",
@@ -1356,6 +1369,8 @@ export async function listCloudFrontDistributions(
         httpVersion: String(dist["HttpVersion"] ?? ""),
         originDomains: joinIds(originDomains),
         originBucketNames: joinIds(originBucketNames),
+        aliases: joinIds(aliases),
+        minimumProtocolVersion,
       },
       resolvedOutputs: {
         distributionArn: String(dist["ARN"] ?? ""),

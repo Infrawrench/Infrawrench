@@ -45,6 +45,29 @@ const capacityMetricSchema = Schema.Struct({
   label: Schema.optional(NonEmpty),
 });
 
+/** See `CryptoFieldFlag` (`crypto.ts`). */
+const cryptoFieldFlagSchema = Schema.Struct({
+  role: Schema.Literals([
+    "certificate-key",
+    "stored-key",
+    "tls-policy",
+    "ssh-key",
+    "ssh-host-key",
+    "kex-setting",
+    "endpoint",
+  ]),
+  values: Schema.optional(
+    Schema.Record(NonEmpty, Schema.Union([NonEmpty, Schema.Array(NonEmpty)])),
+  ),
+  port: Schema.optional(Schema.Int.check(rule((p) => p > 0 && p < 65536, "a port is 1 to 65535"))),
+  protocol: Schema.optional(Schema.Literals(["tls", "ssh"])),
+}).check(
+  rule(
+    (c) => (c.port === undefined && c.protocol === undefined) || c.role === "endpoint",
+    "only an endpoint carries a port or a protocol",
+  ),
+);
+
 export const fieldDefinitionSchema = Schema.Struct({
   key: NonEmpty,
   label: NonEmpty,
@@ -68,6 +91,7 @@ export const fieldDefinitionSchema = Schema.Struct({
   schedule: Schema.optional(Schema.Literals(["cron", "timezone"])),
   sizing: Schema.optional(Schema.Literals(SIZING_ROLES)),
   usage: Schema.optional(capacityUsageSchema),
+  crypto: Schema.optional(cryptoFieldFlagSchema),
 }).check(
   rule(
     (f) => !f.showcase || (f.kind !== "secret" && f.kind !== "password"),
@@ -83,6 +107,11 @@ export const fieldDefinitionSchema = Schema.Struct({
     (f) => !f.usage || (f.kind !== "secret" && f.kind !== "password"),
     "a secret or password field can't carry a usage",
     ["usage"],
+  ),
+  rule(
+    (f) => !f.crypto || (f.kind !== "secret" && f.kind !== "password"),
+    "a secret or password field can't carry a crypto flag",
+    ["crypto"],
   ),
 );
 
@@ -119,6 +148,7 @@ const resourceOutputSchema = Schema.Struct({
   dnsValue: Schema.optional(Schema.Literals(["ipv4", "ipv6", "hostname"])),
   schedule: Schema.optional(Schema.Literals(["cron", "timezone"])),
   usage: Schema.optional(capacityUsageSchema),
+  crypto: Schema.optional(cryptoFieldFlagSchema),
 });
 
 const peerPluginIntegrationSchema = Schema.Struct({

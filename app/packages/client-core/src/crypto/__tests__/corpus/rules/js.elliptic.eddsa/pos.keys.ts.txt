@@ -1,0 +1,2 @@
+import { eddsa as EdDSA } from "elliptic";
+const signer = new EdDSA("ed25519");

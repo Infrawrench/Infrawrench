@@ -101,3 +101,7 @@ RAM has no call that checks a permission without using it. Opting a connection i
 - Set Tair passwords and RDS accounts in the Alibaba Cloud console. Alibaba never returns them, so database connection strings aren't offered as outputs.
 - You can list, edit and delete Function Compute functions here, but create them with your deployment tooling, since a function needs its code.
 - The [Terraform export](../features/terraform-export.md) maps instances, disks, snapshots, VPCs, vSwitches, security groups, Elastic IPs, CLBs, RDS and Tair instances, OSS buckets, DNS domains and records, and RAM users to the `aliyun/alicloud` provider.
+
+## Quantum readiness
+
+Application Load Balancer hostnames are listed as endpoints in the quantum readiness inventory.

@@ -15,7 +15,7 @@
 
 Manages **Infrawrench's own configuration** as code: cost allocation and
 reporting, monitoring, the service catalog, lifecycle governance, connected
-accounts and access control, and alert delivery. 86 resources and 8 data
+accounts and access control, and alert delivery. 88 resources and 8 data
 sources, each with its own plan, its own drift detection and a real
 `terraform import`.
 
@@ -271,6 +271,8 @@ permissions.
 | Role default dashboards                                                                                                                             | `team:read`                 | `org:settings:write`                                                       |
 | Workflow schedules                                                                                                                                  | `workflows:read`            | `workflows:write`                                                          |
 | Session recording settings                                                                                                                          | `session-recordings:read`   | `session-recordings:write`                                                 |
+| Quantum readiness endpoints                                                                                                                         | `resources:read`            | `org:settings:write`                                                       |
+| Quantum readiness settings                                                                                                                          | `org:settings:write`        | `org:settings:write`                                                       |
 | Jira / Linear connections                                                                                                                           | `jira:read` / `linear:read` | `jira:write` / `linear:write`                                              |
 | GitHub issue settings                                                                                                                               | `github-issues:read`        | `org:settings:write`                                                       |
 | Alert routing, Slack channels, Teams webhooks, digest, drift / expiry / posture alert settings                                                      | `org:settings:write`        | `org:settings:write`                                                       |
@@ -592,7 +594,7 @@ terraform import infrawrench_jira_integration.this    org_01HXYZABCDEF
 The full list: `tag_policy`, `tag_key_settings`, `alert_routing`, `currency_settings`,
 `anomaly_settings`, `efficiency_alert_settings`, `realized_savings_settings`, `seat_settings`,
 `drift_alert_settings`, `dora_settings`, `expiry_alert_settings`, `extended_support_settings`, `idle_finding_settings`, `posture_alert_settings`,
-`vulnerability_alert_settings`, `session_recording_settings`, `network_flow_settings`, `alert_email_settings`, `digest_settings`, `jira_integration`,
+`vulnerability_alert_settings`, `crypto_settings`, `session_recording_settings`, `network_flow_settings`, `alert_email_settings`, `digest_settings`, `jira_integration`,
 `linear_integration`, `github_issue_settings`.
 
 **Report notifications** hang off a report, so the notification's own id cannot
@@ -739,6 +741,8 @@ secret store that consumes it rather than into an output.
 | `infrawrench_idle_finding_settings`        | by org id                     | Org singleton; destroy is a no-op                            |
 | `infrawrench_posture_alert_settings`       | by org id                     | Org singleton; destroy is a no-op                            |
 | `infrawrench_vulnerability_alert_settings` | by org id                     | Org singleton; destroy is a no-op                            |
+| `infrawrench_crypto_settings`              | by org id                     | Org singleton; destroy is a no-op                            |
+| `infrawrench_crypto_endpoint`              | by id                         | No single-GET route; a discovered one can only be turned off |
 | `infrawrench_compliance_control`           | `<framework_id>/<control_id>` | Destroy resets the control to applicable and unowned         |
 | `infrawrench_compliance_pack_schedule`     | by id                         | Scheduled evidence pack; at least one destination            |
 | `infrawrench_session_recording_settings`   | by org id                     | Org singleton; destroy deliberately leaves it running        |

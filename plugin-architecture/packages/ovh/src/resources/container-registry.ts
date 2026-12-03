@@ -45,7 +45,7 @@ export const ContainerRegistryResourceType = rt({
     f("version", "Harbor Version", { showcase: true, required: false }),
     f("iamEnabled", "OVHcloud IAM", { kind: "boolean", required: false }),
   ],
-  outputs: [o("url", "Registry URL")],
+  outputs: [o("url", "Registry URL", { crypto: { role: "endpoint" } })],
   supportsCreate: true,
   iconKey: "container-registry",
 });

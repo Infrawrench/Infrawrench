@@ -139,7 +139,10 @@ export const ModelResourceType = rt({
     }),
     f("createdAt", "Created", { showcase: true, required: false, editable: false }),
   ],
-  outputs: [o("modelId", "Model ID"), o("productionUrl", "Production Endpoint")],
+  outputs: [
+    o("modelId", "Model ID"),
+    o("productionUrl", "Production Endpoint", { crypto: { role: "endpoint" } }),
+  ],
   iconKey: "model",
   // Edit = rename (the only mutable field of PATCH /v1/models/{id}).
   supportsUpdate: true,

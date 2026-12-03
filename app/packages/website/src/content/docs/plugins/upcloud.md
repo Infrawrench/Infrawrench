@@ -72,3 +72,7 @@ UpCloud tokens carry no permissions of their own, so opting in checks with harml
 
 - File Storage, network gateways, network peering, server groups and load balancer TLS configuration aren't covered yet.
 - A server has to be stopped before you can delete it. Deleting it also deletes its storage (the latest backup is kept).
+
+## Quantum readiness
+
+Load Balancer and Object Storage hostnames are listed as endpoints in the quantum readiness inventory.

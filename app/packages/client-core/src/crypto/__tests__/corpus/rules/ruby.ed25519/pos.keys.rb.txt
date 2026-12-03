@@ -1,0 +1,2 @@
+require "ed25519"
+key = Ed25519::SigningKey.generate

@@ -40,6 +40,7 @@ export const gcpTerraformExport: TerraformExportCapability = {
     "gcp-service-account",
     "cloud-run-job",
     "memorystore-valkey",
+    "ssl-policy",
   ],
   mapResource(resource): TerraformExportResult | null {
     switch (resource.resourceTypeId) {
@@ -308,6 +309,44 @@ export const gcpTerraformExport: TerraformExportCapability = {
             name: instanceId,
             attributes,
             importId: resource.externalId,
+          },
+        };
+      }
+      case "ssl-policy": {
+        const name = fieldString(resource, "name") || resource.displayName;
+        if (!name) return null;
+        // Anything that is not a region name is the global resource, which is
+        // also what an attribute-map probe (whose scope is a token) reads as.
+        const scope = fieldString(resource, "scope");
+        const region = /^[a-z]+(-[a-z]+)+\d+$/.test(scope) ? scope : "";
+        const attributes: Record<string, TerraformValue> = { name: tf.str(name) };
+        if (region) attributes["region"] = tf.str(region);
+        for (const [field, attr] of [
+          ["description", "description"],
+          ["profile", "profile"],
+          ["minTlsVersion", "min_tls_version"],
+        ] as const) {
+          const value = fieldString(resource, field);
+          if (value) attributes[attr] = tf.str(value);
+        }
+        // DEFAULT is what leaving the attribute out means.
+        const postQuantum = fieldString(resource, "postQuantumKeyExchange");
+        if (postQuantum && postQuantum !== "DEFAULT") {
+          attributes["post_quantum_key_exchange"] = tf.str(postQuantum);
+        }
+        const customFeatures = fieldString(resource, "customFeatures")
+          .split(",")
+          .map((feature) => feature.trim())
+          .filter(Boolean);
+        if (fieldString(resource, "profile") === "CUSTOM" && customFeatures.length > 0) {
+          attributes["custom_features"] = tf.list(customFeatures.map((feature) => tf.str(feature)));
+        }
+        return {
+          resource: {
+            type: region ? "google_compute_region_ssl_policy" : "google_compute_ssl_policy",
+            name,
+            attributes,
+            importId: region ? `${region}/${name}` : name,
           },
         };
       }

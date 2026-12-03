@@ -1,4 +1,5 @@
 import { f, o, rt } from "@infrawrench/plugin-base";
+import { ELB_SSL_POLICY_GROUPS } from "../crypto-values.js";
 
 export const ALBResourceType = rt({
   name: "Load Balancer",
@@ -34,9 +35,15 @@ export const ALBResourceType = rt({
       required: false,
       description: "Comma-separated security group IDs (application load balancers only)",
     }),
+    f("sslPolicies", "TLS Policies", {
+      required: false,
+      editable: false,
+      description: "Security policies of the HTTPS and TLS listeners, comma-separated",
+      crypto: { role: "tls-policy", values: ELB_SSL_POLICY_GROUPS },
+    }),
   ],
   outputs: [
-    o("dnsName", "DNS Name", { dnsValue: "hostname" }),
+    o("dnsName", "DNS Name", { dnsValue: "hostname", crypto: { role: "endpoint" } }),
     o("loadBalancerArn", "Load Balancer ARN"),
     o("canonicalHostedZoneId", "Hosted Zone ID"),
   ],

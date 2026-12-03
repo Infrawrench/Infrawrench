@@ -135,6 +135,7 @@ function gceDiskLine(
 }
 import type { ListerContext } from "./resource-listers.js";
 import * as listers from "./resource-listers.js";
+import { updateSslPolicy } from "./ssl-policy-handlers.js";
 import { isWholeTypeRefusal, readPages, saysPartWentUnread } from "./resource-listers/shared.js";
 import type { FirestoreContext } from "./firestore-handlers.js";
 import { executeFirestoreCommand } from "./firestore-handlers.js";
@@ -557,6 +558,14 @@ export class GcpClient implements PluginClient {
         return listers.listHealthChecks(ctx, accountId, p);
       case "ssl-certificate":
         return listers.listSslCertificates(ctx, accountId, p);
+      case "ssl-policy":
+        return listers.listSslPolicies(ctx, accountId, p);
+      case "certificate-manager-certificate":
+        return listers.listCertificateManagerCertificates(ctx, accountId, p);
+      case "ca-pool":
+        return listers.listCaPools(ctx, accountId, p);
+      case "certificate-authority":
+        return listers.listCertificateAuthorities(ctx, accountId, p);
       case "instance-group":
         return listers.listInstanceGroups(ctx, accountId, p);
       case "instance-template":
@@ -1110,6 +1119,12 @@ export class GcpClient implements PluginClient {
         const resource = await runPluginEffect(this.getResource(typeId, resourceId, accountId));
         if (typeId === "cloud-run-job") await updateCloudRunJob(this.sharedCtx, resource, fields);
         else await updateMemorystoreValkey(this.sharedCtx, resource, fields);
+        return runPluginEffect(this.getResource(typeId, resourceId, accountId));
+      }
+
+      if (typeId === "ssl-policy") {
+        const resource = await runPluginEffect(this.getResource(typeId, resourceId, accountId));
+        await updateSslPolicy(this.sharedCtx, resource, fields);
         return runPluginEffect(this.getResource(typeId, resourceId, accountId));
       }
 

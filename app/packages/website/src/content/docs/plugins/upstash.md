@@ -63,3 +63,7 @@ Incidents on [status.upstash.com](https://status.upstash.com) show on the matchi
 - TLS can't be turned off once it's on, and new databases always have it.
 - Changing a Redis database's read regions replaces the whole list. Read regions must be on the same cloud as the primary region.
 - Resources you can see through a team appear as long as your key can list them. You can't undo moving a resource to a team from here.
+
+## Quantum readiness
+
+Redis Database, Vector Index and Search Index hostnames are listed as endpoints in the quantum readiness inventory.

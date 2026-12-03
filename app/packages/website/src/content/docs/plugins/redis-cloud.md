@@ -78,3 +78,7 @@ Export to Terraform covers ACL rules, roles and users (passwords as variables), 
 - VPC peerings, Transit Gateways and Private Service Connect lists take a few seconds longer to load than the rest.
 - Active-Active subscriptions list their peerings. Their per-region Transit Gateway and Private Service Connect setup stays in the Redis Cloud console.
 - Redis Cloud allows 400 requests a minute per key.
+
+## Quantum readiness
+
+Database hostnames are listed as endpoints in the quantum readiness inventory.

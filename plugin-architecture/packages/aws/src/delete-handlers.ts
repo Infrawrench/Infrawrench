@@ -400,6 +400,28 @@ export async function deleteResource(
         CertificateArn: externalId,
       });
       break;
+    case "kms-key":
+      // KMS never deletes a key at once. The longest waiting period (30 days)
+      // leaves the most time to cancel from the console before anything
+      // encrypted under the key becomes unreadable.
+      await jsonCall(creds, "kms", "TrentService.ScheduleKeyDeletion", {
+        KeyId: externalId,
+        PendingWindowInDays: 30,
+      });
+      break;
+    case "ec2-key-pair":
+      await ec2Call(creds, "DeleteKeyPair", { KeyPairId: externalId });
+      break;
+    case "iam-server-certificate":
+      await queryPostCall(creds, "iam", "DeleteServerCertificate", "2010-05-08", {
+        ServerCertificateName: externalId,
+      });
+      break;
+    case "transfer-server":
+      await jsonCall(creds, "transfer", "TransferService.DeleteServer", {
+        ServerId: externalId,
+      });
+      break;
     case "waf-web-acl": {
       const webAclId = String(resource.resolvedOutputs["webAclId"] ?? "");
       // First get the WebACL to retrieve the LockToken

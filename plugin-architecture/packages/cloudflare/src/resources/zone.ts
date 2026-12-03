@@ -5,12 +5,26 @@ export const ZoneResourceType = rt({
   id: "zone",
   description: "A Cloudflare DNS zone (domain)",
   fields: [
-    f("name", "Domain"),
+    f("name", "Domain", { crypto: { role: "endpoint" } }),
     f("status", "Status", { showcase: true }),
     f("plan", "Plan", { showcase: true, required: false }),
     f("nameservers", "Nameservers", { required: false }),
     f("type", "Zone Type", { showcase: true, required: false }),
     f("paused", "Paused", { kind: "boolean", required: false }),
+    f("originTlsCompliance", "Origin Compliance Requirements", {
+      required: false,
+      editable: false,
+      description:
+        "Key agreement requirements for connections to the origin: pqh allows only hybrid post-quantum key agreement, fips only FIPS ones, none allows hybrid and classical",
+      // With no requirement Cloudflare offers the hybrid group next to
+      // classical ECDH and uses what the origin supports; `pqh` leaves only
+      // the hybrid. `fips` and the two together are not mapped: Cloudflare
+      // does not publish which groups they leave.
+      crypto: {
+        role: "kex-setting",
+        values: { none: ["X25519MLKEM768", "ECDH"], pqh: "X25519MLKEM768" },
+      },
+    }),
   ],
   outputs: [
     o("zoneId", "Zone ID"),

@@ -149,6 +149,7 @@ export * from "./domains/orphans";
 export * from "./domains/ownership";
 export * from "./domains/pages";
 export * from "./domains/paging-providers";
+export * from "./domains/crypto";
 export * from "./domains/posture";
 export * from "./domains/pr-checks";
 export * from "./domains/price-catalog";
@@ -316,6 +317,7 @@ import { OrphansApi } from "./domains/orphans";
 import { OwnershipApi } from "./domains/ownership";
 import { PagesApi } from "./domains/pages";
 import { PagingProvidersApi } from "./domains/paging-providers";
+import { CryptoApi } from "./domains/crypto";
 import { PostureApi } from "./domains/posture";
 import { PrChecksApi } from "./domains/pr-checks";
 import { PriceCatalogApi } from "./domains/price-catalog";
@@ -491,6 +493,7 @@ export const API_DEFINITIONS = {
   ownership: OwnershipApi,
   pages: PagesApi,
   "paging-providers": PagingProvidersApi,
+  crypto: CryptoApi,
   posture: PostureApi,
   "pr-checks": PrChecksApi,
   "price-catalog": PriceCatalogApi,

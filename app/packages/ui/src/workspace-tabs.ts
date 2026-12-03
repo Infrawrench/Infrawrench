@@ -62,6 +62,16 @@ export function postureTabTarget(): WorkspaceTabTarget {
 }
 
 /**
+ * Quantum readiness: where RSA and elliptic-curve cryptography is used across
+ * synced resources, held keys and probed endpoints. Single-instance like
+ * Posture; the filters are controls on the page, not part of the tab's
+ * identity.
+ */
+export function cryptoTabTarget(): WorkspaceTabTarget {
+  return { kind: "crypto" };
+}
+
+/**
  * Vulnerabilities: what the providers' own scanners found, joined to the
  * resources running the affected image. Single-instance like Posture; the
  * filters are controls on the page, not part of the tab's identity.

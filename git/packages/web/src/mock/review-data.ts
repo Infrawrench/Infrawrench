@@ -25,7 +25,7 @@ import type {
   TraceEntry,
   UserRef,
 } from "@infrawrench/git-contract";
-import { REVIEWER_KINDS } from "@infrawrench/git-contract";
+import { REVIEWER_KINDS, STATIC_CHECK_KINDS } from "@infrawrench/git-contract";
 import { LINT_NOTES, runsOf } from "./ci-data";
 import type { Mutable } from "./define";
 import { accessTo, currentUser, gitOf, type RepositoryRecord } from "./db";
@@ -892,7 +892,10 @@ export function presentFinding(
 
 // --- Settings and the viewer's T3 Code environments ------------------------
 
-const settings = new Map<string, Mutable<Omit<ReviewSettings, "availableReviewerKinds">>>();
+const settings = new Map<
+  string,
+  Mutable<Omit<ReviewSettings, "availableReviewerKinds" | "availableStaticChecks">>
+>();
 
 export function reviewSettingsOf(repo: RepositoryRecord) {
   let found = settings.get(repo.id);
@@ -903,6 +906,9 @@ export function reviewSettingsOf(repo: RepositoryRecord) {
       mustFixBlocksMerge: true,
       conflictsToAgent: true,
       ciFailuresToAgent: true,
+      staticChecks: [...STATIC_CHECK_KINDS],
+      staticCheckOptions: { crypto: { newClassicalSeverity: "should-fix" } },
+      reviewPointOptions: {},
     };
     settings.set(repo.id, found);
   }
@@ -912,6 +918,7 @@ export function reviewSettingsOf(repo: RepositoryRecord) {
 export const presentSettings = (repo: RepositoryRecord): ReviewSettings => ({
   ...reviewSettingsOf(repo),
   availableReviewerKinds: [...REVIEWER_KINDS],
+  availableStaticChecks: [...STATIC_CHECK_KINDS],
 });
 
 /**

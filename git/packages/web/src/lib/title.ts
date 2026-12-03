@@ -31,6 +31,7 @@ const SECTIONS: Record<string, string> = {
   ci: "CI",
   chat: "Chat",
   infrastructure: "Infrastructure",
+  cryptography: "Cryptography",
   settings: "Settings",
   branches: "Branches",
   tags: "Tags",

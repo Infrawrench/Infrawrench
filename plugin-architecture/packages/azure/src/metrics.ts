@@ -245,6 +245,21 @@ const METRICS_BY_TYPE: Record<string, MetricDescriptor[]> = {
     { name: "ComputeUnits", label: "Compute units" },
     { name: "CpuUtilization", label: "CPU" },
   ],
+  // https://learn.microsoft.com/azure/azure-monitor/reference/supported-metrics/microsoft-cdn-profiles-metrics
+  // (read 2026-12-03)
+  "azure-front-door": [
+    { name: "RequestCount", label: "Requests", agg: TOTAL },
+    { name: "OriginRequestCount", label: "Origin requests", agg: TOTAL },
+    { name: "TotalLatency", label: "Total latency" },
+    { name: "OriginLatency", label: "Origin latency" },
+    { name: "Percentage4XX", label: "4XX" },
+    { name: "Percentage5XX", label: "5XX" },
+    { name: "OriginHealthPercentage", label: "Origin health" },
+    { name: "ByteHitRatio", label: "Byte hit ratio" },
+    { name: "RequestSize", label: "Data in", agg: TOTAL },
+    { name: "ResponseSize", label: "Data out", agg: TOTAL },
+    { name: "WebApplicationFirewallRequestCount", label: "WAF requests", agg: TOTAL },
+  ],
   "azure-nat-gateway": [
     { name: "DatapathAvailability", label: "Datapath availability" },
     { name: "SNATConnectionCount", label: "SNAT connections", agg: TOTAL },

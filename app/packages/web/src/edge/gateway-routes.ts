@@ -111,6 +111,10 @@ const NODE_ROUTES: readonly RegExp[] = [
   // catalogs, size pickers, estimates, Terraform export), which the edge
   // registry only stubs. Saving, listing and the targets list stay on the edge.
   new RegExp(`${ORG}/migration-estimates/(preview|[^/]+/(result|terraform|scenario))$`),
+  // "Probe now" on a quantum readiness endpoint: a raw TCP connection for a
+  // TLS or SSH handshake. The inventory, the endpoint list and their edits
+  // are Postgres only and stay on the edge.
+  new RegExp(`${ORG}/crypto/endpoints/[^/]+/probe$`),
   // Resolving an .infraenv reads each resource output through its plugin
   // client. Describing it, the picker and the GitHub routes stay on the edge.
   new RegExp(`${ORG}/env-files/resolve$`),

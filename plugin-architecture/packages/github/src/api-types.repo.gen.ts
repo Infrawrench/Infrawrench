@@ -50,6 +50,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["repos/list-deploy-keys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/keys/{key_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["repos/delete-deploy-key"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -73,6 +105,19 @@ export interface components {
             active_caches_size_in_bytes: number;
             full_name: string;
         };
+        "deploy-key": {
+            added_by?: string | null;
+            created_at: string;
+            enabled?: boolean;
+            id: number;
+            key: string;
+            /** Format: date-time */
+            last_used?: string | null;
+            read_only: boolean;
+            title: string;
+            url: string;
+            verified: boolean;
+        };
     };
     responses: never;
     parameters: {
@@ -81,6 +126,7 @@ export interface components {
         "actions-cache-list-sort": "created_at" | "last_accessed_at" | "size_in_bytes";
         "cache-id": number;
         direction: "asc" | "desc";
+        "key-id": number;
         owner: string;
         page: number;
         "per-page": number;
@@ -152,6 +198,53 @@ export interface operations {
             header?: never;
             path: {
                 cache_id: components["parameters"]["cache-id"];
+                owner: components["parameters"]["owner"];
+                repo: components["parameters"]["repo"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    "repos/list-deploy-keys": {
+        parameters: {
+            query?: {
+                page?: components["parameters"]["page"];
+                per_page?: components["parameters"]["per-page"];
+            };
+            header?: never;
+            path: {
+                owner: components["parameters"]["owner"];
+                repo: components["parameters"]["repo"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    Link: components["headers"]["link"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["deploy-key"][];
+                };
+            };
+        };
+    };
+    "repos/delete-deploy-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key_id: components["parameters"]["key-id"];
                 owner: components["parameters"]["owner"];
                 repo: components["parameters"]["repo"];
             };

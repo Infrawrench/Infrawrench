@@ -1,0 +1,3 @@
+#!/bin/sh
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINzN8+w2XlAb3zURdJN7Kf31bnZ27xu37RdidCUZJG0q corpus-ed25519
+echo done

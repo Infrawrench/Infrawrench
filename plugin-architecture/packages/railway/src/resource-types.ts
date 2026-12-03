@@ -244,7 +244,11 @@ export const ServiceResourceType = rt({
     f("projectName", "Project Name", { ...ro, showcase: true }),
     f("createdAt", "Created", ro),
   ],
-  outputs: [o("serviceId", "Service ID"), o("url", "Public URL"), o("hostname", "Public Hostname")],
+  outputs: [
+    o("serviceId", "Service ID"),
+    o("url", "Public URL"),
+    o("hostname", "Public Hostname", { crypto: { role: "endpoint" } }),
+  ],
   dependsOn: [
     { fieldKey: "environmentId", targetTypeId: "environment", label: "in environment" },
     { fieldKey: "projectId", targetTypeId: "project", label: "in project" },
@@ -432,7 +436,7 @@ export const DomainResourceType = rt({
     f("projectId", "Project", ro),
     f("createdAt", "Created", { ...ro, showcase: true }),
   ],
-  outputs: [o("hostname", "Hostname"), o("url", "URL")],
+  outputs: [o("hostname", "Hostname", { crypto: { role: "endpoint" } }), o("url", "URL")],
   dependsOn: [
     {
       fieldKey: "serviceId",

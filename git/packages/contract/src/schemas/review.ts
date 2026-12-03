@@ -15,6 +15,7 @@ import { BranchKey, IsoDateTime, Oid, Page } from "./common";
 import { Diff, DiffStats, StatusState } from "./git";
 import { UserRef } from "./people";
 import { MergeMethod, RepositoryRef } from "./repository";
+import { isCiReviewer } from "../names";
 
 const BODY_LIMIT = 262_144;
 const Markdown = Schema.String.check(Schema.isMaxLength(BODY_LIMIT)).annotate({
@@ -37,13 +38,151 @@ export type VersionNumber = typeof VersionNumber.Type;
 // ---------------------------------------------------------------------------
 
 /** The reviewers the forge runs itself. */
-export const REVIEWER_KINDS = ["general", "security", "tests", "terraform", "intent"] as const;
+export const REVIEWER_KINDS = [
+  "general",
+  "security",
+  "tests",
+  "terraform",
+  "intent",
+  "crypto",
+] as const;
 export type ReviewerKind = (typeof REVIEWER_KINDS)[number];
+
+/** What a settings page says of something a repository switches on or off. */
+export interface ReviewKindInfo {
+  readonly label: string;
+  /** One line: what it looks at, and when it runs if not always. */
+  readonly description: string;
+  /** Whether a repository that has chosen nothing has it on. */
+  readonly onByDefault: boolean;
+}
+
+/** Each of the forge's reviewers as its settings page names it. A kind without an entry does not compile. */
+export const REVIEW_POINT_INFO: Readonly<Record<ReviewerKind, ReviewKindInfo>> = {
+  general: {
+    label: "General",
+    description: "Whether the change is correct, and whether its trace matches what was done",
+    onByDefault: true,
+  },
+  security: {
+    label: "Security",
+    description: "Whether the change is safe, and what it lets a caller reach",
+    onByDefault: false,
+  },
+  tests: {
+    label: "Tests",
+    description: "Whether the changed behaviour is tested, and whether those tests can fail",
+    onByDefault: false,
+  },
+  terraform: {
+    label: "Terraform",
+    description: "What the Terraform plan would do to infrastructure, when the branch has a plan",
+    onByDefault: false,
+  },
+  intent: {
+    label: "Intent",
+    description: "Whether the change does what the branch's description asks, when it has one",
+    onByDefault: false,
+  },
+  crypto: {
+    label: "Cryptography",
+    description:
+      "What the cryptography check's hits protect and how to migrate them, and uses it missed, when a version touches cryptography",
+    onByDefault: false,
+  },
+};
+
+/**
+ * The static checks the forge runs itself: no model and no spend, so they do
+ * not depend on review agents being on. Their findings carry the reviewer
+ * name `static:<kind>`.
+ */
+export const STATIC_CHECK_KINDS = ["crypto"] as const;
+export type StaticCheckKind = (typeof STATIC_CHECK_KINDS)[number];
+
+/** Each static check as its settings page names it. */
+export const STATIC_CHECK_INFO: Readonly<Record<StaticCheckKind, ReviewKindInfo>> = {
+  crypto: {
+    label: "Cryptography",
+    description: "Finds RSA and elliptic-curve cryptography that a version introduces",
+    onByDefault: true,
+  },
+};
+
+/** What a static check's findings are reported under: `static:<kind>`. */
+export const STATIC_REVIEWER_PREFIX = "static:";
+/** The reviewer name of a static check's findings. */
+export const staticReviewerName = (kind: StaticCheckKind): string =>
+  `${STATIC_REVIEWER_PREFIX}${kind}`;
+/** Whether a reviewer name is a static check's. The names are the forge's own: a report under one is refused. */
+export const isStaticReviewer = (reviewerKind: string): boolean =>
+  reviewerKind.startsWith(STATIC_REVIEWER_PREFIX);
+/** The static check a reviewer name is of, or null when it is not one this build knows. */
+export const staticCheckOf = (reviewerKind: string): StaticCheckKind | null => {
+  if (!isStaticReviewer(reviewerKind)) return null;
+  const kind = reviewerKind.slice(STATIC_REVIEWER_PREFIX.length);
+  return (STATIC_CHECK_KINDS as readonly string[]).includes(kind)
+    ? (kind as StaticCheckKind)
+    : null;
+};
+
+/** Where a finding came from, as a branch page groups them. */
+export const FINDING_SOURCES = ["static", "agents", "ci"] as const;
+export type FindingSource = (typeof FINDING_SOURCES)[number];
+export const FINDING_SOURCE_LABELS: Readonly<Record<FindingSource, string>> = {
+  static: "Static checks",
+  agents: "Review agents",
+  ci: "CI",
+};
+/** Which group a finding belongs to, by its reviewer's name. */
+export const findingSourceOf = (reviewerKind: string): FindingSource =>
+  isStaticReviewer(reviewerKind) ? "static" : isCiReviewer(reviewerKind) ? "ci" : "agents";
+
+/** The severities the `crypto` check can report what a version introduces at. */
+export const CRYPTO_CHECK_SEVERITIES = ["note", "should-fix", "must-fix"] as const;
+export type CryptoCheckSeverity = (typeof CRYPTO_CHECK_SEVERITIES)[number];
+export const DEFAULT_CRYPTO_CHECK_SEVERITY: CryptoCheckSeverity = "should-fix";
+
+/** The `crypto` static check's per-repository options. */
+export const CryptoCheckOptions = Schema.Struct({
+  newClassicalSeverity: Schema.optionalKey(
+    Schema.Literals(CRYPTO_CHECK_SEVERITIES).annotate({
+      description:
+        "The severity of a finding for RSA or elliptic-curve cryptography a version introduces. Default `should-fix`.",
+    }),
+  ),
+}).annotate({ identifier: "CryptoCheckOptions" });
+export type CryptoCheckOptions = typeof CryptoCheckOptions.Type;
+
+/** Each static check's options, by kind. A kind left out keeps its defaults. */
+export const StaticCheckOptions = Schema.Struct({
+  crypto: Schema.optionalKey(CryptoCheckOptions),
+}).annotate({ identifier: "StaticCheckOptions" });
+export type StaticCheckOptions = typeof StaticCheckOptions.Type;
+
+/** The `crypto` reviewer's per-repository options. */
+export const CryptoReviewOptions = Schema.Struct({
+  assessInventory: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        "Whether a finished scan of the default branch is followed by an AI assessment of what is new in the inventory, while review agents are on. Default true. Assess with AI on the Cryptography page works either way.",
+    }),
+  ),
+}).annotate({ identifier: "CryptoReviewOptions" });
+export type CryptoReviewOptions = typeof CryptoReviewOptions.Type;
+export const DEFAULT_CRYPTO_REVIEW_OPTIONS: Required<CryptoReviewOptions> = {
+  assessInventory: true,
+};
+
+const KindOptions = Schema.Record(Schema.String, Schema.Unknown);
+
+const StaticCheckName = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64));
+
 const ReviewerKindName = Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(64),
 ).annotate({
-  description: `A reviewer. The forge's own are ${REVIEWER_KINDS.map((kind) => `\`${kind}\``).join(", ")}; an agent that reports findings may name another. Names that start with \`ci:\` are Infrawrench CI's (\`ci:<pipeline>/<job>\`, a job's note commands) and are refused to a report.`,
+  description: `A reviewer. The forge's own are ${REVIEWER_KINDS.map((kind) => `\`${kind}\``).join(", ")}; an agent that reports findings may name another. Names that start with \`ci:\` are Infrawrench CI's (\`ci:<pipeline>/<job>\`, a job's note commands) and names that start with \`static:\` are the forge's static checks' (\`static:<check>\`); both are refused to a report.`,
 });
 
 export const ReviewSettings = Schema.Struct({
@@ -65,6 +204,20 @@ export const ReviewSettings = Schema.Struct({
   availableReviewerKinds: Schema.Array(Schema.String).annotate({
     description: "The reviewers this server can run.",
   }),
+  staticChecks: Schema.Array(Schema.String).annotate({
+    description:
+      "The static checks that run on each version of a branch page and on each push to the default branch. They use no model, so they do not depend on review agents being on. A repository that has chosen nothing has every check that is on by default.",
+  }),
+  availableStaticChecks: Schema.Array(Schema.String).annotate({
+    description: "The static checks this server can run.",
+  }),
+  staticCheckOptions: StaticCheckOptions.annotate({
+    description: "Each static check's options, with its defaults filled in.",
+  }),
+  reviewPointOptions: KindOptions.annotate({
+    description:
+      "Each reviewer's options, by kind, with its defaults filled in. A reviewer that takes none is left out. `crypto` takes `CryptoReviewOptions`.",
+  }),
 }).annotate({ identifier: "ReviewSettings" });
 export type ReviewSettings = typeof ReviewSettings.Type;
 
@@ -74,6 +227,18 @@ export const ReviewSettingsUpdate = Schema.Struct({
   mustFixBlocksMerge: Schema.optionalKey(Schema.Boolean),
   conflictsToAgent: Schema.optionalKey(Schema.Boolean),
   ciFailuresToAgent: Schema.optionalKey(Schema.Boolean),
+  staticChecks: Schema.optionalKey(Schema.Array(StaticCheckName).check(Schema.isMaxLength(16))),
+  staticCheckOptions: Schema.optionalKey(
+    StaticCheckOptions.annotate({
+      description: "Replaces the options of the checks it names; a check left out is untouched.",
+    }),
+  ),
+  reviewPointOptions: Schema.optionalKey(
+    KindOptions.annotate({
+      description:
+        "Replaces the options of the reviewers it names. 400 for a reviewer that takes none, or options its Schema refuses.",
+    }),
+  ),
 }).annotate({ identifier: "ReviewSettingsUpdate" });
 export type ReviewSettingsUpdate = typeof ReviewSettingsUpdate.Type;
 

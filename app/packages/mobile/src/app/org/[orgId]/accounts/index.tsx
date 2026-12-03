@@ -55,6 +55,11 @@ export default function AccountsScreen() {
           onPress={() => router.push(`/org/${orgId}/posture`)}
         />
         <Row
+          title="Quantum readiness"
+          subtitle="RSA and elliptic-curve cryptography in use"
+          onPress={() => router.push(`/org/${orgId}/crypto`)}
+        />
+        <Row
           title="Vulnerabilities"
           subtitle="Scanner findings, joined to what is running"
           onPress={() => router.push(`/org/${orgId}/vulnerabilities`)}

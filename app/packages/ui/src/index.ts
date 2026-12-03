@@ -476,6 +476,7 @@ export {
   changesTabTarget,
   expiringTabTarget,
   postureTabTarget,
+  cryptoTabTarget,
   vulnerabilitiesTabTarget,
   complianceTabTarget,
   accessReviewTabTarget,
@@ -1044,7 +1045,25 @@ export type {
 } from "@infrawrench/client-core";
 export { AccessReviewSection } from "./access-review/AccessReviewSection.js";
 export type { AccessReviewSectionProps } from "./access-review/AccessReviewSection.js";
+/**
+ * Quantum readiness: the shared panel and the client a host hands it. The
+ * wire types and the pure inventory come from `@infrawrench/client-core`.
+ */
+export { CryptoPanel } from "./crypto/CryptoPanel.js";
+export type { CryptoPanelProps } from "./crypto/CryptoPanel.js";
+export type {
+  CryptoClient,
+  CryptoEndpointsClient,
+  CryptoResourceRef,
+  CryptoSettingsClient,
+} from "./crypto/client.js";
+export { GitHubRepositoriesSection } from "./crypto/GitHubRepositoriesSection.js";
+export type {
+  CryptoCodeClient,
+  GitHubRepositoriesSectionProps,
+} from "./crypto/GitHubRepositoriesSection.js";
 export { PostureIcon } from "./components/icons/PostureIcon.js";
+export { QuantumIcon } from "./components/icons/QuantumIcon.js";
 export { VulnerabilitiesIcon } from "./components/icons/VulnerabilitiesIcon.js";
 export { ComplianceIcon } from "./components/icons/ComplianceIcon.js";
 export { AccessReviewIcon } from "./components/icons/AccessReviewIcon.js";

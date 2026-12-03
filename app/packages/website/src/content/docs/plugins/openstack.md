@@ -64,3 +64,7 @@ Opting in reads the token's roles from Keystone. Nova's default policy needs the
 - There's no cost data. OpenStack has no standard billing API (CloudKitty is optional and rarely exposed to projects).
 - You see what's in the project you signed in to. Shared and external networks from other projects are listed too, so you can use them as pools and attachment targets.
 - Servers need compute API microversion 2.47, available since the Pike release.
+
+## Quantum readiness
+
+Key pair public keys are read for the quantum readiness inventory.

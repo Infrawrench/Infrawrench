@@ -1,0 +1,6 @@
+from Crypto.PublicKey import DSA
+# key = DSA.generate(2048)
+def documented():
+    """Example:
+        key = DSA.generate(2048)
+    """

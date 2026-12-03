@@ -1,0 +1,2 @@
+<?php
+$pair = sodium_crypto_sign_keypair();

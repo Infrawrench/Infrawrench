@@ -42,6 +42,7 @@ const TYPES = [
   "azure-vnet",
   "azure-nsg",
   "azure-key-vault",
+  "azure-key-vault-key",
   "azure-container-registry",
   "azure-resource-group",
   "azure-container-instance",

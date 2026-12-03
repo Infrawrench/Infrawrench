@@ -670,6 +670,18 @@ describe("listECRRepositories / listSecretsManagerSecrets / listCloudFrontDistri
       <PriceClass>PriceClass_All</PriceClass>
       <Enabled>true</Enabled>
       <HttpVersion>http2</HttpVersion>
+      <Aliases>
+        <Quantity>2</Quantity>
+        <Items>
+          <CNAME>www.example.com</CNAME>
+          <CNAME>example.com</CNAME>
+        </Items>
+      </Aliases>
+      <ViewerCertificate>
+        <ACMCertificateArn>arn:aws:acm:us-east-1:123456789012:certificate/abc</ACMCertificateArn>
+        <SSLSupportMethod>sni-only</SSLSupportMethod>
+        <MinimumProtocolVersion>TLSv1.2_2021</MinimumProtocolVersion>
+      </ViewerCertificate>
       <Origins>
         <Quantity>2</Quantity>
         <Items>
@@ -737,6 +749,8 @@ describe("listECRRepositories / listSecretsManagerSecrets / listCloudFrontDistri
         "my-assets.s3.us-east-1.amazonaws.com, api-lb-1234567890.us-east-1.elb.amazonaws.com",
       // Only the S3 origin yields a bucket name; the ELB origin drops out.
       originBucketNames: "my-assets",
+      aliases: "www.example.com, example.com",
+      minimumProtocolVersion: "TLSv1.2_2021",
     });
     expect(first.resolvedOutputs.distributionArn).toBe(
       "arn:aws:cloudfront::123456789012:distribution/E1AAAAAAAAAAAA",
@@ -750,6 +764,9 @@ describe("listECRRepositories / listSecretsManagerSecrets / listCloudFrontDistri
     // A lone <Origin> parses to a bare object rather than an array.
     expect(second.fields.originDomains).toBe("legacy-bucket.s3.amazonaws.com");
     expect(second.fields.originBucketNames).toBe("legacy-bucket");
+    // No alternate names and the default certificate: both read as empty.
+    expect(second.fields.aliases).toBe("");
+    expect(second.fields.minimumProtocolVersion).toBe("");
   });
 
   it("cloudfront returns nothing when the account has no distributions", async () => {

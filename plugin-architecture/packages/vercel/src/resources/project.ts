@@ -25,7 +25,11 @@ export const VercelProjectResourceType = rt({
     f("installCommand", "Install Command", { required: false }),
     f("devCommand", "Development Command", { required: false }),
     f("outputDirectory", "Output Directory", { required: false }),
-    f("productionUrl", "Production URL", { required: false, editable: false }),
+    f("productionUrl", "Production URL", {
+      required: false,
+      editable: false,
+      crypto: { role: "endpoint" },
+    }),
     f("gitRepo", "Git Repository", { required: false, editable: false }),
     f("ownerId", "Owner", { required: false, editable: false }),
     f("createdAt", "Created At", { showcase: true, required: false, editable: false }),

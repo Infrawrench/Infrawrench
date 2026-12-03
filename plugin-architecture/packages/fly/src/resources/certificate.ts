@@ -23,7 +23,7 @@ export const CertificateResourceType = rt({
     f("dnsProvider", "DNS Provider", { required: false }),
     f("validationErrors", "Validation Errors", { required: false }),
   ],
-  outputs: [o("hostname", "Hostname")],
+  outputs: [o("hostname", "Hostname", { crypto: { role: "endpoint" } })],
   dependsOn: [{ fieldKey: "appName", targetTypeId: "app", label: "in app" }],
   expiryFields: [
     { fieldKey: "expires", from: "expiry", kind: "tls-cert", label: "Certificate expires" },
