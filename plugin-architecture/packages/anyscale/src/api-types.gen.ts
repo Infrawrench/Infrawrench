@@ -617,6 +617,7 @@ export interface components {
             } | null;
             required_resources?: components["schemas"]["PhysicalResources"] | null;
             resources?: components["schemas"]["Resources"] | null;
+            warm_pool?: string | null;
         };
         /** @enum {string} */
         ComputeStack: "VM" | "K8S" | "KUBERAY";
@@ -1151,6 +1152,7 @@ export interface components {
             instance_type?: string | null;
             name: string;
             required_resources?: components["schemas"]["PhysicalResources"] | null;
+            warm_pool?: string | null;
         };
         HTTPValidationError: {
             detail?: components["schemas"]["ValidationError"][];
@@ -1857,6 +1859,7 @@ export interface components {
             resources?: components["schemas"]["Resources"] | null;
             /** @default false */
             use_spot?: boolean;
+            warm_pool?: string | null;
         };
         /** @enum {string} */
         WorkloadSource: "EXTERNAL" | "PLATFORM";
