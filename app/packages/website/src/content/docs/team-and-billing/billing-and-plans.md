@@ -73,7 +73,7 @@ To buy slots:
 
 1. Go to **Settings > Billing > Prepaid capacity**.
 2. Choose how many slots you want.
-3. Pay once.
+3. Pay once. If you have a promotion code, enter it on the payment page.
 
 The seats appear as soon as the payment is confirmed, and you get an invoice like any other charge.
 

@@ -401,6 +401,7 @@ describe("Billing routes", () => {
           // `payment`, not `subscription`: a slot is bought outright.
           mode: "payment",
           invoice_creation: { enabled: true },
+          allow_promotion_codes: true,
           metadata: { organizationId: "org-1", kind: "capacity_slot" },
           // Mirrored so charge.refunded can find the purchase.
           payment_intent_data: { metadata: { organizationId: "org-1", kind: "capacity_slot" } },

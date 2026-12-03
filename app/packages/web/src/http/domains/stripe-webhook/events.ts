@@ -35,7 +35,8 @@ import {
 /**
  * Grant the seats a settled capacity-slot payment bought.
  *
- * Only ever called for a session whose `payment_status` is `paid`. Seat quantity
+ * Only ever called for a session whose `payment_status` is `paid` (or
+ * `no_payment_required`, when a promotion code covered all of it). Seat quantity
  * is read back from the settled line items rather than the metadata we set at
  * creation time, because Checkout lets the buyer adjust it: trusting our own
  * number would grant what we offered instead of what they paid for.
@@ -89,8 +90,10 @@ function isPaidCapacitySlotSession(session: Stripe.Checkout.Session): boolean {
     session.mode === "payment" &&
     session.metadata?.["kind"] === "capacity_slot" &&
     // Delayed payment methods report `completed` while still unpaid; the seats
-    // wait for `async_payment_succeeded`, which lands here with this set.
-    session.payment_status === "paid"
+    // wait for `async_payment_succeeded`, which lands here with this set. A
+    // promotion code that covers the whole amount settles with nothing to pay,
+    // and those seats were bought too.
+    (session.payment_status === "paid" || session.payment_status === "no_payment_required")
   );
 }
 
