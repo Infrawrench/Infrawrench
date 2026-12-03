@@ -1856,7 +1856,7 @@ export interface components {
          * @default unknown
          * @enum {string}
          */
-        ConversationInitiationSource: "unknown" | "android_sdk" | "node_js_sdk" | "react_native_sdk" | "react_sdk" | "js_sdk" | "python_sdk" | "widget" | "sip_trunk" | "twilio" | "exotel" | "genesys" | "avaya" | "audiocodes" | "swift_sdk" | "whatsapp" | "twilio_sms" | "flutter_sdk" | "unity_sdk" | "zendesk_integration" | "slack_integration" | "telegram_integration" | "intercom_integration" | "freshdesk_integration" | "plain_integration" | "salesforce_integration" | "template_preview" | "genesys_bot_connector" | "subagent_tool" | "agent_messages_api" | "websocket_api";
+        ConversationInitiationSource: "unknown" | "android_sdk" | "node_js_sdk" | "react_native_sdk" | "react_sdk" | "js_sdk" | "python_sdk" | "dotnet_sdk" | "go_sdk" | "java_sdk" | "php_sdk" | "ruby_sdk" | "rust_sdk" | "widget" | "sip_trunk" | "twilio" | "exotel" | "genesys" | "avaya" | "audiocodes" | "swift_sdk" | "whatsapp" | "twilio_sms" | "flutter_sdk" | "unity_sdk" | "zendesk_integration" | "slack_integration" | "telegram_integration" | "intercom_integration" | "freshdesk_integration" | "plain_integration" | "salesforce_integration" | "template_preview" | "genesys_bot_connector" | "subagent_tool" | "agent_messages_api" | "websocket_api";
         /** @enum {string} */
         ConversationProduct: "agents" | "speech_engine";
         ConversationSentimentAnalysis: {
@@ -4833,7 +4833,7 @@ export interface components {
             clone_strength?: number;
             /** @default true */
             enable_phoneme_tags?: boolean;
-            /** @default true */
+            /** @default false */
             expressive_mode?: boolean;
             model_id?: string;
             /**
@@ -4863,7 +4863,7 @@ export interface components {
             clone_strength?: number;
             /** @default true */
             enable_phoneme_tags?: boolean;
-            /** @default true */
+            /** @default false */
             expressive_mode?: boolean;
             /** @default eleven_v4_turbo */
             model_id?: components["schemas"]["TTSConversationalModel"];
