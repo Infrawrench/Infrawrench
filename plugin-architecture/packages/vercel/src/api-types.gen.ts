@@ -1654,6 +1654,7 @@ export interface operations {
             query?: {
                 app?: string;
                 branch?: string;
+                creators?: string;
                 from?: number;
                 limit?: number;
                 projectId?: string;
@@ -1710,6 +1711,7 @@ export interface operations {
                                 email?: string;
                                 githubLogin?: string;
                                 gitlabLogin?: string;
+                                name?: string;
                                 /** @enum {string} */
                                 type?: "app" | "integration" | "project" | "system" | "user";
                                 uid: string;
@@ -1724,6 +1726,8 @@ export interface operations {
                             errorCode?: string;
                             errorMessage?: string | null;
                             expiration?: number;
+                            gitSource?: gitSource_1f7a7018;
+                            id: string;
                             inspectorUrl: string | null;
                             /** @enum {boolean|null} */
                             isRollbackCandidate?: false | true | null;
@@ -1738,6 +1742,7 @@ export interface operations {
                             name: string;
                             /** @enum {string} */
                             oomReport?: "out-of-memory";
+                            ownerId: string;
                             passiveConnectConfigurationId?: string;
                             platform?: {
                                 creator: {
@@ -1833,6 +1838,12 @@ export interface operations {
                             state?: "BLOCKED" | "BUILDING" | "CANCELED" | "DELETED" | "ERROR" | "INITIALIZING" | "QUEUED" | "READY";
                             /** @enum {string|null} */
                             target?: "production" | "staging" | null;
+                            team: {
+                                avatar?: string;
+                                id: string;
+                                name: string;
+                                slug: string;
+                            };
                             /** @enum {string} */
                             type: "LAMBDAS";
                             uid: string;
@@ -3271,7 +3282,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Shared_6ff773f3;
+                    "application/json": Shared_0bc25a5a;
                 };
             };
         };
@@ -3413,7 +3424,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Shared_d6653233 | Shared_6ff773f3;
+                    "application/json": Shared_d6653233 | Shared_0bc25a5a;
                 };
             };
         };
@@ -3467,7 +3478,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Shared_d6653233 | Shared_6ff773f3 | {
+                    "application/json": Shared_d6653233 | Shared_0bc25a5a | {
                         alias?: string[];
                         /** @enum {boolean} */
                         aliasAssigned: false | true;
@@ -3499,6 +3510,7 @@ export interface operations {
                         createdAt: number;
                         creator: {
                             avatar?: string;
+                            name?: string;
                             /** @enum {string} */
                             type?: "app" | "integration" | "project" | "system" | "user";
                             uid: string;
@@ -3599,8 +3611,6 @@ export interface operations {
                             name: string;
                             slug: string;
                         };
-                        /** @enum {boolean} */
-                        ttyBuildLogs?: false | true;
                         /** @enum {string} */
                         type: "LAMBDAS";
                         undeletedAt?: number;
@@ -5096,6 +5106,575 @@ type Shared_01d701ac = {
         id: string;
     };
 };
+type Shared_0bc25a5a = {
+    alias?: string[];
+    /** @enum {boolean} */
+    aliasAssigned: false | true;
+    aliasAssignedAt?: (number | (false | true)) | null;
+    aliasError?: {
+        code: string;
+        message: string;
+    } | null;
+    aliasFinal?: string | null;
+    aliasWarning?: {
+        action?: string;
+        code: string;
+        link?: string;
+        message: string;
+    } | null;
+    /** @enum {boolean} */
+    alwaysRefuseToBuild?: false | true;
+    atproto?: {
+        /** @enum {boolean} */
+        enabled: false;
+    } | {
+        /** @enum {boolean} */
+        enabled: true;
+        subscription: {
+            collections: string[];
+            dids?: string[];
+            kinds?: ("account" | "commit" | "identity" | "sync")[];
+            path: string;
+        };
+    };
+    attribution?: attribution_bf8d6821;
+    /** @enum {boolean} */
+    autoAssignCustomDomains?: false | true;
+    automaticAliases?: string[];
+    bootedAt: number;
+    build: {
+        env: string[];
+    };
+    buildArtifactUrls?: string[];
+    buildContainerFinishedAt?: number;
+    buildErrorAt?: number;
+    buildingAt: number;
+    builds?: {
+        config?: {
+            [key: string]: unknown;
+        };
+        src?: string;
+        use: string;
+    }[];
+    /** @enum {boolean} */
+    buildSkipped: false | true;
+    canceledAt?: number;
+    checks?: {
+        "deployment-alias": {
+            completedAt?: number;
+            startedAt: number;
+            /** @enum {string} */
+            state: "failed" | "pending" | "succeeded";
+        };
+    };
+    /** @enum {string} */
+    checksConclusion?: "canceled" | "failed" | "skipped" | "succeeded";
+    /** @enum {string} */
+    checksState?: "completed" | "registered" | "running";
+    config?: {
+        /** @enum {string} */
+        functionMemoryType: "performance" | "performance_xl" | "standard" | "standard_legacy";
+        functionTimeout: number | null;
+        /** @enum {string} */
+        functionType: "fluid" | "standard";
+        /** @enum {boolean} */
+        isUsingActiveCPU?: false | true;
+        resourceConfig?: {
+            buildMachine?: {
+                /** @enum {string|null} */
+                purchaseType?: "14cpu-28gb" | "basic" | "enhanced" | "standard" | "turbo" | null;
+            };
+            buildQueue?: {
+                /** @enum {string} */
+                configuration?: "SKIP_NAMESPACE_QUEUE" | "WAIT_FOR_NAMESPACE_QUEUE";
+            };
+            /** @enum {string} */
+            elasticConcurrency?: "PROJECT_SETTING" | "SKIP_QUEUE" | "TEAM_SETTING";
+        };
+        secureComputeFallbackRegion: string | null;
+        secureComputePrimaryRegion: string | null;
+        version?: number;
+    };
+    /** @enum {boolean} */
+    connectBuildsEnabled?: false | true;
+    connectConfigurationId?: string;
+    createdAt: number;
+    createdIn: string;
+    creator: {
+        avatar?: string;
+        name?: string;
+        /** @enum {string} */
+        type?: "app" | "integration" | "project" | "system" | "user";
+        uid: string;
+        username?: string;
+    };
+    crons?: {
+        path: string;
+        schedule: string;
+    }[];
+    customEnvironment?: customEnvironment_91169565;
+    defaultRoute?: string;
+    deletedAt?: number | null;
+    duration: {
+        endTime?: number;
+        endTimeCapped?: number;
+        startTime?: number;
+        timeForBilling?: number;
+        timeToContainerExit?: number;
+        timeToContainerExitCapped?: number;
+        timeToReady?: number;
+    };
+    env: string[];
+    errorCode?: string;
+    errorLink?: string;
+    errorMessage?: string | null;
+    errorStep?: string;
+    flags?: {
+        definitions: {
+            [key: string]: {
+                description?: string;
+                options?: {
+                    label?: string;
+                    value: components["schemas"]["FlagJSONValue"];
+                }[];
+                url?: string;
+            };
+        };
+    } | Record<string, never>[];
+    functions?: Shared_3bb379c3 | null;
+    gitRepo?: ({
+        defaultBranch: string;
+        name: string;
+        namespace: string;
+        /** @enum {string} */
+        ownerType: "team" | "user";
+        path: string;
+        /** @enum {boolean} */
+        private: false | true;
+        projectId: number;
+        /** @enum {string} */
+        type: "gitlab";
+        url: string;
+    } | {
+        defaultBranch: string;
+        name: string;
+        org: string;
+        /** @enum {string} */
+        ownerType: "team" | "user";
+        path: string;
+        /** @enum {boolean} */
+        private: false | true;
+        repo: string;
+        repoId: number;
+        repoOwnerId: number;
+        /** @enum {string} */
+        type: "github";
+    } | {
+        defaultBranch: string;
+        name: string;
+        owner: string;
+        /** @enum {string} */
+        ownerType: "team" | "user";
+        path: string;
+        /** @enum {boolean} */
+        private: false | true;
+        repoUuid: string;
+        slug: string;
+        /** @enum {string} */
+        type: "bitbucket";
+        workspaceUuid: string;
+    } | {
+        defaultBranch: string;
+        name: string;
+        org: string;
+        /** @enum {string} */
+        ownerType: "team" | "user";
+        path: string;
+        /** @enum {boolean} */
+        private: false | true;
+        repo: string;
+        /** @enum {string} */
+        type: "vercel";
+    } | {
+        defaultBranch: string;
+        name: string;
+        owner: string;
+        /** @enum {string} */
+        ownerType: "team" | "user";
+        path: string;
+        /** @enum {boolean} */
+        private: false | true;
+        repo: string;
+        repoId: string;
+        /** @enum {string} */
+        type: "cursor-origin";
+    }) | null;
+    gitSource?: gitSource_1f7a7018;
+    id: string;
+    images?: {
+        /** @enum {string} */
+        contentDispositionType?: "attachment" | "inline";
+        contentSecurityPolicy?: string;
+        /** @enum {boolean} */
+        dangerouslyAllowSVG?: false | true;
+        domains?: string[];
+        formats?: ("image/avif" | "image/webp")[];
+        localPatterns?: {
+            pathname?: string;
+            search?: string;
+        }[];
+        minimumCacheTTL?: number;
+        qualities?: number[];
+        remotePatterns?: {
+            hostname: string;
+            pathname?: string;
+            port?: string;
+            /** @enum {string} */
+            protocol?: "http" | "https";
+            search?: string;
+        }[];
+        sizes?: number[];
+    };
+    initReadyAt?: number;
+    inspectorUrl: string | null;
+    integrations?: {
+        claimedAt?: number;
+        completedAt?: number;
+        skippedAt?: number;
+        skippedBy?: string;
+        startedAt: number;
+        /** @enum {string} */
+        status: "error" | "pending" | "ready" | "skipped" | "timeout";
+    };
+    /** @enum {boolean} */
+    isFirstBranchDeployment?: false | true;
+    /** @enum {boolean} */
+    isInConcurrentBuildsQueue: false | true;
+    /** @enum {boolean} */
+    isInstantStatic?: false | true;
+    /** @enum {boolean} */
+    isInSystemBuildsQueue: false | true;
+    lambdas?: {
+        createdAt?: number;
+        entrypoint?: string | null;
+        id: string;
+        output: {
+            functionName: string;
+            path: string;
+        }[];
+        /** @enum {string} */
+        readyState?: "BUILDING" | "ERROR" | "INITIALIZING" | "READY";
+        readyStateAt?: number;
+    }[];
+    manualProvisioning?: {
+        completedAt?: number;
+        /** @enum {string} */
+        state: "COMPLETE" | "PENDING" | "TIMEOUT";
+    };
+    meta: {
+        [key: string]: string;
+    };
+    microfrontends?: {
+        defaultAppProjectName: string;
+        defaultRoute?: string;
+        groupIds: string[];
+        /** @enum {boolean} */
+        isDefaultApp?: false;
+    } | {
+        defaultAppProjectName: string;
+        defaultRoute?: string;
+        groupIds: string[];
+        /** @enum {boolean} */
+        isDefaultApp: true;
+        /** @enum {string} */
+        mfeConfigUploadState?: "no_config" | "success" | "waiting_on_build";
+    };
+    monorepoManager?: string | null;
+    name: string;
+    /** @enum {string} */
+    nodeVersion?: "10.x" | "12.x" | "14.x" | "16.x" | "18.x" | "20.x" | "22.x" | "24.x" | "26.x" | "8.10.x";
+    oidcTokenClaims?: {
+        aud: string;
+        custom_environment_id?: string;
+        deployment_id?: string;
+        environment: string;
+        iss: string;
+        mfe_group_ids?: string[];
+        owner: string;
+        owner_id: string;
+        plan?: string;
+        project: string;
+        project_id: string;
+        scope: string;
+        sub: string;
+    };
+    /** @enum {string} */
+    oomReport?: "out-of-memory";
+    originCacheRegion?: string;
+    ownerId: string;
+    passiveConnectConfigurationId?: string;
+    passiveRegions?: string[];
+    /** @enum {string} */
+    plan: "enterprise" | "hobby" | "pro";
+    platform?: {
+        creator: {
+            avatar?: string;
+            name: string;
+        };
+        meta?: {
+            [key: string]: string;
+        };
+        origin: {
+            /** @enum {string} */
+            type: "id" | "url";
+            value: string;
+        };
+        source: {
+            name: string;
+        };
+    };
+    /** @enum {boolean} */
+    prebuilt?: false | true;
+    /** @enum {boolean} */
+    previewCommentsEnabled?: false | true;
+    project?: {
+        framework?: string | null;
+        id: string;
+        name: string;
+    };
+    projectId: string;
+    projectSettings: {
+        buildCommand?: string | null;
+        commandForIgnoringBuildStep?: string | null;
+        devCommand?: string | null;
+        /** @enum {string|null} */
+        framework?: framework_e0d84aa3;
+        installCommand?: string | null;
+        /** @enum {string} */
+        nodeVersion?: "10.x" | "12.x" | "14.x" | "16.x" | "18.x" | "20.x" | "22.x" | "24.x" | "26.x" | "8.10.x";
+        outputDirectory?: string | null;
+        speedInsights?: {
+            canceledAt?: number;
+            dataReceivedAt?: number;
+            disabledAt?: number;
+            enabledAt?: number;
+            /** @enum {boolean} */
+            hasData?: false | true;
+            id: string;
+            paidAt?: number;
+        };
+        vercelFlags?: {
+            enabledAt?: number;
+        };
+        webAnalytics?: {
+            canceledAt?: number;
+            disabledAt?: number;
+            enabledAt?: number;
+            /** @enum {boolean} */
+            hasData?: true;
+            id: string;
+        };
+    };
+    /** @enum {boolean} */
+    public: false | true;
+    ready?: number;
+    /** @enum {string} */
+    readyState: "BLOCKED" | "BUILDING" | "CANCELED" | "ERROR" | "INITIALIZING" | "QUEUED" | "READY";
+    readyStateReason?: string;
+    /** @enum {string} */
+    readySubstate?: "PROMOTED" | "ROLLING" | "STAGED";
+    regions: string[];
+    resourceConfig?: {
+        buildMachine?: {
+            cores?: number;
+            /** @enum {string} */
+            defaultPurchaseType?: "basic" | "enhanced" | "none" | "standard";
+            /** @enum {string} */
+            machineSelectionType: "elastic";
+            memory?: number;
+            /** @enum {string} */
+            purchaseType?: "14cpu-28gb" | "basic" | "enhanced" | "standard" | "turbo";
+            /** @enum {string} */
+            selectionSource?: "deployment-override" | "elastic-algorithm" | "plan-default" | "project-setting" | "team-entitlement" | "team-setting";
+        } | {
+            cores?: number;
+            /** @enum {string} */
+            defaultPurchaseType?: "basic" | "enhanced" | "none" | "standard";
+            /** @enum {string} */
+            machineSelectionType?: "fixed";
+            memory?: number;
+            /** @enum {string} */
+            purchaseType?: "basic" | "enhanced" | "standard" | "turbo";
+            /** @enum {string} */
+            selectionSource?: "deployment-override" | "elastic-algorithm" | "plan-default" | "project-setting" | "team-entitlement" | "team-setting";
+        };
+    };
+    routes: (Shared_5eeb1942 | {
+        dest?: string;
+        /** @enum {string} */
+        handle: "error" | "filesystem" | "hit" | "miss" | "resource" | "rewrite";
+        src?: string;
+        status?: number;
+    } | {
+        /** @enum {boolean} */
+        continue: false | true;
+        /** @enum {number} */
+        middleware: 0;
+        src: string;
+    })[] | null;
+    seatBlock?: {
+        /** @enum {string} */
+        blockCode: "COMMIT_AUTHOR_REQUIRED" | "TEAM_ACCESS_REQUIRED";
+        /** @enum {string} */
+        gitProvider?: "bitbucket" | "github" | "gitlab";
+        gitUserId?: string | number;
+        /** @enum {boolean} */
+        isVerified?: false | true;
+        userId?: string;
+    };
+    services?: ({
+        buildCommand?: string;
+        builder: builder_646f0165;
+        entrypoint?: string;
+        env?: {
+            [key: string]: {
+                service: string;
+                /** @enum {string} */
+                type: "service-ref";
+            };
+        };
+        framework?: string;
+        group?: string;
+        handlerFunction?: string;
+        installCommand?: string;
+        name: string;
+        preDeployCommand?: string;
+        routePrefix?: string;
+        /** @enum {string} */
+        routePrefixSource?: "configured" | "generated";
+        runtime?: string;
+        schedule?: string | string[];
+        /** @enum {string} */
+        schema: "experimentalServices";
+        subdomain?: string;
+        topics?: string[] | {
+            initialDelaySeconds?: number;
+            retryAfterSeconds?: number;
+            topic: string;
+        }[];
+        /** @enum {string} */
+        trigger?: "queue" | "schedule" | "workflow";
+        /** @enum {string} */
+        type: "cron" | "job" | "web" | "worker";
+        workspace: string;
+    } | {
+        bindings?: {
+            env: string;
+            /** @enum {string} */
+            format: "url";
+            service: string;
+            /** @enum {string} */
+            type?: "service";
+        }[];
+        buildCommand?: string;
+        builder: builder_646f0165;
+        /** @enum {boolean} */
+        cleanUrls?: false | true;
+        command?: string[];
+        devCommand?: string;
+        entrypoint?: string;
+        framework?: string;
+        functions?: Shared_3bb379c3;
+        headers?: {
+            has?: (Shared_3f9673f7)[];
+            headers: {
+                key: string;
+                value: string;
+            }[];
+            missing?: (Shared_3f9673f7)[];
+            source: string;
+        }[];
+        ignoreCommand?: string;
+        image?: string;
+        installCommand?: string;
+        name: string;
+        outputDirectory?: string;
+        proxy?: {
+            entrypoint: string;
+            matcher?: string | string[];
+        };
+        redirects?: {
+            destination: string;
+            env?: string[];
+            has?: (Shared_3f9673f7)[];
+            missing?: (Shared_3f9673f7)[];
+            /** @enum {boolean} */
+            permanent?: false | true;
+            source: string;
+            statusCode?: number;
+        }[];
+        rewrites?: {
+            destination: string | {
+                path?: string;
+                service: string;
+                /** @enum {string} */
+                type?: "service";
+            };
+            env?: string[];
+            has?: (Shared_3f9673f7)[];
+            missing?: (Shared_3f9673f7)[];
+            /** @enum {boolean} */
+            respectOriginCacheControl?: false | true;
+            source: string;
+            statusCode?: number;
+            transforms?: {
+                args: string;
+                env?: string[];
+                /** @enum {boolean} */
+                fallback?: false | true;
+                /** @enum {string} */
+                op: "set";
+                /** @enum {string} */
+                type: "request.path";
+            }[];
+        }[];
+        root: string;
+        routes?: (Shared_5eeb1942 | {
+            dest?: string;
+            /** @enum {string} */
+            handle: "error" | "filesystem" | "hit" | "miss" | "resource" | "rewrite";
+            src?: string;
+            status?: number;
+        })[];
+        runtime?: string;
+        /** @enum {string} */
+        schema: "experimentalServicesV2";
+        /** @enum {boolean} */
+        trailingSlash?: false | true;
+    })[];
+    /** @enum {boolean} */
+    softDeletedByRetention?: false | true;
+    /** @enum {string} */
+    source?: "api-trigger-git-deploy" | "cli" | "clone/repo" | "drop" | "git" | "git-deploy-hook" | "import" | "import/repo" | "redeploy" | "v0-web";
+    /** @enum {string} */
+    status: "BLOCKED" | "BUILDING" | "CANCELED" | "ERROR" | "INITIALIZING" | "QUEUED" | "READY";
+    /** @enum {string|null} */
+    target?: "production" | "staging" | null;
+    team?: {
+        avatar?: string;
+        id: string;
+        name: string;
+        slug: string;
+    };
+    /** @enum {string} */
+    type: "LAMBDAS";
+    undeletedAt?: number;
+    url: string;
+    userAliases?: string[];
+    userConfiguredDeploymentId?: string;
+    /** @enum {number} */
+    version: 2;
+};
 type Shared_10a8184a = {
     comment?: string;
     configurationId?: string | null;
@@ -5700,576 +6279,6 @@ type Shared_63ac3c2f = {
     userId?: string;
     /** @enum {boolean} */
     withCache?: false | true;
-};
-type Shared_6ff773f3 = {
-    alias?: string[];
-    /** @enum {boolean} */
-    aliasAssigned: false | true;
-    aliasAssignedAt?: (number | (false | true)) | null;
-    aliasError?: {
-        code: string;
-        message: string;
-    } | null;
-    aliasFinal?: string | null;
-    aliasWarning?: {
-        action?: string;
-        code: string;
-        link?: string;
-        message: string;
-    } | null;
-    /** @enum {boolean} */
-    alwaysRefuseToBuild?: false | true;
-    atproto?: {
-        /** @enum {boolean} */
-        enabled: false;
-    } | {
-        /** @enum {boolean} */
-        enabled: true;
-        subscription: {
-            collections: string[];
-            dids?: string[];
-            kinds?: ("account" | "commit" | "identity" | "sync")[];
-            path: string;
-        };
-    };
-    attribution?: attribution_bf8d6821;
-    /** @enum {boolean} */
-    autoAssignCustomDomains?: false | true;
-    automaticAliases?: string[];
-    bootedAt: number;
-    build: {
-        env: string[];
-    };
-    buildArtifactUrls?: string[];
-    buildContainerFinishedAt?: number;
-    buildErrorAt?: number;
-    buildingAt: number;
-    builds?: {
-        config?: {
-            [key: string]: unknown;
-        };
-        src?: string;
-        use: string;
-    }[];
-    /** @enum {boolean} */
-    buildSkipped: false | true;
-    canceledAt?: number;
-    checks?: {
-        "deployment-alias": {
-            completedAt?: number;
-            startedAt: number;
-            /** @enum {string} */
-            state: "failed" | "pending" | "succeeded";
-        };
-    };
-    /** @enum {string} */
-    checksConclusion?: "canceled" | "failed" | "skipped" | "succeeded";
-    /** @enum {string} */
-    checksState?: "completed" | "registered" | "running";
-    config?: {
-        /** @enum {string} */
-        functionMemoryType: "performance" | "performance_xl" | "standard" | "standard_legacy";
-        functionTimeout: number | null;
-        /** @enum {string} */
-        functionType: "fluid" | "standard";
-        /** @enum {boolean} */
-        isUsingActiveCPU?: false | true;
-        resourceConfig?: {
-            buildMachine?: {
-                /** @enum {string|null} */
-                purchaseType?: "14cpu-28gb" | "basic" | "enhanced" | "standard" | "turbo" | null;
-            };
-            buildQueue?: {
-                /** @enum {string} */
-                configuration?: "SKIP_NAMESPACE_QUEUE" | "WAIT_FOR_NAMESPACE_QUEUE";
-            };
-            /** @enum {string} */
-            elasticConcurrency?: "PROJECT_SETTING" | "SKIP_QUEUE" | "TEAM_SETTING";
-        };
-        secureComputeFallbackRegion: string | null;
-        secureComputePrimaryRegion: string | null;
-        version?: number;
-    };
-    /** @enum {boolean} */
-    connectBuildsEnabled?: false | true;
-    connectConfigurationId?: string;
-    createdAt: number;
-    createdIn: string;
-    creator: {
-        avatar?: string;
-        /** @enum {string} */
-        type?: "app" | "integration" | "project" | "system" | "user";
-        uid: string;
-        username?: string;
-    };
-    crons?: {
-        path: string;
-        schedule: string;
-    }[];
-    customEnvironment?: customEnvironment_91169565;
-    defaultRoute?: string;
-    deletedAt?: number | null;
-    duration: {
-        endTime?: number;
-        endTimeCapped?: number;
-        startTime?: number;
-        timeForBilling?: number;
-        timeToContainerExit?: number;
-        timeToContainerExitCapped?: number;
-        timeToReady?: number;
-    };
-    env: string[];
-    errorCode?: string;
-    errorLink?: string;
-    errorMessage?: string | null;
-    errorStep?: string;
-    flags?: {
-        definitions: {
-            [key: string]: {
-                description?: string;
-                options?: {
-                    label?: string;
-                    value: components["schemas"]["FlagJSONValue"];
-                }[];
-                url?: string;
-            };
-        };
-    } | Record<string, never>[];
-    functions?: Shared_3bb379c3 | null;
-    gitRepo?: ({
-        defaultBranch: string;
-        name: string;
-        namespace: string;
-        /** @enum {string} */
-        ownerType: "team" | "user";
-        path: string;
-        /** @enum {boolean} */
-        private: false | true;
-        projectId: number;
-        /** @enum {string} */
-        type: "gitlab";
-        url: string;
-    } | {
-        defaultBranch: string;
-        name: string;
-        org: string;
-        /** @enum {string} */
-        ownerType: "team" | "user";
-        path: string;
-        /** @enum {boolean} */
-        private: false | true;
-        repo: string;
-        repoId: number;
-        repoOwnerId: number;
-        /** @enum {string} */
-        type: "github";
-    } | {
-        defaultBranch: string;
-        name: string;
-        owner: string;
-        /** @enum {string} */
-        ownerType: "team" | "user";
-        path: string;
-        /** @enum {boolean} */
-        private: false | true;
-        repoUuid: string;
-        slug: string;
-        /** @enum {string} */
-        type: "bitbucket";
-        workspaceUuid: string;
-    } | {
-        defaultBranch: string;
-        name: string;
-        org: string;
-        /** @enum {string} */
-        ownerType: "team" | "user";
-        path: string;
-        /** @enum {boolean} */
-        private: false | true;
-        repo: string;
-        /** @enum {string} */
-        type: "vercel";
-    } | {
-        defaultBranch: string;
-        name: string;
-        owner: string;
-        /** @enum {string} */
-        ownerType: "team" | "user";
-        path: string;
-        /** @enum {boolean} */
-        private: false | true;
-        repo: string;
-        repoId: string;
-        /** @enum {string} */
-        type: "cursor-origin";
-    }) | null;
-    gitSource?: gitSource_1f7a7018;
-    id: string;
-    images?: {
-        /** @enum {string} */
-        contentDispositionType?: "attachment" | "inline";
-        contentSecurityPolicy?: string;
-        /** @enum {boolean} */
-        dangerouslyAllowSVG?: false | true;
-        domains?: string[];
-        formats?: ("image/avif" | "image/webp")[];
-        localPatterns?: {
-            pathname?: string;
-            search?: string;
-        }[];
-        minimumCacheTTL?: number;
-        qualities?: number[];
-        remotePatterns?: {
-            hostname: string;
-            pathname?: string;
-            port?: string;
-            /** @enum {string} */
-            protocol?: "http" | "https";
-            search?: string;
-        }[];
-        sizes?: number[];
-    };
-    initReadyAt?: number;
-    inspectorUrl: string | null;
-    integrations?: {
-        claimedAt?: number;
-        completedAt?: number;
-        skippedAt?: number;
-        skippedBy?: string;
-        startedAt: number;
-        /** @enum {string} */
-        status: "error" | "pending" | "ready" | "skipped" | "timeout";
-    };
-    /** @enum {boolean} */
-    isFirstBranchDeployment?: false | true;
-    /** @enum {boolean} */
-    isInConcurrentBuildsQueue: false | true;
-    /** @enum {boolean} */
-    isInstantStatic?: false | true;
-    /** @enum {boolean} */
-    isInSystemBuildsQueue: false | true;
-    lambdas?: {
-        createdAt?: number;
-        entrypoint?: string | null;
-        id: string;
-        output: {
-            functionName: string;
-            path: string;
-        }[];
-        /** @enum {string} */
-        readyState?: "BUILDING" | "ERROR" | "INITIALIZING" | "READY";
-        readyStateAt?: number;
-    }[];
-    manualProvisioning?: {
-        completedAt?: number;
-        /** @enum {string} */
-        state: "COMPLETE" | "PENDING" | "TIMEOUT";
-    };
-    meta: {
-        [key: string]: string;
-    };
-    microfrontends?: {
-        defaultAppProjectName: string;
-        defaultRoute?: string;
-        groupIds: string[];
-        /** @enum {boolean} */
-        isDefaultApp?: false;
-    } | {
-        defaultAppProjectName: string;
-        defaultRoute?: string;
-        groupIds: string[];
-        /** @enum {boolean} */
-        isDefaultApp: true;
-        /** @enum {string} */
-        mfeConfigUploadState?: "no_config" | "success" | "waiting_on_build";
-    };
-    monorepoManager?: string | null;
-    name: string;
-    /** @enum {string} */
-    nodeVersion?: "10.x" | "12.x" | "14.x" | "16.x" | "18.x" | "20.x" | "22.x" | "24.x" | "26.x" | "8.10.x";
-    oidcTokenClaims?: {
-        aud: string;
-        custom_environment_id?: string;
-        deployment_id?: string;
-        environment: string;
-        iss: string;
-        mfe_group_ids?: string[];
-        owner: string;
-        owner_id: string;
-        plan?: string;
-        project: string;
-        project_id: string;
-        scope: string;
-        sub: string;
-    };
-    /** @enum {string} */
-    oomReport?: "out-of-memory";
-    originCacheRegion?: string;
-    ownerId: string;
-    passiveConnectConfigurationId?: string;
-    passiveRegions?: string[];
-    /** @enum {string} */
-    plan: "enterprise" | "hobby" | "pro";
-    platform?: {
-        creator: {
-            avatar?: string;
-            name: string;
-        };
-        meta?: {
-            [key: string]: string;
-        };
-        origin: {
-            /** @enum {string} */
-            type: "id" | "url";
-            value: string;
-        };
-        source: {
-            name: string;
-        };
-    };
-    /** @enum {boolean} */
-    prebuilt?: false | true;
-    /** @enum {boolean} */
-    previewCommentsEnabled?: false | true;
-    project?: {
-        framework?: string | null;
-        id: string;
-        name: string;
-    };
-    projectId: string;
-    projectSettings: {
-        buildCommand?: string | null;
-        commandForIgnoringBuildStep?: string | null;
-        devCommand?: string | null;
-        /** @enum {string|null} */
-        framework?: framework_e0d84aa3;
-        installCommand?: string | null;
-        /** @enum {string} */
-        nodeVersion?: "10.x" | "12.x" | "14.x" | "16.x" | "18.x" | "20.x" | "22.x" | "24.x" | "26.x" | "8.10.x";
-        outputDirectory?: string | null;
-        speedInsights?: {
-            canceledAt?: number;
-            dataReceivedAt?: number;
-            disabledAt?: number;
-            enabledAt?: number;
-            /** @enum {boolean} */
-            hasData?: false | true;
-            id: string;
-            paidAt?: number;
-        };
-        vercelFlags?: {
-            enabledAt?: number;
-        };
-        webAnalytics?: {
-            canceledAt?: number;
-            disabledAt?: number;
-            enabledAt?: number;
-            /** @enum {boolean} */
-            hasData?: true;
-            id: string;
-        };
-    };
-    /** @enum {boolean} */
-    public: false | true;
-    ready?: number;
-    /** @enum {string} */
-    readyState: "BLOCKED" | "BUILDING" | "CANCELED" | "ERROR" | "INITIALIZING" | "QUEUED" | "READY";
-    readyStateReason?: string;
-    /** @enum {string} */
-    readySubstate?: "PROMOTED" | "ROLLING" | "STAGED";
-    regions: string[];
-    resourceConfig?: {
-        buildMachine?: {
-            cores?: number;
-            /** @enum {string} */
-            defaultPurchaseType?: "basic" | "enhanced" | "none" | "standard";
-            /** @enum {string} */
-            machineSelectionType: "elastic";
-            memory?: number;
-            /** @enum {string} */
-            purchaseType?: "14cpu-28gb" | "basic" | "enhanced" | "standard" | "turbo";
-            /** @enum {string} */
-            selectionSource?: "deployment-override" | "elastic-algorithm" | "plan-default" | "project-setting" | "team-entitlement" | "team-setting";
-        } | {
-            cores?: number;
-            /** @enum {string} */
-            defaultPurchaseType?: "basic" | "enhanced" | "none" | "standard";
-            /** @enum {string} */
-            machineSelectionType?: "fixed";
-            memory?: number;
-            /** @enum {string} */
-            purchaseType?: "basic" | "enhanced" | "standard" | "turbo";
-            /** @enum {string} */
-            selectionSource?: "deployment-override" | "elastic-algorithm" | "plan-default" | "project-setting" | "team-entitlement" | "team-setting";
-        };
-    };
-    routes: (Shared_5eeb1942 | {
-        dest?: string;
-        /** @enum {string} */
-        handle: "error" | "filesystem" | "hit" | "miss" | "resource" | "rewrite";
-        src?: string;
-        status?: number;
-    } | {
-        /** @enum {boolean} */
-        continue: false | true;
-        /** @enum {number} */
-        middleware: 0;
-        src: string;
-    })[] | null;
-    seatBlock?: {
-        /** @enum {string} */
-        blockCode: "COMMIT_AUTHOR_REQUIRED" | "TEAM_ACCESS_REQUIRED";
-        /** @enum {string} */
-        gitProvider?: "bitbucket" | "github" | "gitlab";
-        gitUserId?: string | number;
-        /** @enum {boolean} */
-        isVerified?: false | true;
-        userId?: string;
-    };
-    services?: ({
-        buildCommand?: string;
-        builder: builder_646f0165;
-        entrypoint?: string;
-        env?: {
-            [key: string]: {
-                service: string;
-                /** @enum {string} */
-                type: "service-ref";
-            };
-        };
-        framework?: string;
-        group?: string;
-        handlerFunction?: string;
-        installCommand?: string;
-        name: string;
-        preDeployCommand?: string;
-        routePrefix?: string;
-        /** @enum {string} */
-        routePrefixSource?: "configured" | "generated";
-        runtime?: string;
-        schedule?: string | string[];
-        /** @enum {string} */
-        schema: "experimentalServices";
-        subdomain?: string;
-        topics?: string[] | {
-            initialDelaySeconds?: number;
-            retryAfterSeconds?: number;
-            topic: string;
-        }[];
-        /** @enum {string} */
-        trigger?: "queue" | "schedule" | "workflow";
-        /** @enum {string} */
-        type: "cron" | "job" | "web" | "worker";
-        workspace: string;
-    } | {
-        bindings?: {
-            env: string;
-            /** @enum {string} */
-            format: "url";
-            service: string;
-            /** @enum {string} */
-            type?: "service";
-        }[];
-        buildCommand?: string;
-        builder: builder_646f0165;
-        /** @enum {boolean} */
-        cleanUrls?: false | true;
-        command?: string[];
-        devCommand?: string;
-        entrypoint?: string;
-        framework?: string;
-        functions?: Shared_3bb379c3;
-        headers?: {
-            has?: (Shared_3f9673f7)[];
-            headers: {
-                key: string;
-                value: string;
-            }[];
-            missing?: (Shared_3f9673f7)[];
-            source: string;
-        }[];
-        ignoreCommand?: string;
-        image?: string;
-        installCommand?: string;
-        name: string;
-        outputDirectory?: string;
-        proxy?: {
-            entrypoint: string;
-            matcher?: string | string[];
-        };
-        redirects?: {
-            destination: string;
-            env?: string[];
-            has?: (Shared_3f9673f7)[];
-            missing?: (Shared_3f9673f7)[];
-            /** @enum {boolean} */
-            permanent?: false | true;
-            source: string;
-            statusCode?: number;
-        }[];
-        rewrites?: {
-            destination: string | {
-                path?: string;
-                service: string;
-                /** @enum {string} */
-                type?: "service";
-            };
-            env?: string[];
-            has?: (Shared_3f9673f7)[];
-            missing?: (Shared_3f9673f7)[];
-            /** @enum {boolean} */
-            respectOriginCacheControl?: false | true;
-            source: string;
-            statusCode?: number;
-            transforms?: {
-                args: string;
-                env?: string[];
-                /** @enum {boolean} */
-                fallback?: false | true;
-                /** @enum {string} */
-                op: "set";
-                /** @enum {string} */
-                type: "request.path";
-            }[];
-        }[];
-        root: string;
-        routes?: (Shared_5eeb1942 | {
-            dest?: string;
-            /** @enum {string} */
-            handle: "error" | "filesystem" | "hit" | "miss" | "resource" | "rewrite";
-            src?: string;
-            status?: number;
-        })[];
-        runtime?: string;
-        /** @enum {string} */
-        schema: "experimentalServicesV2";
-        /** @enum {boolean} */
-        trailingSlash?: false | true;
-    })[];
-    /** @enum {boolean} */
-    softDeletedByRetention?: false | true;
-    /** @enum {string} */
-    source?: "api-trigger-git-deploy" | "cli" | "clone/repo" | "drop" | "git" | "git-deploy-hook" | "import" | "import/repo" | "redeploy" | "v0-web";
-    /** @enum {string} */
-    status: "BLOCKED" | "BUILDING" | "CANCELED" | "ERROR" | "INITIALIZING" | "QUEUED" | "READY";
-    /** @enum {string|null} */
-    target?: "production" | "staging" | null;
-    team?: {
-        avatar?: string;
-        id: string;
-        name: string;
-        slug: string;
-    };
-    /** @enum {boolean} */
-    ttyBuildLogs?: false | true;
-    /** @enum {string} */
-    type: "LAMBDAS";
-    undeletedAt?: number;
-    url: string;
-    userAliases?: string[];
-    userConfiguredDeploymentId?: string;
-    /** @enum {number} */
-    version: 2;
 };
 type Shared_782ad0eb = {
     /** @enum {string|null} */
