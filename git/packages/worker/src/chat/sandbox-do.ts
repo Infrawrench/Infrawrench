@@ -23,10 +23,12 @@ import { DurableObject } from "cloudflare:workers";
 import type {
   Container,
   DurableObjectState,
+  ExecOutput,
   ReadableStream as WorkerReadableStream,
 } from "@cloudflare/workers-types/index";
 import type { Env } from "../env";
 import { type OutputListener, readOutput } from "./output";
+import { READ_AHEAD_BYTES, readAhead } from "./read-ahead";
 
 /** Where the code is, and where commands start. */
 export const WORKSPACE = "/workspace";
@@ -115,18 +117,27 @@ export class ChatSandboxDO extends DurableObject<Env> {
       entrypoint: ["sleep", "infinity"],
     };
     container.start(start as unknown as Parameters<Container["start"]>[0]);
+    // From here the archive is built while the container starts.
+    const code = readAhead(archive as unknown as ReadableStream<Uint8Array>, READ_AHEAD_BYTES);
     await container.setInactivityTimeout(options.idleMs);
     await this.ctx.storage.put({ deadline: options.deadline, idleMs: options.idleMs });
     await this.ctx.storage.setAlarm(options.deadline);
-    const unpack = await container.exec(
-      [
-        "sh",
-        "-c",
-        `mkdir -p ${WORKSPACE} && tar -xzf - -C ${WORKSPACE} --strip-components=1 --no-same-owner`,
-      ],
-      { stdin: archive, stdout: "ignore", stderr: "pipe" },
-    );
-    const result = await unpack.output();
+    let result: ExecOutput;
+    try {
+      const unpack = await container.exec(
+        [
+          "sh",
+          "-c",
+          `mkdir -p ${WORKSPACE} && tar -xzf - -C ${WORKSPACE} --strip-components=1 --no-same-owner`,
+        ],
+        { stdin: code as never, stdout: "ignore", stderr: "pipe" },
+      );
+      result = await unpack.output();
+    } finally {
+      // When the exec never took the stream, what is read ahead is let go. (Taken, it is
+      // the exec's: locked, `cancel` refuses, and the exec ends its input with it.)
+      await code.cancel().catch(() => undefined);
+    }
     if (result.exitCode !== 0) {
       return {
         ok: false,

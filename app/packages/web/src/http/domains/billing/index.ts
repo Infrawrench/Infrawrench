@@ -10,12 +10,23 @@ import {
   badRequest,
   BillingApi,
   BillingStatus,
+  Conflict,
   InternalServerError,
+  NotFound,
   notFound,
+  OpenSourceStatus,
+  OpenSourceVerification,
   RevnuConsentRefresh,
   ServiceUnavailable,
   StripeRedirectUrl,
 } from "@infrawrench/api-contract";
+import { isGithubAppConfigured } from "@infrawrench/server-core/github/app";
+import {
+  GithubUnavailableError,
+  openSourceProgram,
+  verifyOpenSource,
+} from "@infrawrench/server-core/open-source/program";
+import { logAudit } from "../../../services/audit";
 import { refreshUnreportedConsent } from "../../../services/revnu-checkout";
 import { getStripeCapacitySlotPriceId } from "../../../services/stripe";
 import { makeDomain } from "../../domain";
@@ -33,6 +44,7 @@ import {
   openSubscriptionCheckout,
   type Buyer,
 } from "./operations";
+import { openSourceStatus, refusalOf, verificationBody } from "./open-source";
 
 const nothingToBuy = () =>
   new BadRequest({ error: "This organization has complimentary access; nothing to buy" });
@@ -106,6 +118,64 @@ const BillingHandlers = HttpApiBuilder.group(BillingApi, "billing", (handlers) =
         const url = yield* legacy(() => openPortal(organizationId));
         if (url === null) return yield* notFound("No subscription found");
         return yield* respond(StripeRedirectUrl)({ url });
+      }),
+    )
+    .handle("openSource", () =>
+      Effect.gen(function* () {
+        const { organizationId } = yield* OrgPrincipal;
+        const status = yield* legacy(() => openSourceStatus(organizationId));
+        return yield* respond(OpenSourceStatus)(status);
+      }),
+    )
+    // Checks the GitHub organisation behind a connected installation and
+    // grants the plan when it qualifies. GitHub is asked inside one `legacy`
+    // call, so the egress scope covers it.
+    .handle("verifyOpenSource", ({ payload }) =>
+      Effect.gen(function* () {
+        const { organizationId, session } = yield* OrgPrincipal;
+        if (!isGithubAppConfigured()) {
+          return yield* new ServiceUnavailable({
+            error: "This server has no GitHub App to verify a GitHub organization through.",
+          });
+        }
+        const earlier = yield* legacy(() => openSourceProgram(organizationId));
+        const result = yield* legacy(async () => {
+          try {
+            return await verifyOpenSource({
+              organizationId,
+              userId: session.userId,
+              installationId: payload.installationId,
+            });
+          } catch (err) {
+            if (err instanceof GithubUnavailableError) return { kind: "unavailable" as const };
+            throw err;
+          }
+        });
+        if (result.kind === "unavailable") {
+          return yield* new ServiceUnavailable({
+            error: "GitHub could not be asked just now. Try again in a minute.",
+          });
+        }
+        if (result.kind === "granted" || result.kind === "ineligible") {
+          if (result.kind === "granted") {
+            void logAudit({
+              organizationId,
+              userId: session.userId,
+              action: "open_source_plan.grant",
+              entityType: "organization",
+              entityId: organizationId,
+              metadata: {
+                githubOrganization: result.login,
+                repository: result.program.repositoryFullName,
+              },
+            });
+          }
+          return yield* respond(OpenSourceVerification)(verificationBody(result, earlier));
+        }
+        const refusal = refusalOf(result);
+        if (refusal.status === 404) return yield* new NotFound({ error: refusal.error });
+        if (refusal.status === 409) return yield* new Conflict({ error: refusal.error });
+        return yield* badRequest(refusal.error);
       }),
     )
     // A visitor changed analytics consent after a checkout session was opened

@@ -695,8 +695,66 @@ export interface components {
             status?: string;
             url?: string;
         };
-        "billing-ai-credit-usage-report-org": Shared_7fdf628c;
-        "billing-premium-request-usage-report-org": Shared_7fdf628c;
+        "billing-ai-credit-usage-report-org": {
+            model?: string;
+            organization: string;
+            product?: string;
+            timePeriod: {
+                day?: number;
+                month?: number;
+                year: number;
+            };
+            usageItems: {
+                discountAmount: number;
+                discountQuantity: number;
+                grossAmount: number;
+                grossQuantity: number;
+                model: string;
+                netAmount: number;
+                netQuantity: number;
+                pricePerUnit: number;
+                product: string;
+                sku: string;
+                /** Format: int64 */
+                tokenCacheRead?: number;
+                /** Format: int64 */
+                tokenCacheWrite?: number;
+                /** Format: int64 */
+                tokenImageInput?: number;
+                /** Format: int64 */
+                tokenImageOutput?: number;
+                /** Format: int64 */
+                tokenInput?: number;
+                /** Format: int64 */
+                tokenOutput?: number;
+                unitType: string;
+            }[];
+            user?: string;
+        };
+        "billing-premium-request-usage-report-org": {
+            model?: string;
+            organization: string;
+            product?: string;
+            timePeriod: {
+                day?: number;
+                month?: number;
+                year: number;
+            };
+            usageItems: {
+                discountAmount: number;
+                discountQuantity: number;
+                grossAmount: number;
+                grossQuantity: number;
+                model: string;
+                netAmount: number;
+                netQuantity: number;
+                pricePerUnit: number;
+                product: string;
+                sku: string;
+                unitType: string;
+            }[];
+            user?: string;
+        };
         "billing-usage-report": {
             usageItems?: {
                 date: string;
@@ -2958,30 +3016,6 @@ type Shared_5f4efc97 = {
             };
         };
     };
-};
-type Shared_7fdf628c = {
-    model?: string;
-    organization: string;
-    product?: string;
-    timePeriod: {
-        day?: number;
-        month?: number;
-        year: number;
-    };
-    usageItems: {
-        discountAmount: number;
-        discountQuantity: number;
-        grossAmount: number;
-        grossQuantity: number;
-        model: string;
-        netAmount: number;
-        netQuantity: number;
-        pricePerUnit: number;
-        product: string;
-        sku: string;
-        unitType: string;
-    }[];
-    user?: string;
 };
 type Shared_f214fa53 = {
     budget: {

@@ -11,6 +11,7 @@ import {
   auditLogs,
   gitNamespaces,
   gitUsers,
+  openSourcePrograms,
   organizations,
 } from "@infrawrench/server-core/db/schema";
 import { db } from "../../db/client";
@@ -94,6 +95,42 @@ describe.skipIf(!configured)("visibility, against a real Postgres", () => {
     expect((await seenBy(dave)).organizationId).toBe(acme.id);
     expect((await seenBy(bob)).organizationId).toBeNull();
     expect((await seenBy(bob)).appUrl).toBeNull();
+  });
+
+  it("marks an organisation on the open source plan for everyone, while the plan is live", async () => {
+    const seenBy = async (who: Person) =>
+      (await world.call("GET", `/api/namespaces/${acme.slug}`, { as: who })).body;
+    expect((await seenBy(bob)).openSource).toBe(false);
+    const now = new Date();
+    await db.insert(openSourcePrograms).values({
+      id: `oss-${acme.id}`,
+      organizationId: acme.id,
+      status: "ending",
+      installationId: 1,
+      githubAccountId: 1,
+      githubLogin: "acme",
+      repositoryFullName: "acme/engine",
+      stars: 4200,
+      contributors: 130,
+      license: "MIT",
+      verifiedAt: now,
+      checkedAt: now,
+      nextCheckAt: now,
+      endsAt: now,
+    });
+    // A stranger sees the mark and nothing of the GitHub organisation behind it.
+    const shown = await seenBy(bob);
+    expect(shown.openSource).toBe(true);
+    expect(JSON.stringify(shown)).not.toContain("acme/engine");
+    expect((await seenBy(dave)).openSource).toBe(true);
+    await db
+      .update(openSourcePrograms)
+      .set({ status: "ended" })
+      .where(eq(openSourcePrograms.organizationId, acme.id));
+    expect((await seenBy(bob)).openSource).toBe(false);
+    expect(
+      (await world.call("GET", `/api/namespaces/${alice.username}`, { as: bob })).body.openSource,
+    ).toBe(false);
   });
 
   it("keeps private repositories out of explore and search", async () => {

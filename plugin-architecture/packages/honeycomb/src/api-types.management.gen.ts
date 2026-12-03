@@ -255,6 +255,7 @@ export interface components {
                     color?: components["schemas"]["EnvironmentColor"];
                     description?: string;
                     name: string;
+                    restricted?: boolean;
                 };
                 /** @enum {string} */
                 type: "environments";
@@ -266,6 +267,9 @@ export interface components {
             /** @default something went wrong! */
             readonly error: string;
             readonly instance?: string;
+            readonly metadata?: {
+                [key: string]: string;
+            };
             readonly status: number;
             readonly title: string;
             readonly type: string;
@@ -281,6 +285,12 @@ export interface components {
                     delete_protected: boolean;
                 };
                 slug: string;
+                readonly timestamps?: {
+                    /** Format: date-time */
+                    readonly created?: string;
+                    /** Format: date-time */
+                    readonly updated?: string;
+                };
             };
             id: string;
             links: {
@@ -358,6 +368,9 @@ export interface components {
                 readonly code: string;
                 readonly detail?: string;
                 readonly id: string;
+                readonly meta?: {
+                    [key: string]: unknown;
+                };
                 readonly source?: {
                     readonly header?: string;
                     readonly parameter?: string;

@@ -58,7 +58,9 @@ const SETTINGS_RULES: Array<{ methods: string[]; pattern: RegExp }> = [
   { methods: ["PUT"], pattern: new RegExp(`${ORG}/ci/access/ssh-keys/[^/]+$`) },
   {
     methods: ["GET", "POST"],
-    pattern: new RegExp(`${ORG}/billing/(status|checkout|portal|capacity\\/checkout)$`),
+    pattern: new RegExp(
+      `${ORG}/billing/(status|checkout|portal|capacity\\/checkout|open-source|open-source\\/verify)$`,
+    ),
   },
   // Metric pickers for the Virtual Tags section's metric splits (read-only;
   // business metrics are managed on the unit-costs page, not in Settings).

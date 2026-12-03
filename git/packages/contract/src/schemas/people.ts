@@ -85,6 +85,10 @@ export const Namespace = Schema.Struct({
   repositoryCount: Schema.Int.annotate({
     description: "Repositories the viewer can see.",
   }),
+  openSource: Schema.optionalKey(Schema.Boolean).annotate({
+    description:
+      "An organisation on Infrawrench for Open Source: its plan is complimentary because it runs a large open source project. Sent to everyone, without the GitHub organisation it was verified through. Absent from an older server, and false for a person.",
+  }),
   createdAt: IsoDateTime,
   viewer: NamespaceViewer,
 }).annotate({ identifier: "Namespace" });

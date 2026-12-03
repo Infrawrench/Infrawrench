@@ -898,25 +898,42 @@ export interface operations {
                 content: {
                     "application/jsonl": {
                         BilledCost: number;
+                        BillingAccountId: string;
+                        BillingAccountName: string;
                         /** @enum {string} */
                         BillingCurrency: "USD";
+                        BillingPeriodEnd: string;
+                        BillingPeriodStart: string;
                         /** @enum {string} */
                         ChargeCategory: "Adjustment" | "Credit" | "Purchase" | "Tax" | "Usage";
+                        /** @enum {string|null} */
+                        ChargeClass: "Correction" | null;
+                        ChargeDescription: string;
                         ChargePeriodEnd: string;
                         ChargePeriodStart: string;
                         ConsumedQuantity: number | null;
                         ConsumedUnit: string | null;
+                        ContractedCost: number;
                         EffectiveCost: number;
+                        /** @enum {string} */
+                        HostProviderName: "Vercel";
+                        /** @enum {string} */
+                        InvoiceIssuerName: "Vercel";
+                        ListCost: number;
                         /** @enum {string} */
                         PricingCategory: "Committed" | "Dynamic" | "Other" | "Standard";
                         /** @enum {string} */
                         PricingCurrency: "USD";
                         PricingQuantity: number;
                         PricingUnit: string;
-                        RegionId?: string;
-                        RegionName?: string;
                         /** @enum {string} */
-                        ServiceCategory?: "AI and Machine Learning" | "Analytics" | "Business Applications" | "Compute" | "Databases" | "Developer Tools" | "Identity" | "Integration" | "Internet of Things" | "Management and Governance" | "Media" | "Migration" | "Mobile" | "Multicloud" | "Networking" | "Other" | "Security" | "Storage" | "Web";
+                        ProviderName: "Vercel";
+                        /** @enum {string} */
+                        PublisherName: "Vercel";
+                        RegionId: string | null;
+                        RegionName: string | null;
+                        /** @enum {string} */
+                        ServiceCategory: "AI and Machine Learning" | "Analytics" | "Business Applications" | "Compute" | "Databases" | "Developer Tools" | "Identity" | "Integration" | "Internet of Things" | "Management and Governance" | "Media" | "Migration" | "Mobile" | "Multicloud" | "Networking" | "Other" | "Security" | "Storage" | "Web";
                         ServiceName: string;
                         ServiceProviderName: string;
                         SkuId: string;
@@ -930,6 +947,7 @@ export interface operations {
                         };
                         /** @enum {string|null} */
                         x_CostAttribution: "calibrated_estimate" | "uncalibrated_estimate" | null;
+                        x_ServiceCategory: string | null;
                     };
                 };
             };
@@ -2085,7 +2103,7 @@ export interface operations {
                         } | null;
                         /** @enum {boolean} */
                         paused?: false | true;
-                        permissions?: permissions_6f446378;
+                        permissions?: permissions_cc0d030f;
                         /** @enum {boolean} */
                         productionDeploymentsFastLane?: false | true;
                         /** @enum {boolean} */
@@ -2644,7 +2662,7 @@ export interface operations {
                         } | null;
                         /** @enum {boolean} */
                         paused?: false | true;
-                        permissions?: permissions_6f446378;
+                        permissions?: permissions_cc0d030f;
                         /** @enum {boolean} */
                         productionDeploymentsFastLane?: false | true;
                         /** @enum {boolean} */
@@ -2910,7 +2928,7 @@ export interface operations {
                             count: number;
                             next: string | null;
                         } | components["schemas"]["Pagination"];
-                        projects: Shared_59cb0d3e[];
+                        projects: Shared_01d701ac[];
                     }) | null;
                 };
             };
@@ -3229,7 +3247,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Shared_59cb0d3e;
+                    "application/json": Shared_01d701ac;
                 };
             };
         };
@@ -3253,7 +3271,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Shared_eadbe2b5;
+                    "application/json": Shared_6ff773f3;
                 };
             };
         };
@@ -3395,7 +3413,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Shared_d6653233 | Shared_eadbe2b5;
+                    "application/json": Shared_d6653233 | Shared_6ff773f3;
                 };
             };
         };
@@ -3449,7 +3467,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Shared_d6653233 | Shared_eadbe2b5 | {
+                    "application/json": Shared_d6653233 | Shared_6ff773f3 | {
                         alias?: string[];
                         /** @enum {boolean} */
                         aliasAssigned: false | true;
@@ -3616,7 +3634,7 @@ type attribution_bf8d6821 = {
         username: string;
     };
 };
-type builder_0a4277da = {
+type builder_646f0165 = {
     config?: {
         buildCommand?: string;
         buildpack?: string;
@@ -3634,7 +3652,8 @@ type builder_0a4277da = {
             }[];
             buildTarget?: string;
             command?: string[];
-            entrypoint: string;
+            entrypoint?: string;
+            image?: string;
             instances?: {
                 [key: string]: number;
             };
@@ -3666,7 +3685,7 @@ type builder_0a4277da = {
                     memory: "1Gi" | "2Gi" | "4Gi" | "8Gi";
                 };
             };
-            root: string;
+            root?: string;
             terminationGracePeriodSeconds?: number;
         };
         /** @enum {boolean} */
@@ -4414,7 +4433,7 @@ type microfrontends_43d06a92 = {
     groupIds: unknown[];
     updatedAt: number;
 };
-type permissions_6f446378 = {
+type permissions_cc0d030f = {
     accessGroup?: components["schemas"]["ACLAction"][];
     agent?: components["schemas"]["ACLAction"][];
     aiGatewayApiKey?: components["schemas"]["ACLAction"][];
@@ -4466,6 +4485,7 @@ type permissions_6f446378 = {
     cacheArtifactUsageEvent?: components["schemas"]["ACLAction"][];
     ciInvocations?: components["schemas"]["ACLAction"][];
     ciLogs?: components["schemas"]["ACLAction"][];
+    ciRepository?: components["schemas"]["ACLAction"][];
     codeChecks?: components["schemas"]["ACLAction"][];
     codeOwners?: components["schemas"]["ACLAction"][];
     concurrentBuilds?: components["schemas"]["ACLAction"][];
@@ -4819,6 +4839,263 @@ type security_5569cd29 = {
     pageIntegrityEnabled?: false | true;
     rulesets?: rulesets_3e356308;
 };
+type Shared_01d701ac = {
+    accountId: string;
+    alias: Shared_782ad0eb[];
+    analytics?: {
+        canceledAt?: number | null;
+        disabledAt: number;
+        enabledAt: number;
+        id: string;
+        paidAt?: number;
+        sampleRatePercent?: number | null;
+        spendLimitInDollars?: number | null;
+    };
+    /** @enum {boolean} */
+    appliedCve55182Migration?: false | true;
+    /** @enum {boolean} */
+    autoAssignCustomDomains?: false | true;
+    autoAssignCustomDomainsUpdatedBy?: string;
+    /** @enum {boolean} */
+    autoExposeSystemEnvs?: false | true;
+    avatar?: string | null;
+    avatarDarkMode?: string | null;
+    blobs?: {
+        /** @enum {boolean} */
+        isDefaultApp?: false | true;
+    };
+    buildCommand?: string | null;
+    commandForIgnoringBuildStep?: string | null;
+    concurrencyBucketName?: string;
+    /** @enum {boolean} */
+    connectBuildsEnabled?: false | true;
+    connectConfigurationId?: string | null;
+    connectConfigurations?: connectConfigurations_a591f053;
+    createdAt?: number;
+    creator?: creator_5594744c;
+    crons?: crons_373c3ef2;
+    customEnvironments?: Shared_e33085bc[];
+    /** @enum {boolean} */
+    customerSupportCodeVisibility?: false | true;
+    dataCache?: {
+        storageSizeBytes?: number | null;
+        /** @enum {boolean} */
+        unlimited?: false | true;
+        /** @enum {boolean} */
+        userDisabled: false | true;
+    };
+    defaultResourceConfig: defaultResourceConfig_c03975d4;
+    deploymentExpiration: {
+        deploymentsToKeep?: number;
+        expirationDays?: number;
+        expirationDaysCanceled?: number;
+        expirationDaysErrored?: number;
+        expirationDaysProduction?: number;
+    };
+    deploymentPolicy?: deploymentPolicy_f346c2d3;
+    devCommand?: string | null;
+    /** @enum {boolean} */
+    directoryListing: false | true;
+    dismissedToasts?: {
+        /** @enum {string} */
+        action: "accept" | "cancel" | "delete";
+        dismissedAt: number;
+        key: string;
+        value: (string | number | {
+            currentValue: string | number | (false | true);
+            previousValue: string | number | (false | true);
+        } | (false | true)) | null;
+    }[];
+    /** @enum {boolean} */
+    enableAffectedProjectsDeployments?: false | true;
+    /** @enum {boolean} */
+    enableExternalRewriteCaching?: false | true;
+    /** @enum {boolean|null} */
+    enablePreviewFeedback?: false | true | null;
+    /** @enum {boolean|null} */
+    enableProductionFeedback?: false | true | null;
+    env?: Shared_10a8184a[];
+    expiration?: {
+        expiresAt: number;
+    } | {
+        lockedAt: number;
+        lockedBy: string;
+    };
+    features?: {
+        /** @enum {boolean} */
+        webAnalytics?: false | true;
+    };
+    /** @enum {string|null} */
+    framework?: framework_e0d84aa3;
+    gitComments?: {
+        /** @enum {boolean} */
+        onCommit: false | true;
+        /** @enum {boolean} */
+        onPullRequest: false | true;
+    };
+    /** @enum {boolean} */
+    gitForkProtection?: false | true;
+    /** @enum {boolean} */
+    gitLFS?: false | true;
+    gitProviderOptions?: gitProviderOptions_7227ffb9;
+    /** @enum {boolean} */
+    hasActiveBranches?: false | true;
+    /** @enum {boolean} */
+    hasDeployments?: false | true;
+    id: string;
+    installCommand?: string | null;
+    internalRoutes?: (Shared_62ee3300)[];
+    ipBuckets?: {
+        bucket: string;
+        /** @enum {boolean} */
+        default?: false | true;
+        supportUntil?: number;
+    }[];
+    jobs?: {
+        "flag-definitions-present"?: {
+            targets: string[];
+        };
+        "health-check"?: {
+            targets: string[];
+        };
+        lint?: {
+            targets: string[];
+        };
+        "mfe-config-present"?: {
+            targets: string[];
+        };
+        typecheck?: {
+            targets: string[];
+        };
+    };
+    lastAliasRequest?: lastAliasRequest_d8e7b049;
+    lastRollbackTarget?: Record<string, never> | null;
+    latestDeployments?: Shared_63ac3c2f[];
+    link?: link_8624976f;
+    /** @enum {boolean} */
+    live?: false | true;
+    microfrontends?: microfrontends_43d06a92;
+    name: string;
+    /** @enum {string} */
+    nodeVersion: "10.x" | "12.x" | "14.x" | "16.x" | "18.x" | "20.x" | "22.x" | "24.x" | "26.x" | "8.10.x";
+    oidcTokenConfig?: {
+        /** @enum {boolean} */
+        enabled?: false | true;
+        /** @enum {string} */
+        issuerMode?: "global" | "team";
+    };
+    optionsAllowlist?: {
+        paths: {
+            value: string;
+        }[];
+    } | null;
+    outputDirectory?: string | null;
+    passiveConnectConfigurationId?: string | null;
+    passport?: {
+        connectorId: string;
+        /** @enum {string} */
+        deploymentType: "all" | "all_except_custom_domains" | "preview" | "prod_deployment_urls_and_all_previews";
+    } | null;
+    passwordProtection?: {
+        /** @enum {string} */
+        deploymentType: "all" | "all_except_custom_domains" | "preview" | "prod_deployment_urls_and_all_previews";
+    } | null;
+    /** @enum {boolean} */
+    paused?: false | true;
+    permissions?: permissions_cc0d030f;
+    /** @enum {boolean} */
+    productionDeploymentsFastLane?: false | true;
+    /** @enum {boolean} */
+    protectedSourcemaps?: false | true;
+    protectionBypass?: protectionBypass_f4fcfdb9;
+    protectionConfig?: {
+        sandboxUrls?: {
+            /** @enum {boolean} */
+            inheritDeploymentProtection?: false | true;
+        };
+    };
+    resourceConfig: defaultResourceConfig_c03975d4;
+    rollbackDescription?: rollbackDescription_17f7a27c;
+    rollingRelease?: rollingRelease_600dceb0;
+    rootDirectory?: string | null;
+    sandbox?: sandbox_ed1fffd7;
+    security?: security_5569cd29;
+    /** @enum {boolean} */
+    serverlessFunctionZeroConfigFailover?: false | true;
+    services?: Shared_32b2c5d7[];
+    skewProtectionAllowedDomains?: string[];
+    skewProtectionBoundaryAt?: number;
+    skewProtectionMaxAge?: number;
+    /** @enum {boolean} */
+    skipGitConnectDuringLink?: false | true;
+    /** @enum {boolean} */
+    sourceFilesOutsideRootDirectory?: false | true;
+    speedInsights?: {
+        canceledAt?: number;
+        dataReceivedAt?: number;
+        disabledAt?: number;
+        enabledAt?: number;
+        /** @enum {boolean} */
+        hasData?: false | true;
+        id: string;
+        paidAt?: number;
+    };
+    ssoProtection?: ssoProtection_e8b71c9f;
+    staticIps?: {
+        /** @enum {boolean} */
+        builds: false | true;
+        /** @enum {boolean} */
+        enabled: false | true;
+        regions: string[];
+    };
+    targets?: targets_8182a666;
+    /** @enum {string} */
+    tier?: "critical" | "priority";
+    tracing?: {
+        domains?: string;
+        ignorePaths?: string[];
+        samplingRules?: {
+            /** @enum {string} */
+            destination?: "external" | "internal";
+            /** @enum {string} */
+            env?: "preview" | "production";
+            rate: number;
+            requestPath?: string;
+        }[];
+    };
+    transferCompletedAt?: number;
+    transferredFromAccountId?: string;
+    transferStartedAt?: number;
+    transferToAccountId?: string;
+    trustedIps?: trustedIps_0d564803;
+    trustedSources?: trustedSources_ec936b87;
+    updatedAt?: number;
+    usageStatus?: {
+        bypassThrottleUntil?: number;
+        exceededAllowanceUntil?: number;
+        /** @enum {string} */
+        kind: "flat";
+        /** @enum {boolean} */
+        teamThrottled?: false | true;
+        /** @enum {boolean} */
+        throttled?: false | true;
+    };
+    /** @enum {boolean} */
+    v0?: false | true;
+    /** @enum {boolean} */
+    v0Created?: false | true;
+    vercelFlags?: {
+        enabledAt?: number;
+    };
+    webAnalytics?: {
+        canceledAt?: number;
+        disabledAt?: number;
+        enabledAt?: number;
+        /** @enum {boolean} */
+        hasData?: true;
+        id: string;
+    };
+};
 type Shared_10a8184a = {
     comment?: string;
     configurationId?: string | null;
@@ -5039,263 +5316,6 @@ type Shared_5477f9e2 = {
     }[];
     /** @enum {boolean} */
     verified: false | true;
-};
-type Shared_59cb0d3e = {
-    accountId: string;
-    alias: Shared_782ad0eb[];
-    analytics?: {
-        canceledAt?: number | null;
-        disabledAt: number;
-        enabledAt: number;
-        id: string;
-        paidAt?: number;
-        sampleRatePercent?: number | null;
-        spendLimitInDollars?: number | null;
-    };
-    /** @enum {boolean} */
-    appliedCve55182Migration?: false | true;
-    /** @enum {boolean} */
-    autoAssignCustomDomains?: false | true;
-    autoAssignCustomDomainsUpdatedBy?: string;
-    /** @enum {boolean} */
-    autoExposeSystemEnvs?: false | true;
-    avatar?: string | null;
-    avatarDarkMode?: string | null;
-    blobs?: {
-        /** @enum {boolean} */
-        isDefaultApp?: false | true;
-    };
-    buildCommand?: string | null;
-    commandForIgnoringBuildStep?: string | null;
-    concurrencyBucketName?: string;
-    /** @enum {boolean} */
-    connectBuildsEnabled?: false | true;
-    connectConfigurationId?: string | null;
-    connectConfigurations?: connectConfigurations_a591f053;
-    createdAt?: number;
-    creator?: creator_5594744c;
-    crons?: crons_373c3ef2;
-    customEnvironments?: Shared_e33085bc[];
-    /** @enum {boolean} */
-    customerSupportCodeVisibility?: false | true;
-    dataCache?: {
-        storageSizeBytes?: number | null;
-        /** @enum {boolean} */
-        unlimited?: false | true;
-        /** @enum {boolean} */
-        userDisabled: false | true;
-    };
-    defaultResourceConfig: defaultResourceConfig_c03975d4;
-    deploymentExpiration: {
-        deploymentsToKeep?: number;
-        expirationDays?: number;
-        expirationDaysCanceled?: number;
-        expirationDaysErrored?: number;
-        expirationDaysProduction?: number;
-    };
-    deploymentPolicy?: deploymentPolicy_f346c2d3;
-    devCommand?: string | null;
-    /** @enum {boolean} */
-    directoryListing: false | true;
-    dismissedToasts?: {
-        /** @enum {string} */
-        action: "accept" | "cancel" | "delete";
-        dismissedAt: number;
-        key: string;
-        value: (string | number | {
-            currentValue: string | number | (false | true);
-            previousValue: string | number | (false | true);
-        } | (false | true)) | null;
-    }[];
-    /** @enum {boolean} */
-    enableAffectedProjectsDeployments?: false | true;
-    /** @enum {boolean} */
-    enableExternalRewriteCaching?: false | true;
-    /** @enum {boolean|null} */
-    enablePreviewFeedback?: false | true | null;
-    /** @enum {boolean|null} */
-    enableProductionFeedback?: false | true | null;
-    env?: Shared_10a8184a[];
-    expiration?: {
-        expiresAt: number;
-    } | {
-        lockedAt: number;
-        lockedBy: string;
-    };
-    features?: {
-        /** @enum {boolean} */
-        webAnalytics?: false | true;
-    };
-    /** @enum {string|null} */
-    framework?: framework_e0d84aa3;
-    gitComments?: {
-        /** @enum {boolean} */
-        onCommit: false | true;
-        /** @enum {boolean} */
-        onPullRequest: false | true;
-    };
-    /** @enum {boolean} */
-    gitForkProtection?: false | true;
-    /** @enum {boolean} */
-    gitLFS?: false | true;
-    gitProviderOptions?: gitProviderOptions_7227ffb9;
-    /** @enum {boolean} */
-    hasActiveBranches?: false | true;
-    /** @enum {boolean} */
-    hasDeployments?: false | true;
-    id: string;
-    installCommand?: string | null;
-    internalRoutes?: (Shared_62ee3300)[];
-    ipBuckets?: {
-        bucket: string;
-        /** @enum {boolean} */
-        default?: false | true;
-        supportUntil?: number;
-    }[];
-    jobs?: {
-        "flag-definitions-present"?: {
-            targets: string[];
-        };
-        "health-check"?: {
-            targets: string[];
-        };
-        lint?: {
-            targets: string[];
-        };
-        "mfe-config-present"?: {
-            targets: string[];
-        };
-        typecheck?: {
-            targets: string[];
-        };
-    };
-    lastAliasRequest?: lastAliasRequest_d8e7b049;
-    lastRollbackTarget?: Record<string, never> | null;
-    latestDeployments?: Shared_63ac3c2f[];
-    link?: link_8624976f;
-    /** @enum {boolean} */
-    live?: false | true;
-    microfrontends?: microfrontends_43d06a92;
-    name: string;
-    /** @enum {string} */
-    nodeVersion: "10.x" | "12.x" | "14.x" | "16.x" | "18.x" | "20.x" | "22.x" | "24.x" | "26.x" | "8.10.x";
-    oidcTokenConfig?: {
-        /** @enum {boolean} */
-        enabled?: false | true;
-        /** @enum {string} */
-        issuerMode?: "global" | "team";
-    };
-    optionsAllowlist?: {
-        paths: {
-            value: string;
-        }[];
-    } | null;
-    outputDirectory?: string | null;
-    passiveConnectConfigurationId?: string | null;
-    passport?: {
-        connectorId: string;
-        /** @enum {string} */
-        deploymentType: "all" | "all_except_custom_domains" | "preview" | "prod_deployment_urls_and_all_previews";
-    } | null;
-    passwordProtection?: {
-        /** @enum {string} */
-        deploymentType: "all" | "all_except_custom_domains" | "preview" | "prod_deployment_urls_and_all_previews";
-    } | null;
-    /** @enum {boolean} */
-    paused?: false | true;
-    permissions?: permissions_6f446378;
-    /** @enum {boolean} */
-    productionDeploymentsFastLane?: false | true;
-    /** @enum {boolean} */
-    protectedSourcemaps?: false | true;
-    protectionBypass?: protectionBypass_f4fcfdb9;
-    protectionConfig?: {
-        sandboxUrls?: {
-            /** @enum {boolean} */
-            inheritDeploymentProtection?: false | true;
-        };
-    };
-    resourceConfig: defaultResourceConfig_c03975d4;
-    rollbackDescription?: rollbackDescription_17f7a27c;
-    rollingRelease?: rollingRelease_600dceb0;
-    rootDirectory?: string | null;
-    sandbox?: sandbox_ed1fffd7;
-    security?: security_5569cd29;
-    /** @enum {boolean} */
-    serverlessFunctionZeroConfigFailover?: false | true;
-    services?: Shared_32b2c5d7[];
-    skewProtectionAllowedDomains?: string[];
-    skewProtectionBoundaryAt?: number;
-    skewProtectionMaxAge?: number;
-    /** @enum {boolean} */
-    skipGitConnectDuringLink?: false | true;
-    /** @enum {boolean} */
-    sourceFilesOutsideRootDirectory?: false | true;
-    speedInsights?: {
-        canceledAt?: number;
-        dataReceivedAt?: number;
-        disabledAt?: number;
-        enabledAt?: number;
-        /** @enum {boolean} */
-        hasData?: false | true;
-        id: string;
-        paidAt?: number;
-    };
-    ssoProtection?: ssoProtection_e8b71c9f;
-    staticIps?: {
-        /** @enum {boolean} */
-        builds: false | true;
-        /** @enum {boolean} */
-        enabled: false | true;
-        regions: string[];
-    };
-    targets?: targets_8182a666;
-    /** @enum {string} */
-    tier?: "critical" | "priority";
-    tracing?: {
-        domains?: string;
-        ignorePaths?: string[];
-        samplingRules?: {
-            /** @enum {string} */
-            destination?: "external" | "internal";
-            /** @enum {string} */
-            env?: "preview" | "production";
-            rate: number;
-            requestPath?: string;
-        }[];
-    };
-    transferCompletedAt?: number;
-    transferredFromAccountId?: string;
-    transferStartedAt?: number;
-    transferToAccountId?: string;
-    trustedIps?: trustedIps_0d564803;
-    trustedSources?: trustedSources_ec936b87;
-    updatedAt?: number;
-    usageStatus?: {
-        bypassThrottleUntil?: number;
-        exceededAllowanceUntil?: number;
-        /** @enum {string} */
-        kind: "flat";
-        /** @enum {boolean} */
-        teamThrottled?: false | true;
-        /** @enum {boolean} */
-        throttled?: false | true;
-    };
-    /** @enum {boolean} */
-    v0?: false | true;
-    /** @enum {boolean} */
-    v0Created?: false | true;
-    vercelFlags?: {
-        enabledAt?: number;
-    };
-    webAnalytics?: {
-        canceledAt?: number;
-        disabledAt?: number;
-        enabledAt?: number;
-        /** @enum {boolean} */
-        hasData?: true;
-        id: string;
-    };
 };
 type Shared_5eeb1942 = {
     /** @enum {boolean} */
@@ -5681,227 +5701,7 @@ type Shared_63ac3c2f = {
     /** @enum {boolean} */
     withCache?: false | true;
 };
-type Shared_782ad0eb = {
-    /** @enum {string|null} */
-    configuredBy?: "A" | "CNAME" | "dns-01" | "http" | null;
-    configuredChangedAt?: number | null;
-    createdAt?: number | null;
-    deployment: deployment_229b4a82;
-    domain: string;
-    /** @enum {string} */
-    environment: "preview" | "production";
-    gitBranch?: string | null;
-    redirect?: string | null;
-    /** @enum {number|null} */
-    redirectStatusCode?: 301 | 302 | 307 | 308 | null;
-    /** @enum {string} */
-    target: "PREVIEW" | "PRODUCTION" | "STAGING";
-};
-type Shared_8a2c4b9b = {
-    /** @enum {boolean} */
-    enabled: false | true;
-    environments: ({
-        /** @enum {string} */
-        target: "preview" | "production";
-        /** @enum {string} */
-        type: "system";
-    } | {
-        environmentId: string;
-        /** @enum {string} */
-        type: "custom";
-    })[];
-    sources: ("cli" | "deploy-hook" | "git" | "integration" | "rest-api" | "v0")[];
-};
-type Shared_8feade29 = {
-    key?: string;
-    /** @enum {string} */
-    type: "cookie" | "domain_environment" | "environment" | "header" | "headers" | "host" | "initial_request_path" | "ip_address" | "method" | "path" | "protocol" | "query" | "region" | "scheme" | "trusted_source";
-    value?: string | {
-        eq?: string;
-        gt?: number;
-        gte?: number;
-        inc?: string[];
-        list?: string;
-        lt?: number;
-        lte?: number;
-        neq?: string;
-        ninc?: string[];
-        pre?: string;
-        re?: string;
-        suf?: string;
-    };
-};
-type Shared_923613af = Shared_a9941309 | Shared_f1c121d1 | (Shared_a9941309 | Shared_f1c121d1 | {
-    alias: string[];
-    aliasError: {
-        code: string;
-        message: string;
-    } | null;
-    aliasWarning: {
-        action?: string;
-        code: string;
-        link?: string;
-        message: string;
-    } | null;
-    date: number;
-    deploymentId: string;
-    /** @enum {string} */
-    type: "alias-assigned";
-});
-type Shared_95210d70 = {
-    alertRuleIds?: string[];
-    createdAt: number;
-    events: (Shared_f270a023)[];
-    id: string;
-    ownerId: string;
-    projectIds?: string[];
-    updatedAt: number;
-    url: string;
-};
-type Shared_a9941309 = {
-    created: number;
-    payload: {
-        created?: number;
-        date: number;
-        deploymentId: string;
-        id: string;
-        info?: {
-            entrypoint?: string;
-            name: string;
-            path?: string;
-            readyState?: string;
-            serviceName?: string;
-            step?: string;
-            type: string;
-        };
-        proxy?: {
-            cacheId?: string;
-            clientIp?: string;
-            host: string;
-            lambdaRegion?: string;
-            method: string;
-            path?: string;
-            pathType?: string;
-            pathTypeVariant?: string;
-            referer?: string;
-            region?: string;
-            responseByteSize?: number;
-            scheme?: string;
-            statusCode?: number;
-            timestamp: number;
-            userAgent?: string[];
-            /** @enum {string} */
-            vercelCache?: "BYPASS" | "HIT" | "MISS" | "PRERENDER" | "REVALIDATED" | "STALE";
-            vercelId?: string;
-            /** @enum {string} */
-            wafAction?: "bypass" | "challenge" | "deny" | "log" | "rate_limit";
-            wafRuleId?: string;
-        };
-        requestId?: string;
-        serial: string;
-        statusCode?: number;
-        text?: string;
-    };
-    /** @enum {string} */
-    type: "command" | "delimiter" | "deployment-state" | "edge-function-invocation" | "exit" | "fatal" | "metric" | "middleware" | "middleware-invocation" | "report" | "stderr" | "stdout";
-};
-type Shared_c5efe08e = {
-    key?: string;
-    /** @enum {string} */
-    type: "response_header" | "response_status";
-    value?: string | {
-        eq?: string;
-        gt?: number;
-        gte?: number;
-        inc?: string[];
-        list?: string;
-        lt?: number;
-        lte?: number;
-        neq?: string;
-        ninc?: string[];
-        pre?: string;
-        re?: string;
-        suf?: string;
-    };
-};
-type Shared_d6653233 = {
-    alias?: string[];
-    /** @enum {boolean} */
-    aliasAssigned: false | true;
-    aliasError?: {
-        code: string;
-        message: string;
-    } | null;
-    aliasWarning?: {
-        action?: string;
-        code: string;
-        link?: string;
-        message: string;
-    } | null;
-    duration: {
-        endTime?: number;
-        endTimeCapped?: number;
-        startTime?: number;
-        timeForBilling?: number;
-        timeToContainerExit?: number;
-        timeToContainerExitCapped?: number;
-        timeToReady?: number;
-    };
-    errorCode?: string;
-    errorMessage?: string | null;
-    id: string;
-    /** @enum {string} */
-    readyState: "BLOCKED" | "BUILDING" | "CANCELED" | "ERROR" | "INITIALIZING" | "QUEUED" | "READY";
-    /** @enum {string|null} */
-    target?: "production" | "staging" | null;
-};
-type Shared_dfaf8d81 = {
-    comment?: string;
-    configurationId?: string | null;
-    contentHint?: contentHint_dc589353;
-    createdAt?: number;
-    createdBy?: string | null;
-    customEnvironmentIds?: string[];
-    /** @enum {boolean} */
-    decrypted?: false | true;
-    edgeConfigId?: string | null;
-    edgeConfigTokenId?: string | null;
-    gitBranch?: string;
-    id?: string;
-    internalContentHint?: {
-        encryptedValue: string;
-        /** @enum {string} */
-        type: "flags-secret";
-    } | null;
-    key: string;
-    legacyValue?: string;
-    sunsetSecretId?: string;
-    target?: ("development" | "development" | "preview" | "preview" | "production")[] | ("production" | "preview" | "development");
-    /** @enum {string} */
-    type: "encrypted" | "plain" | "secret" | "sensitive" | "system";
-    updatedAt?: number;
-    updatedBy?: string | null;
-    value: string;
-    /** @enum {string} */
-    visibility?: "config" | "secret";
-} | null;
-type Shared_e33085bc = {
-    branchMatcher?: {
-        pattern: string;
-        /** @enum {string} */
-        type: "endsWith" | "equals" | "startsWith";
-    };
-    createdAt: number;
-    currentDeploymentAliases?: string[];
-    description?: string;
-    domains?: Shared_5477f9e2[];
-    id: string;
-    slug: string;
-    /** @enum {string} */
-    type: "development" | "preview" | "production";
-    updatedAt: number;
-};
-type Shared_eadbe2b5 = {
+type Shared_6ff773f3 = {
     alias?: string[];
     /** @enum {boolean} */
     aliasAssigned: false | true;
@@ -6328,7 +6128,7 @@ type Shared_eadbe2b5 = {
     };
     services?: ({
         buildCommand?: string;
-        builder: builder_0a4277da;
+        builder: builder_646f0165;
         entrypoint?: string;
         env?: {
             [key: string]: {
@@ -6371,7 +6171,7 @@ type Shared_eadbe2b5 = {
             type?: "service";
         }[];
         buildCommand?: string;
-        builder: builder_0a4277da;
+        builder: builder_646f0165;
         /** @enum {boolean} */
         cleanUrls?: false | true;
         command?: string[];
@@ -6389,9 +6189,14 @@ type Shared_eadbe2b5 = {
             source: string;
         }[];
         ignoreCommand?: string;
+        image?: string;
         installCommand?: string;
         name: string;
         outputDirectory?: string;
+        proxy?: {
+            entrypoint: string;
+            matcher?: string | string[];
+        };
         redirects?: {
             destination: string;
             env?: string[];
@@ -6465,6 +6270,226 @@ type Shared_eadbe2b5 = {
     userConfiguredDeploymentId?: string;
     /** @enum {number} */
     version: 2;
+};
+type Shared_782ad0eb = {
+    /** @enum {string|null} */
+    configuredBy?: "A" | "CNAME" | "dns-01" | "http" | null;
+    configuredChangedAt?: number | null;
+    createdAt?: number | null;
+    deployment: deployment_229b4a82;
+    domain: string;
+    /** @enum {string} */
+    environment: "preview" | "production";
+    gitBranch?: string | null;
+    redirect?: string | null;
+    /** @enum {number|null} */
+    redirectStatusCode?: 301 | 302 | 307 | 308 | null;
+    /** @enum {string} */
+    target: "PREVIEW" | "PRODUCTION" | "STAGING";
+};
+type Shared_8a2c4b9b = {
+    /** @enum {boolean} */
+    enabled: false | true;
+    environments: ({
+        /** @enum {string} */
+        target: "preview" | "production";
+        /** @enum {string} */
+        type: "system";
+    } | {
+        environmentId: string;
+        /** @enum {string} */
+        type: "custom";
+    })[];
+    sources: ("cli" | "deploy-hook" | "git" | "integration" | "rest-api" | "v0")[];
+};
+type Shared_8feade29 = {
+    key?: string;
+    /** @enum {string} */
+    type: "cookie" | "domain_environment" | "environment" | "header" | "headers" | "host" | "initial_request_path" | "ip_address" | "method" | "path" | "protocol" | "query" | "region" | "scheme" | "trusted_source";
+    value?: string | {
+        eq?: string;
+        gt?: number;
+        gte?: number;
+        inc?: string[];
+        list?: string;
+        lt?: number;
+        lte?: number;
+        neq?: string;
+        ninc?: string[];
+        pre?: string;
+        re?: string;
+        suf?: string;
+    };
+};
+type Shared_923613af = Shared_a9941309 | Shared_f1c121d1 | (Shared_a9941309 | Shared_f1c121d1 | {
+    alias: string[];
+    aliasError: {
+        code: string;
+        message: string;
+    } | null;
+    aliasWarning: {
+        action?: string;
+        code: string;
+        link?: string;
+        message: string;
+    } | null;
+    date: number;
+    deploymentId: string;
+    /** @enum {string} */
+    type: "alias-assigned";
+});
+type Shared_95210d70 = {
+    alertRuleIds?: string[];
+    createdAt: number;
+    events: (Shared_f270a023)[];
+    id: string;
+    ownerId: string;
+    projectIds?: string[];
+    updatedAt: number;
+    url: string;
+};
+type Shared_a9941309 = {
+    created: number;
+    payload: {
+        created?: number;
+        date: number;
+        deploymentId: string;
+        id: string;
+        info?: {
+            entrypoint?: string;
+            name: string;
+            path?: string;
+            readyState?: string;
+            serviceName?: string;
+            step?: string;
+            type: string;
+        };
+        proxy?: {
+            cacheId?: string;
+            clientIp?: string;
+            host: string;
+            lambdaRegion?: string;
+            method: string;
+            path?: string;
+            pathType?: string;
+            pathTypeVariant?: string;
+            referer?: string;
+            region?: string;
+            responseByteSize?: number;
+            scheme?: string;
+            statusCode?: number;
+            timestamp: number;
+            userAgent?: string[];
+            /** @enum {string} */
+            vercelCache?: "BYPASS" | "HIT" | "MISS" | "PRERENDER" | "REVALIDATED" | "STALE";
+            vercelId?: string;
+            /** @enum {string} */
+            wafAction?: "bypass" | "challenge" | "deny" | "log" | "rate_limit";
+            wafRuleId?: string;
+        };
+        requestId?: string;
+        serial: string;
+        statusCode?: number;
+        text?: string;
+    };
+    /** @enum {string} */
+    type: "command" | "delimiter" | "deployment-state" | "edge-function-invocation" | "exit" | "fatal" | "metric" | "middleware" | "middleware-invocation" | "report" | "stderr" | "stdout";
+};
+type Shared_c5efe08e = {
+    key?: string;
+    /** @enum {string} */
+    type: "response_header" | "response_status";
+    value?: string | {
+        eq?: string;
+        gt?: number;
+        gte?: number;
+        inc?: string[];
+        list?: string;
+        lt?: number;
+        lte?: number;
+        neq?: string;
+        ninc?: string[];
+        pre?: string;
+        re?: string;
+        suf?: string;
+    };
+};
+type Shared_d6653233 = {
+    alias?: string[];
+    /** @enum {boolean} */
+    aliasAssigned: false | true;
+    aliasError?: {
+        code: string;
+        message: string;
+    } | null;
+    aliasWarning?: {
+        action?: string;
+        code: string;
+        link?: string;
+        message: string;
+    } | null;
+    duration: {
+        endTime?: number;
+        endTimeCapped?: number;
+        startTime?: number;
+        timeForBilling?: number;
+        timeToContainerExit?: number;
+        timeToContainerExitCapped?: number;
+        timeToReady?: number;
+    };
+    errorCode?: string;
+    errorMessage?: string | null;
+    id: string;
+    /** @enum {string} */
+    readyState: "BLOCKED" | "BUILDING" | "CANCELED" | "ERROR" | "INITIALIZING" | "QUEUED" | "READY";
+    /** @enum {string|null} */
+    target?: "production" | "staging" | null;
+};
+type Shared_dfaf8d81 = {
+    comment?: string;
+    configurationId?: string | null;
+    contentHint?: contentHint_dc589353;
+    createdAt?: number;
+    createdBy?: string | null;
+    customEnvironmentIds?: string[];
+    /** @enum {boolean} */
+    decrypted?: false | true;
+    edgeConfigId?: string | null;
+    edgeConfigTokenId?: string | null;
+    gitBranch?: string;
+    id?: string;
+    internalContentHint?: {
+        encryptedValue: string;
+        /** @enum {string} */
+        type: "flags-secret";
+    } | null;
+    key: string;
+    legacyValue?: string;
+    sunsetSecretId?: string;
+    target?: ("development" | "development" | "preview" | "preview" | "production")[] | ("production" | "preview" | "development");
+    /** @enum {string} */
+    type: "encrypted" | "plain" | "secret" | "sensitive" | "system";
+    updatedAt?: number;
+    updatedBy?: string | null;
+    value: string;
+    /** @enum {string} */
+    visibility?: "config" | "secret";
+} | null;
+type Shared_e33085bc = {
+    branchMatcher?: {
+        pattern: string;
+        /** @enum {string} */
+        type: "endsWith" | "equals" | "startsWith";
+    };
+    createdAt: number;
+    currentDeploymentAliases?: string[];
+    description?: string;
+    domains?: Shared_5477f9e2[];
+    id: string;
+    slug: string;
+    /** @enum {string} */
+    type: "development" | "preview" | "production";
+    updatedAt: number;
 };
 type Shared_f02444a4 = {
     /** @enum {boolean} */

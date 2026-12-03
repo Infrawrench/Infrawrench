@@ -22,7 +22,7 @@
 //   within its 600 s window.
 
 import { SEARCH_INSTANCE, mcpnowOrigin, type Env } from "./env";
-import { applyProbe, applyStatus, ensureServer, runBatches } from "./ingest";
+import { applyProbe, applyStatus, ensureServers, runBatches, serverId } from "./ingest";
 import { syncIndex } from "./index-sync";
 import {
   EVENT_RETENTION_MS,
@@ -44,6 +44,11 @@ export const CHECK_EVERY_MS = 6 * HOUR;
 const CHECKS_PER_TICK = 8;
 const REFRESHES_PER_TICK = 8;
 const EVENTS_PER_TICK = 150;
+/** Events the catch-up may read past (ones the inbox already holds) in a tick. */
+const EVENTS_SCANNED_PER_TICK = 3000;
+/** Inbox events applied a tick, and how many servers' events at once. */
+const INBOX_PER_TICK = 600;
+const APPLY_CONCURRENCY = 8;
 
 export interface Deps {
   now: number;
@@ -83,14 +88,41 @@ async function lease(db: D1Database, now: number, ms: number): Promise<boolean> 
   return (taken.meta.changes ?? 0) > 0;
 }
 
+/** When MCPNow first saw a URL; null when it cannot say. */
+export type FirstSeen = (url: string) => Promise<number | null>;
+
+export const firstSeenFrom =
+  (client: McpNowClient): FirstSeen =>
+  async (url) => {
+    try {
+      return (await client.server(url))?.firstSeenAt ?? null;
+    } catch {
+      return null;
+    }
+  };
+
 export async function applyEvent(
   db: D1Database,
   event: McpNowEvent,
   now: number,
+  firstSeen?: FirstSeen,
 ): Promise<boolean> {
   switch (event.kind) {
-    case "updated":
-      return await applyProbe(db, event.data, { seq: event.seq, firstSeenAt: event.time, now });
+    case "updated": {
+      // An event's time is when MCPNow probed the server, which with a queue
+      // behind it can be hours after MCPNow first saw the URL. A server new
+      // to us takes MCPNow's own first sighting, so it does not jump to the
+      // top of the newest list just for being probed late.
+      let firstSeenAt = event.time;
+      if (firstSeen) {
+        const known = await db
+          .prepare("SELECT 1 FROM servers WHERE id = ?")
+          .bind(await serverId(event.data.url))
+          .first();
+        if (!known) firstSeenAt = (await firstSeen(event.data.url)) ?? event.time;
+      }
+      return await applyProbe(db, event.data, { seq: event.seq, firstSeenAt, now });
+    }
     case "unreachable":
       return await applyStatus(db, event.url, "unreachable", event.seq, now);
     case "removed":
@@ -118,12 +150,26 @@ export async function storeDelivery(db: D1Database, event: McpNowEvent, body: st
   return stored;
 }
 
-export async function drainInbox(db: D1Database, now: number, limit = 50): Promise<number> {
+/** The URL an event is about, if it names one. */
+const eventUrl = (event: McpNowEvent): string | null =>
+  event.kind === "updated" ? event.data.url : "url" in event ? event.url : null;
+
+/**
+ * Applies the oldest `limit` stored deliveries. One server's events go in seq
+ * order; different servers' run `APPLY_CONCURRENCY` at a time, since each
+ * event is a few D1 round trips and the inbox can hold tens of thousands.
+ */
+export async function drainInbox(
+  db: D1Database,
+  now: number,
+  limit = 50,
+  firstSeen?: FirstSeen,
+): Promise<number> {
   const { results } = await db
     .prepare("SELECT id, body FROM inbox WHERE applied_at IS NULL ORDER BY seq LIMIT ?")
     .bind(limit)
     .all<{ id: string; body: string }>();
-  let applied = 0;
+  const byServer = new Map<string, McpNowEvent[]>();
   for (const row of results) {
     let event: McpNowEvent | null = null;
     try {
@@ -131,9 +177,27 @@ export async function drainInbox(db: D1Database, now: number, limit = 50): Promi
     } catch {
       event = null;
     }
-    if (event && (await applyEvent(db, event, now))) applied++;
-    await db.prepare("UPDATE inbox SET applied_at = ? WHERE id = ?").bind(now, row.id).run();
+    if (!event) continue;
+    const key = eventUrl(event) ?? row.id;
+    const list = byServer.get(key);
+    if (list) list.push(event);
+    else byServer.set(key, [event]);
   }
+  const queue = [...byServer.values()];
+  let applied = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(APPLY_CONCURRENCY, queue.length) }, async () => {
+      for (let events = queue.shift(); events; events = queue.shift()) {
+        for (const event of events) if (await applyEvent(db, event, now, firstSeen)) applied++;
+      }
+    }),
+  );
+  await runBatches(
+    db,
+    results.map((row) =>
+      db.prepare("UPDATE inbox SET applied_at = ? WHERE id = ?").bind(now, row.id),
+    ),
+  );
   await db
     .prepare("DELETE FROM inbox WHERE applied_at IS NOT NULL AND applied_at < ?")
     .bind(now - 7 * DAY)
@@ -141,6 +205,24 @@ export async function drainInbox(db: D1Database, now: number, limit = 50): Promi
   return applied;
 }
 
+/** Which of these event ids the inbox already holds. */
+async function inInbox(db: D1Database, ids: string[]): Promise<Set<string>> {
+  const held = new Set<string>();
+  for (let i = 0; i < ids.length; i += 90) {
+    const chunk = ids.slice(i, i + 90);
+    const { results } = await db
+      .prepare(`SELECT id FROM inbox WHERE id IN (${chunk.map(() => "?").join(", ")})`)
+      .bind(...chunk)
+      .all<{ id: string }>();
+    for (const r of results) held.add(r.id);
+  }
+  return held;
+}
+
+/**
+ * Reads MCPNow's event log from our cursor when deliveries were missed, and
+ * applies what the inbox does not hold: those `drainInbox` applies.
+ */
 export async function catchUpEvents(db: D1Database, deps: Deps): Promise<number> {
   const polledAt = num(await getState(db, "events_polled_at"));
   const gap = (await getState(db, "events_gap")) === "1";
@@ -152,16 +234,26 @@ export async function catchUpEvents(db: D1Database, deps: Deps): Promise<number>
     await setState(db, "servers_walk_at", 0);
   let applied = 0;
   let seen = 0;
-  while (seen < EVENTS_PER_TICK) {
-    const page = await deps.client.events(cursor, Math.min(500, EVENTS_PER_TICK - seen));
+  const firstSeen = firstSeenFrom(deps.client);
+  while (seen < EVENTS_SCANNED_PER_TICK && applied < EVENTS_PER_TICK) {
+    const page = await deps.client.events(cursor, 500);
+    const held = await inInbox(
+      db,
+      page.events.map((e) => e.id),
+    );
+    let whole = true;
     for (const event of page.events) {
-      if (await applyEvent(db, event, deps.now)) applied++;
+      if (applied >= EVENTS_PER_TICK) {
+        whole = false;
+        break;
+      }
+      if (!held.has(event.id) && (await applyEvent(db, event, deps.now, firstSeen))) applied++;
       if ("seq" in event && event.seq !== null) cursor = Math.max(cursor, event.seq);
       seen++;
     }
-    cursor = Math.max(cursor, page.nextAfter);
+    if (whole) cursor = Math.max(cursor, page.nextAfter);
     await setState(db, "events_after", cursor);
-    if (!page.hasMore || page.events.length === 0) {
+    if (whole && (!page.hasMore || page.events.length === 0)) {
       await setState(db, "events_polled_at", deps.now);
       await setState(db, "events_gap", 0);
       break;
@@ -176,10 +268,7 @@ export async function walkServers(db: D1Database, deps: Deps): Promise<number> {
   if (deps.now - walkedAt < DAY) return 0;
   const after = await getState(db, "servers_after");
   const page = await deps.client.servers(after && after !== "0" ? after : null);
-  let created = 0;
-  for (const entry of page.servers) {
-    if ((await ensureServer(db, entry.url, entry.firstSeenAt)).created) created++;
-  }
+  const created = await ensureServers(db, page.servers);
   if (page.hasMore && page.nextAfter) {
     await setState(db, "servers_after", page.nextAfter);
   } else {
@@ -328,16 +417,22 @@ export async function tick(
 ): Promise<Record<string, unknown>> {
   const report: Record<string, unknown> = {};
   if (!(await lease(env.DB, deps.now, 10 * MINUTE))) return { skipped: "another tick is running" };
+  const ms: Record<string, number> = {};
+  report.ms = ms;
   const step = async (name: string, run: () => Promise<unknown>) => {
+    const started = Date.now();
     try {
       report[name] = await run();
     } catch (error) {
       report[name] = { error: error instanceof Error ? error.message : String(error) };
     }
+    ms[name] = Date.now() - started;
   };
   try {
     await step("registration", () => keepRegistered(env, deps));
-    await step("inbox", () => drainInbox(env.DB, deps.now));
+    await step("inbox", () =>
+      drainInbox(env.DB, deps.now, INBOX_PER_TICK, firstSeenFrom(deps.client)),
+    );
     await step("events", () => catchUpEvents(env.DB, deps));
     await step("walk", () => walkServers(env.DB, deps));
     await step("refresh", () => refreshServers(env.DB, deps));

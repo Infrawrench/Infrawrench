@@ -1480,6 +1480,8 @@ export interface components {
              * @enum {string}
              */
             file_format?: "pcm_s16le_16" | "other";
+            /** @default false */
+            infer_speaker_names?: boolean;
             /** @default [] */
             keyterms?: string[];
             language_code?: string | null;
@@ -1786,8 +1788,8 @@ export interface components {
             turn?: components["schemas"]["TurnConfigWorkflowOverride"] | null;
             vad?: components["schemas"]["VADConfigWorkflowOverride"] | null;
         };
-        "ConversationConfig-Input": Shared_4b5aa306;
-        "ConversationConfig-Output": Shared_4b5aa306;
+        "ConversationConfig-Input": Shared_80e4f007;
+        "ConversationConfig-Output": Shared_80e4f007;
         "ConversationConfigClientOverride-Input": {
             agent?: components["schemas"]["AgentConfigOverride-Input"] | null;
             asr?: components["schemas"]["ASRConversationalConfigOverride"] | null;
@@ -2042,6 +2044,8 @@ export interface components {
             history_include_tool_calls?: boolean;
             /** @default 0 */
             history_message_count?: number;
+            /** @default true */
+            include_rationale?: boolean;
             /** @default false */
             is_enabled?: boolean;
             /**
@@ -4501,6 +4505,9 @@ export interface components {
             entities?: components["schemas"]["DetectedEntity"][] | null;
             language_code: string;
             language_probability: number;
+            speaker_names?: {
+                [key: string]: string;
+            } | null;
             text: string;
             transcription_id?: string | null;
             words: components["schemas"]["SpeechToTextWordResponseModel"][];
@@ -4965,7 +4972,7 @@ export interface components {
             mode?: components["schemas"]["TurnMode"];
             /** @default false */
             noisy_environment_detection?: boolean;
-            /** @default Uhh ... sorry, I'm picking up some noise in the background. Could you move somewhere quieter? */
+            /** @default Sorry, I am hearing other people around you. Could you move to a quiet place? */
             noisy_environment_message?: string;
             /** @default false */
             retranscribe_on_turn_timeout?: boolean;
@@ -6921,21 +6928,6 @@ type Shared_2d2add3a = {
     preserve_voice_settings?: boolean;
     transfer_message?: string | null;
 };
-type Shared_4b5aa306 = {
-    background_sound?: components["schemas"]["BackgroundSoundConfig"];
-    client_events?: components["schemas"]["ClientEvent"][];
-    dtmf_input_settings?: components["schemas"]["DTMFInputConfig"] | null;
-    file_input?: components["schemas"]["FileInputConfig"];
-    /** @default 600 */
-    max_duration_seconds?: number;
-    /** @default false */
-    monitoring_enabled?: boolean;
-    monitoring_events?: components["schemas"]["ClientEvent"][];
-    /** @default false */
-    source_attribution?: boolean;
-    /** @default false */
-    text_only?: boolean;
-};
 type Shared_5ec3a305 = {
     action_text?: string | null;
     /** @default false */
@@ -7039,6 +7031,22 @@ type Shared_6276b3c9 = {
     max_vector_distance?: number;
     num_candidates?: number | null;
     query_rewrite_prompt_override?: string | null;
+};
+type Shared_80e4f007 = {
+    background_sound?: components["schemas"]["BackgroundSoundConfig"];
+    client_events?: components["schemas"]["ClientEvent"][];
+    dtmf_input_settings?: components["schemas"]["DTMFInputConfig"] | null;
+    file_input?: components["schemas"]["FileInputConfig"];
+    /** @default 600 */
+    max_duration_seconds?: number;
+    max_duration_warning_seconds?: number | null;
+    /** @default false */
+    monitoring_enabled?: boolean;
+    monitoring_events?: components["schemas"]["ClientEvent"][];
+    /** @default false */
+    source_attribution?: boolean;
+    /** @default false */
+    text_only?: boolean;
 };
 type Shared_9fbc5792 = components["schemas"]["WebhookToolConfig-Input"] | components["schemas"]["ClientToolConfig-Input"] | components["schemas"]["SystemToolConfig-Input"] | components["schemas"]["MCPToolConfig-Input"] | components["schemas"]["ApiIntegrationWebhookToolConfig-Input"] | components["schemas"]["SMBToolConfig"];
 type Shared_b9492024 = components["schemas"]["WebhookToolConfig-Output"] | components["schemas"]["ClientToolConfig-Output"] | components["schemas"]["SystemToolConfig-Output"] | components["schemas"]["MCPToolConfig-Output"] | components["schemas"]["ApiIntegrationWebhookToolConfig-Output"] | components["schemas"]["SMBToolConfig"];

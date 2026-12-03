@@ -121,6 +121,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["listEvals"];
         put?: never;
         post?: never;
@@ -137,9 +138,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getEval"];
         put?: never;
+        /** @deprecated */
         post: operations["updateEval"];
+        /** @deprecated */
         delete: operations["deleteEval"];
         options?: never;
         head?: never;

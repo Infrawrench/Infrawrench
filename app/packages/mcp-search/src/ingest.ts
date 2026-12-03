@@ -28,22 +28,50 @@ interface ExistingRow {
   first_seen_at: number;
 }
 
-/** Inserts a URL we have only heard of, so the refresh rotation reads it. */
+/**
+ * Inserts URLs we have only heard of, so the refresh rotation reads them. For
+ * one we have, MCPNow's earlier first sighting replaces ours: a server first
+ * met in an event took that event's time, which can be later. One D1 batch
+ * per 100 URLs. Returns how many were new.
+ */
+export async function ensureServers(
+  db: D1Database,
+  entries: { url: string; firstSeenAt: number }[],
+): Promise<number> {
+  let created = 0;
+  for (let i = 0; i < entries.length; i += 100) {
+    const statements: D1PreparedStatement[] = [];
+    for (const { url, firstSeenAt } of entries.slice(i, i + 100)) {
+      const id = await serverId(url);
+      const host = hostOf(url);
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO servers (id, url, host, owner, first_seen_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO NOTHING`,
+          )
+          .bind(id, url, host, ownerOf(host), firstSeenAt),
+        db
+          .prepare("UPDATE servers SET first_seen_at = ? WHERE id = ? AND first_seen_at > ?")
+          .bind(firstSeenAt, id, firstSeenAt),
+      );
+    }
+    const results = await db.batch(statements);
+    for (let j = 0; j < results.length; j += 2) {
+      if ((results[j]?.meta.changes ?? 0) > 0) created++;
+    }
+  }
+  return created;
+}
+
+/** `ensureServers` for one URL. */
 export async function ensureServer(
   db: D1Database,
   url: string,
   firstSeenAt: number,
 ): Promise<{ id: string; created: boolean }> {
-  const id = await serverId(url);
-  const host = hostOf(url);
-  const result = await db
-    .prepare(
-      `INSERT INTO servers (id, url, host, owner, first_seen_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (id) DO NOTHING`,
-    )
-    .bind(id, url, host, ownerOf(host), firstSeenAt)
-    .run();
-  return { id, created: (result.meta.changes ?? 0) > 0 };
+  const created = (await ensureServers(db, [{ url, firstSeenAt }])) > 0;
+  return { id: await serverId(url), created };
 }
 
 const DOMAIN_IN_TEXT =

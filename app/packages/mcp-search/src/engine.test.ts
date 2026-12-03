@@ -22,7 +22,7 @@ import {
   walkServers,
   type Deps,
 } from "./scheduled";
-import { search } from "./search";
+import { newest, search } from "./search";
 import { testD1 } from "./test/d1";
 import { mapsProbe, probeData, statusEvent, updatedEvent } from "./test/fixtures";
 
@@ -146,6 +146,42 @@ describe("ingest", () => {
     expect(mentions.map((m) => m.owner)).toEqual(["example.net"]);
   });
 
+  it("dates a server first met in an event by MCPNow's first sighting, not the probe", async () => {
+    const e = env();
+    const firstSeen = Date.parse("2026-11-30T03:00:00Z");
+    const looked: string[] = [];
+    const lookup = async (url: string) => {
+      looked.push(url);
+      return firstSeen;
+    };
+    await applyEvent(e.DB, ev(updatedEvent(5)), NOW, lookup);
+    const read = () =>
+      e.DB.prepare("SELECT first_seen_at FROM servers WHERE url = ?")
+        .bind(WEATHER)
+        .first<{ first_seen_at: number }>();
+    expect((await read())?.first_seen_at).toBe(firstSeen);
+    // A server we already have is not looked up again.
+    await applyEvent(e.DB, ev(updatedEvent(6)), NOW, lookup);
+    expect(looked).toEqual([WEATHER]);
+
+    // Without an answer the event's time stands, and the /servers walk
+    // later moves it back to MCPNow's earlier sighting.
+    const f = env();
+    await applyEvent(f.DB, ev(updatedEvent(5)), NOW, async () => null);
+    const eventTime = Date.parse("2026-11-30T10:00:01.000Z");
+    const readF = async () =>
+      (
+        await f.DB.prepare("SELECT first_seen_at FROM servers WHERE url = ?")
+          .bind(WEATHER)
+          .first<{ first_seen_at: number }>()
+      )?.first_seen_at;
+    expect(await readF()).toBe(eventTime);
+    expect((await ensureServer(f.DB, WEATHER, firstSeen)).created).toBe(false);
+    expect(await readF()).toBe(firstSeen);
+    await ensureServer(f.DB, WEATHER, eventTime + 1000);
+    expect(await readF()).toBe(firstSeen);
+  });
+
   it("ignores an older seq, applies a newer one, and keeps tools a sign-in now hides", async () => {
     const e = env();
     await applyEvent(e.DB, ev(updatedEvent(5)), NOW);
@@ -186,6 +222,56 @@ describe("ingest", () => {
 });
 
 describe("keeping current with MCPNow", () => {
+  it("lists the newest servers one per owner", async () => {
+    const e = env();
+    const second = "https://second.weather.example.org/mcp";
+    await applyEvent(e.DB, ev(updatedEvent(1, mapsProbe())), NOW);
+    await applyEvent(e.DB, ev(updatedEvent(2)), NOW);
+    await applyEvent(e.DB, ev(updatedEvent(3, probeData({ url: second }))), NOW);
+    await e.DB.prepare("UPDATE servers SET first_seen_at = ? WHERE url = ?")
+      .bind(NOW - 3000, MAPS)
+      .run();
+    await e.DB.prepare("UPDATE servers SET first_seen_at = ? WHERE url = ?")
+      .bind(NOW - 2000, WEATHER)
+      .run();
+    await e.DB.prepare("UPDATE servers SET first_seen_at = ? WHERE url = ?")
+      .bind(NOW - 1000, second)
+      .run();
+    expect((await newest(e.DB)).map((s) => s.host)).toEqual([
+      "second.weather.example.org",
+      "mcp.maps.example.net",
+    ]);
+  });
+
+  it("leaves events the inbox holds to the inbox, and applies each server's in order", async () => {
+    const e = env();
+    const weather1 = updatedEvent(1, probeData({ instructions: "first" }));
+    const maps = updatedEvent(2, mapsProbe());
+    const weather3 = updatedEvent(3, probeData({ instructions: "third" }));
+    for (const raw of [weather3, maps, weather1]) {
+      await storeDelivery(e.DB, ev(raw), JSON.stringify(raw), NOW);
+    }
+    const client = fakeClient({
+      events: async () => ({
+        events: [ev(weather1), ev(maps), ev(weather3)],
+        nextAfter: 3,
+        hasMore: false,
+      }),
+    });
+    expect(await catchUpEvents(e.DB, deps(client))).toBe(0);
+    expect(await getState(e.DB, "events_after")).toBe("3");
+    expect(await e.DB.prepare("SELECT COUNT(*) AS n FROM servers").first("n")).toBe(0);
+    expect(await drainInbox(e.DB, NOW)).toBe(3);
+    expect(
+      await e.DB.prepare("SELECT instructions FROM servers WHERE url = ?")
+        .bind(WEATHER)
+        .first("instructions"),
+    ).toBe("third");
+    expect(
+      await e.DB.prepare("SELECT COUNT(*) AS n FROM inbox WHERE applied_at IS NULL").first("n"),
+    ).toBe(0);
+  });
+
   it("catches up on the event log from the cursor and remembers it", async () => {
     const e = env();
     const asked: number[] = [];

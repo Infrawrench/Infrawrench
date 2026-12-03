@@ -91,6 +91,15 @@ export async function githubInstallationFetch(
 }
 
 /**
+ * One REST call as the app itself (its JWT), for the `/app/...` endpoints an
+ * installation token cannot call. The raw response, so a caller can tell an
+ * uninstalled installation (404) from GitHub being unreachable.
+ */
+export async function githubAppFetch(path: string, init?: RequestInit): Promise<Response> {
+  return gh(appJwt(), path, { ...init, signal: init?.signal ?? AbortSignal.timeout(15_000) });
+}
+
+/**
  * The installation's granted permissions, suspension state and settings page,
  * read as the app (`GET /app/installations/{id}`). The permissions here are
  * what the installation has *accepted*: a permission the app requests but the

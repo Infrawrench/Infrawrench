@@ -1,0 +1,253 @@
+---
+import '../styles/global.css';
+import '../styles/home.css';
+import Analytics from '../components/Analytics.astro';
+import { ArrowRight, Cloud, Github } from 'lucide-astro';
+import {
+  OPEN_SOURCE,
+  OPEN_SOURCE_DOCS,
+  openSourceBars,
+  openSourceFaq,
+  openSourceIncluded,
+} from '../data/open-source';
+
+export const prerender = true;
+
+const title = 'Infrawrench for Open Source | Free for large open source projects';
+const description = `Teams behind open source projects with ${OPEN_SOURCE.minStars.toLocaleString('en-US')}+ stars and ${OPEN_SOURCE.minContributors}+ contributors get Infrawrench Cloud's paid plan free: every seat, CI, AI chat and git.infrawrench.com. Verify your GitHub organization from Settings, Billing.`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/icon.png" type="image/png" />
+    <link rel="canonical" href={new URL('/open-source', Astro.site).href} />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Infrawrench" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content="/screenshots/og-home.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+  </head>
+  <body class="hm">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <nav class="hm-nav" aria-label="Primary">
+      <div class="hm-wrap hm-nav-inner">
+        <a class="hm-logo" href="/">
+          <img src="/icon.svg" width="26" height="26" alt="" />
+          <span>Infrawrench</span>
+        </a>
+        <div class="hm-nav-links">
+          <a href="/#apps">Apps</a>
+          <a href="/docs">Docs</a>
+          <a href="/blog">Blog</a>
+          <a class="hm-btn hm-btn-quiet hm-btn-sm" href="https://app.infrawrench.com">Open Cloud</a>
+        </div>
+      </div>
+    </nav>
+
+    <main id="main-content" tabindex="-1">
+      <section class="oss-hero hm-wrap">
+        <span class="hm-eyebrow">Infrawrench for Open Source</span>
+        <h1 class="hm-h1">Free for the projects<br /><span class="hm-grad">everyone else runs on.</span></h1>
+        <p class="hm-lede">
+          If your GitHub organization maintains a large open source project, your whole team gets Infrawrench
+          Cloud's paid plan at no cost: every seat, every feature, CI and AI included, for as long as the project
+          qualifies.
+        </p>
+        <div class="hm-btns">
+          <a class="hm-btn hm-btn-primary" href="https://app.infrawrench.com"><Cloud /> Start a team</a>
+          <a class="hm-btn hm-btn-quiet" href={OPEN_SOURCE_DOCS}>How to verify <ArrowRight size={14} /></a>
+        </div>
+      </section>
+
+      <section class="hm-section-tight hm-wrap">
+        <h2 class="hm-h2">Who qualifies</h2>
+        <p class="hm-lede">One repository in your GitHub organization has to clear every bar.</p>
+        <ul class="oss-grid">
+          {
+            openSourceBars.map((bar) => (
+              <li>
+                <h3 class="hm-h3">{bar.title}</h3>
+                <p>{bar.body}</p>
+              </li>
+            ))
+          }
+        </ul>
+        <p class="oss-note">
+          Why these numbers: of the public repositories on GitHub that are not forks or archived, about 61,000 have
+          {OPEN_SOURCE.minStars.toLocaleString('en-US')} stars or more, 12,000 have 5,000 and 5,500 have 10,000. At
+          {' '}{OPEN_SOURCE.minStars.toLocaleString('en-US')} stars the established projects we looked at had 30 to
+          800 contributors, while repositories that had only gone viral had fewer than a dozen. Counts from GitHub's
+          search API, December 2026.
+        </p>
+      </section>
+
+      <section class="hm-section hm-wrap">
+        <h2 class="hm-h2">What you get</h2>
+        <ul class="oss-grid">
+          {
+            openSourceIncluded.map((item) => (
+              <li>
+                <h3 class="hm-h3">{item.title}</h3>
+                <p>{item.body}</p>
+              </li>
+            ))
+          }
+        </ul>
+      </section>
+
+      <section class="hm-section-tight hm-wrap">
+        <h2 class="hm-h2">How to apply</h2>
+        <ol class="oss-steps">
+          <li>
+            <b>Create an organization</b>
+            <span>Sign in at app.infrawrench.com and create one for your project, or use the one you have.</span>
+          </li>
+          <li>
+            <b>Connect your GitHub organization</b>
+            <span
+              >In Settings, Billing, choose Connect a GitHub organization. An owner of the GitHub organization
+              installs the Infrawrench GitHub App there.</span
+            >
+          </li>
+          <li>
+            <b>Verify</b>
+            <span
+              >Pick the organization and press Verify. If a repository qualifies, the plan starts at once; if none
+              does, you see what each one missed.</span
+            >
+          </li>
+        </ol>
+        <div class="hm-btns">
+          <a class="hm-btn hm-btn-primary" href="https://app.infrawrench.com"><Github /> Verify your project</a>
+          <a class="hm-btn hm-btn-quiet" href={OPEN_SOURCE_DOCS}>Read the docs</a>
+        </div>
+      </section>
+
+      <section class="hm-section hm-wrap">
+        <h2 class="hm-h2">Questions</h2>
+        <dl class="oss-faq">
+          {
+            openSourceFaq.map((item) => (
+              <div>
+                <dt>{item.q}</dt>
+                <dd>{item.a}</dd>
+              </div>
+            ))
+          }
+        </dl>
+      </section>
+    </main>
+
+    <footer class="hm-footer">
+      <div class="hm-wrap">
+        <span class="hm-muted">© 2026 Infrawrench Services, Inc. All rights reserved.</span>
+        <div class="hm-footer-links">
+          <a href="https://app.infrawrench.com">Cloud</a>
+          <a href="/docs">Docs</a>
+          <a href="/blog">Blog</a>
+          <a href="/privacy">Privacy</a>
+        </div>
+      </div>
+    </footer>
+
+    <Analytics />
+  </body>
+</html>
+
+<style>
+  .oss-hero {
+    padding: 72px 0 48px;
+  }
+  .oss-grid,
+  .oss-steps {
+    list-style: none;
+    margin: 28px 0 0;
+    padding: 0;
+  }
+  .oss-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 14px;
+  }
+  .oss-grid li {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 20px;
+    border-radius: 14px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+  }
+  .oss-grid p {
+    margin: 0;
+    font-size: 14.5px;
+    color: var(--text-2);
+  }
+  .oss-note {
+    margin: 20px 0 0;
+    max-width: 760px;
+    font-size: 13.5px;
+    color: var(--text-2);
+  }
+  .oss-steps {
+    counter-reset: step;
+    display: grid;
+    gap: 12px;
+    max-width: 760px;
+    margin-bottom: 28px;
+  }
+  .oss-steps li {
+    counter-increment: step;
+    display: grid;
+    grid-template-columns: 32px 1fr;
+    grid-template-rows: auto auto;
+    column-gap: 12px;
+    row-gap: 2px;
+  }
+  .oss-steps li::before {
+    content: counter(step);
+    grid-row: span 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    font-size: 13px;
+    color: var(--text-2);
+  }
+  .oss-steps span {
+    font-size: 14.5px;
+    color: var(--text-2);
+  }
+  .oss-faq {
+    display: grid;
+    gap: 18px;
+    max-width: 760px;
+    margin: 28px 0 0;
+  }
+  .oss-faq dt {
+    font-weight: 600;
+  }
+  .oss-faq dd {
+    margin: 4px 0 0;
+    font-size: 14.5px;
+    color: var(--text-2);
+  }
+</style>

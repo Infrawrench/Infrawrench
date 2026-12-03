@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Infrawrench API",
-    "version": "1.137.0",
+    "version": "1.138.0",
     "description": "REST API for the Infrawrench cloud SaaS. Plugin and resource type IDs are enumerated from the live plugin registry at spec-build time, so this document always matches what the running server actually accepts.",
     "license": {
       "name": "BUSL-1.1",
@@ -59471,6 +59471,335 @@
         },
         "additionalProperties": false
       },
+      "OpenSourceVerification": {
+        "type": "object",
+        "properties": {
+          "granted": {
+            "type": "boolean"
+          },
+          "githubLogin": {
+            "type": "string"
+          },
+          "program": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenSourcePlan"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The plan, when `granted`; otherwise the organisation's earlier one, if any."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenSourceRepositoryCheck"
+            },
+            "description": "The organisation's most-starred public repositories that are not forks or archived, the qualifying ones first, then the closest."
+          }
+        },
+        "required": [
+          "granted",
+          "githubLogin",
+          "program",
+          "repositories"
+        ],
+        "additionalProperties": false
+      },
+      "OpenSourceRepositoryCheck": {
+        "type": "object",
+        "properties": {
+          "fullName": {
+            "type": "string"
+          },
+          "stars": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "contributors": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when not counted: it was already short of stars, it went away mid-check, or its list is too large to count."
+          },
+          "contributorListTooLarge": {
+            "type": "boolean",
+            "description": "GitHub refused to list the contributors because the history is too large. Clears the contributor bar."
+          },
+          "license": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The SPDX identifier GitHub detected; `NOASSERTION` for one it could not name."
+          },
+          "pushedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shortfalls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenSourceShortfall"
+            },
+            "description": "Every bar it missed. Empty when it qualifies."
+          }
+        },
+        "required": [
+          "fullName",
+          "stars",
+          "contributors",
+          "contributorListTooLarge",
+          "license",
+          "pushedAt",
+          "shortfalls"
+        ],
+        "additionalProperties": false
+      },
+      "OpenSourceShortfall": {
+        "type": "string",
+        "enum": [
+          "private",
+          "fork",
+          "archived",
+          "license",
+          "stars",
+          "contributors",
+          "inactive"
+        ],
+        "description": "One bar a repository did not meet. A newer server may add a value."
+      },
+      "OpenSourcePlan": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "ending",
+              "ended"
+            ],
+            "description": "`active`; `ending` when the project no longer qualifies and the plan carries on until `endsAt`; `ended` once it has (or the organisation's own GitHub connection was dropped and the grace ran out). A newer server may add a value."
+          },
+          "githubLogin": {
+            "type": "string",
+            "description": "The GitHub organisation the plan was verified through, as of the last check."
+          },
+          "repository": {
+            "type": "object",
+            "properties": {
+              "fullName": {
+                "type": "string",
+                "examples": [
+                  "acme/engine"
+                ]
+              },
+              "stars": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "contributors": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Null when GitHub's contributor list is too large to count, which clears the bar."
+              },
+              "license": {
+                "type": "string",
+                "description": "The SPDX identifier GitHub detected."
+              }
+            },
+            "required": [
+              "fullName",
+              "stars",
+              "contributors",
+              "license"
+            ],
+            "additionalProperties": false,
+            "description": "The repository that qualified it, as of the last check."
+          },
+          "verifiedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "checkedAt": {
+            "type": "string",
+            "description": "When GitHub was last asked and answered.",
+            "format": "date-time"
+          },
+          "endsAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When an `ending` plan ends, or when an `ended` one did."
+          },
+          "endReason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the project stopped qualifying, as a sentence. Null while active."
+          }
+        },
+        "required": [
+          "status",
+          "githubLogin",
+          "repository",
+          "verifiedAt",
+          "checkedAt",
+          "endsAt",
+          "endReason"
+        ],
+        "additionalProperties": false
+      },
+      "OpenSourceVerifyRequest": {
+        "type": "object",
+        "properties": {
+          "installationId": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "A GitHub App installation this organisation connected, on a GitHub organisation.",
+            "exclusiveMinimum": 0
+          }
+        },
+        "required": [
+          "installationId"
+        ],
+        "additionalProperties": false
+      },
+      "OpenSourceStatus": {
+        "type": "object",
+        "properties": {
+          "criteria": {
+            "$ref": "#/components/schemas/OpenSourceCriteria"
+          },
+          "program": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenSourcePlan"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The organisation's plan, current or past; null when it never had one."
+          },
+          "githubAppConfigured": {
+            "type": "boolean",
+            "description": "Whether this server has a GitHub App to verify through."
+          },
+          "githubOrganizations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "installationId": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "login": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "installationId",
+                "login"
+              ],
+              "additionalProperties": false
+            },
+            "description": "The GitHub organisations this organisation has connected the GitHub App to: what it can verify through. Personal accounts are left out."
+          }
+        },
+        "required": [
+          "criteria",
+          "program",
+          "githubAppConfigured",
+          "githubOrganizations"
+        ],
+        "additionalProperties": false
+      },
+      "OpenSourceCriteria": {
+        "type": "object",
+        "properties": {
+          "minStars": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Stars the qualifying repository needs."
+          },
+          "minContributors": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Contributors it needs, anonymous included."
+          },
+          "activeWithinDays": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "It must have been pushed to within this many days.",
+            "exclusiveMinimum": 0
+          },
+          "graceDays": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "How long a plan carries on after its project stops qualifying.",
+            "exclusiveMinimum": 0
+          }
+        },
+        "required": [
+          "minStars",
+          "minContributors",
+          "activeWithinDays",
+          "graceDays"
+        ],
+        "additionalProperties": false
+      },
       "RevnuConsentRefresh": {
         "type": "object",
         "properties": {
@@ -59547,7 +59876,7 @@
         "properties": {
           "complimentary": {
             "type": "boolean",
-            "description": "Platform-granted complimentary access: all paid perks, uncapped AI chat, never billed."
+            "description": "Complimentary access: all paid perks, uncapped AI chat, never billed. Granted by the platform, or by a live open source plan (`openSource`)."
           },
           "subscription": {
             "anyOf": [
@@ -59561,6 +59890,48 @@
           },
           "capacity": {
             "$ref": "#/components/schemas/CapacityStatus"
+          },
+          "openSource": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "active",
+                      "ending",
+                      "ended"
+                    ],
+                    "description": "`active`; `ending` when the project no longer qualifies and the plan carries on until `endsAt`; `ended` once it has (or the organisation's own GitHub connection was dropped and the grace ran out). A newer server may add a value."
+                  },
+                  "githubLogin": {
+                    "type": "string"
+                  },
+                  "endsAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "status",
+                  "githubLogin",
+                  "endsAt"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The organisation's open source plan while it is live (`active` or `ending`), else null. Absent from an older server."
           }
         },
         "required": [
@@ -134207,6 +134578,132 @@
         "operationId": "postOrgOrgIdBillingMeasurementConsent"
       }
     },
+    "/api/org/{orgId}/billing/open-source": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Open source plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenSourceStatus"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Get the organization's open source plan and what qualifies",
+        "x-required-permission": "billing:read",
+        "operationId": "getOrgOrgIdBillingOpenSource",
+        "description": "_Requires permission: `billing:read`._"
+      }
+    },
+    "/api/org/{orgId}/billing/open-source/verify": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The check, and the plan when granted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenSourceVerification"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A backing service this endpoint depends on is not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Checks the GitHub organisation behind one of this organisation's GitHub App installations (installing the app on an organisation takes one of its owners, which is the proof of control) and grants a complimentary plan when one of its public repositories qualifies. A 200 with `granted: false` lists what each repository missed. 404 when the installation is not one this organisation connected, 400 when it is on a personal account or no longer installed, 409 when the GitHub organisation already backs another organisation's plan, 503 when GitHub cannot be asked or no GitHub App is configured.\n\n_Requires permission: `billing:write`._",
+        "summary": "Verify a GitHub organization for the open source plan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenSourceVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "billing:write",
+        "operationId": "postOrgOrgIdBillingOpenSourceVerify"
+      }
+    },
     "/api/org/{orgId}/business-metrics": {
       "get": {
         "tags": [
@@ -147757,6 +148254,7 @@
                 "workflows",
                 "settings/github-issues",
                 "settings/pr-checks",
+                "settings/billing",
                 "ci"
               ],
               "description": "The page (under the organization) the install flow returns to. Anything else: `agents`."

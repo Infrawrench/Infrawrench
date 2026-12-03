@@ -27,6 +27,7 @@ import {
   getStripeGitStoragePriceId,
 } from "../../../services/stripe";
 import { saveCheckoutHandoff } from "../../../services/revnu-checkout";
+import { openSourceSummary } from "./open-source";
 
 /**
  * Largest number of slots one checkout can buy. Not a business rule: a guard
@@ -115,8 +116,10 @@ export async function billingStatus(orgId: string) {
     activeCapacitySeats(orgId),
     listCapacitySlots(orgId),
   ]);
+  const openSource = await openSourceSummary(orgId);
   return {
     complimentary,
+    openSource,
     subscription: sub
       ? {
           status: sub.status,

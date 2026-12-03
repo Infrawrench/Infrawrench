@@ -17,6 +17,7 @@
  */
 
 import type { AttachTarget, PeerPaneSchema, ShowcaseField } from "@infrawrench/plugin-base";
+import type { OpenSourceProgramStatus, OpenSourceShortfall } from "./open-source";
 
 /**
  * Full account row as returned by `GET /api/org/:orgId/accounts`.
@@ -404,10 +405,63 @@ export interface CapacityStatus {
  * misses an org that is paid entirely through `capacity.seats`.
  */
 export interface BillingStatus {
-  /** Platform-granted access: all paid perks, uncapped AI chat, never billed. */
+  /**
+   * All paid perks, uncapped AI chat, never billed: granted by the platform,
+   * or by a live open source plan ({@link BillingStatus.openSource}).
+   */
   complimentary: boolean;
   subscription: SubscriptionStatus | null;
   capacity: CapacityStatus;
+  /** The live open source plan, null without one; absent from an older server. */
+  openSource?: {
+    status: "active" | "ending";
+    githubLogin: string;
+    endsAt: string | null;
+  } | null;
+}
+
+/** An open source plan, as `GET /api/org/:orgId/billing/open-source` describes it. */
+export interface OpenSourcePlan {
+  /** A newer server may send a status this client does not know. */
+  status: OpenSourceProgramStatus | (string & {});
+  githubLogin: string;
+  /** `contributors` is null when GitHub's list is too large to count, which clears the bar. */
+  repository: { fullName: string; stars: number; contributors: number | null; license: string };
+  verifiedAt: string;
+  checkedAt: string;
+  endsAt: string | null;
+  endReason: string | null;
+}
+
+/** `GET /api/org/:orgId/billing/open-source`. */
+export interface OpenSourceStatus {
+  criteria: {
+    minStars: number;
+    minContributors: number;
+    activeWithinDays: number;
+    graceDays: number;
+  };
+  program: OpenSourcePlan | null;
+  githubAppConfigured: boolean;
+  githubOrganizations: Array<{ installationId: number; login: string | null }>;
+}
+
+/** `POST /api/org/:orgId/billing/open-source/verify`. */
+export interface OpenSourceVerification {
+  granted: boolean;
+  githubLogin: string;
+  program: OpenSourcePlan | null;
+  repositories: Array<{
+    fullName: string;
+    stars: number;
+    contributors: number | null;
+    /** GitHub would not list the contributors because the history is too large. */
+    contributorListTooLarge?: boolean;
+    license: string | null;
+    pushedAt: string | null;
+    /** A newer server may send a shortfall this client does not know. */
+    shortfalls: Array<OpenSourceShortfall | (string & {})>;
+  }>;
 }
 
 /** A row of `GET /api/org/:orgId/team/members`. */

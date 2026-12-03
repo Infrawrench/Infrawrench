@@ -360,7 +360,7 @@ export class RepoDO extends DurableObject<Env> {
         });
         return new Response(zip as never, { headers: { "Content-Type": "application/zip" } });
       }
-      const tar = streamOf(tarArchive(reader, call.commit, call.prefix));
+      const tar = streamOf(tarArchive(await repository.archiveReader(), call.commit, call.prefix));
       return new Response(tar.pipeThrough(new CompressionStream("gzip") as never), {
         headers: { "Content-Type": "application/gzip" },
       });

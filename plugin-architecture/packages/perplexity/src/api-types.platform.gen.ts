@@ -86,6 +86,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AllowedToolCallers: ("direct" | "programmatic")[];
         Annotation: {
             /** Format: int32 */
             end_index?: number;
@@ -196,6 +197,7 @@ export interface components {
             type: "fetch_url_results";
         };
         FetchUrlTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
             filters?: {
                 snapshot_as_of?: string;
             };
@@ -224,6 +226,7 @@ export interface components {
             type: "finance_results";
         };
         FinanceSearchTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -233,6 +236,7 @@ export interface components {
         FunctionCallOutputItem: {
             arguments: string;
             call_id: string;
+            caller?: components["schemas"]["ProgramToolCaller"];
             id: string;
             name: string;
             status: components["schemas"]["Status"];
@@ -244,8 +248,12 @@ export interface components {
             type: "function_call";
         };
         FunctionTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
             description?: string;
             name: string;
+            output_schema?: {
+                [key: string]: unknown;
+            };
             parameters?: {
                 [key: string]: unknown;
             };
@@ -307,6 +315,7 @@ export interface components {
             type: "image_search_results";
         };
         ImageSearchTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
             filters?: components["schemas"]["ImageSearchFilters"];
             /**
              * Format: int32
@@ -407,6 +416,7 @@ export interface components {
             type: "mcp_list_tools";
         };
         McpTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
             allowed_tools?: string[];
             authorization?: string;
             defer_loading?: boolean;
@@ -468,7 +478,7 @@ export interface components {
             /** @enum {string} */
             type: "function";
         };
-        OutputItem: components["schemas"]["MessageOutputItem"] | components["schemas"]["SearchResultsOutputItem"] | components["schemas"]["ImageSearchResultsOutputItem"] | components["schemas"]["FetchUrlResultsOutputItem"] | components["schemas"]["FinanceResultsOutputItem"] | components["schemas"]["PeopleSearchResultsOutputItem"] | components["schemas"]["FunctionCallOutputItem"] | components["schemas"]["SandboxResultsOutputItem"] | components["schemas"]["SandboxWriteFileOutputItem"] | components["schemas"]["SandboxReadFileOutputItem"] | components["schemas"]["ShareFileOutputItem"] | components["schemas"]["SkillLoadedOutputItem"] | components["schemas"]["McpListToolsOutputItem"] | components["schemas"]["McpCallOutputItem"] | components["schemas"]["McpApprovalRequestOutputItem"] | components["schemas"]["ToolSearchOutputItem"];
+        OutputItem: components["schemas"]["MessageOutputItem"] | components["schemas"]["SearchResultsOutputItem"] | components["schemas"]["ImageSearchResultsOutputItem"] | components["schemas"]["FetchUrlResultsOutputItem"] | components["schemas"]["FinanceResultsOutputItem"] | components["schemas"]["PeopleSearchResultsOutputItem"] | components["schemas"]["FunctionCallOutputItem"] | components["schemas"]["SandboxResultsOutputItem"] | components["schemas"]["SandboxWriteFileOutputItem"] | components["schemas"]["SandboxReadFileOutputItem"] | components["schemas"]["ShareFileOutputItem"] | components["schemas"]["SkillLoadedOutputItem"] | components["schemas"]["McpListToolsOutputItem"] | components["schemas"]["McpCallOutputItem"] | components["schemas"]["McpApprovalRequestOutputItem"] | components["schemas"]["ToolSearchOutputItem"] | components["schemas"]["ProgramOutputItem"] | components["schemas"]["ProgramResultOutputItem"];
         OutputItemAddedEvent: {
             item: components["schemas"]["OutputItem"];
             /** Format: int64 */
@@ -507,6 +517,7 @@ export interface components {
             type: "people_search_results";
         };
         PeopleSearchTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
             /** Format: int32 */
             max_tokens?: number;
             /** Format: int32 */
@@ -522,6 +533,41 @@ export interface components {
             /** @enum {string} */
             type: "custom";
             version?: string;
+        };
+        ProgrammaticToolCallingTool: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "programmatic_tool_calling";
+        };
+        ProgramOutputItem: {
+            call_id: string;
+            code: string;
+            fingerprint: string;
+            id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "program";
+        };
+        ProgramResultOutputItem: {
+            call_id: string;
+            id: string;
+            result: string;
+            /** @enum {string} */
+            status: "completed" | "incomplete";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "program_output";
+        };
+        ProgramToolCaller: {
+            caller_id: string;
+            /** @enum {string} */
+            type: "program";
         };
         PromptCacheOptions: {
             /** @enum {string} */
@@ -711,6 +757,7 @@ export interface components {
             type: "sandbox_results";
         };
         SandboxTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -856,7 +903,7 @@ export interface components {
              */
             type: "response.output_text.done";
         };
-        Tool: components["schemas"]["WebSearchTool"] | components["schemas"]["ImageSearchTool"] | components["schemas"]["FinanceSearchTool"] | components["schemas"]["PeopleSearchTool"] | components["schemas"]["FetchUrlTool"] | components["schemas"]["FunctionTool"] | components["schemas"]["SandboxTool"] | components["schemas"]["McpTool"] | components["schemas"]["ConnectorTool"];
+        Tool: components["schemas"]["WebSearchTool"] | components["schemas"]["ImageSearchTool"] | components["schemas"]["FinanceSearchTool"] | components["schemas"]["PeopleSearchTool"] | components["schemas"]["FetchUrlTool"] | components["schemas"]["FunctionTool"] | components["schemas"]["SandboxTool"] | components["schemas"]["McpTool"] | components["schemas"]["ConnectorTool"] | components["schemas"]["ProgrammaticToolCallingTool"];
         ToolCallDetails: {
             /** Format: double */
             cost_usd?: number;
@@ -907,6 +954,7 @@ export interface components {
             snapshot_as_of?: string;
         };
         WebSearchTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
             filters?: components["schemas"]["WebSearchFilters"];
             /** Format: int32 */
             max_results?: number;

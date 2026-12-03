@@ -3,7 +3,7 @@
  * a first sign-in picks, profiles, and an organisation claiming its
  * namespace.
  */
-import { and, eq, ilike, or, sql } from "drizzle-orm";
+import { and, eq, ilike, ne, or, sql } from "drizzle-orm";
 import { HttpApiBuilder } from "effect/http-api";
 import {
   AUTH_PATHS,
@@ -32,7 +32,12 @@ import {
   signGitUsernameCheckoutToken,
   signGitWorkspaceCheckoutToken,
 } from "@infrawrench/client-core";
-import { gitNamespaces, gitUsers, users } from "@infrawrench/server-core/db/schema";
+import {
+  gitNamespaces,
+  gitUsers,
+  openSourcePrograms,
+  users,
+} from "@infrawrench/server-core/db/schema";
 import { planAccess } from "@infrawrench/server-core/entitlements";
 import {
   gitOrganizationClaimRefusal,
@@ -237,6 +242,26 @@ const connectWorkspace = async (
   return organization ? { id: organization.id, name: organization.name } : null;
 };
 
+/**
+ * Whether an organisation holds a live open source plan (the app's
+ * `open_source_programs`, `server-core/src/open-source/`): active, or in its
+ * grace period. Read here rather than through the app's module, which
+ * reaches GitHub; the forge only shows the mark.
+ */
+const onOpenSourcePlan = async (organizationId: string): Promise<boolean> => {
+  const [row] = await db
+    .select({ id: openSourcePrograms.id })
+    .from(openSourcePrograms)
+    .where(
+      and(
+        eq(openSourcePrograms.organizationId, organizationId),
+        ne(openSourcePrograms.status, "ended"),
+      ),
+    )
+    .limit(1);
+  return row !== undefined;
+};
+
 export const namespaceView = async (cx: Cx, namespace: NamespaceRow): Promise<Namespace> => {
   const viewer = await cx.viewer();
   const membership =
@@ -265,6 +290,8 @@ export const namespaceView = async (cx: Cx, namespace: NamespaceRow): Promise<Na
         ? `${appOrigin(cx.env)}/org/${namespace.organizationId}`
         : null,
     repositoryCount: await countVisibleRepositories(namespace.id, viewer),
+    openSource:
+      namespace.organizationId !== null && (await onOpenSourcePlan(namespace.organizationId)),
     createdAt: iso(namespace.createdAt),
     viewer: {
       isOwner,

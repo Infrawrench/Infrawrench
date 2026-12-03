@@ -1105,6 +1105,8 @@ export interface components {
             /** @deprecated */
             callback_url: string;
             client_id: string;
+            client_id_metadata_document: boolean;
+            client_id_metadata_document_details: components["schemas"]["OAuthApplicationClientIDMetadataDocumentDetails"] | null;
             client_image_url: string | null;
             client_uri: string | null;
             consent_screen_enabled: boolean;
@@ -1128,6 +1130,16 @@ export interface components {
             /** Format: int64 */
             updated_at: number;
             user_info_url: string;
+        };
+        OAuthApplicationClientIDMetadataDocumentDetails: {
+            metadata_error: string | null;
+            /** Format: int64 */
+            metadata_fetched_at: number | null;
+            /** @enum {string} */
+            metadata_status: "ok" | "error" | "metadata_unavailable";
+            pre_registered: boolean;
+            /** @enum {string} */
+            status: "explicitly_allowed" | "implicitly_allowed" | "blocked";
         };
         OAuthApplications: {
             data: components["schemas"]["OAuthApplication"][];
@@ -2939,6 +2951,7 @@ export interface operations {
     ListOAuthApplications: {
         parameters: {
             query?: {
+                client_id_metadata_document?: boolean;
                 limit?: components["parameters"]["LimitParameter"];
                 name_query?: string;
                 offset?: components["parameters"]["OffsetParameter"];
@@ -2967,11 +2980,12 @@ export interface operations {
                     audience_uri?: string | null;
                     /** @deprecated */
                     callback_url?: string | null;
+                    client_id_metadata_document_url?: string;
                     /** @default true */
                     consent_screen_enabled?: boolean | null;
                     /** @default false */
                     device_authorization_grant_enabled?: boolean | null;
-                    name: string;
+                    name?: string;
                     /** @default false */
                     pkce_required?: boolean | null;
                     public?: boolean | null;
@@ -3433,8 +3447,13 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @default false */
+                    /**
+                     * @deprecated
+                     * @default false
+                     */
                     reset_client_trust?: boolean;
+                    /** @default false */
+                    reset_device_trust?: boolean;
                 };
             };
         };
@@ -3601,7 +3620,9 @@ export interface operations {
                     primary_phone_number_id?: string | null;
                     primary_web3_wallet_id?: string | null;
                     profile_image_id?: string | null;
+                    /** @deprecated */
                     reset_client_trust?: boolean | null;
+                    reset_device_trust?: boolean | null;
                     sign_out_of_other_sessions?: boolean | null;
                     skip_legal_checks?: boolean | null;
                     skip_password_checks?: boolean | null;

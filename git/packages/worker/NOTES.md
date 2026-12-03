@@ -314,6 +314,22 @@ Choosing the objects is unchanged (4.6 s for production's pack at `issue`). Ever
 
 **In production the object says where the time went**: one line a fetch that sent a pack, `git fetch on <repoId>: <n> objects, <bytes> bytes (<source>), chosen in <ms> ms, sent in <ms> ms, <n> bucket reads of <bytes> bytes`. "Sent" includes the client's own pace.
 
+### What an archive costs (a chat's container)
+
+A chat's `start_container` spent about two minutes on this repository before its first command. Downloading the same archive took 47 to 51 seconds; the rest was the container starting, and `tar` asks for the first byte only once it is up, so the two were one after the other. A copy of the live pack (99.7 MB, one repack of everything) under the storage code with reads that cost what R2's do showed why the archive was slow: the commit's 12 435 files and the bases of their deltas are 21 551 entries (52 MB) spread over the whole pack, and written in tree order each was read in turn through the 12 MiB block cache, which held too few of the blocks they lie in. 1 370 block reads fetched 348 MiB, one at a time.
+
+Three changes, measured with the `issue` profile (55 ms a read, then 60 MiB/s) and at most six reads waiting for headers, which is what a Worker gets (the platform's limit since April 2026 counts only that wait):
+
+- **The walk runs ahead of the writing** (`archive.ts`): it lists up to 512 files ahead of the one being written, naming each to the reader's `prefetch`, and reads directories ahead depth-first, each parsed as soon as it is in so its subdirectories are read next (16 at once, 8 MiB held at most). Directories were the larger wait: a tree is often a long chain of deltas, and a walk that reaches each one before reading it waits for every step.
+- **`EntryPrefetch`** (`pack-store.ts`, the repository's `archiveReader()`): told what comes next, it fetches the 256 KiB blocks the next objects' entries and delta bases lie in, ten requests at most, keeps each entry's bytes until every object that needs it has been read, and keeps the last 48 blocks for entries asked for later. A read waiting goes first and past the 16 MiB budget, so nothing waits on itself. Nothing is inflated ahead. Exact ranges per entry, merged when close, were tried first: over a 100 MB pack the next 512 files are rarely close, and 14 000 small requests under the six-request limit took 77 s. Warming the shared cache instead thrashed it.
+- **The chat's container reads the archive while it starts** (`chat/read-ahead.ts`, 32 MiB at most: objects of a class can share an isolate).
+
+| Archive of this repository's newest commit (270 MiB of tar) | Before              | After             |
+| ----------------------------------------------------------- | ------------------- | ----------------- |
+| Production's pack, `issue` profile                          | 54.3 s, 1 370 reads | 10.2 s, 826 reads |
+
+With reads free the same archive takes 2.3 s on Node: the rest of the 10 is waiting for R2. Every archive route uses it: the chat's container, CI's cloud jobs and downloads. The zip route still reads one object after another.
+
 ### RPC surface
 
 Call through `repoClient(env, repoId)` (`repo/do/client.ts`), which binds the id; the object refuses a different one than it was first given.

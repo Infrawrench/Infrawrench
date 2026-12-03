@@ -639,7 +639,15 @@
 // (they used to record what would never run). Turning an account off,
 // cancelling, rejecting and deleting a value are unchanged. Additive: a new
 // declared error on five endpoints.
-// 1.137.0: Infrawrench Hosting. `/api/org/:orgId/hosting/...`: locations,
+// 1.137.0: Infrawrench for Open Source. `GET /org/{orgId}/billing/open-source`
+// (`OpenSourceStatus`: the bars, the organization's plan and the GitHub
+// organizations it can verify through) and `POST
+// /org/{orgId}/billing/open-source/verify` (`OpenSourceVerifyRequest` ->
+// `OpenSourceVerification`), which grants a complimentary plan to a GitHub
+// organization with a qualifying repository. `BillingStatus` answers
+// `openSource`, and `GET /org/{orgId}/github/install-url` takes
+// `return=settings/billing`. Additive.
+// 1.138.0: Infrawrench Hosting. `/api/org/:orgId/hosting/...`: locations,
 // placements, usage, projects (with `app.yml` export and apply), services,
 // environments (location resolution, routes, variables, domains, deploy,
 // canary, revoking pins), databases, releases (apply, cancel, rollback,
@@ -647,4 +655,4 @@
 // `hosting:write` and `hosting:deploy` permissions. The live topic `hosting`;
 // the workspace tab kinds `hosting` and `project` (`TabTarget.projectId`,
 // `TabTarget.environmentId`). Additive.
-export const API_VERSION = "1.137.0";
+export const API_VERSION = "1.138.0";

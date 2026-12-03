@@ -908,6 +908,9 @@ export interface components {
             /** @default something went wrong! */
             readonly error: string;
             readonly instance?: string;
+            readonly metadata?: {
+                [key: string]: string;
+            };
             readonly status: number;
             readonly title: string;
             readonly type: string;
@@ -966,7 +969,7 @@ export interface components {
         FilterOp: string;
         FilterValue: null | number | string | boolean | unknown[];
         /** @enum {string} */
-        HavingCalculateOp: "COUNT" | "CONCURRENCY" | "SUM" | "AVG" | "COUNT_DISTINCT" | "MAX" | "MIN" | "P001" | "P01" | "P05" | "P10" | "P20" | "P25" | "P50" | "P75" | "P80" | "P90" | "P95" | "P99" | "P999" | "RATE_AVG" | "RATE_SUM" | "RATE_MAX";
+        HavingCalculateOp: "COUNT" | "CONCURRENCY" | "SUM" | "AVG" | "COUNT_DISTINCT" | "MAX" | "MIN" | "P001" | "P01" | "P05" | "P10" | "P20" | "P25" | "P50" | "P75" | "P80" | "P90" | "P95" | "P99" | "P999" | "RATE_AVG" | "RATE_SUM" | "RATE_MAX" | "COUNT_DATAPOINTS" | "HISTOGRAM_COUNT";
         /** @enum {string} */
         HavingOp: "=" | "!=" | ">" | ">=" | "<" | "<=";
         JSONAPIError: {
@@ -974,6 +977,9 @@ export interface components {
                 readonly code: string;
                 readonly detail?: string;
                 readonly id: string;
+                readonly meta?: {
+                    [key: string]: unknown;
+                };
                 readonly source?: {
                     readonly header?: string;
                     readonly parameter?: string;
@@ -1081,49 +1087,16 @@ export interface components {
             column: string;
         };
         Query: {
-            /**
-             * @default [
-             *       "user_agent"
-             *     ]
-             */
             breakdowns?: string[];
-            calculated_fields?: {
-                expression: string;
-                name: string;
-            }[];
-            calculations?: {
-                column?: null | string;
-                filter_combination?: components["schemas"]["FilterCombination"];
-                filters?: {
-                    column: components["schemas"]["FilterColumn"];
-                    op: components["schemas"]["FilterOp"];
-                    value?: components["schemas"]["FilterValue"];
-                }[];
-                name?: null | string;
-                op: components["schemas"]["QueryOp"] & unknown;
-            }[];
-            /** @enum {integer} */
-            compare_time_offset_seconds?: 1800 | 3600 | 7200 | 28800 | 86400 | 604800 | 2419200 | 15724800;
-            /** @default 1676467828 */
+            calculated_fields?: components["schemas"]["QueryCalculatedField"][];
+            calculations?: components["schemas"]["QueryCalculation"][];
+            compare_time_offset_seconds?: number;
             end_time?: number;
             filter_combination?: components["schemas"]["FilterCombination"];
-            filters?: {
-                column: components["schemas"]["FilterColumn"];
-                op: components["schemas"]["FilterOp"];
-                value?: components["schemas"]["FilterValue"];
-            }[];
-            formulas?: {
-                expression: string;
-                name: string;
-            }[];
+            filters?: components["schemas"]["QueryFilter"][];
+            formulas?: components["schemas"]["QueryFormula"][];
             granularity?: number;
-            havings?: {
-                calculate_op: components["schemas"]["HavingCalculateOp"];
-                column?: null | string;
-                op?: components["schemas"]["HavingOp"];
-                /** @default 10 */
-                value?: number;
-            }[];
+            havings?: components["schemas"]["QueryHaving"][];
             readonly id?: string;
             /** @default 100 */
             limit?: number;
@@ -1136,7 +1109,6 @@ export interface components {
                  */
                 order?: "ascending" | "descending";
             }[];
-            /** @default 1676399428 */
             start_time?: number;
             /** @default 7200 */
             time_range?: number;
@@ -1154,6 +1126,33 @@ export interface components {
             readonly source?: "query" | "board";
             /** Format: date-time */
             readonly updated_at?: string;
+        };
+        QueryCalculatedField: {
+            expression: string;
+            name: string;
+        };
+        QueryCalculation: {
+            column?: null | string;
+            filter_combination?: components["schemas"]["FilterCombination"];
+            filters?: components["schemas"]["QueryFilter"][];
+            name?: null | string;
+            op: components["schemas"]["QueryOp"] & unknown;
+        };
+        QueryFilter: {
+            column: components["schemas"]["FilterColumn"];
+            op: components["schemas"]["FilterOp"];
+            value?: components["schemas"]["FilterValue"];
+        };
+        QueryFormula: {
+            expression: string;
+            name: string;
+        };
+        QueryHaving: {
+            calculate_op?: components["schemas"]["HavingCalculateOp"];
+            column?: null | string;
+            op?: components["schemas"]["HavingOp"];
+            /** @default 10 */
+            value?: number;
         };
         QueryOp: string;
         QueryPanel: {
@@ -1266,8 +1265,8 @@ export interface components {
              */
             type: "slack";
         };
-        SLO: SLO_00219d97;
-        SLOCreate: SLO_00219d97;
+        SLO: SLO_4f9a4c83;
+        SLOCreate: SLO_4f9a4c83;
         SLODetailedResponse: {
             /** Format: double */
             readonly budget_remaining?: number;
@@ -3035,6 +3034,7 @@ export interface operations {
         parameters: {
             query?: {
                 detailed?: boolean;
+                ignore_resets?: boolean;
             };
             header?: never;
             path: {
@@ -3272,7 +3272,7 @@ type BadRequest_5b508f9a = {
         "application/vnd.api+json": components["schemas"]["JSONAPIError"];
     };
 };
-type SLO_00219d97 = {
+type SLO_4f9a4c83 = {
     /** Format: date-time */
     readonly created_at?: string;
     dataset_slugs?: string[];
@@ -3283,6 +3283,7 @@ type SLO_00219d97 = {
     readonly reset_at?: null | string;
     sli: {
         alias: string;
+        readonly expression?: string;
     };
     tags?: components["schemas"]["Tag"][];
     target_per_million: number;

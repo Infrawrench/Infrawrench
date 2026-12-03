@@ -2704,6 +2704,7 @@ export interface operations {
         parameters: {
             query?: {
                 collection_slugs?: string[];
+                label_matchers?: string[];
                 names?: string[];
                 "page.max_size"?: number;
                 "page.token"?: string;

@@ -9,6 +9,7 @@
  */
 import {
   GitError,
+  type GitObject,
   type ObjectId,
   type ObjectReader,
   encodeText,
@@ -167,13 +168,160 @@ function entryHeaders(
 const MAX_TREE_BYTES = 1024 * 1024;
 /** The most files and directories one archive lists. The stream ends in an error past it. */
 const MAX_ENTRIES = 500_000;
+/**
+ * Files the walk lists ahead of the one being written, each named to the
+ * reader's `prefetch` as it is listed, which is the reader's to bound. Far
+ * enough ahead that the directories they are in have been read by the time
+ * the writing gets there: a walk that waits for each round trip to storage
+ * in turn is most of an archive's time.
+ */
+const FILES_AHEAD = 512;
+/** Directories being read ahead of the walk at once, at most. */
+const TREES_IN_FLIGHT = 16;
+/**
+ * Directories already read and waiting for the walk hold at most this
+ * (with up to `TREES_IN_FLIGHT` reads on their way on top of it).
+ */
+const TREE_BYTES_AHEAD = 8 * 1024 * 1024;
+
+/**
+ * What an archive reads through: objects, and optionally a hint of what it
+ * will read next.
+ */
+export interface ArchiveReader extends ObjectReader {
+  /**
+   * The id of an object the archive will read soon, in the order it will.
+   * A hint for storage to start fetching what reading it needs: it neither
+   * waits nor fails, and what it fetches is the reader's to bound.
+   */
+  readonly prefetch?: (oid: ObjectId) => void;
+}
+
+/** One entry of the walk, in the order the archive lists it. */
+type WalkItem =
+  | { readonly kind: "dir"; readonly path: Uint8Array }
+  | {
+      readonly kind: "file";
+      readonly path: Uint8Array;
+      readonly mode: string;
+      readonly oid: ObjectId;
+    };
+
+const join = (dir: Uint8Array, name: Uint8Array, slash: boolean): Uint8Array => {
+  const out = new Uint8Array(dir.length + name.length + (slash ? 1 : 0));
+  out.set(dir, 0);
+  out.set(name, dir.length);
+  if (slash) out[out.length - 1] = 0x2f;
+  return out;
+};
+
+/**
+ * The tree under `root`, depth-first in tree order, so the listing reads
+ * like the repository. Submodules come out as directories.
+ *
+ * Directories are read ahead of the listing: each one read ahead is parsed
+ * as soon as it is in and its subdirectories are read next, depth-first
+ * like the listing, so the reads run ahead of where the listing is rather
+ * than waiting for it to reach each directory. A directory's object may be
+ * a long chain of deltas, one round trip a step, and a listing that waits
+ * for each in turn waits for most of an archive's time.
+ */
+async function* walk(
+  reader: ObjectReader,
+  tree: ObjectId,
+  root: Uint8Array,
+): AsyncGenerator<WalkItem, void, void> {
+  /** Directories read or being read ahead, and what each holds once in. */
+  const ahead = new Map<
+    ObjectId,
+    {
+      readonly read: Promise<GitObject | null>;
+      /** What it holds, counted in `held`, while the walk has not taken it. */
+      bytes: number;
+      taken: boolean;
+    }
+  >();
+  /** Directories to read ahead, the next first. */
+  const next: ObjectId[] = [tree];
+  let inFlight = 0;
+  let held = 0;
+  const readAhead = (): void => {
+    while (inFlight < TREES_IN_FLIGHT && held < TREE_BYTES_AHEAD && next.length > 0) {
+      const oid = next.shift()!;
+      if (ahead.has(oid)) continue;
+      inFlight++;
+      const slot = { read: reader.read(oid), bytes: 0, taken: false };
+      ahead.set(oid, slot);
+      slot.read.then(
+        (object) => {
+          inFlight--;
+          if (object?.type === "tree") {
+            if (!slot.taken) {
+              slot.bytes = object.data.length;
+              held += slot.bytes;
+            }
+            if (object.data.length <= MAX_TREE_BYTES) {
+              const subtrees: ObjectId[] = [];
+              for (const entry of parseTree(object.data)) {
+                if (entry.mode === "040000") subtrees.push(entry.oid);
+              }
+              next.unshift(...subtrees);
+            }
+          }
+          readAhead();
+        },
+        () => {
+          // Its failure is reported when the walk reaches it, and not before.
+          inFlight--;
+          readAhead();
+        },
+      );
+    }
+  };
+  readAhead();
+  const stack: Array<{ dir: Uint8Array; oid: ObjectId }> = [{ dir: root, oid: tree }];
+  let entries = 0;
+  while (stack.length > 0) {
+    const { dir, oid } = stack.pop()!;
+    const slot = ahead.get(oid);
+    ahead.delete(oid);
+    if (slot) slot.taken = true;
+    const object = await (slot?.read ?? reader.read(oid));
+    if (slot) held -= slot.bytes;
+    readAhead();
+    if (!object || object.type !== "tree") {
+      throw new GitError("missing-object", `tree ${oid} is missing`);
+    }
+    // Parsing a directory costs several hundred bytes of memory a name.
+    if (object.data.length > MAX_TREE_BYTES) {
+      throw new GitError("limit", "a directory is too large to archive");
+    }
+    const subtrees: Array<{ dir: Uint8Array; oid: ObjectId }> = [];
+    const seen = new Set<string>();
+    for (const entry of parseTree(object.data)) {
+      const name = entry.rawName ?? encodeText(entry.name);
+      if (!safeName(name, seen)) continue;
+      if (++entries > MAX_ENTRIES) throw new GitError("limit", "too many files to archive");
+      if (entry.mode === "040000") {
+        const path = join(dir, name, true);
+        yield { kind: "dir", path };
+        subtrees.push({ dir: path, oid: entry.oid });
+      } else if (entry.mode === "160000") {
+        yield { kind: "dir", path: join(dir, name, true) };
+      } else {
+        yield { kind: "file", path: join(dir, name, false), mode: entry.mode, oid: entry.oid };
+      }
+    }
+    for (let i = subtrees.length - 1; i >= 0; i--) stack.push(subtrees[i]!);
+  }
+}
 
 /**
  * Yields the tar for the tree of `commit` (or of a tag of one), every path
  * under `prefix/`. Submodules become empty directories.
  */
 export async function* tarArchive(
-  reader: ObjectReader,
+  reader: ArchiveReader,
   commit: ObjectId,
   prefix: string,
 ): AsyncGenerator<Uint8Array, void, void> {
@@ -186,54 +334,47 @@ export async function* tarArchive(
   const root = encodeText(`${prefix}/`);
   yield* entryHeaders(root, 0o755, 0, mtime, "5", new Uint8Array(0));
 
-  const join = (dir: Uint8Array, name: Uint8Array, slash: boolean): Uint8Array => {
-    const out = new Uint8Array(dir.length + name.length + (slash ? 1 : 0));
-    out.set(dir, 0);
-    out.set(name, dir.length);
-    if (slash) out[out.length - 1] = 0x2f;
-    return out;
-  };
-  let entries = 0;
-  // Depth-first with an explicit stack, in tree order, so the listing reads like the repository.
-  const stack: Array<{ dir: Uint8Array; oid: ObjectId }> = [{ dir: root, oid: parsed.tree }];
-  while (stack.length > 0) {
-    const { dir, oid } = stack.pop()!;
-    const tree = await reader.read(oid);
-    if (!tree || tree.type !== "tree")
-      throw new GitError("missing-object", `tree ${oid} is missing`);
-    // Parsing a directory costs several hundred bytes of memory a name.
-    if (tree.data.length > MAX_TREE_BYTES) {
-      throw new GitError("limit", "a directory is too large to archive");
-    }
-    const subtrees: Array<{ dir: Uint8Array; oid: ObjectId }> = [];
-    const seen = new Set<string>();
-    for (const entry of parseTree(tree.data)) {
-      const name = entry.rawName ?? encodeText(entry.name);
-      if (!safeName(name, seen)) continue;
-      if (++entries > MAX_ENTRIES) throw new GitError("limit", "too many files to archive");
-      if (entry.mode === "040000") {
-        const path = join(dir, name, true);
-        yield* entryHeaders(path, 0o755, 0, mtime, "5", new Uint8Array(0));
-        subtrees.push({ dir: path, oid: entry.oid });
-      } else if (entry.mode === "160000") {
-        yield* entryHeaders(join(dir, name, true), 0o755, 0, mtime, "5", new Uint8Array(0));
-      } else {
-        const blob = await reader.read(entry.oid);
-        if (!blob) throw new GitError("missing-object", `blob ${entry.oid} is missing`);
-        const path = join(dir, name, false);
-        if (entry.mode === "120000") {
-          yield* entryHeaders(path, 0o777, 0, mtime, "2", blob.data);
-        } else {
-          const mode = entry.mode === "100755" ? 0o755 : 0o644;
-          yield* entryHeaders(path, mode, blob.data.length, mtime, "0", new Uint8Array(0));
-          // The blob as it is and its padding apart: a copy of a large one would double what is held.
-          if (blob.data.length > 0) yield blob.data;
-          const rest = blob.data.length % BLOCK;
-          if (rest > 0) yield new Uint8Array(BLOCK - rest);
+  const items = walk(reader, parsed.tree, root);
+  // Listed and not yet written: up to FILES_AHEAD files, and the directories between them.
+  const ahead: WalkItem[] = [];
+  let filesAhead = 0;
+  let walked = false;
+  try {
+    for (;;) {
+      while (!walked && filesAhead < FILES_AHEAD) {
+        const next = await items.next();
+        if (next.done) {
+          walked = true;
+          break;
+        }
+        ahead.push(next.value);
+        if (next.value.kind === "file") {
+          filesAhead++;
+          reader.prefetch?.(next.value.oid);
         }
       }
+      const item = ahead.shift();
+      if (!item) break;
+      if (item.kind === "dir") {
+        yield* entryHeaders(item.path, 0o755, 0, mtime, "5", new Uint8Array(0));
+        continue;
+      }
+      filesAhead--;
+      const blob = await reader.read(item.oid);
+      if (!blob) throw new GitError("missing-object", `blob ${item.oid} is missing`);
+      if (item.mode === "120000") {
+        yield* entryHeaders(item.path, 0o777, 0, mtime, "2", blob.data);
+      } else {
+        const mode = item.mode === "100755" ? 0o755 : 0o644;
+        yield* entryHeaders(item.path, mode, blob.data.length, mtime, "0", new Uint8Array(0));
+        // The blob as it is and its padding apart: a copy of a large one would double what is held.
+        if (blob.data.length > 0) yield blob.data;
+        const rest = blob.data.length % BLOCK;
+        if (rest > 0) yield new Uint8Array(BLOCK - rest);
+      }
     }
-    for (let i = subtrees.length - 1; i >= 0; i--) stack.push(subtrees[i]!);
+  } finally {
+    await items.return();
   }
   yield new Uint8Array(BLOCK * 2);
 }

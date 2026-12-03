@@ -1625,7 +1625,7 @@ export interface components {
                 dest_project?: string;
                 dest_service?: string;
                 /** @enum {string} */
-                integration_type: "alert_triage_kafka" | "alertmanager" | "application_service_credential" | "autoscaler" | "autoscaler_service" | "caching" | "clickhouse_credentials" | "clickhouse_kafka" | "clickhouse_postgresql" | "dashboard" | "datadog" | "datahub_metadata_ingestion" | "datasource" | "disaster_recovery" | "external_aws_cloudwatch_logs" | "external_aws_cloudwatch_metrics" | "external_elasticsearch_logs" | "external_google_cloud_logging" | "external_opensearch_logs" | "flink" | "flink_external_bigquery" | "flink_external_kafka" | "flink_external_postgresql" | "internal_connectivity" | "jolokia" | "kafka_connect" | "kafka_connect_postgresql" | "kafka_inkless_postgresql" | "kafka_logs" | "kafka_mirrormaker" | "logs" | "metrics" | "opensearch_cross_cluster_replication" | "opensearch_cross_cluster_search" | "opentelemetry" | "pg_for_analytics_credentials" | "postgresql_clickhouse_cdc" | "prometheus" | "read_replica" | "rsyslog" | "schema_registry_proxy" | "service_composition" | "stresstester" | "thanos_distributed_query" | "thanos_migrate" | "thanos_object_storage" | "thanoscompactor" | "thanosquery" | "thanosruler" | "thanosstore" | "vector" | "vmalert";
+                integration_type: "alert_triage_kafka" | "alertmanager" | "application_service_credential" | "autoscaler" | "autoscaler_service" | "caching" | "clickhouse_credentials" | "clickhouse_kafka" | "clickhouse_postgresql" | "context_catalog_postgresql" | "dashboard" | "datadog" | "datahub_metadata_ingestion" | "datasource" | "disaster_recovery" | "external_aws_cloudwatch_logs" | "external_aws_cloudwatch_metrics" | "external_elasticsearch_logs" | "external_google_cloud_logging" | "external_opensearch_logs" | "flink" | "flink_external_bigquery" | "flink_external_kafka" | "flink_external_postgresql" | "internal_connectivity" | "jolokia" | "kafka_connect" | "kafka_connect_postgresql" | "kafka_inkless_postgresql" | "kafka_logs" | "kafka_mirrormaker" | "logs" | "metrics" | "opensearch_cross_cluster_replication" | "opensearch_cross_cluster_search" | "opentelemetry" | "pg_for_analytics_credentials" | "postgresql_clickhouse_cdc" | "prometheus" | "read_replica" | "rsyslog" | "schema_registry_proxy" | "service_composition" | "stresstester" | "thanos_distributed_query" | "thanos_migrate" | "thanos_object_storage" | "thanoscompactor" | "thanosquery" | "thanosruler" | "thanosstore" | "vector" | "vmalert";
                 source_endpoint_id?: string;
                 source_project?: string;
                 source_service?: string;
@@ -2385,9 +2385,9 @@ export interface components {
                 user_peer_network_cidrs?: string[];
             }[];
         };
-        VpcCreateResponse: VpcCreateResponse_fba8ebac;
-        VpcDeleteResponse: VpcCreateResponse_fba8ebac;
-        VpcGetResponse: VpcCreateResponse_fba8ebac;
+        VpcCreateResponse: VpcCreateResponse_642f8023;
+        VpcDeleteResponse: VpcCreateResponse_642f8023;
+        VpcGetResponse: VpcCreateResponse_642f8023;
         VpcListResponse: {
             errors?: {
                 message: string;
@@ -2414,11 +2414,11 @@ export interface components {
             peer_vpc: string;
             user_peer_network_cidrs?: string[];
         };
-        VpcPeeringConnectionCreateResponse: VpcPeeringConnectionCreateResponse_39ef582a;
-        VpcPeeringConnectionDeleteResponse: VpcPeeringConnectionCreateResponse_39ef582a;
-        VpcPeeringConnectionsRefreshResponse: VpcCreateResponse_fba8ebac;
-        VpcPeeringConnectionWithRegionDeleteResponse: VpcPeeringConnectionCreateResponse_39ef582a;
-        VpcPeeringConnectionWithResourceGroupDeleteResponse: VpcPeeringConnectionCreateResponse_39ef582a;
+        VpcPeeringConnectionCreateResponse: VpcPeeringConnectionCreateResponse_7677af55;
+        VpcPeeringConnectionDeleteResponse: VpcPeeringConnectionCreateResponse_7677af55;
+        VpcPeeringConnectionsRefreshResponse: VpcCreateResponse_642f8023;
+        VpcPeeringConnectionWithRegionDeleteResponse: VpcPeeringConnectionCreateResponse_7677af55;
+        VpcPeeringConnectionWithResourceGroupDeleteResponse: VpcPeeringConnectionCreateResponse_7677af55;
     };
     responses: never;
     parameters: {
@@ -4851,7 +4851,7 @@ type state_info_1e832009 = {
         type: "overlapping-peer-vpc-ip-ranges" | "upcloud-peering-in-error";
     }[];
 };
-type VpcCreateResponse_fba8ebac = {
+type VpcCreateResponse_642f8023 = {
     cloud_name: string;
     create_time: string;
     errors?: {
@@ -4876,7 +4876,7 @@ type VpcCreateResponse_fba8ebac = {
         update_time: string;
         user_peer_network_cidrs: string[];
         /** @enum {string} */
-        vpc_peering_connection_type: "aws-tgw-vpc-attachment" | "aws-vpc-peering-connection" | "azure-vnet-peering" | "do-vpc-peering" | "google-vpc-peering" | "upcloud-vpc-peering";
+        vpc_peering_connection_type: "aws-tgw-vpc-attachment" | "aws-vpc-peering-connection" | "azure-vhub-vnet-connection" | "azure-vnet-peering" | "do-vpc-peering" | "google-vpc-peering" | "upcloud-vpc-peering";
     }[];
     pending_build_only_peering_connections?: string;
     project_vpc_id: string;
@@ -4884,7 +4884,7 @@ type VpcCreateResponse_fba8ebac = {
     state: "ACTIVE" | "APPROVED" | "DELETED" | "DELETING";
     update_time: string;
 };
-type VpcPeeringConnectionCreateResponse_39ef582a = {
+type VpcPeeringConnectionCreateResponse_7677af55 = {
     create_time: string;
     errors?: {
         message: string;
@@ -4905,5 +4905,5 @@ type VpcPeeringConnectionCreateResponse_39ef582a = {
     update_time: string;
     user_peer_network_cidrs: string[];
     /** @enum {string} */
-    vpc_peering_connection_type: "aws-tgw-vpc-attachment" | "aws-vpc-peering-connection" | "azure-vnet-peering" | "do-vpc-peering" | "google-vpc-peering" | "upcloud-vpc-peering";
+    vpc_peering_connection_type: "aws-tgw-vpc-attachment" | "aws-vpc-peering-connection" | "azure-vhub-vnet-connection" | "azure-vnet-peering" | "do-vpc-peering" | "google-vpc-peering" | "upcloud-vpc-peering";
 };

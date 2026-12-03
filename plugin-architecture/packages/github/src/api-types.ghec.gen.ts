@@ -398,8 +398,76 @@ export interface components {
             status?: string;
             url?: string;
         };
-        "billing-ai-credit-usage-report-ghe": Shared_fde4c3b6;
-        "billing-premium-request-usage-report-ghe": Shared_fde4c3b6;
+        "billing-ai-credit-usage-report-ghe": {
+            costCenter?: {
+                id: string;
+                name: string;
+            };
+            enterprise: string;
+            model?: string;
+            organization?: string;
+            product?: string;
+            timePeriod: {
+                day?: number;
+                month?: number;
+                year: number;
+            };
+            usageItems: {
+                discountAmount: number;
+                discountQuantity: number;
+                grossAmount: number;
+                grossQuantity: number;
+                model: string;
+                netAmount: number;
+                netQuantity: number;
+                pricePerUnit: number;
+                product: string;
+                sku: string;
+                /** Format: int64 */
+                tokenCacheRead?: number;
+                /** Format: int64 */
+                tokenCacheWrite?: number;
+                /** Format: int64 */
+                tokenImageInput?: number;
+                /** Format: int64 */
+                tokenImageOutput?: number;
+                /** Format: int64 */
+                tokenInput?: number;
+                /** Format: int64 */
+                tokenOutput?: number;
+                unitType: string;
+            }[];
+            user?: string;
+        };
+        "billing-premium-request-usage-report-ghe": {
+            costCenter?: {
+                id: string;
+                name: string;
+            };
+            enterprise: string;
+            model?: string;
+            organization?: string;
+            product?: string;
+            timePeriod: {
+                day?: number;
+                month?: number;
+                year: number;
+            };
+            usageItems: {
+                discountAmount: number;
+                discountQuantity: number;
+                grossAmount: number;
+                grossQuantity: number;
+                model: string;
+                netAmount: number;
+                netQuantity: number;
+                pricePerUnit: number;
+                product: string;
+                sku: string;
+                unitType: string;
+            }[];
+            user?: string;
+        };
         "billing-usage-report": {
             usageItems?: {
                 date: string;
@@ -1936,33 +2004,4 @@ type Shared_f5fa0824 = {
     /** Format: uri */
     url: string;
     user_view_type?: string;
-};
-type Shared_fde4c3b6 = {
-    costCenter?: {
-        id: string;
-        name: string;
-    };
-    enterprise: string;
-    model?: string;
-    organization?: string;
-    product?: string;
-    timePeriod: {
-        day?: number;
-        month?: number;
-        year: number;
-    };
-    usageItems: {
-        discountAmount: number;
-        discountQuantity: number;
-        grossAmount: number;
-        grossQuantity: number;
-        model: string;
-        netAmount: number;
-        netQuantity: number;
-        pricePerUnit: number;
-        product: string;
-        sku: string;
-        unitType: string;
-    }[];
-    user?: string;
 };

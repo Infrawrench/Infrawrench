@@ -118,7 +118,8 @@ export interface GitForgeRepositoryList {
 }
 
 /** Where a refusal that a paid plan lifts sends its reader. */
-export const GIT_FORGE_UPGRADE = "upgrade under Settings > Billing in the Infrawrench app";
+export const GIT_FORGE_UPGRADE =
+  "upgrade under Settings > Billing in the Infrawrench app, where an open source project can also verify for a free plan";
 
 /**
  * Why an organisation that is not on a paid plan cannot claim its namespace.

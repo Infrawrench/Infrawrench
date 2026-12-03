@@ -1168,16 +1168,13 @@ export interface components {
             readonly name?: string;
         };
         ClusterConnectionStrings: {
-            /** @deprecated */
             readonly awsPrivateLink?: {
                 [key: string]: string;
             };
-            /** @deprecated */
             readonly awsPrivateLinkSrv?: {
                 [key: string]: string;
             };
             readonly private?: string;
-            /** @deprecated */
             readonly privateEndpoint?: components["schemas"]["ClusterDescriptionConnectionStringsPrivateEndpoint"][];
             readonly privateSrv?: string;
             readonly standard?: string;

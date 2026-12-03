@@ -8,7 +8,8 @@ import { decodeEvent } from "./mcpnow/types";
 import { mcpnowKeys, verifyDelivery, type KeySource } from "./mcpnow/verify";
 import { isEmpty, parseQuery } from "./query";
 import { MAX_RESULTS, PAGE_SIZE, lucky, newest, search } from "./search";
-import { drainInbox, getState, storeDelivery } from "./scheduled";
+import { mcpnowClient } from "./mcpnow/client";
+import { drainInbox, firstSeenFrom, getState, storeDelivery } from "./scheduled";
 import { homeImagePath, searchImagePath, serverImagePath } from "./og/paths";
 import { favicon } from "./web/clipart";
 import {
@@ -102,7 +103,10 @@ async function webhook(request: Request, env: Env, ctx: ExecutionContext): Promi
   const stored = await storeDelivery(env.DB, event, body, now);
   // Apply it now rather than at the next tick, after answering: MCPNow wants
   // its 2xx within 10 seconds.
-  if (stored) ctx.waitUntil(drainInbox(env.DB, now, 5).catch(() => 0));
+  if (stored) {
+    const firstSeen = firstSeenFrom(mcpnowClient(mcpnowOrigin(env)));
+    ctx.waitUntil(drainInbox(env.DB, now, 5, firstSeen).catch(() => 0));
+  }
   return json({ ok: true, duplicate: !stored }, 202);
 }
 
