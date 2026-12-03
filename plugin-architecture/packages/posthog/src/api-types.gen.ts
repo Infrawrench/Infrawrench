@@ -1234,7 +1234,7 @@ export interface components {
         /** @enum {string} */
         CohortRealtimeStateEnum: "static" | "person_properties" | "daily" | "off" | "building" | "rebuilding" | "ready" | "needs_attention";
         /** @enum {string} */
-        CohortRealtimeUnavailableReasonEnum: "history_over_limit" | "too_large_to_build" | "unsupported_criteria" | "action_criteria" | "includes_non_realtime_cohort" | "members_over_limit" | "test_account_filter" | "unsupported_time_range";
+        CohortRealtimeUnavailableReasonEnum: "history_over_limit" | "too_large_to_build" | "unsupported_criteria" | "action_criteria" | "includes_non_realtime_cohort" | "members_over_limit" | "test_account_filter" | "unsupported_time_range" | "negated_criteria";
         /** @enum {string} */
         CohortTypeEnum: "static" | "person_property" | "behavioral" | "realtime" | "analytical";
         CompareFilter: {
@@ -2801,6 +2801,7 @@ export interface components {
             events?: {
                 [key: string]: unknown;
             }[];
+            filter_group?: unknown;
             filter_test_accounts?: boolean;
             properties?: {
                 [key: string]: unknown;
@@ -3018,7 +3019,7 @@ export interface components {
             type: components["schemas"]["InputsSchemaItemTypeEnum"];
         };
         /** @enum {string} */
-        InputsSchemaItemTypeEnum: "string" | "number" | "boolean" | "dictionary" | "choice" | "json" | "integration" | "integration_multi" | "integration_field" | "email" | "native_email" | "posthog_assignee" | "posthog_ticket_tags" | "posthog_business_hours" | "non_failure_status_codes" | "customer_analytics_account_properties" | "customer_analytics_account_relationships" | "task_model" | "task_repository" | "task_mcp_installations" | "signals_scout" | "posthog_survey" | "task_skills" | "replay_vision_scan";
+        InputsSchemaItemTypeEnum: "string" | "number" | "boolean" | "dictionary" | "choice" | "json" | "integration" | "integration_multi" | "integration_field" | "email" | "native_email" | "posthog_assignee" | "posthog_ticket_tags" | "posthog_business_hours" | "non_failure_status_codes" | "customer_analytics_account_properties" | "customer_analytics_account_relationships" | "task_model" | "task_repository" | "task_mcp_installations" | "task_sandbox_environment" | "signals_scout" | "posthog_survey" | "task_skills" | "replay_vision_scan";
         Insight: {
             _create_in_folder?: string;
             readonly action_names: {
@@ -4507,9 +4508,12 @@ export interface components {
             is_email_verified?: boolean | null;
             last_name?: string;
             role_at_organization?: components["schemas"]["RoleAtOrganizationEnum"] | components["schemas"]["BlankEnum"] | components["schemas"]["NullEnum"];
+            readonly type: components["schemas"]["UserTypeEnum"];
             /** Format: uuid */
             readonly uuid: string;
         };
+        /** @enum {string} */
+        UserTypeEnum: "human" | "service_account";
         /** @enum {integer} */
         WeekStartDayEnum: 0 | 1;
         WidgetAssigneeFilter: {
@@ -5172,6 +5176,7 @@ export interface operations {
                 ordering?: "-last_viewed_at";
                 pinned?: boolean;
                 search?: string;
+                tags?: string;
             };
             header?: never;
             path: {
