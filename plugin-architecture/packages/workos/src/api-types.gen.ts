@@ -1624,6 +1624,80 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             data: {
+                application_actor: {
+                    agent_instance_id: string | null;
+                    id: string;
+                    /** @enum {string} */
+                    kind: "application" | "user" | "organization_membership" | "agent";
+                    organization_membership_id: string | null;
+                    user_id: string | null;
+                };
+                application_authorization: {
+                    application_credential_id: string | null;
+                    authkit_authorization_code_id: string | null;
+                    connection_id: string | null;
+                    device_authorization_id: string | null;
+                    id: string;
+                    issuer_trust_id: string | null;
+                    /** @enum {string} */
+                    kind: "authorization_code" | "device_code" | "legacy_refresh_token" | "idp_connection" | "issuer_trust" | "client_credential" | "token_exchange" | "session" | "workos_api_key";
+                    parent_application_grant_id: string | null;
+                    session_id: string | null;
+                    session_refresh_token_id: string | null;
+                    workos_api_key_id: string | null;
+                };
+                application_consent_id: string | null;
+                application_id: string;
+                authkit_oauth_resource: {
+                    id: string;
+                    /** @enum {string} */
+                    kind: "registered" | "environment" | "unregistered";
+                    uri: string;
+                };
+                created_at: string;
+                id: string;
+                /** @enum {string} */
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange";
+                /** @constant */
+                object: "application_grant";
+                organization_id: string | null;
+                revoked_at: string | null;
+                scopes: string[];
+                updated_at: string;
+            };
+            /** @constant */
+            event: "application.grant.created";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: {
+                application_actor_id: string;
+                application_authorization_id: string;
+                application_consent_id: string | null;
+                application_id: string;
+                authkit_oauth_resource_id: string;
+                id: string;
+                /** @enum {string} */
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange";
+                /** @constant */
+                object: "application_grant";
+                organization_id: string | null;
+                revoked_at: string | null;
+            };
+            /** @constant */
+            event: "application.grant.revoked";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: {
                 client_id: string;
                 error: {
                     code: string;
