@@ -61,6 +61,15 @@ r2 = {
 # IWCI_RELEASE_SIGNING_KEY secret.
 release_public_key = "<IWCI_RELEASE_PUBLIC_KEY>"
 
+# Optional. The public half of `iwci release-keygen --ml-dsa-65`, whose
+# private half is the release workflow's IWCI_RELEASE_ML_DSA_SIGNING_KEY
+# secret. With it, a runner also requires the channel's ML-DSA-65 signature,
+# so a forged Ed25519 signature alone moves no host. Set it only after a
+# release has been published with that secret in place: a runner given it
+# refuses a channel without that signature and stops updating until one is
+# published. Without it, runners check Ed25519 alone.
+# release_ml_dsa_public_key = "<IWCI_RELEASE_ML_DSA_PUBLIC_KEY>"
+
 # Optional. Tell the proxy the runner list after the hosts are up
 # (PUT /v1/runners). Without it, set the proxy's RUNNERS yourself.
 # proxy_url = "https://ci-proxy.example.com"

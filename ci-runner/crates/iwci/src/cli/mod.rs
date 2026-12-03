@@ -43,6 +43,7 @@ usage:
                                          uploaded, absent or superseded
                                          [--target x86_64-linux] [--channel stable]
   iwci release-keygen                    a key pair for signing releases
+                                         [--ml-dsa-65] the post-quantum one
   iwci version                           this build's version
   iwci help                              this text";
 
@@ -53,6 +54,8 @@ pub fn main() -> ExitCode {
     if let Some(code) = iwci_runtime::inside::shim_client() {
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
+    // Before any client is made: TLS with a post-quantum key exchange.
+    crate::tls::install_default();
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
         eprintln!("{USAGE}");

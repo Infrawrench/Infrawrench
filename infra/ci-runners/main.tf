@@ -34,6 +34,7 @@ locals {
     "IWCI_R2_ACCESS_KEY_ID=\"${var.r2.access_key_id}\"",
     "IWCI_R2_SECRET_ACCESS_KEY=\"${replace(replace(var.r2.secret_access_key, "\\", "\\\\"), "\"", "\\\"")}\"",
     var.release_public_key == "" ? "" : "IWCI_RELEASE_PUBLIC_KEY=\"${var.release_public_key}\"",
+    var.release_ml_dsa_public_key == "" ? "" : "IWCI_RELEASE_ML_DSA_PUBLIC_KEY=\"${var.release_ml_dsa_public_key}\"",
     h.cpus == null ? "" : "IWCI_CPUS=\"${h.cpus}\"",
     h.memory == null ? "" : "IWCI_MEMORY=\"${h.memory}\"",
     h.memory_admission == null ? "" : "IWCI_MEMORY_ADMISSION=\"${h.memory_admission}\"",

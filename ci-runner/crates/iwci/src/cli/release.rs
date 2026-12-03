@@ -4,18 +4,28 @@
 //!
 //! ```text
 //! iwci version
-//! iwci release-keygen
-//! IWCI_RELEASE_SIGNING_KEY=... iwci release <binary> --version 0.3.0
+//! iwci release-keygen [--ml-dsa-65]
+//! IWCI_RELEASE_SIGNING_KEY=... [IWCI_RELEASE_ML_DSA_SIGNING_KEY=...]
+//!   iwci release <binary> --version 0.3.0
 //!     [--target x86_64-linux] [--channel stable] [--store <dir>] [--cache <dir>]
-//! IWCI_RELEASE_PUBLIC_KEY=... iwci release-status --version 0.3.0
+//! IWCI_RELEASE_PUBLIC_KEY=... [IWCI_RELEASE_ML_DSA_PUBLIC_KEY=...]
+//!   iwci release-status --version 0.3.0
 //!     [--target x86_64-linux] [--channel stable] [--store <dir>] [--cache <dir>]
 //! ```
 //!
 //! A binary is uploaded once per version and target and never replaced.
 //! `--channel` then signs a manifest naming it and points the channel at
 //! it; publishing another target of the same version adds to that
-//! manifest, carrying over only targets the release key signed. The signing
-//! key comes from the environment only.
+//! manifest, carrying over only targets the release keys signed. The
+//! signing keys come from the environment only.
+//!
+//! With `IWCI_RELEASE_ML_DSA_SIGNING_KEY` the release is also signed with
+//! ML-DSA-65, beside the manifest (`lifecycle::ml_dsa_signature_key`), and
+//! only targets both keys signed carry over. A variable that is empty
+//! counts as unset, so the release workflow can pass a secret that does
+//! not exist yet. Once a channel has an ML-DSA-65 signature, publishing to
+//! it without that key is refused: the servers that require it would
+//! refuse the new manifest, and the channel would stop moving.
 //!
 //! `release-status` reads without writing: it prints one word saying
 //! whether `iwci release` with the same version, target and channel has
@@ -24,13 +34,13 @@
 
 use std::process::ExitCode;
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use iwci_store::{ObjectStore, Version};
 use sha2::{Digest, Sha256};
 
 use super::Args;
 use crate::server::lifecycle::{
-    self, Release, ReleaseBinary, SignedRelease, VERSION, binary_key, channel_key,
+    self, Release, ReleaseBinary, ReleaseKeys, ReleaseSigner, VERSION, binary_key, channel_key,
+    ml_dsa_signature_key,
 };
 
 pub fn version(args: Args) -> Result<ExitCode, String> {
@@ -41,9 +51,20 @@ pub fn version(args: Args) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub fn keygen(args: Args) -> Result<ExitCode, String> {
+pub fn keygen(mut args: Args) -> Result<ExitCode, String> {
+    let ml_dsa = args.flag("--ml-dsa-65");
     if !args.rest().is_empty() {
-        return Err("`iwci release-keygen` takes no arguments".into());
+        return Err("`iwci release-keygen` takes only --ml-dsa-65".into());
+    }
+    if ml_dsa {
+        let (seed, public) = lifecycle::generate_ml_dsa_keypair()?;
+        println!("# Keep this one secret: `iwci release` signs with it beside the Ed25519 key.");
+        println!("IWCI_RELEASE_ML_DSA_SIGNING_KEY={seed}");
+        println!(
+            "# Give this one to every server (`iwci serve --update-channel`) once the channel is signed with it."
+        );
+        println!("IWCI_RELEASE_ML_DSA_PUBLIC_KEY={public}");
+        return Ok(ExitCode::SUCCESS);
     }
     let (seed, public) = lifecycle::generate_keypair()?;
     println!("# Keep this one secret: it is what `iwci release` signs with.");
@@ -84,14 +105,24 @@ fn release_args(args: &mut Args) -> Result<(String, String, Option<String>), Str
     Ok((version, target, channel))
 }
 
+/// An environment variable, unless it is unset or blank.
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 pub fn release(mut args: Args) -> Result<ExitCode, String> {
     let (version, target, channel) = release_args(&mut args)?;
-    // Read the key before uploading anything, so a missing key fails early.
+    // Read the keys before uploading anything, so a missing key fails early.
     let signing = match &channel {
-        Some(_) => Some(lifecycle::signing_key(
-            &std::env::var("IWCI_RELEASE_SIGNING_KEY")
-                .map_err(|_| "set IWCI_RELEASE_SIGNING_KEY to sign the channel")?,
-        )?),
+        Some(_) => Some(ReleaseSigner {
+            ed25519: lifecycle::signing_key(
+                &env("IWCI_RELEASE_SIGNING_KEY")
+                    .ok_or("set IWCI_RELEASE_SIGNING_KEY to sign the channel")?,
+            )?,
+            ml_dsa: env("IWCI_RELEASE_ML_DSA_SIGNING_KEY")
+                .map(|seed| lifecycle::ml_dsa_signing_key(&seed))
+                .transpose()?,
+        }),
         None => None,
     };
     let cache = super::cache_dir(&mut args)?;
@@ -142,17 +173,28 @@ pub fn status(mut args: Args) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The key `release-status` checks the channel's signature with:
+/// The keys `release-status` checks the channel's signatures with:
 /// `IWCI_RELEASE_PUBLIC_KEY`, or the public half of
-/// `IWCI_RELEASE_SIGNING_KEY` where only that is set (the release workflow).
-fn release_verifying_key() -> Result<VerifyingKey, String> {
-    if let Ok(public) = std::env::var("IWCI_RELEASE_PUBLIC_KEY") {
-        return lifecycle::verifying_key(&public);
-    }
-    if let Ok(seed) = std::env::var("IWCI_RELEASE_SIGNING_KEY") {
-        return Ok(lifecycle::signing_key(&seed)?.verifying_key());
-    }
-    Err("set IWCI_RELEASE_PUBLIC_KEY (or IWCI_RELEASE_SIGNING_KEY) to check the channel's signature".into())
+/// `IWCI_RELEASE_SIGNING_KEY` where only that is set (the release
+/// workflow), and the same for ML-DSA-65 when either of its is set.
+fn release_verifying_key() -> Result<ReleaseKeys, String> {
+    let ed25519 = if let Some(public) = env("IWCI_RELEASE_PUBLIC_KEY") {
+        lifecycle::verifying_key(&public)?
+    } else if let Some(seed) = env("IWCI_RELEASE_SIGNING_KEY") {
+        lifecycle::signing_key(&seed)?.verifying_key()
+    } else {
+        return Err("set IWCI_RELEASE_PUBLIC_KEY (or IWCI_RELEASE_SIGNING_KEY) to check the channel's signature".into());
+    };
+    let ml_dsa = if let Some(public) = env("IWCI_RELEASE_ML_DSA_PUBLIC_KEY") {
+        Some(lifecycle::ml_dsa_public_key(&public)?)
+    } else if let Some(seed) = env("IWCI_RELEASE_ML_DSA_SIGNING_KEY") {
+        Some(lifecycle::ml_dsa_public_of(&lifecycle::ml_dsa_signing_key(
+            &seed,
+        )?))
+    } else {
+        None
+    };
+    Ok(ReleaseKeys { ed25519, ml_dsa })
 }
 
 /// Where one target of one version stands.
@@ -185,7 +227,7 @@ impl Status {
 /// A channel manifest as read from the store.
 enum Channel {
     Missing,
-    /// Present, but not signed by the release key (or not a manifest).
+    /// Present, but not signed by every release key (or not a manifest).
     Unverified,
     Verified(Release),
 }
@@ -193,23 +235,13 @@ enum Channel {
 fn read_channel(
     store: &dyn ObjectStore,
     channel: &str,
-    key: &VerifyingKey,
+    keys: &ReleaseKeys,
 ) -> Result<Channel, String> {
-    let Some(bytes) = store
-        .get(&channel_key(channel))
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(Channel::Missing);
-    };
-    Ok(
-        match serde_json::from_slice::<SignedRelease>(&bytes)
-            .ok()
-            .and_then(|signed| lifecycle::verify(&signed, key).ok())
-        {
-            Some(release) => Channel::Verified(release),
-            None => Channel::Unverified,
-        },
-    )
+    Ok(match lifecycle::read_channel(store, channel, keys)? {
+        None => Channel::Missing,
+        Some(Ok(release)) => Channel::Verified(release),
+        Some(Err(_)) => Channel::Unverified,
+    })
 }
 
 /// Whether `a` is a later version than `b`.
@@ -222,7 +254,7 @@ fn target_status(
     store: &dyn ObjectStore,
     version: &str,
     target: &str,
-    channel: Option<(&str, &VerifyingKey)>,
+    channel: Option<(&str, &ReleaseKeys)>,
 ) -> Result<Status, String> {
     let uploaded = store
         .head(&binary_key(version, target))
@@ -239,7 +271,7 @@ fn target_status(
         Channel::Verified(release) => Some(release),
         Channel::Unverified => {
             eprintln!(
-                "warning: channel `{channel}` is not signed by the release key; ignoring what it lists"
+                "warning: channel `{channel}` is not signed by every release key; ignoring what it lists"
             );
             None
         }
@@ -262,14 +294,28 @@ fn target_status(
 /// Uploads `bytes` as `version`'s binary for `target`, unless exactly these
 /// bytes are already there, and with a channel, signs a manifest for
 /// `version` naming it plus the version's other targets the channel already
-/// lists under the release key's signature.
+/// lists under the release keys' signatures.
 fn publish(
     store: &dyn ObjectStore,
     version: &str,
     target: &str,
     bytes: &[u8],
-    channel: Option<(&str, &SigningKey)>,
+    channel: Option<(&str, &ReleaseSigner)>,
 ) -> Result<(), String> {
+    // Before anything is uploaded: a channel the servers check with
+    // ML-DSA-65 is not moved by a manifest they would refuse.
+    if let Some((channel, signing)) = channel
+        && signing.ml_dsa.is_none()
+        && store
+            .head(&ml_dsa_signature_key(channel))
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        return Err(format!(
+            "channel `{channel}` is signed with ML-DSA-65 too; set IWCI_RELEASE_ML_DSA_SIGNING_KEY, or delete {} first to stop signing it so",
+            ml_dsa_signature_key(channel)
+        ));
+    }
     let binary = ReleaseBinary {
         sha256: hex::encode(Sha256::digest(bytes)),
         size: bytes.len() as u64,
@@ -301,24 +347,36 @@ fn publish(
         // manifest the release key signed: the signature below is made
         // again over the whole manifest, so carrying over an unsigned one
         // would sign whatever a host with store credentials wrote there.
-        let mut targets = match read_channel(store, channel, &signing.verifying_key())? {
+        let mut targets = match read_channel(store, channel, &signing.keys())? {
             Channel::Verified(old) if old.version == version => old.targets,
             Channel::Unverified => {
                 eprintln!(
-                    "warning: channel `{channel}` is not signed by the release key; replacing it"
+                    "warning: channel `{channel}` is not signed by every release key; replacing it"
                 );
                 Default::default()
             }
             _ => Default::default(),
         };
         targets.insert(target.to_string(), binary);
-        let signed = lifecycle::sign(
-            Release {
-                version: version.to_string(),
-                targets,
-            },
-            signing,
-        );
+        let release = Release {
+            version: version.to_string(),
+            targets,
+        };
+        // The ML-DSA-65 signature first, so a server that requires it never
+        // finds a manifest newer than it. One that reads the manifest just
+        // before both are written and the signature just after refuses
+        // that pair and reads them again at its next check.
+        if let Some(ml_dsa) = &signing.ml_dsa {
+            store
+                .put(
+                    &ml_dsa_signature_key(channel),
+                    &serde_json::to_vec_pretty(&lifecycle::sign_ml_dsa(&release, ml_dsa))
+                        .expect("serialisable"),
+                    "application/json",
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let signed = lifecycle::sign(release, &signing.ed25519);
         store
             .put(
                 &channel_key(channel),
@@ -363,10 +421,22 @@ mod tests {
         }
     }
 
-    fn keys() -> (SigningKey, VerifyingKey) {
+    fn keys() -> (ReleaseSigner, ReleaseKeys) {
         let (seed, _) = lifecycle::generate_keypair().unwrap();
-        let signing = lifecycle::signing_key(&seed).unwrap();
-        let verifying = signing.verifying_key();
+        let signing = ReleaseSigner {
+            ed25519: lifecycle::signing_key(&seed).unwrap(),
+            ml_dsa: None,
+        };
+        let verifying = signing.keys();
+        (signing, verifying)
+    }
+
+    /// Ed25519 and ML-DSA-65.
+    fn hybrid_keys() -> (ReleaseSigner, ReleaseKeys) {
+        let (mut signing, _) = keys();
+        let (seed, _) = lifecycle::generate_ml_dsa_keypair().unwrap();
+        signing.ml_dsa = Some(lifecycle::ml_dsa_signing_key(&seed).unwrap());
+        let verifying = signing.keys();
         (signing, verifying)
     }
 
@@ -490,7 +560,7 @@ mod tests {
                 )]
                 .into(),
             },
-            &other,
+            &other.ed25519,
         );
         s.put(
             &channel_key("stable"),
@@ -536,6 +606,95 @@ mod tests {
             release.targets.keys().collect::<Vec<_>>(),
             [&ARM.to_string()]
         );
+    }
+
+    #[test]
+    fn a_hybrid_channel_is_published_and_read_with_both_signatures() {
+        let store = TempStore::new();
+        let s = &store.1;
+        let (signing, verifying) = hybrid_keys();
+        let ch = Some(("stable", &verifying));
+        publish(s, "0.3.5", X86, b"x86 build", Some(("stable", &signing))).unwrap();
+        publish(s, "0.3.5", ARM, b"arm build", Some(("stable", &signing))).unwrap();
+        for target in [X86, ARM] {
+            assert_eq!(
+                target_status(s, "0.3.5", target, ch).unwrap(),
+                Status::Published
+            );
+        }
+        // The manifest is the one every server already deployed reads.
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&s.get(&channel_key("stable")).unwrap().unwrap()).unwrap();
+        assert!(manifest.get("release").is_some() && manifest.get("signature").is_some());
+        assert_eq!(manifest.as_object().unwrap().len(), 2);
+        // A server with the Ed25519 key alone reads it as before.
+        let ed25519_only = ReleaseKeys {
+            ed25519: verifying.ed25519,
+            ml_dsa: None,
+        };
+        let Channel::Verified(release) = read_channel(s, "stable", &ed25519_only).unwrap() else {
+            panic!("the Ed25519 signature is there");
+        };
+        assert_eq!(release.targets.len(), 2);
+
+        // Without the ML-DSA-65 signature, a server that requires it reads
+        // nothing, and the status says there is something to publish.
+        s.delete(&ml_dsa_signature_key("stable")).unwrap();
+        assert!(matches!(
+            read_channel(s, "stable", &verifying).unwrap(),
+            Channel::Unverified
+        ));
+        assert_eq!(
+            target_status(s, "0.3.5", X86, ch).unwrap(),
+            Status::Uploaded
+        );
+    }
+
+    #[test]
+    fn moving_to_ml_dsa_signs_again_and_never_moves_back_unasked() {
+        let store = TempStore::new();
+        let s = &store.1;
+        let (ed25519_only, _) = keys();
+        // A channel from before ML-DSA-65: x86 is published under Ed25519.
+        publish(
+            s,
+            "0.3.5",
+            X86,
+            b"x86 build",
+            Some(("stable", &ed25519_only)),
+        )
+        .unwrap();
+        // The release workflow gets the ML-DSA-65 key; same Ed25519 key.
+        let (seed, _) = lifecycle::generate_ml_dsa_keypair().unwrap();
+        let signing = ReleaseSigner {
+            ed25519: ed25519_only.ed25519,
+            ml_dsa: Some(lifecycle::ml_dsa_signing_key(&seed).unwrap()),
+        };
+        let verifying = signing.keys();
+        let ch = Some(("stable", &verifying));
+        // x86 is not published as far as both keys go, so it is signed again.
+        assert_eq!(
+            target_status(s, "0.3.5", X86, ch).unwrap(),
+            Status::Uploaded
+        );
+        publish(s, "0.3.5", X86, b"x86 build", Some(("stable", &signing))).unwrap();
+        publish(s, "0.3.5", ARM, b"arm build", Some(("stable", &signing))).unwrap();
+        for target in [X86, ARM] {
+            assert_eq!(
+                target_status(s, "0.3.5", target, ch).unwrap(),
+                Status::Published
+            );
+        }
+        // Publishing without the ML-DSA-65 key now is refused before
+        // anything is uploaded, rather than leaving a manifest the servers
+        // that require both would refuse.
+        let without = ReleaseSigner {
+            ed25519: signing.ed25519.clone(),
+            ml_dsa: None,
+        };
+        let err = publish(s, "0.3.6", X86, b"next", Some(("stable", &without))).unwrap_err();
+        assert!(err.contains("IWCI_RELEASE_ML_DSA_SIGNING_KEY"), "{err}");
+        assert!(s.head(&binary_key("0.3.6", X86)).unwrap().is_none());
     }
 
     #[test]

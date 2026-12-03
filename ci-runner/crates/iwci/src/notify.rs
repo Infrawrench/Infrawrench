@@ -140,15 +140,22 @@ impl Answer {
 /// Sends one notice and says how it went.
 pub type Sender = Arc<dyn Fn(&NotifyRequest, &Notice) -> Answer + Send + Sync>;
 
-/// Sends notices over HTTPS, following no redirect.
-pub fn http_sender() -> Sender {
-    let agent = ureq::Agent::config_builder()
+/// The agent notices are sent with: HTTPS on the runner's TLS
+/// (`crate::tls`), following no redirect.
+pub(crate) fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .http_status_as_error(false)
         // A redirect could carry the token somewhere the request did not name.
         .max_redirects(0)
         .timeout_global(Some(TIMEOUT))
+        .tls_config(crate::tls::ureq_config())
         .build()
-        .new_agent();
+        .new_agent()
+}
+
+/// Sends notices over HTTPS, following no redirect.
+pub fn http_sender() -> Sender {
+    let agent = agent();
     Arc::new(move |target: &NotifyRequest, notice: &Notice| {
         let body = serde_json::to_vec(notice).unwrap_or_default();
         match agent

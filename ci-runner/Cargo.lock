@@ -2880,6 +2880,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 name = "iwci"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "ed25519-dalek",
@@ -2898,7 +2899,7 @@ dependencies = [
  "iwci-vm-proto",
  "libc",
  "rayon",
- "ring",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -2907,6 +2908,7 @@ dependencies = [
  "tar",
  "tiny_http",
  "ureq",
+ "zeroize",
  "zstd 0.13.4",
 ]
 
@@ -2919,6 +2921,7 @@ dependencies = [
  "hex",
  "iwci-vfs",
  "md-5",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -3036,6 +3039,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "hmac",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -4459,7 +4463,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

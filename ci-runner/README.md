@@ -1522,9 +1522,11 @@ on) is read as if it did not.
 - **A helper gets the run's secrets sealed, and nothing lent.** The proxy
   leaves `secrets` and `lent` out of what it offers, and a runner helping
   a run uses none it was sent. When a helper joins it makes an X25519 key
-  for that run alone and lists its public half in the store; the primary
-  seals the run's secrets to it (X25519, HKDF-SHA256, ChaCha20-Poly1305)
-  and stores only that, and the helper opens it in memory and masks with
+  and an ML-KEM-768 key for that run alone and puts their public halves in
+  the store; the primary seals the run's secrets to both (X25519 and
+  ML-KEM-768 together, HKDF-SHA256, ChaCha20-Poly1305; see
+  [Post-quantum cryptography](#post-quantum-cryptography)) and stores only
+  that, and the helper opens it in memory and masks with
   the values as the primary does. A helper that does not have them within
   ten seconds goes on without them. So a job given secrets (its services'
   included) runs on a helper that has them, as long as it keeps no
@@ -6052,7 +6054,9 @@ make that safe to do while jobs run:
   It only believes a manifest signed by the release key
   (`IWCI_RELEASE_PUBLIC_KEY`): every host's store credentials can write to
   the bucket, and an unsigned channel would let one host push a native
-  binary to all of them. When the channel names another version, the server
+  binary to all of them. With `IWCI_RELEASE_ML_DSA_PUBLIC_KEY` as well, it
+  also requires the channel's ML-DSA-65 signature
+  ([Post-quantum cryptography](#post-quantum-cryptography)). When the channel names another version, the server
   downloads that version's binary for its platform, checks the signed size
   and sha256 and that it reports the right version, drains, and `exec`s it
   with the same arguments. The process id stays the same, nothing is
@@ -6076,8 +6080,10 @@ make that safe to do while jobs run:
 
 Releases are published with `iwci release <binary> --version <v>
 [--target x86_64-linux] [--channel stable]` (signing key from
-`IWCI_RELEASE_SIGNING_KEY`), normally by `.github/workflows/ci-runner-release.yml`
-when `ci-runner/VERSION` changes. `iwci release-keygen` makes a key pair,
+`IWCI_RELEASE_SIGNING_KEY`, and `IWCI_RELEASE_ML_DSA_SIGNING_KEY` when it
+is set), normally by `.github/workflows/ci-runner-release.yml`
+when `ci-runner/VERSION` changes. `iwci release-keygen` makes a key pair
+(`--ml-dsa-65` the ML-DSA-65 one),
 and `iwci version` prints the build's version (`IWCI_VERSION` at build
 time). A version's binary is uploaded once and never replaced, and
 publishing a target of the channel's current version keeps only the other
@@ -6098,6 +6104,62 @@ and fails if the binary asks for more.
 publishing, on pull requests that touch the bridge, its V8, the script or
 the release workflow.
 
+### Post-quantum cryptography
+
+Wherever the runner's own public-key cryptography protects something that
+outlives the moment (a recording of its traffic, the secrets it leaves in
+the store, the releases every host installs), it is NIST's post-quantum
+cryptography together with what it used before, so it stays safe as long
+as either holds. All of it is aws-lc-rs (AWS-LC's ML-KEM and ML-DSA, FIPS
+203 and 204); ring is no longer linked. AWS-LC's C builds with only a C
+compiler on every target the runner is built for (Linux and macOS, x86_64
+and aarch64, glibc or musl), from bindings it ships: no cmake, nasm or
+clang.
+
+- **TLS.** Every client the runner has (notices, the object store, the
+  dependency fetcher, git fetches) is rustls on aws-lc-rs with
+  `prefer-post-quantum`, which offers X25519MLKEM768 first and X25519 to a
+  server without ML-KEM (`crates/iwci/src/tls.rs`). The ureq agents are
+  each given that provider, and it is the process default for reqwest
+  under gix.
+- **A split run's secrets** are sealed to a helper with X25519 and
+  ML-KEM-768 together (`crates/iwci/src/sealed.rs`): both shared secrets
+  go into HKDF-SHA256, salted with both public keys and the ML-KEM
+  ciphertext, so a copy of the store opens only for someone who breaks
+  both. The format is version 2; version 1 is refused, which is safe
+  because only runners of one version share a run.
+- **Release channels** can be signed with ML-DSA-65 beside Ed25519. The
+  manifest a deployed server reads is unchanged (its `SignedRelease`
+  refuses unknown fields, so a new field would stop every deployed server
+  from updating); the ML-DSA-65 signature, over the same bytes, is its own
+  object at `releases/iwci/channels-ml-dsa-65/<channel>.json`. A server
+  given `IWCI_RELEASE_ML_DSA_PUBLIC_KEY` refuses a channel whose ML-DSA-65
+  signature is missing or wrong, so removing it is no downgrade; a server
+  without it checks Ed25519 alone, as before. An unsigned channel is
+  refused either way.
+
+Turning the release signature on, in this order:
+
+1. `iwci release-keygen --ml-dsa-65` prints `IWCI_RELEASE_ML_DSA_SIGNING_KEY`
+   (a base64 32-byte seed) and `IWCI_RELEASE_ML_DSA_PUBLIC_KEY` (base64,
+   1952 bytes).
+2. Add the signing key as the repository secret
+   `IWCI_RELEASE_ML_DSA_SIGNING_KEY`. The release workflow passes it when it
+   exists (an empty one counts as unset), and from the next release on the
+   channel carries both signatures. `iwci release-status` counts a target
+   as published only when both verify, so the release after the secret is
+   added signs the channel again even for a version already out.
+3. Once a release has gone out that way, set `release_ml_dsa_public_key`
+   in `infra/ci-runners` to the public key and apply. A host given it
+   before the channel is signed refuses the channel and stops updating
+   until it is.
+
+After that, `iwci release` refuses to move a channel that has an ML-DSA-65
+signature without the ML-DSA-65 key, rather than leave a manifest the
+hosts would refuse. To stop signing with it, unset
+`release_ml_dsa_public_key` on the hosts first, then delete the channel's
+`channels-ml-dsa-65` object and the secret.
+
 ## Storage layout (R2)
 
 The `iwci-store` crate documents the exact key layout and manifest formats;
@@ -6116,7 +6178,9 @@ downloads under `artifacts/<owner>/<repo-id>/<run-id>/` (see
 runs are computing now under `inflight/<owner>/<repo-id>/<scope>/` (below),
 and releases of `iwci` itself under
 `releases/iwci/<version>/<target>` (immutable) with signed channel
-manifests at `releases/iwci/channels/<channel>.json`. CI's builds of
+manifests at `releases/iwci/channels/<channel>.json` and their ML-DSA-65
+signatures, when there are any, at
+`releases/iwci/channels-ml-dsa-65/<channel>.json`. CI's builds of
 builtins and packages are under `build-cache/main/` and
 `build-cache/pr/<number>/` (see [The build cache](#the-build-cache)).
 
@@ -6139,7 +6203,7 @@ pipeline's file name and `<job>` the job id in hex:
 | `scratch/<pipeline>/<runner>/<layer>.list`  | One of that runner's `/tmp/workflow` layers: what changed, with each file's size and object, or that it stays on that runner. JSON.                |
 | `scratch/<pipeline>/<runner>/<layer>.<n>`   | Files of that layer: one of 1 MiB or more, or smaller ones together up to 4 MiB. A zstd archive.                                                   |
 | `state/scratch/<pipeline>/<runner>.<layer>` | That runner's layers up to this one are stored. Only the latest is kept.                                                                           |
-| `state/key/<runner>.<key>`                  | That helper has joined and wants the run's secrets sealed to this X25519 public key (hex).                                                         |
+| `state/seal-key/<runner>.<sha256>`          | A helper that joined wants the secrets sealed to the key this object holds (X25519 and ML-KEM-768), of SHA-256 `<sha256>`.                         |
 | `secrets/<runner>`                          | The run's secrets sealed to that helper's key. Never in the clear. Written once.                                                                   |
 
 A runner follows the others with one listing of `state/`. The primary

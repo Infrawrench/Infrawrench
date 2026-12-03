@@ -16,10 +16,13 @@ hex.workspace = true
 # SigV4 is hand-rolled on top of these two (see `r2/sigv4.rs` for why).
 hmac = "0.13"
 zeroize = "1"
-# Blocking client, rustls with ring and the webpki root set. Defaults are off
-# so gzip is not linked: objects are wasm and webc, already compressed, and an
+# Blocking client, rustls with the webpki root set. Defaults are off so gzip
+# is not linked: objects are wasm and webc, already compressed, and an
 # Accept-Encoding header would only invite a transformed body we then hash.
-ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# No provider of ureq's own (that would be ring): the agent is given
+# aws-lc-rs's, whose key exchange offers X25519MLKEM768 first (`r2/mod.rs`).
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 
 [dev-dependencies]
 tempfile = "3"

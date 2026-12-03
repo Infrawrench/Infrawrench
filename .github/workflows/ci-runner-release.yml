@@ -18,6 +18,13 @@ name: CI runner release
 # so a later run builds the same source as the first. If the channel has
 # moved on to a later version, the run publishes nothing: rolling hosts back
 # is a deliberate `iwci release` by a person, not a side effect of a rerun.
+#
+# The channel is signed with Ed25519 (IWCI_RELEASE_SIGNING_KEY) and, once the
+# optional IWCI_RELEASE_ML_DSA_SIGNING_KEY secret exists, with ML-DSA-65 as
+# well, beside the manifest; ci-runner/README.md ("Post-quantum release
+# signatures") has the rollout. With that secret set, a person publishing by
+# hand needs it too: `iwci release` refuses to move a channel that carries an
+# ML-DSA-65 signature without one.
 on:
   push:
     branches: [main]
@@ -149,6 +156,10 @@ jobs:
           IWCI_R2_ACCESS_KEY_ID: ${{ secrets.IWCI_R2_ACCESS_KEY_ID }}
           IWCI_R2_SECRET_ACCESS_KEY: ${{ secrets.IWCI_R2_SECRET_ACCESS_KEY }}
           IWCI_RELEASE_SIGNING_KEY: ${{ secrets.IWCI_RELEASE_SIGNING_KEY }}
+          # Optional: empty until the secret exists, which iwci reads as
+          # unset. Once set, a target counts as published only when both
+          # signatures verify.
+          IWCI_RELEASE_ML_DSA_SIGNING_KEY: ${{ secrets.IWCI_RELEASE_ML_DSA_SIGNING_KEY }}
         run: |
           state="$(./target/release/iwci release-status \
             --version "$VERSION" --target x86_64-linux --channel stable \
@@ -171,6 +182,8 @@ jobs:
           IWCI_R2_ACCESS_KEY_ID: ${{ secrets.IWCI_R2_ACCESS_KEY_ID }}
           IWCI_R2_SECRET_ACCESS_KEY: ${{ secrets.IWCI_R2_SECRET_ACCESS_KEY }}
           IWCI_RELEASE_SIGNING_KEY: ${{ secrets.IWCI_RELEASE_SIGNING_KEY }}
+          # Optional: with it the channel is also signed with ML-DSA-65.
+          IWCI_RELEASE_ML_DSA_SIGNING_KEY: ${{ secrets.IWCI_RELEASE_ML_DSA_SIGNING_KEY }}
         run: |
           ./target/release/iwci release ./target/release/iwci \
             --version "$VERSION" --target x86_64-linux --channel stable \
@@ -230,6 +243,10 @@ jobs:
           IWCI_R2_ACCESS_KEY_ID: ${{ secrets.IWCI_R2_ACCESS_KEY_ID }}
           IWCI_R2_SECRET_ACCESS_KEY: ${{ secrets.IWCI_R2_SECRET_ACCESS_KEY }}
           IWCI_RELEASE_SIGNING_KEY: ${{ secrets.IWCI_RELEASE_SIGNING_KEY }}
+          # Optional: empty until the secret exists, which iwci reads as
+          # unset. Once set, a target counts as published only when both
+          # signatures verify.
+          IWCI_RELEASE_ML_DSA_SIGNING_KEY: ${{ secrets.IWCI_RELEASE_ML_DSA_SIGNING_KEY }}
         run: |
           state="$(./target/release/iwci release-status \
             --version "$VERSION" --target aarch64-linux --channel stable \
@@ -252,6 +269,8 @@ jobs:
           IWCI_R2_ACCESS_KEY_ID: ${{ secrets.IWCI_R2_ACCESS_KEY_ID }}
           IWCI_R2_SECRET_ACCESS_KEY: ${{ secrets.IWCI_R2_SECRET_ACCESS_KEY }}
           IWCI_RELEASE_SIGNING_KEY: ${{ secrets.IWCI_RELEASE_SIGNING_KEY }}
+          # Optional: with it the channel is also signed with ML-DSA-65.
+          IWCI_RELEASE_ML_DSA_SIGNING_KEY: ${{ secrets.IWCI_RELEASE_ML_DSA_SIGNING_KEY }}
         run: |
           ./target/release/iwci release ./target/release/iwci \
             --version "$VERSION" --target aarch64-linux --channel stable \

@@ -18,4 +18,5 @@ pub mod schedule;
 pub mod sealed;
 pub mod secret_values;
 pub mod server;
+pub mod tls;
 pub mod turbo;

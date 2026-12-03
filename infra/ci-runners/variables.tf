@@ -171,6 +171,12 @@ variable "release_public_key" {
   default     = ""
 }
 
+variable "release_ml_dsa_public_key" {
+  description = "IWCI_RELEASE_ML_DSA_PUBLIC_KEY: when set, releases must also carry an ML-DSA-65 signature by its pair (`iwci release-keygen --ml-dsa-65`). Set it only once the channel is signed with that key (ci-runner/README.md, \"Post-quantum release signatures\"). Empty for Ed25519 alone."
+  type        = string
+  default     = ""
+}
+
 variable "storage_quota" {
   description = "Each owner's cache storage unless a run says otherwise."
   type        = string

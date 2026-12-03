@@ -12,7 +12,9 @@
 # `turbo prune --docker` shrinks the workspace to just the target package and
 # its workspace dependencies before installing.
 
-ARG NODE_VERSION=22
+# 24 for ML-KEM in node:crypto (24.7+), which ssh2's post-quantum key exchange
+# (patches/ssh2@1.17.0.patch) needs; on 22 SSH falls back to classical X25519.
+ARG NODE_VERSION=24
 
 FROM node:${NODE_VERSION}-bookworm-slim AS base
 ENV CI=true \

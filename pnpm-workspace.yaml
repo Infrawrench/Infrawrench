@@ -122,6 +122,16 @@ patchedDependencies:
   # ever prepared there and every query paid two round trips, one at a time
   # per connection. Drop it if upstream skips the describe on its own.
   postgres@3.4.9: patches/postgres@3.4.9.patch
+  # Adds the hybrid post-quantum key exchange mlkem768x25519-sha256 (RFC 10042,
+  # ML-KEM-768 + X25519, what OpenSSH 9.9+ prefers) to ssh2, client and server,
+  # first in the default list, so a session into a customer's host is not
+  # recorded now and decrypted later. Offered only where node:crypto has
+  # ML-KEM (Node 24.7+, Electron's Node), found by one real round at load;
+  # elsewhere (Node 22 and older) curve25519-sha256 stays first. Also
+  # puts aes256-gcm before aes128-gcm in the default ciphers (Grover). The
+  # test is ssh-tunnel-core's `post-quantum-kex.test.ts`. Drop it once ssh2
+  # ships the method itself.
+  ssh2@1.17.0: patches/ssh2@1.17.0.patch
 
 allowBuilds:
   better-sqlite3: true

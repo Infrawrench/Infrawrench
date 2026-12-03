@@ -22,7 +22,9 @@
 # - Building in the same image keeps native addons on the glibc and the Node
 #   ABI they run against.
 
-ARG NODE_MAJOR=22
+# 24 for ML-KEM in node:crypto (24.7+), which ssh2's post-quantum key exchange
+# (patches/ssh2@1.17.0.patch) needs; on 22 SSH falls back to classical X25519.
+ARG NODE_MAJOR=24
 
 FROM public.ecr.aws/lambda/provided:al2023 AS base
 ARG NODE_MAJOR
@@ -75,5 +77,11 @@ RUN printf '#!/bin/sh\nexec /usr/bin/node "${LAMBDA_TASK_ROOT}/app/packages/web/
 # snapshot-safe package's.
 RUN ldd "$(readlink -f /usr/bin/node)" | grep -q ' /lib64/libcrypto\.so\.3 ' \
     && rpm -qf "$(readlink -f /lib64/libcrypto.so.3)" | grep -q '^openssl-snapsafe-libs-'
+# Every TLS connection the functions make agrees its key with X25519MLKEM768
+# (server-core/src/runtime/post-quantum-tls.ts), and SSH with
+# mlkem768x25519-sha256 (patches/ssh2@1.17.0.patch); both need ML-KEM from
+# that same system OpenSSL (3.5 or later) through Node. Without it the process
+# would quietly fall back to classical key exchange, so fail the build instead.
+RUN /usr/bin/node -e 'const c = require("node:crypto"); require("node:tls").createSecureContext({ ecdhCurve: "*X25519MLKEM768:*X25519:P-256:P-384" }); const k = c.generateKeyPairSync("ml-kem-768"); const e = c.encapsulate(k.publicKey); if (!c.decapsulate(k.privateKey, e.ciphertext).equals(e.sharedKey)) process.exit(1)'
 # Overridden per function by lambda.tf; this default is the web gateway.
 CMD ["app/packages/web/dist/lambda.handler"]

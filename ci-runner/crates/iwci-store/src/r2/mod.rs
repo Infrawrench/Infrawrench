@@ -309,6 +309,7 @@ impl R2Store {
             .max_redirects(0)
             .timeout_global(Some(options.timeout))
             .timeout_connect(Some(Duration::from_secs(30)))
+            .tls_config(tls_config())
             .build()
             .new_agent();
         Ok(Self {
@@ -778,6 +779,18 @@ impl ObjectStore for R2Store {
             _ => Err(Self::http_error("DELETE", key, &x)),
         }
     }
+}
+
+/// TLS on aws-lc-rs, whose key exchange (built with `prefer-post-quantum`)
+/// offers X25519MLKEM768 first: what a run stores and reads crosses the
+/// network, and a recording of it must not open once ML-KEM is all that
+/// stands in the way.
+fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .build()
 }
 
 #[cfg(test)]

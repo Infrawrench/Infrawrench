@@ -19,11 +19,15 @@
 //! | `scratch/<pipeline>/<runner>/<layer>.list` | one of that runner's `/tmp/workflow` layers: what changed, and where each file is (`schedule::Layer`) |
 //! | `scratch/<pipeline>/<runner>/<layer>.<n>` | some of that layer's files: one large file, or several small ones |
 //! | `state/scratch/<pipeline>/<runner>.<layer>` | that runner's layers up to this one are stored; the last one only |
-//! | `state/key/<runner>.<key>` | that helper has joined and wants the run's secrets sealed to this X25519 public key (hex) |
+//! | `state/seal-key/<runner>.<sha256>` | that helper has joined and wants the run's secrets sealed to the public key this object holds (X25519 and ML-KEM-768, `crate::sealed`), whose SHA-256 is `<sha256>` |
 //! | `secrets/<runner>` | the run's secrets sealed to that helper's key (`crate::sealed`): never in the clear |
 //!
 //! `<pipeline>` is a hash of the pipeline's file name and `<job>` the job
-//! id in hex, so every key stays inside the store's key grammar. All of
+//! id in hex, so every key stays inside the store's key grammar. A
+//! helper's public key is 1216 bytes since it holds ML-KEM-768's, too long
+//! for a key name (1024 bytes at most), so it is the one `state/` object
+//! that is read as well as listed: once, by the primary, which checks it
+//! against the SHA-256 its name carries. All of
 //! `state/` is one listing, which is all a runner reads to follow the
 //! others: once a second while it runs a pipeline, every five while a
 //! helper waits to be asked.
@@ -98,6 +102,9 @@ pub struct SplitRun {
     beat: Beating,
     /// A helper has opened the run's secrets.
     secrets: AtomicBool,
+    /// The helpers' public keys the primary has read, by the name of the
+    /// object that holds each; `None` for one that is not a key.
+    seal_keys: Mutex<HashMap<String, Option<Vec<u8>>>>,
 }
 
 /// Work a run leaves to do in the store after it ends (deleting its
@@ -253,6 +260,7 @@ impl SplitRun {
             timing,
             beat,
             secrets: AtomicBool::new(false),
+            seal_keys: Mutex::new(HashMap::new()),
         })
     }
 
@@ -338,15 +346,43 @@ impl SplitRun {
         self.store
             .put(
                 &format!(
-                    "{}/state/key/{}.{}",
+                    "{}/state/seal-key/{}.{}",
                     self.root,
                     self.runner,
-                    hex::encode(public)
+                    hex::encode(sha2::Sha256::digest(public))
                 ),
-                b"",
-                "text/plain",
+                public,
+                "application/octet-stream",
             )
             .map_err(|e| e.to_string())
+    }
+
+    /// The public key a helper published under `state/<name>`
+    /// ([`Self::publish_key`]), read once: `None` until it can be read, and
+    /// for good when the object is not a key with that SHA-256.
+    fn seal_key(&self, name: &str, sha256: &str) -> Option<Vec<u8>> {
+        if let Some(known) = self
+            .seal_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+        {
+            return known.clone();
+        }
+        // A failed read is tried again next time; what was read is kept.
+        let body = self
+            .store
+            .get(&format!("{}/state/{name}", self.root))
+            .ok()?;
+        let key = body.filter(|key| {
+            key.len() == crate::sealed::PUBLIC_KEY_LEN
+                && hex::encode(sha2::Sha256::digest(key)) == sha256
+        });
+        self.seal_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), key.clone());
+        key
     }
 
     /// What the primary sealed to this helper, once it is there: looked
@@ -663,11 +699,11 @@ impl Split for PipelineSplit {
                 if let Some(id) = mine(rest).and_then(|hex_id| job_id(&hex_id)) {
                     seen.done.push(id);
                 }
-            } else if let Some(rest) = key.strip_prefix("key/") {
-                if let Some((runner, hex_key)) = rest.rsplit_once('.')
+            } else if let Some(rest) = key.strip_prefix("seal-key/") {
+                if let Some((runner, sha256)) = rest.rsplit_once('.')
                     && runner_name(Some(runner)) == runner
-                    && let Ok(public) = hex::decode(hex_key)
-                    && public.len() == crate::sealed::PUBLIC_KEY_LEN
+                    && iwci_store::keys::is_valid_sha256(sha256)
+                    && let Some(public) = self.run.seal_key(&key, sha256)
                 {
                     seen.keys.push((runner.to_string(), public));
                 }
@@ -803,9 +839,25 @@ mod tests {
         // Only a helper asks, and only with a key.
         assert!(primary.publish_key(opener.public()).is_err());
         assert!(helper.publish_key(b"short").is_err());
+        // A key whose object does not hold what its name says is passed
+        // over: here, a key of the first version's length.
+        objects
+            .put(
+                &format!(
+                    "{}/state/seal-key/ci-3.{}",
+                    primary.root,
+                    hex::encode(sha2::Sha256::digest([7u8; 32]))
+                ),
+                &[7; 32],
+                "application/octet-stream",
+            )
+            .unwrap();
+        // The whole hybrid key, published under a name the store takes.
         helper.publish_key(opener.public()).unwrap();
         let keys = p.seen().unwrap().keys;
         assert_eq!(keys, vec![("ci-2".to_string(), opener.public().to_vec())]);
+        // Read once, then known.
+        assert_eq!(p.seen().unwrap().keys, keys);
 
         let secrets = br#"{"TOKEN":"t0k3n-value"}"#;
         let sealed = crate::sealed::seal(&keys[0].1, secrets).unwrap();

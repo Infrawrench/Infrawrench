@@ -1,5 +1,7 @@
 // First, so tls distrusts the compromised eMudhra intermediates before anything connects.
 import "kill-emudhra";
+// Then hybrid post-quantum key exchange (X25519MLKEM768) for every TLS connection this process makes.
+import "@infrawrench/server-core/runtime/post-quantum-tls";
 import { hostname } from "node:os";
 import { loadPlugins } from "@infrawrench/server-core/plugin-loader";
 import { installShutdownHandlers, runService } from "@infrawrench/server-core/tick-loop";

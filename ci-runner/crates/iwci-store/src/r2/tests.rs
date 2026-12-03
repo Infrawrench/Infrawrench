@@ -344,6 +344,23 @@ fn fast_options(page: u32) -> R2Options {
 }
 
 #[test]
+fn the_store_offers_a_post_quantum_key_exchange_first() {
+    let store =
+        R2Store::with_endpoint("https://r2.example", BUCKET, creds(), fast_options(2)).unwrap();
+    let provider = store
+        .agent
+        .config()
+        .tls_config()
+        .unversioned_rustls_crypto_provider()
+        .clone()
+        .expect("a provider of its own");
+    assert_eq!(
+        provider.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+}
+
+#[test]
 fn full_request_path_against_emulator() {
     let (state, endpoint) = serve();
     let store = R2Store::with_endpoint(&endpoint, BUCKET, creds(), fast_options(2)).unwrap();
