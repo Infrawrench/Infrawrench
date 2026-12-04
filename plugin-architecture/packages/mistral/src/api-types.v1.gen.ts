@@ -407,28 +407,25 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        ActionAvailable: {
-            /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
-             */
-            status: "available";
+        AdminAPIKeyOut: {
+            created_at: string | null;
+            created_by: string | null;
+            expiration_date: string | null;
+            hidden_key: string;
+            /** @deprecated */
+            key?: null;
+            /** Format: uuid */
+            key_id: string;
+            last_used: string | null;
+            name: string | null;
+            product: components["schemas"]["APIKeyProduct"] | null;
+            service_account_id: string | null;
+            user_id: string | null;
+            workspace_id: string | null;
+            workspace_name: string | null;
         };
-        ActionUnavailable_DeleteUnavailableReason_: {
-            reason?: components["schemas"]["DeleteUnavailableReason"] | null;
-            /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
-             */
-            status: "unavailable";
-        };
-        ActionUnavailable_RotateUnavailableReason_: {
-            reason?: components["schemas"]["RotateUnavailableReason"] | null;
-            /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
-             */
-            status: "unavailable";
+        AdminAPIKeysOut: {
+            keys: components["schemas"]["AdminAPIKeyOut"][];
         };
         Agent: {
             completion_args?: components["schemas"]["CompletionArgs"];
@@ -496,10 +493,6 @@ export interface components {
             time_bucket?: string | null;
         };
         ApiEndpoint: string;
-        APIKeyActions: {
-            delete?: (components["schemas"]["ActionAvailable"] | components["schemas"]["ActionUnavailable_DeleteUnavailableReason_"]) | null;
-            rotate?: (components["schemas"]["ActionAvailable"] | components["schemas"]["ActionUnavailable_RotateUnavailableReason_"]) | null;
-        };
         APIKeyAuth: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -508,29 +501,8 @@ export interface components {
             type: "api-key";
             value: string;
         };
-        APIKeyExtendedOUT: {
-            actions: components["schemas"]["APIKeyActions"];
-            can_delete: boolean | null;
-            created_at: string | null;
-            created_by: string | null;
-            expiration_date: string | null;
-            hidden_key: string;
-            key: string | null;
-            /** Format: uuid */
-            key_id: string;
-            last_used: string | null;
-            name: string | null;
-            product: components["schemas"]["APIKeyProduct"] | null;
-            service_account_id?: string | null;
-            user_id?: string | null;
-            workspace_id: string | null;
-            workspace_name: string | null;
-        };
         /** @enum {string} */
         APIKeyProduct: "API" | "Mistral Code" | "Vibe";
-        APIKeysExtendedOUT: {
-            keys: components["schemas"]["APIKeyExtendedOUT"][];
-        };
         /** @enum {string} */
         ApiZone: "global" | "us" | "eu";
         ArchiveModelResponse: {
@@ -666,6 +638,8 @@ export interface components {
             };
             custom_id?: string | null;
         };
+        /** @enum {string} */
+        BillingEventType: "api_tokens" | "api_pages" | "api_audio_seconds" | "api_audio_characters" | "api_connectors" | "api_libraries_tokens" | "api_libraries_pages" | "api_libraries_audio" | "api_managed_index_storage_bytes" | "api_managed_index_written_bytes" | "api_managed_index_searches" | "deployment_tokens" | "gpu_hour" | "reserved_instance" | "vibe_tokens" | "vibe_connectors" | "vibe_pages" | "vibe_audio_seconds" | "vibe_audio_characters";
         CodeInterpreterTool: {
             tool_configuration?: components["schemas"]["ToolConfiguration"] | null;
             /**
@@ -757,8 +731,6 @@ export interface components {
             /** @default model */
             object?: string;
         };
-        /** @enum {string} */
-        DeleteUnavailableReason: "not_allowed";
         DocumentLibraryTool: {
             library_ids: string[];
             tool_configuration?: components["schemas"]["ToolConfiguration"] | null;
@@ -1007,8 +979,6 @@ export interface components {
             /** @default false */
             strict?: boolean;
         };
-        /** @enum {string} */
-        LagoEventType: "api_tokens" | "api_pages" | "api_audio_seconds" | "api_audio_characters" | "api_connectors" | "api_libraries_tokens" | "api_libraries_pages" | "api_libraries_audio" | "api_managed_index_storage_bytes" | "api_managed_index_written_bytes" | "api_managed_index_searches" | "deployment_tokens" | "gpu_hour" | "reserved_instance" | "vibe_tokens" | "vibe_connectors" | "vibe_pages" | "vibe_audio_seconds" | "vibe_audio_characters";
         LibrariesAPIUsageDataJSON: {
             audio_seconds: components["schemas"]["BasicModelUsageDataJSON"];
             pages: components["schemas"]["BasicModelUsageDataJSON"];
@@ -1165,7 +1135,7 @@ export interface components {
             detail: components["schemas"]["ObservabilityErrorDetail"];
         };
         /** @enum {string} */
-        ObservabilityErrorCode: "UNKNOWN_ERROR" | "VALIDATION_ERROR" | "AUTH_FORBIDDEN" | "AUTH_FORBIDDEN_NOT_WORKSPACE_ADMIN" | "AUTH_FORBIDDEN_WORKSPACE_NOT_FOUND" | "AUTH_FORBIDDEN_ROLE_NOT_FOUND" | "AUTH_UNAUTHORIZED" | "FEATURE_NOT_SUPPORTED" | "FIELDS_BAD_REQUEST" | "SEARCH_BAD_REQUEST" | "DATABASE_ERROR" | "DATABASE_TIMEOUT" | "DATABASE_UNAVAILABLE" | "DATABASE_QUERY_ERROR" | "SEARCH_FILTER_TO_SQL_CONVERSION_ERROR" | "JUDGE_CONVERSATION_FORMAT_ERROR" | "JUDGE_MISTRAL_API_ERROR" | "JUDGE_MISTRAL_API_TIMEOUT" | "JUDGE_NAME_ALREADY_EXISTS" | "JUDGE_NOT_FOUND" | "JUDGE_DID_NOT_CHANGE" | "JUDGE_WRITES_FROZEN" | "DATASET_NOT_FOUND" | "DATASET_TASK_NOT_FOUND" | "DATASET_RECORD_NOT_FOUND" | "DATASET_RECORD_ID_CONFLICT" | "DATASET_RECORD_FORMAT_ERROR" | "AGENT_NOT_FOUND" | "AGENT_MISTRAL_API_ERROR" | "EVALUATION_NOT_FOUND" | "EVALUATION_CURRENTLY_RUNNING" | "EVALUATION_RECORD_NOT_FOUND" | "EVALUATION_RUN_NOT_FOUND" | "EVALUATION_RUN_TRANSITION_IS_INVALID" | "EVALUATION_RUN_TRANSITION_IS_RUNNING_ALREADY" | "EVALUATION_RUN_TRANSITION_ERROR" | "EVALUATION_RUN_OUTPUT_RECORD_CONFLICT" | "EVALUATION_RUN_INPUT_RECORD_CONFLICT" | "TEMPLATE_ERROR" | "TEMPLATE_SYNTAX_ERROR" | "PROJECT_NOT_FOUND" | "PROJECT_NAME_ALREADY_EXISTS" | "PIPELINE_CONFIG_NOT_FOUND" | "PIPELINE_CONFIG_ALREADY_EXISTS" | "DESTINATION_NOT_FOUND" | "DESTINATION_ALREADY_EXISTS" | "PIPELINE_NOT_FOUND" | "PIPELINE_ALREADY_EXISTS" | "SCORER_NOT_FOUND" | "SCORER_ALREADY_EXISTS" | "SCORER_CONFIG_KIND_MISMATCH" | "EVALUATION_NAME_ALREADY_EXISTS" | "OPTIMIZATION_NOT_FOUND" | "OPTIMIZATION_TRIAL_KEY_ALREADY_EXISTS" | "OPTIMIZATION_TRIAL_OBSERVATION_ALREADY_EXISTS" | "TRACES_FILTER_QUERY_PARSE_ERROR" | "TRACE_NOT_FOUND" | "SPAN_NOT_FOUND" | "OCSF_NOT_ENABLED";
+        ObservabilityErrorCode: "UNKNOWN_ERROR" | "VALIDATION_ERROR" | "AUTH_FORBIDDEN" | "AUTH_FORBIDDEN_NOT_WORKSPACE_ADMIN" | "AUTH_FORBIDDEN_WORKSPACE_NOT_FOUND" | "AUTH_FORBIDDEN_ROLE_NOT_FOUND" | "AUTH_UNAUTHORIZED" | "FEATURE_NOT_SUPPORTED" | "FIELDS_BAD_REQUEST" | "SEARCH_BAD_REQUEST" | "DATABASE_ERROR" | "DATABASE_TIMEOUT" | "DATABASE_UNAVAILABLE" | "DATABASE_QUERY_ERROR" | "SEARCH_FILTER_TO_SQL_CONVERSION_ERROR" | "JUDGE_CONVERSATION_FORMAT_ERROR" | "JUDGE_MISTRAL_API_ERROR" | "JUDGE_MISTRAL_API_TIMEOUT" | "JUDGE_NAME_ALREADY_EXISTS" | "JUDGE_NOT_FOUND" | "JUDGE_DID_NOT_CHANGE" | "JUDGE_WRITES_FROZEN" | "DATASET_NOT_FOUND" | "DATASET_TASK_NOT_FOUND" | "DATASET_RECORD_NOT_FOUND" | "DATASET_RECORD_ID_CONFLICT" | "DATASET_RECORD_FORMAT_ERROR" | "AGENT_NOT_FOUND" | "AGENT_MISTRAL_API_ERROR" | "EVALUATION_NOT_FOUND" | "EVALUATION_CURRENTLY_RUNNING" | "EVALUATION_RECORD_NOT_FOUND" | "EVALUATION_RUN_NOT_FOUND" | "EVALUATION_RUN_TRANSITION_IS_INVALID" | "EVALUATION_RUN_TRANSITION_IS_RUNNING_ALREADY" | "EVALUATION_RUN_TRANSITION_ERROR" | "EVALUATION_RUN_OUTPUT_RECORD_CONFLICT" | "EVALUATION_RUN_INPUT_RECORD_CONFLICT" | "TEMPLATE_ERROR" | "TEMPLATE_SYNTAX_ERROR" | "PROJECT_NOT_FOUND" | "PROJECT_NAME_ALREADY_EXISTS" | "PIPELINE_CONFIG_NOT_FOUND" | "PIPELINE_CONFIG_ALREADY_EXISTS" | "DESTINATION_NOT_FOUND" | "DESTINATION_ALREADY_EXISTS" | "PIPELINE_NOT_FOUND" | "PIPELINE_ALREADY_EXISTS" | "SCORER_NOT_FOUND" | "SCORER_ALREADY_EXISTS" | "SCORER_CONFIG_KIND_MISMATCH" | "EVALUATION_NAME_ALREADY_EXISTS" | "EVALUATION_RUN_NOT_IN_EVALUATION" | "COMPARISON_WORK_LIMIT_EXCEEDED" | "COMPARISON_RUNS_CHANGED" | "OPTIMIZATION_NOT_FOUND" | "OPTIMIZATION_TRIAL_KEY_ALREADY_EXISTS" | "OPTIMIZATION_TRIAL_OBSERVATION_ALREADY_EXISTS" | "TRACES_FILTER_QUERY_PARSE_ERROR" | "TRACE_NOT_FOUND" | "SPAN_NOT_FOUND" | "OCSF_NOT_ENABLED";
         ObservabilityErrorDetail: {
             error_code: components["schemas"]["ObservabilityErrorCode"] | null;
             message: string;
@@ -1198,7 +1168,7 @@ export interface components {
             api_zone: components["schemas"]["ApiZone"];
             billing_group: string;
             billing_metric: string;
-            event_type: components["schemas"]["LagoEventType"] | null;
+            event_type: components["schemas"]["BillingEventType"] | null;
             price: number | string;
             service_tier: components["schemas"]["ServiceTier"];
         };
@@ -1222,8 +1192,6 @@ export interface components {
         };
         /** @enum {string} */
         ResponseFormats: "text" | "json_object" | "json_schema";
-        /** @enum {string} */
-        RotateUnavailableReason: "unsupported_scope" | "key_expired" | "not_allowed";
         /** @enum {string} */
         SampleType: "pretrain" | "instruct" | "batch_request" | "batch_result" | "batch_error";
         /** @enum {string} */
@@ -1260,6 +1228,7 @@ export interface components {
             /** @default false */
             stream?: boolean;
             voice_id?: string | null;
+            watermarking?: boolean | null;
         } & {
             [key: string]: unknown;
         };
@@ -1470,7 +1439,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["APIKeysExtendedOUT"];
+                    "application/json": components["schemas"]["AdminAPIKeysOut"];
                 };
             };
         };
