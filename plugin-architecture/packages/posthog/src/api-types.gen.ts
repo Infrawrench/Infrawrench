@@ -2157,7 +2157,7 @@ export interface components {
             title: string;
         };
         /** @enum {string} */
-        ExperimentHealthFindingActionKindEnum: "open_feature_flag" | "open_feature_flag_history" | "adjust_distribution" | "use_first_seen_variant" | "add_primary_metric" | "add_secondary_metric" | "edit_exposure_criteria" | "edit_release_conditions" | "end_experiment" | "freeze_exposure" | "move_start_date";
+        ExperimentHealthFindingActionKindEnum: "open_feature_flag" | "open_feature_flag_history" | "adjust_distribution" | "use_first_seen_variant" | "add_primary_metric" | "add_secondary_metric" | "edit_exposure_criteria" | "edit_release_conditions" | "end_experiment" | "freeze_exposure" | "move_start_date" | "show_setup_code";
         /** @enum {string} */
         ExperimentHealthFindingCodeEnum: "flag_off_while_running" | "variant_shipped_while_running" | "flag_live_after_end" | "flag_live_before_launch" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filter_on_dynamic_cohort" | "srm" | "zero_exposures" | "test_account_filter_removes_exposures" | "unserved_variant_exposures" | "events_billing_limit" | "feature_flags_billing_limit" | "forced_variant_release_condition" | "flag_variants_mismatch" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "new_flag_no_traffic" | "early_significance" | "metrics_not_matured" | "result_ready" | "flag_shared" | "stale_experiment" | "exposure_rows_left_out";
         /** @enum {string} */
