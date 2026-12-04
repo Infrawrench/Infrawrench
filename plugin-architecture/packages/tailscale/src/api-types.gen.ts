@@ -1036,6 +1036,7 @@ export interface components {
             addrs?: string[];
             comment?: string;
             displayName?: string;
+            readonly id?: string;
             name: string;
             ports?: string[];
             tags?: string[];
