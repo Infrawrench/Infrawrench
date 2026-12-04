@@ -154,6 +154,7 @@ export interface components {
             min: number;
         };
         ContainerEndpoint: {
+            containerUsesHttps?: boolean | null;
             displayName: string;
             id: string;
             internalIpAddresses?: components["schemas"]["EndpointInternalIp"][] | null;
