@@ -26,7 +26,8 @@ export type WhoAmI = Loose<HubGet<"/api/whoami-v2">>;
 // ------------------------------------------------------- Inference Endpoints
 
 export type Endpoint = Loose<Schema<"EndpointWithStatus">>;
-export type ExactCompute = Schema<"Compute">;
+// The document marks it deprecated, but a region's `computes` still lists it.
+export type ExactCompute = Schema<"LegacyCompute">;
 export type Compute = Loose<ExactCompute>;
 export type ExactVendors = Schema<"Vendors">;
 export type Vendors = Loose<ExactVendors>;

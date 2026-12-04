@@ -153,6 +153,8 @@ describe("cost data", () => {
         {
           ...bucket("2026-09-05"),
           networkVolumeId: "vol1",
+          diskSpaceBilledGb: 100,
+          timeBilledMs: 86400000,
           totalAmount: 0.3,
           standardAmount: 0.2,
           highPerformanceAmount: 0.1,
@@ -160,6 +162,8 @@ describe("cost data", () => {
         {
           ...bucket("2026-09-05"),
           networkVolumeId: "vol2",
+          diskSpaceBilledGb: 0,
+          timeBilledMs: 86400000,
           totalAmount: 0,
           standardAmount: 0,
           highPerformanceAmount: 0,

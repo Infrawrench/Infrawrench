@@ -26,7 +26,6 @@ export const DeploymentResourceType = rt({
     f("precision", "Precision", { required: false }),
     f("scaleToZeroWindow", "Scale-to-zero Window", { required: false }),
     f("createTime", "Created", { required: false }),
-    f("expireTime", "Expires", { required: false }),
   ],
   outputs: [
     o("deploymentName", "Deployment Resource Name", {
