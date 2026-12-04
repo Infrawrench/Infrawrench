@@ -14,6 +14,7 @@ import { LabelChip } from "../../components/LabelChip";
 import { RelativeTime, UserLink } from "../../components/people";
 import { ErrorState, Loading, LoadMore } from "../../components/states";
 import { ThreadStateIcon, pageKind } from "../../components/StatusIcons";
+import { ThreadMentionLink } from "../../components/ThreadRef";
 import { useRepoRef } from "../../layout/RepoLayout";
 import { shortOid } from "../../lib/format";
 import { paths, type RepoRef } from "../../lib/paths";
@@ -178,6 +179,25 @@ function describe(
               </AppLink>
               {source.branch !== null ? null : <span>#{source.number}</span>}
             </span>
+          </>
+        ),
+      };
+    }
+    case "blocked_by_added":
+    case "blocked_by_removed":
+    case "blocking_added":
+    case "blocking_removed": {
+      const words = {
+        blocked_by_added: "marked this as blocked by",
+        blocked_by_removed: "marked this as no longer blocked by",
+        blocking_added: "marked this as blocking",
+        blocking_removed: "marked this as no longer blocking",
+      }[item.type];
+      return {
+        icon: item.type === "blocked_by_added" ? "ban" : "link",
+        text: (
+          <>
+            {words} <ThreadMentionLink here={repo} mention={item.thread} />
           </>
         ),
       };

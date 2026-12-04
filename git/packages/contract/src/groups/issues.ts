@@ -27,6 +27,8 @@ import {
   Milestone,
   MilestoneCreate,
   MilestoneUpdate,
+  ThreadBlockCreate,
+  ThreadBlocks,
   ThreadCounts,
   ThreadReference,
   TimelineItem,
@@ -164,6 +166,48 @@ export class IssuesGroup extends HttpApiGroup.make("issues")
         "Issues and branch pages, by `numbers` or found by `q` (at most 8). A number that names nothing is left out. 400 without either.",
       )
       .annotate(SuccessDescription, "The threads"),
+    HttpApiEndpoint.get("listBlocks", "/issues/:number/blocks", {
+      params: NumberParams,
+      success: ThreadBlocks,
+    })
+      .annotate(RequiredAccess, "read")
+      .annotate(OpenApi.Summary, "What a thread waits on and what waits on it")
+      .annotate(
+        OpenApi.Description,
+        "An issue or a branch page. Threads in repositories the caller cannot read are never named.",
+      )
+      .annotate(SuccessDescription, "Its blockers and the threads it blocks"),
+    HttpApiEndpoint.post("addBlock", "/issues/:number/blocks", {
+      params: NumberParams,
+      payload: ThreadBlockCreate,
+      success: ThreadBlocks,
+      error: [BadRequest, UnprocessableEntity, Conflict],
+    })
+      .annotate(RequiredAccess, "read")
+      .annotate(RequiresUser, true)
+      .annotate(
+        HandlerGate,
+        "The thread's author, or `triage`; and `read` on the blocking thread's repository.",
+      )
+      .annotate(OpenApi.Summary, "Mark a thread as blocked by another")
+      .annotate(
+        OpenApi.Description,
+        "The blocking thread is named by `number` or, for a branch page, by its `branch` key, and may be in another repository (`repository`). While it is open, the blocked branch page cannot merge. 400 without exactly one of `number` and `branch`; 422 `issue_not_found` when it does not exist or cannot be read, `blocks_cycle` when it already waits on this thread, `too_large` past 50; 409 when the two are already linked.",
+      )
+      .annotate(SuccessDescription, "Its blockers and the threads it blocks"),
+    HttpApiEndpoint.delete("removeBlock", "/issues/:number/blocks/:blockId", {
+      params: { ...NumberParams, blockId: Schema.String },
+      success: ThreadBlocks,
+    })
+      .annotate(RequiredAccess, "read")
+      .annotate(RequiresUser, true)
+      .annotate(HandlerGate, "The blocked thread's author, or `triage` on its repository.")
+      .annotate(OpenApi.Summary, "Stop a thread waiting on another")
+      .annotate(
+        OpenApi.Description,
+        "`blockId` is a link of `blockedBy`. A thread's `blocking` links are removed from the thread they block.",
+      )
+      .annotate(SuccessDescription, "Its blockers and the threads it blocks"),
     HttpApiEndpoint.get("timeline", "/issues/:number/timeline", {
       params: NumberParams,
       query: PageQuery,

@@ -40,6 +40,7 @@ const state = (fields: Partial<BranchPageState>): BranchPageState =>
     checks: null,
     reviewRun: null,
     canMerge: false,
+    openBlockers: 0,
     settings: { reviewAgentsEnabled: true, mustFixBlocksMerge: true },
     ...fields,
   }) as BranchPageState;
@@ -122,6 +123,10 @@ describe("what a branch needs now", () => {
     expect(needsNow(state({ state: "needs_your_review", viewerReviewedVersion: null })).text).toBe(
       "Needs your review",
     );
+    expect(needsNow(state({ state: "blocked", openBlockers: 2 }))).toEqual({
+      tone: "warning",
+      text: "Waiting on 2 open threads",
+    });
     expect(needsNow(state({ state: "ready_to_merge" })).tone).toBe("success");
   });
 

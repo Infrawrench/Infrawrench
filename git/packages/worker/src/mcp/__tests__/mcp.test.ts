@@ -225,6 +225,9 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "request_review_run",
       "send_instruction",
       "withdraw_instruction",
+      "list_blockers",
+      "add_blocker",
+      "remove_blocker",
       "get_mergeability",
       "merge_branch",
       "update_branch_from_base",
@@ -259,6 +262,7 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "list_review_threads",
       "list_reviews",
       "list_review_runs",
+      "list_blockers",
       "get_mergeability",
       "list_t3_environments",
       "list_t3_models",
@@ -881,6 +885,37 @@ describe("the tools", () => {
       `PUT ${PAGE_PATH}/ready-when-checks-pass`,
     ]);
     expect(bodies).toEqual([{ enabled: true }, { enabled: false }]);
+  });
+
+  it("add_blocker, list_blockers and remove_blocker name threads in either repository", async () => {
+    const blocks = { blockedBy: [], blocking: [], openBlockers: 1, hiddenOpenBlockers: 0 };
+    const bodies: unknown[] = [];
+    const { call, sent } = await setup({
+      [`GET ${PAGE_PATH}`]: PAGE,
+      [`POST ${REPO}/issues/7/blocks`]: async (request: Request) => {
+        bodies.push(await request.json());
+        return blocks;
+      },
+      [`GET ${REPO}/issues/12/blocks`]: blocks,
+      [`DELETE ${REPO}/issues/7/blocks/link-1`]: blocks,
+    });
+    const base = { repository: "acme/infra", branch: "feature" };
+    await call("add_blocker", {
+      ...base,
+      blocker_repository: "acme/api",
+      blocker_branch: "schema",
+    });
+    await call("add_blocker", { ...base, blocker_issue: 3 });
+    expect(bodies).toEqual([{ repository: "acme/api", branch: "schema" }, { number: 3 }]);
+    expect(
+      (await call("list_blockers", { repository: "acme/infra", issue: 12 })).structuredContent,
+    ).toEqual(blocks);
+    await call("remove_blocker", { ...base, block_id: "link-1" });
+    expect(sent().filter((line) => line.startsWith("POST") || line.startsWith("DELETE"))).toEqual([
+      `POST ${REPO}/issues/7/blocks`,
+      `POST ${REPO}/issues/7/blocks`,
+      `DELETE ${REPO}/issues/7/blocks/link-1`,
+    ]);
   });
 
   it("list_crypto_assets reads the inventory through the API", async () => {

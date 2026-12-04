@@ -701,6 +701,17 @@ What a person has to do by hand before a branch is merged (`git_deploy_steps`): 
 - **Bounded** by the contract's `DEPLOY_STEP_LIMITS`: 8192 characters a step, 20 a call, 50 a page. A closed or merged page refuses writes: its steps are settled.
 - **Nothing holds the merge on them.** `branchState` counts them (`deploySteps: { total, done }`, which also makes the page refetch when an agent adds one) and the merge box says how many are not done. Some steps are done as or after the merge, so a hard gate would need its own override.
 
+### Threads blocking threads (`db/thread-blocks.ts`, `views/thread-blocks.ts`, `handlers/issues.ts`)
+
+An issue or a branch page waits on other issues and branch pages (`git_thread_blocks`, one row per pair of `git_issues` rows), across repositories as well as within one, which is what a person splitting work over several repositories asks for.
+
+- **Issues and pages alike.** Both are `git_issues` rows, so one table and one route (`/issues/:number/blocks`) cover both, and either end can be either. The request names the blocker by `number` or, for a page, by `branch`, since a page's number is never shown; `repository` (`owner/name`) names another repository, resolved through `otherRepository` so one the caller cannot read answers like a missing one.
+- **It holds the merge, and nothing overrides it.** `mergeabilityDetail` adds `blocked` while any blocker is open (`openBlockerCount`, counted across every repository whether or not the reader can see them), and the branch state reads `blocked` before `ready_to_merge`. It is not in `BYPASSABLE`: whoever may override can just as well take the link away, which leaves a record in both timelines.
+- **Who edits** is `mayEditBlocks`: signed in, the repository not archived, the thread's author or someone with `triage`, and `triage` on a locked thread. Reading needs only `read` on the thread's repository.
+- **Never a cycle.** `waitsOn` walks the blocker graph from the new blocker before inserting (bounded at 2000 threads, past which it refuses as if it had found one). A thread waits on at most `THREAD_BLOCKERS_LIMIT` (50) others. A repeat is a 409 from the unique pair index.
+- **The other end is shown per reader.** `readableThreads` asks `repoAccess` for every repository a link reaches. A blocker the reader cannot read is listed only while it is open, as `{ thread: null, addedBy: null }`, so the reader knows why the merge is held and can remove the link, and nothing else (`hiddenOpenBlockers` counts them); a closed one, or a thread it blocks there, is left out. The four timeline events (`blocked_by_added`, `blocked_by_removed`, `blocking_added`, `blocking_removed`) carry `linkedIssueId` and render only when the reader can read that thread.
+- **Deleting either thread** removes the link (`on delete cascade`); the timelines keep their events, which then render to nobody.
+
 ### T3 Code (`t3/`, `handlers/t3.ts`, `review/agent-connect.ts`)
 
 Verified against T3 Code 0.1.11; the model tools (`orchestrator_capabilities`, `modelSelection`) were read from its source at 0.1.13. An environment serves MCP at `<origin>/mcp` with MCP's OAuth; the forge is a client of it.

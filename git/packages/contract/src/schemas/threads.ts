@@ -259,6 +259,82 @@ export const BranchPageSummary = Schema.Struct({
 }).annotate({ identifier: "BranchPageSummary" });
 export type BranchPageSummary = typeof BranchPageSummary.Type;
 
+/** A thread that may be in another repository: enough to link to it and draw its state. */
+export const ThreadMention = Schema.Struct({
+  repository: Schema.Struct({ owner: Schema.String, name: Schema.String }),
+  number: Schema.Int,
+  title: Schema.String,
+  branch: Schema.NullOr(BranchKey).annotate({
+    description: "The page's key when the thread is a branch's page. Null for an issue.",
+  }),
+  state: PageState,
+}).annotate({ identifier: "ThreadMention" });
+export type ThreadMention = typeof ThreadMention.Type;
+
+/** The most threads one thread may be blocked by. */
+export const THREAD_BLOCKERS_LIMIT = 50;
+
+/** One thread waiting on another, as either end of it reads it. */
+export const ThreadBlockLink = Schema.Struct({
+  id: Schema.String.annotate({ description: "The link's id: removing it takes this." }),
+  thread: Schema.NullOr(ThreadMention).annotate({
+    description:
+      "The thread at the other end. Null for an open blocker in a repository the viewer cannot read: it is not named, but it holds the merge, and someone who may edit can remove the link.",
+  }),
+  addedBy: Schema.NullOr(UserRef).annotate({ description: "Null when `thread` is." }),
+  createdAt: IsoDateTime,
+}).annotate({ identifier: "ThreadBlockLink" });
+export type ThreadBlockLink = typeof ThreadBlockLink.Type;
+
+/**
+ * What a thread waits on and what waits on it, in this repository and
+ * others. A thread in a repository the viewer cannot read is never named:
+ * an open one this thread waits on is listed with `thread: null`, since it
+ * holds the merge, and the rest are left out.
+ */
+export const ThreadBlocks = Schema.Struct({
+  blockedBy: Schema.Array(ThreadBlockLink).annotate({
+    description:
+      "Threads this one waits on, open ones first. While one is open, a branch page cannot merge (the `blocked` blocker). Those in repositories the viewer cannot read are listed only while open, with `thread: null`.",
+  }),
+  blocking: Schema.Array(ThreadBlockLink).annotate({
+    description: "Threads that wait on this one.",
+  }),
+  hiddenOpenBlockers: Schema.Int.annotate({
+    description:
+      "How many of `blockedBy` are open threads in repositories the viewer cannot read (`thread: null`). They hold the merge like the others.",
+  }),
+  openBlockers: Schema.Int.annotate({
+    description: "Every open thread this one waits on, the hidden ones included.",
+  }),
+  canEdit: Schema.Boolean.annotate({
+    description:
+      "The viewer may add and remove what this thread waits on: its author, or triage access to its repository.",
+  }),
+}).annotate({ identifier: "ThreadBlocks" });
+export type ThreadBlocks = typeof ThreadBlocks.Type;
+
+export const ThreadBlockCreate = Schema.Struct({
+  repository: Schema.optionalKey(
+    Schema.String.annotate({
+      description:
+        "`owner/name` of the repository the blocking thread is in. This repository when omitted.",
+    }),
+  ),
+  number: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+      description: "The blocking thread's number (`#12`): an issue's or a branch page's.",
+    }),
+  ),
+  branch: Schema.optionalKey(
+    BranchKey.annotate({
+      description:
+        "The blocking branch page by its key, as its address names it. Give this or `number`.",
+    }),
+  ),
+}).annotate({ identifier: "ThreadBlockCreate" });
+export type ThreadBlockCreate = typeof ThreadBlockCreate.Type;
+
 export const Issue = Schema.Struct({
   ...IssueSummary.fields,
   body: Schema.String,
@@ -269,6 +345,7 @@ export const Issue = Schema.Struct({
     description:
       "The branch pages whose description closes this issue (`Closes #12`), newest first: merging one into the default branch closes it.",
   }),
+  blocks: ThreadBlocks,
   viewer: Schema.Struct(threadViewerFields),
 }).annotate({ identifier: "Issue" });
 export type Issue = typeof Issue.Type;
@@ -304,6 +381,7 @@ export const MERGE_BLOCKERS = [
   "archived",
   "no_permission",
   "must_fix_findings",
+  "blocked",
 ] as const;
 
 /**
@@ -406,6 +484,7 @@ export const BranchPage = Schema.Struct({
     description:
       "The issues its description closes (`Closes #12`), which merging it into the default branch closes.",
   }),
+  blocks: ThreadBlocks,
   viewer: Schema.Struct({
     ...threadViewerFields,
     canReview: Schema.Boolean,
@@ -670,16 +749,6 @@ const eventBase = {
 const event = <const K extends string, const F extends Schema.Struct.Fields>(kind: K, fields: F) =>
   Schema.Struct({ type: Schema.Literal(kind), ...eventBase, ...fields });
 
-const ThreadMention = Schema.Struct({
-  repository: Schema.Struct({ owner: Schema.String, name: Schema.String }),
-  number: Schema.Int,
-  title: Schema.String,
-  branch: Schema.NullOr(BranchKey).annotate({
-    description: "The page's key when the thread is a branch's page. Null for an issue.",
-  }),
-  state: PageState,
-}).annotate({ identifier: "ThreadMention" });
-
 export const TIMELINE_EVENT_TYPES = [
   "labeled",
   "unlabeled",
@@ -703,6 +772,10 @@ export const TIMELINE_EVENT_TYPES = [
   "converted_to_draft",
   "review_dismissed",
   "terraform_run",
+  "blocked_by_added",
+  "blocked_by_removed",
+  "blocking_added",
+  "blocking_removed",
 ] as const;
 export type TimelineEventType = (typeof TIMELINE_EVENT_TYPES)[number];
 
@@ -746,6 +819,10 @@ export const TimelineItem = Schema.Union([
   event("unlocked", {}),
   event("referenced", { commit: CommitSummary }),
   event("cross_referenced", { source: ThreadMention }),
+  event("blocked_by_added", { thread: ThreadMention }),
+  event("blocked_by_removed", { thread: ThreadMention }),
+  event("blocking_added", { thread: ThreadMention }),
+  event("blocking_removed", { thread: ThreadMention }),
   event("merged", { commitOid: Oid, method: MergeMethod, baseRef: Schema.String }),
   event("head_force_pushed", { beforeOid: Oid, afterOid: Oid }),
   event("head_branch_deleted", { ref: Schema.String }),

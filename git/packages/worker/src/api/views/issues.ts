@@ -10,6 +10,7 @@ import { type PullRequestWithThread, pullRequestsFor } from "../../db/pulls";
 import { type IssueRow, threadsById } from "../../db/threads";
 import type { RepoCx } from "../context";
 import { pageSummaries } from "./branch-pages";
+import { threadBlocksView } from "./thread-blocks";
 import { importedFrom, threadBody, threadFieldsFor, threadViewer } from "./threads";
 
 /** The most mentions read to find an issue's branches. */
@@ -53,9 +54,10 @@ export const linkedBranches = async (
 };
 
 export const issueDetail = async (cx: RepoCx, row: IssueRow): Promise<Issue> => {
-  const [{ fields, person }, branches] = await Promise.all([
+  const [{ fields, person }, branches, blocks] = await Promise.all([
     threadFieldsFor([row]),
     linkedBranches(cx, row),
+    threadBlocksView(cx, row),
   ]);
   return {
     ...fields(row),
@@ -64,6 +66,7 @@ export const issueDetail = async (cx: RepoCx, row: IssueRow): Promise<Issue> => 
     imported: importedFrom(row),
     ...threadBody(row, person),
     linkedBranches: branches,
+    blocks,
     viewer: threadViewer(cx, row),
   };
 };

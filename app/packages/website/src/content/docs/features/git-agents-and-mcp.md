@@ -140,36 +140,39 @@ Tools take a repository as `owner/name` and a branch by its name.
 
 An agent can do everything the [branch page](./git-branches.md) offers, as you, within what you may do there.
 
-| Tool                      | What it does                                                                                                        |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `list_branch_pages`       | Lists a repository's branch pages, filtered by state, base, author, reviewer, label or words.                       |
-| `propose_branch`          | Opens a page for a branch that has none, such as a fork's branch proposed to the repository it came from.           |
-| `update_branch_page`      | Changes a page's title, description, base branch, labels, assignees or milestone.                                   |
-| `set_draft`               | Marks a page as a draft, or as ready for review.                                                                    |
-| `close_branch_page`       | Closes a page without merging, optionally with a comment saying why.                                                |
-| `reopen_branch_page`      | Reopens a closed page.                                                                                              |
-| `list_branch_comments`    | Reads the page's conversation.                                                                                      |
-| `comment_on_branch`       | Comments in the conversation or, given a file and lines, starts a review thread on them.                            |
-| `list_review_threads`     | Lists the review threads on the diff, unresolved ones by default.                                                   |
-| `reply_to_thread`         | Replies in a review thread.                                                                                         |
-| `resolve_thread`          | Resolves a review thread, or reopens it.                                                                            |
-| `list_reviews`            | Lists the submitted reviews and your pending one.                                                                   |
-| `submit_review`           | Submits a review with a verdict (`comment`, `approve`, `request_changes`) and, optionally, comments on lines.       |
-| `discard_pending_review`  | Discards your review in progress and the comments held in it.                                                       |
-| `dismiss_review`          | Dismisses someone's approval or request for changes, with a reason.                                                 |
-| `mark_version_reviewed`   | Marks the branch reviewed up to a version.                                                                          |
-| `dismiss_finding`         | Dismisses a finding, with a reason.                                                                                 |
-| `reopen_finding`          | Reopens a dismissed finding.                                                                                        |
-| `override_findings`       | Lets the page merge past open must-fix findings. Takes an administrator, so a token or connected client is refused. |
-| `list_review_runs`        | Lists the review agents' runs on the branch.                                                                        |
-| `request_review_run`      | Runs the review agents again on a version.                                                                          |
-| `send_instruction`        | Sends the agent that writes the branch an instruction: your words, a review thread, a finding, conflicts or checks. |
-| `withdraw_instruction`    | Withdraws an instruction that has not been answered.                                                                |
-| `get_mergeability`        | Says whether the page can merge now, and what blocks it.                                                            |
-| `merge_branch`            | Merges the page with a merge commit, a squash or a rebase.                                                          |
-| `update_branch_from_base` | Brings the branch up to date with its base, by a merge or a rebase.                                                 |
-| `restore_branch`          | Restores a merged or closed page's deleted branch.                                                                  |
-| `delete_branch`           | Deletes a merged or closed page's branch.                                                                           |
+| Tool                      | What it does                                                                                                                                   |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_branch_pages`       | Lists a repository's branch pages, filtered by state, base, author, reviewer, label or words.                                                  |
+| `propose_branch`          | Opens a page for a branch that has none, such as a fork's branch proposed to the repository it came from.                                      |
+| `update_branch_page`      | Changes a page's title, description, base branch, labels, assignees or milestone.                                                              |
+| `set_draft`               | Marks a page as a draft, or as ready for review.                                                                                               |
+| `close_branch_page`       | Closes a page without merging, optionally with a comment saying why.                                                                           |
+| `reopen_branch_page`      | Reopens a closed page.                                                                                                                         |
+| `list_branch_comments`    | Reads the page's conversation.                                                                                                                 |
+| `comment_on_branch`       | Comments in the conversation or, given a file and lines, starts a review thread on them.                                                       |
+| `list_review_threads`     | Lists the review threads on the diff, unresolved ones by default.                                                                              |
+| `reply_to_thread`         | Replies in a review thread.                                                                                                                    |
+| `resolve_thread`          | Resolves a review thread, or reopens it.                                                                                                       |
+| `list_reviews`            | Lists the submitted reviews and your pending one.                                                                                              |
+| `submit_review`           | Submits a review with a verdict (`comment`, `approve`, `request_changes`) and, optionally, comments on lines.                                  |
+| `discard_pending_review`  | Discards your review in progress and the comments held in it.                                                                                  |
+| `dismiss_review`          | Dismisses someone's approval or request for changes, with a reason.                                                                            |
+| `mark_version_reviewed`   | Marks the branch reviewed up to a version.                                                                                                     |
+| `dismiss_finding`         | Dismisses a finding, with a reason.                                                                                                            |
+| `reopen_finding`          | Reopens a dismissed finding.                                                                                                                   |
+| `override_findings`       | Lets the page merge past open must-fix findings. Takes an administrator, so a token or connected client is refused.                            |
+| `list_review_runs`        | Lists the review agents' runs on the branch.                                                                                                   |
+| `request_review_run`      | Runs the review agents again on a version.                                                                                                     |
+| `send_instruction`        | Sends the agent that writes the branch an instruction: your words, a review thread, a finding, conflicts or checks.                            |
+| `withdraw_instruction`    | Withdraws an instruction that has not been answered.                                                                                           |
+| `get_mergeability`        | Says whether the page can merge now, and what blocks it.                                                                                       |
+| `list_blockers`           | Lists the issues and branch pages a branch page or an issue is [blocked by](./git-branches.md#blocked-by-another-thread), and those it blocks. |
+| `add_blocker`             | Marks a branch page or an issue as blocked by another, in the same repository or another, named by number or by branch.                        |
+| `remove_blocker`          | Stops a branch page or an issue waiting on one it was blocked by.                                                                              |
+| `merge_branch`            | Merges the page with a merge commit, a squash or a rebase.                                                                                     |
+| `update_branch_from_base` | Brings the branch up to date with its base, by a merge or a rebase.                                                                            |
+| `restore_branch`          | Restores a merged or closed page's deleted branch.                                                                                             |
+| `delete_branch`           | Deletes a merged or closed page's branch.                                                                                                      |
 
 `merge_branch`, `update_branch_from_base`, `delete_branch` and `discard_pending_review` are marked as destructive, so a client that asks before such a call asks before these.
 

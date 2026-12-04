@@ -27,6 +27,7 @@ import {
   type ThreadRecord,
 } from "../threads-data";
 import { applyThreadChange } from "../threads-write";
+import { addBlock, removeBlock, threadBlocksOf } from "../blocks-data";
 
 function commentIn(repo: RepositoryRecord, commentId: string) {
   for (const thread of threadsOf(repo).threads) {
@@ -171,6 +172,21 @@ export default defineMockHandlers({
       thread.items.push(event("unlocked", requireUser(), new Date().toISOString(), {}));
       touch(thread);
       return ok;
+    },
+    listBlocks: ({ params }) => {
+      const repo = findRepository(params.owner, params.repo);
+      return threadBlocksOf(repo, anyThread(repo, params.number));
+    },
+    addBlock: ({ params, payload }) => {
+      const repo = findRepository(params.owner, params.repo);
+      if ((payload.number === undefined) === (payload.branch === undefined)) {
+        throw badRequest("Give the blocking thread's number or its branch, not both");
+      }
+      return addBlock(repo, anyThread(repo, params.number), payload);
+    },
+    removeBlock: ({ params }) => {
+      const repo = findRepository(params.owner, params.repo);
+      return removeBlock(repo, anyThread(repo, params.number), params.blockId);
     },
     timeline: ({ params, query }) => {
       const repo = findRepository(params.owner, params.repo);

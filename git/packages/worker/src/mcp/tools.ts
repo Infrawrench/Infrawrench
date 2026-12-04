@@ -1665,7 +1665,7 @@ const getMergeability: ToolDefinition = {
   name: "get_mergeability",
   title: "Whether a branch can merge",
   description:
-    "Says whether a branch page can merge now and, if not, why: `state` (`clean`, `conflicting` with `conflictFiles`, or `checking` while the trial merge runs after a push: ask again in a few seconds), how far the branch is behind its base (`behindBy`), its checks and the ones the base requires, its reviews against the approvals required, the open must-fix findings that hold it, and `blockers`, each with a `code` and a sentence. `canMerge`, `allowedMethods` and `defaultMethod` say what merge_branch will take from you; `canBypass` that you may merge past unmet reviews and checks; `canUpdateBranch` that update_branch_from_base will work. Call it before merge_branch.",
+    "Says whether a branch page can merge now and, if not, why: `state` (`clean`, `conflicting` with `conflictFiles`, or `checking` while the trial merge runs after a push: ask again in a few seconds), how far the branch is behind its base (`behindBy`), its checks and the ones the base requires, its reviews against the approvals required, the open must-fix findings that hold it, and `blockers` (`blocked` while a thread it waits on is open: list_blockers), each with a `code` and a sentence. `canMerge`, `allowedMethods` and `defaultMethod` say what merge_branch will take from you; `canBypass` that you may merge past unmet reviews and checks; `canUpdateBranch` that update_branch_from_base will work. Call it before merge_branch.",
   inputSchema: object({ repository: REPOSITORY, branch: BRANCH }, ["repository", "branch"]),
   outputSchema: output(
     {
@@ -1691,7 +1691,7 @@ const mergeBranch: ToolDefinition = {
   name: "merge_branch",
   title: "Merge a branch",
   description:
-    "Merges a branch page into the branch it targets. Only when you were asked to merge it: a merge changes the base branch for everyone. Call get_mergeability first and fix or report its blockers; the merge is refused with the first one as its code (`merge_conflict`, `checks_required`, `approvals_required`, `changes_requested`, `must_fix_findings`, `draft`, `protected_branch`, `merge_method_not_allowed`). `method` is `merge` (a merge commit), `squash` (one commit) or `rebase` (the commits replayed), the repository's default when omitted. Give `expected_head_oid`, the head you reviewed (get_branch's `page.headOid`), so the merge is refused with `head_moved` if someone pushed since. `bypass` merges past unmet reviews and checks, only where get_mergeability says `canBypass`, and only when asked to. Takes write access.",
+    "Merges a branch page into the branch it targets. Only when you were asked to merge it: a merge changes the base branch for everyone. Call get_mergeability first and fix or report its blockers; the merge is refused with the first one as its code (`merge_conflict`, `checks_required`, `approvals_required`, `changes_requested`, `must_fix_findings`, `blocked`, `draft`, `protected_branch`, `merge_method_not_allowed`). `method` is `merge` (a merge commit), `squash` (one commit) or `rebase` (the commits replayed), the repository's default when omitted. Give `expected_head_oid`, the head you reviewed (get_branch's `page.headOid`), so the merge is refused with `head_moved` if someone pushed since. `bypass` merges past unmet reviews and checks, only where get_mergeability says `canBypass`, and only when asked to. Takes write access.",
   inputSchema: object(
     {
       repository: REPOSITORY,
@@ -2822,6 +2822,165 @@ const listCryptoAssets: ToolDefinition = {
   },
 };
 
+// What a thread waits on: an issue or a branch page, in this repository or another.
+
+const THREAD_ISSUE = {
+  type: "integer",
+  minimum: 1,
+  description: "An issue's number (`#12`). Give this or `branch`.",
+} as const;
+
+const THREAD_BRANCH = {
+  ...BRANCH,
+  description: `A branch page, by its branch. Give this or \`issue\`. ${BRANCH.description}`,
+} as const;
+
+/** The number of the thread a tool names by `issue` or by `branch`. */
+const threadNumberOf = async (
+  input: Readonly<Record<string, unknown>>,
+  repo: string,
+  cx: ToolContext,
+): Promise<number> => {
+  const issue = input["issue"];
+  if (typeof issue === "number" && Number.isInteger(issue) && issue > 0) {
+    if (input["branch"] !== undefined) throw new ToolFailure("Give `issue` or `branch`, not both.");
+    return issue;
+  }
+  if (typeof input["branch"] !== "string" || input["branch"] === "") {
+    throw new ToolFailure("Give `issue` (a number) or `branch`.");
+  }
+  const found = await pageOf(input, repo, cx);
+  const number = found.page["number"];
+  if (typeof number !== "number") throw new ToolFailure("The branch page has no number.");
+  return number;
+};
+
+const BLOCKS_ANSWER = output(
+  {
+    blockedBy: LIST,
+    blocking: LIST,
+    openBlockers: { type: "integer" },
+    hiddenOpenBlockers: { type: "integer" },
+    canEdit: { type: "boolean" },
+  },
+  ["blockedBy", "blocking", "openBlockers"],
+);
+
+const listBlockers: ToolDefinition = {
+  name: "list_blockers",
+  title: "What a thread waits on",
+  description:
+    "Lists what an issue or a branch page waits on (`blockedBy`) and what waits on it (`blocking`), in its own repository and others. While any thread it waits on is open, a branch page cannot merge (get_mergeability's `blocked` blocker); it can once each is closed, or merged for a branch page. A blocker in a repository you cannot read is listed with `thread: null` while it is open. Each link's `id` is what remove_blocker takes.",
+  inputSchema: object({ repository: REPOSITORY, issue: THREAD_ISSUE, branch: THREAD_BRANCH }, [
+    "repository",
+  ]),
+  outputSchema: BLOCKS_ANSWER,
+  readOnly: true,
+  idempotent: true,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const number = await threadNumberOf(input, repo, cx);
+    return record(
+      expectOk(await cx.api("GET", `${repo}/issues/${number}/blocks`), "Reading what it waits on"),
+    );
+  },
+};
+
+const addBlocker: ToolDefinition = {
+  name: "add_blocker",
+  title: "Mark a thread as waiting on another",
+  description:
+    "Marks an issue or a branch page (`issue` or `branch` in `repository`) as waiting on another thread (`blocker_issue` or `blocker_branch`, in `blocker_repository` when it is another repository). While the blocker is open, the waiting branch page cannot merge: use it when a change needs another change, here or in another repository, to land first. Refused with `blocks_cycle` when the blocker already waits on this thread, and with `issue_not_found` when the blocker does not exist or you cannot read it. Takes the waiting thread's author or triage access, and read access to the blocker's repository.",
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      issue: THREAD_ISSUE,
+      branch: THREAD_BRANCH,
+      blocker_repository: {
+        ...REPOSITORY,
+        description: `The blocker's repository, when it is not \`repository\`. ${REPOSITORY.description}`,
+      },
+      blocker_issue: {
+        ...THREAD_ISSUE,
+        description: "The blocker, when it is an issue: its number. Give this or `blocker_branch`.",
+      },
+      blocker_branch: {
+        ...BRANCH,
+        description: `The blocker, when it is a branch page: its branch. Give this or \`blocker_issue\`. ${BRANCH.description}`,
+      },
+    },
+    ["repository"],
+  ),
+  outputSchema: BLOCKS_ANSWER,
+  readOnly: false,
+  idempotent: false,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const number = await threadNumberOf(input, repo, cx);
+    const otherName = string(input["blocker_repository"]);
+    const otherRepo = otherName === undefined ? repo : repositoryPath(otherName, cx.origin);
+    const blockerIssue = input["blocker_issue"];
+    const blockerBranch = string(input["blocker_branch"]);
+    if ((blockerIssue === undefined) === (blockerBranch === undefined)) {
+      throw new ToolFailure("Give `blocker_issue` (a number) or `blocker_branch`.");
+    }
+    // The API takes the other repository as `owner/name`, which its path already spells.
+    const fullName = otherRepo
+      .slice("/api/repos/".length)
+      .split("/")
+      .map((part) => decodeURIComponent(part))
+      .join("/");
+    return record(
+      expectOk(
+        await cx.api("POST", `${repo}/issues/${number}/blocks`, {
+          body: {
+            ...(otherName === undefined ? {} : { repository: fullName }),
+            ...(blockerBranch === undefined
+              ? { number: blockerIssue }
+              : { branch: shortBranch(blockerBranch) }),
+          },
+        }),
+        "Marking what it waits on",
+      ),
+    );
+  },
+};
+
+const removeBlocker: ToolDefinition = {
+  name: "remove_blocker",
+  title: "Stop a thread waiting on another",
+  description:
+    "Removes one of the links list_blockers lists under `blockedBy`, by its `id`: the thread no longer waits on that one, and a branch page it held can merge. Takes the waiting thread's author or triage access.",
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      issue: THREAD_ISSUE,
+      branch: THREAD_BRANCH,
+      block_id: {
+        type: "string",
+        minLength: 1,
+        description: "The link's `id`, from list_blockers.",
+      },
+    },
+    ["repository", "block_id"],
+  ),
+  outputSchema: BLOCKS_ANSWER,
+  readOnly: false,
+  idempotent: false,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const number = await threadNumberOf(input, repo, cx);
+    const id = string(input["block_id"]);
+    if (id === undefined) throw new ToolFailure("Give `block_id`.");
+    return record(
+      expectOk(
+        await cx.api("DELETE", `${repo}/issues/${number}/blocks/${encode(id)}`),
+        "Removing what it waits on",
+      ),
+    );
+  },
+};
+
 /** Every tool, in the order `tools/list` gives them. */
 export const TOOLS: readonly ToolDefinition[] = [
   whoami,
@@ -2865,6 +3024,9 @@ export const TOOLS: readonly ToolDefinition[] = [
   requestReviewRun,
   sendInstruction,
   withdrawInstruction,
+  listBlockers,
+  addBlocker,
+  removeBlocker,
   getMergeability,
   mergeBranch,
   updateBranchFromBase,

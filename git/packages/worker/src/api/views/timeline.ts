@@ -26,6 +26,7 @@ import type { RepoCx } from "../context";
 import { commitDecorator } from "./commits";
 import { reviewThreadViews, reviewViews } from "./branch-pages";
 import { iso, peopleById } from "./repositories";
+import { readableThreads } from "./thread-blocks";
 import { commentViews } from "./threads";
 
 type Entry =
@@ -101,7 +102,11 @@ export const timelinePage = async (
   const sourceIds = shownEvents.flatMap((row) =>
     row.payload.sourceIssueId ? [row.payload.sourceIssueId] : [],
   );
-  const [decorate, person, commentItems, reviewItems, threads, sources, sourcePulls] =
+  // The other end of a block, shown only to someone who can read its repository.
+  const linkedIds = shownEvents.flatMap((row) =>
+    row.payload.linkedIssueId ? [row.payload.linkedIssueId] : [],
+  );
+  const [decorate, person, commentItems, reviewItems, threads, sources, sourcePulls, linked] =
     await Promise.all([
       commitDecorator(cx.repo.repository.id, commits),
       peopleById(shownEvents.flatMap((row) => [row.actorUserId, row.payload.assigneeUserId])),
@@ -121,6 +126,7 @@ export const timelinePage = async (
       pull ? reviewThreadViews(cx, pull, reviewComments) : Promise.resolve([]),
       threadsById(sourceIds),
       pullRequestsFor(sourceIds),
+      readableThreads(cx, linkedIds),
     ]);
   const commitByOid = new Map(commits.map((commit) => [commit.oid, decorate(commit)]));
   const commentById = new Map(commentItems.map((comment) => [comment.id, comment]));
@@ -213,6 +219,15 @@ export const timelinePage = async (
             state: sourcePull?.mergedAt ? "merged" : source.state,
           },
         };
+      }
+      case "blocked_by_added":
+      case "blocked_by_removed":
+      case "blocking_added":
+      case "blocking_removed": {
+        const other = payload.linkedIssueId
+          ? linked.mentions.get(payload.linkedIssueId)
+          : undefined;
+        return other ? { type: row.type, ...base, thread: other } : null;
       }
       case "merged":
         return payload.commitOid && payload.mergeMethod

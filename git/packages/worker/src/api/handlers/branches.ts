@@ -191,6 +191,7 @@ const BLOCKER_CODES: Record<Mergeability["blockers"][number]["code"], ErrorCode>
   archived: "repository_archived",
   no_permission: "not_mergeable",
   must_fix_findings: "must_fix_findings",
+  blocked: "blocked",
 };
 
 /** The version of its head branch a page is at, for what is written on it now. */
