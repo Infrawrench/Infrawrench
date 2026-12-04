@@ -151,13 +151,25 @@ export const markBranchForPruning = async (
     );
 };
 
-/** Versions whose time has come and whose refs are still there, oldest first. */
+/**
+ * Versions whose time has come and whose refs are still there, oldest first.
+ * Every version of a deleted or merged branch gets the same `prune_after`, so
+ * the order goes on to the branch and the version number: without that,
+ * Postgres returns ties in any order, and a batch cut by `limit` could split
+ * a branch's versions differently from one run to the next.
+ */
 export const dueVersions = (now: Date, limit: number): Promise<VersionRow[]> =>
   db
     .select()
     .from(gitBranchVersions)
     .where(and(lte(gitBranchVersions.pruneAfter, now), isNull(gitBranchVersions.prunedAt)))
-    .orderBy(asc(gitBranchVersions.pruneAfter))
+    .orderBy(
+      asc(gitBranchVersions.pruneAfter),
+      asc(gitBranchVersions.repositoryId),
+      asc(gitBranchVersions.branch),
+      asc(gitBranchVersions.lineage),
+      asc(gitBranchVersions.number),
+    )
     .limit(limit);
 
 /**
