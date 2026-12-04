@@ -87,7 +87,9 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    arch?: "amd64" | "arm64";
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -109,6 +111,8 @@ export interface paths {
                                 type: "gpu" | "neuron";
                                 vram: string;
                             } | null;
+                            /** @enum {string} */
+                            availability?: "available" | "low" | "not_available";
                             cpu: string;
                             ephemeralStorage: string;
                             name: string;

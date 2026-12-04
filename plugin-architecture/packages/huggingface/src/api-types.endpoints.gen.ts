@@ -204,33 +204,12 @@ export interface components {
             port?: number | null;
             url: string;
         };
-        Compute: {
-            accelerator: components["schemas"]["Accelerator"];
-            architecture: string;
-            /** Format: int32 */
-            gpuMemoryGb?: number | null;
-            id: string;
-            instanceSize: string;
-            instanceType: string;
-            /** Format: float */
-            memoryGb: number;
-            /** Format: int32 */
-            numAccelerators: number;
-            /** Format: int32 */
-            numCpus?: number | null;
-            /** Format: float */
-            pricePerHour: number;
-            quota: components["schemas"]["ComputeQuota"];
-            status: components["schemas"]["ComputeStatus"];
-        };
         ComputeQuota: {
             /** Format: int32 */
             maxAccelerators: number;
             /** Format: int32 */
             usedAccelerators: number;
         };
-        /** @enum {string} */
-        ComputeStatus: "available" | "low_availability" | "not_available" | "reserved" | "deprecated";
         CustomContainer: components["schemas"]["BaseContainer"] & {
             credentials?: null | components["schemas"]["EndpointImageCredentials"];
         };
@@ -271,7 +250,11 @@ export interface components {
             network?: null | components["schemas"]["NetworkSpec"];
             notifications?: components["schemas"]["EndpointNotifications"];
             privateService?: null | components["schemas"]["EndpointPrivateService"];
-            provider: components["schemas"]["EndpointProvider"];
+            /** @deprecated */
+            provider?: {
+                region: string;
+                vendor: string;
+            } | null;
             route?: null | components["schemas"]["RouteSpec"];
             tags?: string[];
             type: components["schemas"]["EndpointType"];
@@ -282,6 +265,7 @@ export interface components {
         };
         EndpointCompute: {
             accelerator: components["schemas"]["Accelerator"];
+            geoRegion?: null | components["schemas"]["GeoRegion"];
             id?: string | null;
             instanceSize: string;
             instanceType: string;
@@ -289,6 +273,7 @@ export interface components {
         };
         EndpointComputeUpdate: {
             accelerator?: null | components["schemas"]["Accelerator"];
+            geoRegion?: null | components["schemas"]["GeoRegion"];
             instanceSize?: string | null;
             instanceType?: string | null;
             scaling?: null | components["schemas"]["EndpointScalingUpdate"];
@@ -366,10 +351,6 @@ export interface components {
             region: components["schemas"]["PrivateLinkRegion"];
             shared?: boolean;
         };
-        EndpointProvider: {
-            region: string;
-            vendor: string;
-        };
         EndpointScaling: {
             /** Format: int32 */
             idleSleepTimeout?: number | null;
@@ -429,7 +410,11 @@ export interface components {
             model?: null | components["schemas"]["EndpointModelUpdate"];
             network?: null | components["schemas"]["NetworkSpec"];
             notifications?: null | components["schemas"]["EndpointNotifications"];
-            provider?: null | components["schemas"]["EndpointProvider"];
+            /** @deprecated */
+            provider?: {
+                region: string;
+                vendor: string;
+            } | null;
             route?: null | components["schemas"]["RouteSpec"];
             tags?: string[] | null;
             type?: null | components["schemas"]["EndpointType"];
@@ -444,7 +429,11 @@ export interface components {
             network?: null | components["schemas"]["NetworkSpec"];
             notifications: components["schemas"]["EndpointNotifications"];
             privateService?: null | components["schemas"]["EndpointPrivateService"];
-            provider: components["schemas"]["EndpointProvider"];
+            /** @deprecated */
+            provider: {
+                region: string;
+                vendor: string;
+            };
             route?: null | components["schemas"]["RouteSpec"];
             status: components["schemas"]["EndpointStatus"];
             tags: string[];
@@ -463,6 +452,8 @@ export interface components {
             mcpLb?: null | components["schemas"]["McpLbFeature"];
             skipRepoDownload?: boolean | null;
         };
+        /** @enum {string} */
+        GeoRegion: "us" | "eu" | "asia";
         GraphElapsed: components["schemas"]["TimeWindow"] & {
             series: components["schemas"]["SeriesElapsed"][];
         };
@@ -502,6 +493,31 @@ export interface components {
             /** Format: double */
             requestsWaiting?: number | null;
         };
+        /** @deprecated */
+        LegacyCompute: {
+            accelerator: components["schemas"]["Accelerator"];
+            architecture: string;
+            /** Format: int32 */
+            gpuMemoryGb?: number | null;
+            id: string;
+            instanceSize: string;
+            instanceType: string;
+            /** Format: float */
+            memoryGb: number;
+            /** Format: int32 */
+            numAccelerators: number;
+            /** Format: int32 */
+            numCpus?: number | null;
+            /** Format: float */
+            pricePerHour: number;
+            quota: components["schemas"]["ComputeQuota"];
+            status: components["schemas"]["LegacyComputeStatus"];
+        };
+        /**
+         * @deprecated
+         * @enum {string}
+         */
+        LegacyComputeStatus: "available" | "low_availability" | "not_available" | "reserved" | "deprecated";
         LlamacppContainer: components["schemas"]["BaseContainer"] & {
             mmprojModelPath?: string | null;
             modelPath: string;
@@ -644,7 +660,7 @@ export interface components {
             vendors: components["schemas"]["VendorQuota"][];
         };
         VendorRegion: {
-            computes: components["schemas"]["Compute"][];
+            computes: components["schemas"]["LegacyCompute"][];
             label: string;
             name: string;
             status: components["schemas"]["Status"];
