@@ -1641,7 +1641,7 @@ export interface components {
             termination_protection?: boolean;
             user_config?: Record<string, never>;
         };
-        ServiceCreateResponse: ServiceCreateResponse_4abff27c;
+        ServiceCreateResponse: ServiceCreateResponse_9690e915;
         ServiceDatabaseCreateRequestBody: {
             database: string;
             /** @default en_US.UTF-8 */
@@ -1673,7 +1673,7 @@ export interface components {
             }[];
             message?: string;
         };
-        ServiceGetResponse: ServiceCreateResponse_4abff27c;
+        ServiceGetResponse: ServiceCreateResponse_9690e915;
         ServiceIntegrationCreateRequestBody: {
             dest_endpoint_id?: string;
             dest_project?: string;
@@ -2076,7 +2076,7 @@ export interface components {
                 status: number;
             }[];
             message?: string;
-            services: service_0b37477f[];
+            services: service_def8a969[];
         };
         ServiceMaintenanceStartResponse: {
             errors?: {
@@ -2227,7 +2227,7 @@ export interface components {
             termination_protection?: boolean;
             user_config?: Record<string, never>;
         };
-        ServiceUpdateResponse: ServiceCreateResponse_4abff27c;
+        ServiceUpdateResponse: ServiceCreateResponse_9690e915;
         ServiceUserCreateRequestBody: {
             access_control?: access_control_d98472df;
             /** @enum {string} */
@@ -2324,7 +2324,7 @@ export interface components {
                 };
                 service_integrations: Shared_765d88e4[];
                 service_name: string;
-                service_notifications?: Shared_5a8fed49[];
+                service_notifications?: Shared_15463971[];
                 service_type: string;
                 service_type_description?: string;
                 service_uri: string;
@@ -2450,6 +2450,7 @@ export interface components {
         service_username: string;
         serviceget_include_secrets: boolean;
         servicelist_include_secrets: boolean;
+        servicelist_view: "full" | "basic";
         serviceupdate_allow_unclean_poweroff: boolean;
         subject_name: string;
         task_id: string;
@@ -3094,6 +3095,7 @@ export interface operations {
         parameters: {
             query?: {
                 include_secrets?: components["parameters"]["servicelist_include_secrets"];
+                view?: components["parameters"]["servicelist_view"];
             };
             header?: never;
             path: {
@@ -4600,7 +4602,7 @@ type ProjectCreateResponse_0e6ecb91 = {
         zip_code?: string;
     };
 };
-type service_0b37477f = {
+type service_def8a969 = {
     acl?: {
         id?: string;
         /** @enum {string} */
@@ -4667,7 +4669,7 @@ type service_0b37477f = {
     };
     service_integrations: Shared_765d88e4[];
     service_name: string;
-    service_notifications?: Shared_5a8fed49[];
+    service_notifications?: Shared_15463971[];
     service_type: string;
     service_type_description?: string;
     service_uri: string;
@@ -4700,14 +4702,14 @@ type service_0b37477f = {
     };
     users?: Shared_efde2fce[];
 };
-type ServiceCreateResponse_4abff27c = {
+type ServiceCreateResponse_9690e915 = {
     errors?: {
         message: string;
         more_info?: string;
         status: number;
     }[];
     message?: string;
-    service: service_0b37477f;
+    service: service_def8a969;
 };
 type ServiceKafkaConnectCreateConnectorResponse_c8a006bf = {
     connector: connector_6e27ca17;
@@ -4718,19 +4720,21 @@ type ServiceKafkaConnectCreateConnectorResponse_c8a006bf = {
     }[];
     message?: string;
 };
-type Shared_5a8fed49 = {
+type Shared_15463971 = {
     /** @enum {string} */
     level: "notice" | "warning";
     message: string;
     metadata: {
         end_of_life_help_article_url?: string;
         end_of_life_policy_url?: string;
+        expiring_cert_not_valid_after_time?: string;
         service_end_of_life_time?: string;
         upgrade_to_service_type?: string;
         upgrade_to_version?: string;
+        usernames?: string[];
     };
     /** @enum {string} */
-    type: "service_end_of_life" | "service_powered_off_removal";
+    type: "service_end_of_life" | "service_powered_off_removal" | "service_user_cert_expiring";
 };
 type Shared_765d88e4 = {
     active: boolean;
