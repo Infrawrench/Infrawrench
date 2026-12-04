@@ -1285,7 +1285,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: data_013096c3;
+            data: data_a55a1b4b;
             /** @constant */
             event: "agent.blueprint.created";
             id: string;
@@ -1312,9 +1312,43 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: data_013096c3;
+            data: data_a55a1b4b;
             /** @constant */
             event: "agent.blueprint.updated";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: {
+                deleted_at: string;
+                environment_id: string;
+                id: string;
+                /** @constant */
+                object: "agent_identity";
+            };
+            /** @constant */
+            event: "agent.identity.deleted";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: {
+                agent_registration_id: string;
+                environment_id: string;
+                from_agent_identity_id: string;
+                merged_at: string;
+                /** @constant */
+                object: "agent_identity_merge";
+                to_agent_identity_id: string;
+            };
+            /** @constant */
+            event: "agent.identity.merged";
             id: string;
             /** @constant */
             object: "event";
@@ -1426,6 +1460,8 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             data: {
+                agent_identity_id?: string;
+                agent_identity_merged?: boolean;
                 agent_registration_id: string;
                 claimed_by: {
                     organization_id: string | ("null" | null);
@@ -1624,6 +1660,25 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             data: {
+                allowed_clients: string;
+                client_id: string;
+                client_kind: string;
+                client_name: string;
+                known_client_family: string | null;
+                point: string;
+                protected_resource_id: string;
+                reason: string;
+            };
+            /** @constant */
+            event: "application.client_access_denied";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: {
                 application_actor: {
                     agent_instance_id: string | null;
                     id: string;
@@ -1657,7 +1712,7 @@ export interface components {
                 created_at: string;
                 id: string;
                 /** @enum {string} */
-                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange";
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user";
                 /** @constant */
                 object: "application_grant";
                 organization_id: string | null;
@@ -1682,7 +1737,30 @@ export interface components {
                 authkit_oauth_resource_id: string;
                 id: string;
                 /** @enum {string} */
-                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange";
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user";
+                /** @constant */
+                object: "application_grant";
+                organization_id: string | null;
+                removed_scopes: string[];
+            };
+            /** @constant */
+            event: "application.grant.downscoped";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: {
+                application_actor_id: string;
+                application_authorization_id: string;
+                application_consent_id: string | null;
+                application_id: string;
+                authkit_oauth_resource_id: string;
+                id: string;
+                /** @enum {string} */
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user";
                 /** @constant */
                 object: "application_grant";
                 organization_id: string | null;
@@ -6072,33 +6150,6 @@ type context_e15f8596 = {
         };
     };
 };
-type data_013096c3 = {
-    created_at: string;
-    description: string | null;
-    id: string;
-    invocable_as: {
-        instance_types: ("delegated" | "autonomous")[];
-    };
-    invocable_by: {
-        organization_ids: string[];
-        role_slugs: string[];
-    };
-    name: string;
-    /** @constant */
-    object: "agent_blueprint";
-    /** @deprecated */
-    permissions: string[];
-    scoped_permissions?: {
-        instance_types: ("delegated" | "autonomous")[];
-        slug: string;
-    }[];
-    session_settings: {
-        access_token_ttl_seconds: number;
-        max_age_seconds: number;
-        refresh_token_ttl_seconds: number;
-    };
-    updated_at: string;
-};
 type data_2d90d736 = {
     /** @enum {string} */
     auth_method: "cross_app_auth" | "external_auth" | "impersonation" | "magic_code" | "migrated_session" | "oauth" | "passkey" | "password" | "sso" | "unknown";
@@ -6186,6 +6237,35 @@ type data_665a571e = {
     /** Format: date-time */
     updated_at: string;
     user_id: string;
+};
+type data_a55a1b4b = {
+    created_at: string;
+    description: string | null;
+    id: string;
+    invocable_as: {
+        instance_types: ("delegated" | "autonomous")[];
+    };
+    invocable_by: {
+        organization_ids: string[];
+        role_slugs: string[];
+    };
+    name: string;
+    /** @constant */
+    object: "agent_blueprint";
+    /** @deprecated */
+    permissions: string[];
+    /** @enum {string} */
+    permissions_enforcement?: "rbac" | "static";
+    scoped_permissions?: {
+        instance_types: ("delegated" | "autonomous")[];
+        slug: string;
+    }[];
+    session_settings: {
+        access_token_ttl_seconds: number;
+        max_age_seconds: number;
+        refresh_token_ttl_seconds: number;
+    };
+    updated_at: string;
 };
 type data_babd301c = {
     /** Format: date-time */
