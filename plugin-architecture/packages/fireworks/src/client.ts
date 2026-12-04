@@ -491,7 +491,6 @@ export class FireworksClient implements PluginClient {
           ? { scaleToZeroWindow: deployment.autoscalingPolicy.scaleToZeroWindow }
           : {}),
         createTime: createdAt,
-        ...(deployment.expireTime ? { expireTime: deployment.expireTime } : {}),
       },
       resolvedOutputs: {
         deploymentName: deployment.name ?? "",

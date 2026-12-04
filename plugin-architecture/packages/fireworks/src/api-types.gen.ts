@@ -585,6 +585,11 @@ export interface components {
          * @enum {string}
          */
         BaseModelDetailsCheckpointFormat: "CHECKPOINT_FORMAT_UNSPECIFIED" | "NATIVE" | "HUGGINGFACE" | "UNINITIALIZED";
+        /**
+         * @default INFERENCE_ENDPOINT_UNSPECIFIED
+         * @enum {string}
+         */
+        BatchInferenceJobInferenceEndpoint: "INFERENCE_ENDPOINT_UNSPECIFIED" | "CHAT_COMPLETIONS" | "EMBEDDINGS";
         BatchInferenceJobLifecycleTimestamps: {
             /** Format: date-time */
             readonly endTime?: string;
@@ -617,7 +622,7 @@ export interface components {
          * @default ACCELERATOR_TYPE_UNSPECIFIED
          * @enum {string}
          */
-        gatewayAcceleratorType: "ACCELERATOR_TYPE_UNSPECIFIED" | "NVIDIA_A100_80GB" | "NVIDIA_H100_80GB" | "AMD_MI300X_192GB" | "NVIDIA_A10G_24GB" | "NVIDIA_A100_40GB" | "NVIDIA_L4_24GB" | "NVIDIA_H200_141GB" | "NVIDIA_B200_180GB" | "AMD_MI325X_256GB" | "AMD_MI350X_288GB" | "NVIDIA_B300_288GB" | "NVIDIA_GB200" | "NVIDIA_GB300";
+        gatewayAcceleratorType: "ACCELERATOR_TYPE_UNSPECIFIED" | "NVIDIA_A100_80GB" | "NVIDIA_H100_80GB" | "AMD_MI300X_192GB" | "NVIDIA_A10G_24GB" | "NVIDIA_A100_40GB" | "NVIDIA_L4_24GB" | "NVIDIA_H200_141GB" | "NVIDIA_B200_180GB" | "AMD_MI325X_256GB" | "AMD_MI350X_288GB" | "NVIDIA_B300_288GB" | "NVIDIA_GB200" | "NVIDIA_GB300" | "NVIDIA_VR200" | "AMD_MI355X" | "AMD_MI455X";
         gatewayAccountUsage: {
             dedicatedCosts?: components["schemas"]["AccountUsageDedicatedDeploymentUsage"][];
             serverlessCosts?: components["schemas"]["AccountUsageServerlessUsage"][];
@@ -718,9 +723,14 @@ export interface components {
             lrScheduler?: components["schemas"]["gatewayLearningRateScheduler"];
             /** Format: int32 */
             maxContextLength?: number;
+            optimizer?: string;
             /** Format: float */
             optimizerWeightDecay?: number;
             outputModel?: string;
+            /** Format: int32 */
+            projectionHeadDim?: number;
+            /** Format: int32 */
+            samplerCheckpointSaveIntervalSteps?: number;
             trainerShardingScheme?: components["schemas"]["gatewayTrainerShardingScheme"];
             warmStartFrom?: string;
         };
@@ -732,6 +742,7 @@ export interface components {
             displayName?: string;
             /** Format: date-time */
             readonly expireTime?: string;
+            inferenceEndpoint?: components["schemas"]["BatchInferenceJobInferenceEndpoint"];
             inferenceParameters?: components["schemas"]["gatewayBatchInferenceJobInferenceParameters"];
             inputDatasetId?: string;
             readonly jobProgress?: components["schemas"]["gatewayJobProgress"];
@@ -811,6 +822,7 @@ export interface components {
          */
         gatewayDatasetState: "STATE_UNSPECIFIED" | "UPLOADING" | "READY";
         gatewayDeployedModel: {
+            readonly createdBy?: string;
             /** Format: date-time */
             readonly createTime?: string;
             default?: boolean;
@@ -850,6 +862,7 @@ export interface components {
             autoTune?: components["schemas"]["gatewayAutoTune"];
             baseModel: string;
             readonly cluster?: string;
+            readonly createdBy?: string;
             /** Format: date-time */
             readonly createTime?: string;
             /** Format: date-time */
@@ -871,8 +884,8 @@ export interface components {
             enableHotLoad?: boolean;
             enableHotReloadLatestAddon?: boolean;
             enableSessionAffinity?: boolean;
-            /** Format: date-time */
-            expireTime?: string;
+            hideAcceleratorCount?: boolean;
+            hideReplicaCount?: boolean;
             hotLoadBucketType?: components["schemas"]["DeploymentHotLoadBucketType"];
             hotLoadBucketUrl?: string;
             hotLoadTrainerJob?: string;
@@ -898,13 +911,19 @@ export interface components {
             pricingPlanId?: string;
             /** Format: date-time */
             readonly purgeTime?: string;
+            rateLimitLoadTargets?: {
+                [key: string]: number;
+            };
             readonly region?: components["schemas"]["gatewayRegion"];
             /** Format: int32 */
             readonly replicaCount?: number;
             readonly replicaStats?: components["schemas"]["gatewayReplicaStats"];
+            reservationTarget?: string;
             readonly state?: components["schemas"]["gatewayDeploymentState"];
             readonly status?: components["schemas"]["gatewayStatus"];
+            readonly supportsAutoscaling?: boolean;
             targetModelVersion?: string;
+            tenantId?: string;
             /** Format: date-time */
             readonly updateTime?: string;
         };
@@ -912,7 +931,7 @@ export interface components {
          * @default STATE_UNSPECIFIED
          * @enum {string}
          */
-        gatewayDeploymentState: "STATE_UNSPECIFIED" | "CREATING" | "READY" | "DELETING" | "FAILED" | "UPDATING" | "DELETED";
+        gatewayDeploymentState: "STATE_UNSPECIFIED" | "CREATING" | "READY" | "DELETING" | "FAILED" | "UPDATING" | "DELETED" | "PARTIAL_READY" | "PREEMPTED";
         /**
          * @default DIRECT_ROUTE_TYPE_UNSPECIFIED
          * @enum {string}
@@ -936,11 +955,17 @@ export interface components {
             readonly createTime?: string;
             dataset: string;
             displayName?: string;
+            evalAutoCarveout?: boolean;
+            evaluationDataset?: string;
             lossConfig?: components["schemas"]["gatewayReinforcementLearningLossConfig"];
             readonly name?: string;
             purpose?: components["schemas"]["gatewayPurpose"];
+            rendererHuggingFaceRepoId?: string;
+            reservationTarget?: string;
             readonly state?: components["schemas"]["gatewayJobState"];
+            readonly stateTimestamps?: components["schemas"]["gatewayJobStateTimestamp"][];
             readonly status?: components["schemas"]["gatewayStatus"];
+            thinkingTraceHistoryMode?: components["schemas"]["gatewayThinkingTraceHistoryMode"];
             readonly trainerLogsSignedUrl?: string;
             trainingConfig?: components["schemas"]["gatewayBaseTrainingConfig"];
             useReservation?: boolean;
@@ -950,7 +975,7 @@ export interface components {
          * @default ENCRYPTION_STATE_UNSPECIFIED
          * @enum {string}
          */
-        gatewayEncryptionState: "ENCRYPTION_STATE_UNSPECIFIED" | "ENCRYPTION_STATE_PLAINTEXT" | "ENCRYPTION_STATE_CMEK";
+        gatewayEncryptionState: "ENCRYPTION_STATE_UNSPECIFIED" | "ENCRYPTION_STATE_PLAINTEXT" | "ENCRYPTION_STATE_CMEK" | "ENCRYPTION_STATE_FIREWORKS_MANAGED";
         gatewayEvalProtocol: Record<string, never>;
         gatewayEvaluationResult: {
             evaluationJobId: string;
@@ -965,15 +990,16 @@ export interface components {
         };
         gatewayGatewayQueryUsageCostsBody: {
             /** Format: date-time */
-            endTime?: string;
+            endTime: string;
             filter?: components["schemas"]["gatewayUsageCostFilter"];
-            groupBy?: components["schemas"]["QueryUsageCostsRequestDimension"][];
+            groupBy: components["schemas"]["gatewayQueryUsageCostsRequestDimension"][];
             /** Format: int32 */
             pageSize?: number;
             pageToken?: string;
-            scope?: components["schemas"]["gatewayQueryUsageCostsRequestScope"];
+            product?: components["schemas"]["gatewayQueryUsageCostsRequestProduct"];
+            scope: components["schemas"]["gatewayQueryUsageCostsRequestScope"];
             /** Format: date-time */
-            startTime?: string;
+            startTime: string;
         };
         gatewayGatewayResumeDpoJobBody: Record<string, never>;
         gatewayGatewayResumeSupervisedFineTuningJobBody: Record<string, never>;
@@ -992,6 +1018,8 @@ export interface components {
             /** Format: int32 */
             inputTokens?: number;
             /** Format: int32 */
+            lengthCappedRequests?: number;
+            /** Format: int32 */
             outputRows?: number;
             /** Format: int32 */
             outputTokens?: number;
@@ -1009,6 +1037,11 @@ export interface components {
          * @enum {string}
          */
         gatewayJobState: "JOB_STATE_UNSPECIFIED" | "JOB_STATE_CREATING" | "JOB_STATE_RUNNING" | "JOB_STATE_COMPLETED" | "JOB_STATE_FAILED" | "JOB_STATE_CANCELLED" | "JOB_STATE_DELETING" | "JOB_STATE_WRITING_RESULTS" | "JOB_STATE_VALIDATING" | "JOB_STATE_DELETING_CLEANING_UP" | "JOB_STATE_PENDING" | "JOB_STATE_EXPIRED" | "JOB_STATE_RE_QUEUEING" | "JOB_STATE_CREATING_INPUT_DATASET" | "JOB_STATE_IDLE" | "JOB_STATE_CANCELLING" | "JOB_STATE_EARLY_STOPPED" | "JOB_STATE_PAUSED" | "JOB_STATE_DELETED" | "JOB_STATE_ARCHIVED";
+        gatewayJobStateTimestamp: {
+            readonly state?: components["schemas"]["gatewayJobState"];
+            /** Format: date-time */
+            readonly transitionTime?: string;
+        };
         gatewayLearningRateScheduler: {
             constant?: components["schemas"]["gatewayConstantLRSchedule"];
             cosine?: components["schemas"]["gatewayCosineLRSchedule"];
@@ -1105,6 +1138,7 @@ export interface components {
             /** Format: int32 */
             contextLength?: number;
             conversationConfig?: components["schemas"]["gatewayConversationConfig"];
+            readonly createdBy?: string;
             /** Format: date-time */
             readonly createTime?: string;
             defaultDraftModel?: string;
@@ -1117,47 +1151,54 @@ export interface components {
             deprecationDate?: components["schemas"]["typeDate"];
             description?: string;
             displayName?: string;
+            readonly enableVisionEncoderTuning?: boolean;
             readonly encryptionState?: components["schemas"]["gatewayEncryptionState"];
             readonly fineTuningJob?: string;
             githubUrl?: string;
             huggingFaceUrl?: string;
             readonly importedFrom?: string;
-            kind?: components["schemas"]["ModelKind"];
+            kind?: components["schemas"]["gatewayModelKind"];
             readonly name?: string;
             peftDetails?: components["schemas"]["gatewayPEFTDetails"];
             public?: boolean;
-            readonly rlFullParameterTunable?: boolean;
+            readonly rewardModelDetails?: components["schemas"]["gatewayRewardModelDetails"];
             readonly rlLoraTunable?: boolean;
             readonly rlTunable?: boolean;
             readonly serverlessModes?: components["schemas"]["gatewayServerlessMode"][];
             snapshotType?: components["schemas"]["ModelSnapshotType"];
             readonly state?: components["schemas"]["gatewayModelState"];
             readonly status?: components["schemas"]["gatewayStatus"];
-            readonly supervisedFullParameterTunable?: boolean;
             readonly supervisedLoraTunable?: boolean;
             supportsImageInput?: boolean;
             supportsLora?: boolean;
             readonly supportsServerless?: boolean;
+            readonly supportsServerlessLora?: boolean;
+            readonly supportsServerlessTraining?: boolean;
             supportsTools?: boolean;
             teftDetails?: components["schemas"]["gatewayTEFTDetails"];
             /** Format: int32 */
             trainingContextLength?: number;
-            readonly tunable?: boolean;
             /** Format: date-time */
             readonly updateTime?: string;
+            readonly uploadValidation?: components["schemas"]["gatewayUploadValidation"];
             useHfApplyChatTemplate?: boolean;
             useTrainingV2?: boolean;
         };
         /**
+         * @default KIND_UNSPECIFIED
+         * @enum {string}
+         */
+        gatewayModelKind: "KIND_UNSPECIFIED" | "HF_BASE_MODEL" | "HF_PEFT_ADDON" | "HF_TEFT_ADDON" | "FLUMINA_BASE_MODEL" | "FLUMINA_ADDON" | "DRAFT_ADDON" | "LIVE_MERGE" | "CUSTOM_MODEL" | "EMBEDDING_MODEL" | "SNAPSHOT_MODEL";
+        /**
          * @default STATE_UNSPECIFIED
          * @enum {string}
          */
-        gatewayModelState: "STATE_UNSPECIFIED" | "UPLOADING" | "READY";
+        gatewayModelState: "STATE_UNSPECIFIED" | "UPLOADING" | "VALIDATING" | "READY" | "FAILED";
         /**
          * @default MULTI_REGION_UNSPECIFIED
          * @enum {string}
          */
-        gatewayMultiRegion: "MULTI_REGION_UNSPECIFIED" | "GLOBAL" | "US" | "CANADA" | "EUROPE" | "APAC";
+        gatewayMultiRegion: "MULTI_REGION_UNSPECIFIED" | "GLOBAL" | "US" | "EUROPE" | "APAC" | "CANADA" | "NOT_US" | "NA";
         gatewayOrpoConfig: {
             /** Format: float */
             lambda?: number;
@@ -1180,6 +1221,16 @@ export interface components {
          * @enum {string}
          */
         gatewayPurpose: "PURPOSE_UNSPECIFIED" | "PURPOSE_PILOT";
+        /**
+         * @default DIMENSION_UNSPECIFIED
+         * @enum {string}
+         */
+        gatewayQueryUsageCostsRequestDimension: "DIMENSION_UNSPECIFIED" | "HOUR" | "MODEL" | "USER" | "API_KEY" | "DAY" | "MODEL_TIER" | "SERVICE_TIER" | "JOB_ID" | "JOB_TYPE" | "OFFERING" | "TRAINING_SESSION";
+        /**
+         * @default PRODUCT_UNSPECIFIED
+         * @enum {string}
+         */
+        gatewayQueryUsageCostsRequestProduct: "PRODUCT_UNSPECIFIED" | "SERVERLESS_INFERENCE" | "TRAINING";
         /**
          * @default SCOPE_UNSPECIFIED
          * @enum {string}
@@ -1208,7 +1259,7 @@ export interface components {
          * @default REGION_UNSPECIFIED
          * @enum {string}
          */
-        gatewayRegion: "REGION_UNSPECIFIED" | "US_IOWA_1" | "US_VIRGINIA_1" | "US_VIRGINIA_2" | "US_ILLINOIS_1" | "AP_TOKYO_1" | "US_ARIZONA_1" | "US_TEXAS_1" | "US_ILLINOIS_2" | "EU_FRANKFURT_1" | "US_TEXAS_2" | "EU_ICELAND_1" | "EU_ICELAND_2" | "US_WASHINGTON_1" | "US_WASHINGTON_2" | "US_WASHINGTON_3" | "AP_TOKYO_2" | "US_CALIFORNIA_1" | "US_UTAH_1" | "US_ARIZONA_3" | "US_GEORGIA_1" | "US_GEORGIA_2" | "US_WASHINGTON_4" | "US_GEORGIA_3" | "NA_BRITISHCOLUMBIA_1" | "US_GEORGIA_4" | "US_OHIO_1" | "US_NEWYORK_1" | "EU_NETHERLANDS_1" | "US_WASHINGTON_5" | "US_MINNESOTA_1" | "US_CALIFORNIA_2" | "NA_BRITISHCOLUMBIA_2" | "AP_MALAYSIA_2" | "US_OREGON_1" | "NA_BRITISHCOLUMBIA_3" | "AP_NEWSOUTHWALES_1" | "AP_TAIWAN_1";
+        gatewayRegion: "REGION_UNSPECIFIED" | "US_IOWA_1" | "US_VIRGINIA_1" | "US_VIRGINIA_2" | "US_ILLINOIS_1" | "AP_TOKYO_1" | "US_ARIZONA_1" | "US_TEXAS_1" | "US_ILLINOIS_2" | "EU_FRANKFURT_1" | "US_TEXAS_2" | "EU_ICELAND_2" | "US_WASHINGTON_1" | "US_WASHINGTON_2" | "US_WASHINGTON_3" | "AP_TOKYO_2" | "US_CALIFORNIA_1" | "US_UTAH_1" | "US_ARIZONA_3" | "US_GEORGIA_1" | "US_GEORGIA_2" | "US_WASHINGTON_4" | "NA_BRITISHCOLUMBIA_1" | "US_GEORGIA_4" | "US_NEWYORK_1" | "EU_NETHERLANDS_1" | "US_WASHINGTON_5" | "US_MINNESOTA_1" | "US_CALIFORNIA_2" | "NA_BRITISHCOLUMBIA_2" | "AP_MALAYSIA_2" | "US_OREGON_1" | "NA_BRITISHCOLUMBIA_3" | "AP_NEWSOUTHWALES_1" | "AP_TAIWAN_1" | "AP_INDIA_1" | "AP_MALAYSIA_3" | "AP_INDIA_3";
         gatewayReinforcementLearningLossConfig: {
             dpo?: components["schemas"]["gatewayDpoConfig"];
             /** Format: float */
@@ -1229,6 +1280,17 @@ export interface components {
             readonly readyReplicaCount?: number;
             /** Format: int32 */
             readonly revocableReplicaCount?: number;
+        };
+        gatewayRewardModelDetails: {
+            readonly targets?: components["schemas"]["gatewayRewardTrainingTarget"][];
+        };
+        gatewayRewardRawSignalSource: {
+            signalName: string;
+            source: string;
+        };
+        gatewayRewardTrainingTarget: {
+            criterion: string;
+            rawSignal: components["schemas"]["gatewayRewardRawSignalSource"];
         };
         gatewayRouter: {
             readonly aliases?: string[];
@@ -1266,8 +1328,11 @@ export interface components {
             value?: string;
         };
         gatewayServerlessMode: {
+            readonly aliases?: string[];
             /** Format: date-time */
             readonly createTime?: string;
+            readonly inferenceGeo?: string;
+            readonly modelTier?: string;
             readonly name?: string;
             serviceTier?: string;
             readonly skuInfos?: components["schemas"]["gatewaySKUInfo"][];
@@ -1280,6 +1345,7 @@ export interface components {
         gatewaySKUInfo: {
             amount?: components["schemas"]["typeMoney"];
             sku?: string;
+            readonly skuId?: string;
             unit?: string;
         };
         gatewaySplitted: {
@@ -1311,6 +1377,8 @@ export interface components {
             readonly estimatedCost?: components["schemas"]["typeMoney"];
             evalAutoCarveout?: boolean;
             evaluationDataset?: string;
+            generationEval?: boolean;
+            readonly generationEvalSignedUrl?: string;
             /** Format: int32 */
             gradientAccumulationSteps?: number;
             isTurbo?: boolean;
@@ -1320,6 +1388,8 @@ export interface components {
             learningRate?: number;
             /** Format: int32 */
             learningRateWarmupSteps?: number;
+            /** Format: int32 */
+            loraAlpha?: number;
             /** Format: int32 */
             loraRank?: number;
             lrScheduler?: components["schemas"]["gatewayLearningRateScheduler"];
@@ -1331,22 +1401,33 @@ export interface components {
             /** Format: int32 */
             mtpNumDraftTokens?: number;
             readonly name?: string;
-            /** Format: int32 */
-            nodes?: number;
             /** Format: float */
             optimizerWeightDecay?: number;
             outputModel?: string;
             purpose?: components["schemas"]["gatewayPurpose"];
+            rendererHuggingFaceRepoId?: string;
             readonly renderSamplesSignedUrl?: string;
+            reservationTarget?: string;
+            /** Format: int32 */
+            samplerCheckpointSaveIntervalSteps?: number;
             readonly state?: components["schemas"]["gatewayJobState"];
+            readonly stateTimestamps?: components["schemas"]["gatewayJobStateTimestamp"][];
             readonly status?: components["schemas"]["gatewayStatus"];
+            thinkingTraceHistoryMode?: components["schemas"]["gatewayThinkingTraceHistoryMode"];
             readonly trainerLogsSignedUrl?: string;
+            tuneVisionEncoder?: boolean;
             /** Format: date-time */
             readonly updateTime?: string;
+            useReservation?: boolean;
             wandbConfig?: components["schemas"]["gatewayWandbConfig"];
             warmStartFrom?: string;
         };
         gatewayTEFTDetails: Record<string, never>;
+        /**
+         * @default THINKING_TRACE_HISTORY_MODE_UNSPECIFIED
+         * @enum {string}
+         */
+        gatewayThinkingTraceHistoryMode: "THINKING_TRACE_HISTORY_MODE_UNSPECIFIED" | "THINKING_TRACE_HISTORY_MODE_INTERLEAVED" | "THINKING_TRACE_HISTORY_MODE_PRESERVED";
         gatewayTrainerShardingScheme: {
             /** Format: int32 */
             contextParallelism?: number;
@@ -1358,24 +1439,48 @@ export interface components {
             /** Format: int32 */
             tensorParallelism?: number;
         };
+        /**
+         * @default TRAINING_JOB_TYPE_UNSPECIFIED
+         * @enum {string}
+         */
+        gatewayTrainingJobType: "TRAINING_JOB_TYPE_UNSPECIFIED" | "TRAINING_JOB_TYPE_SFT" | "TRAINING_JOB_TYPE_DPO" | "TRAINING_JOB_TYPE_ORPO" | "TRAINING_JOB_TYPE_RFT" | "TRAINING_JOB_TYPE_TRAINER" | "TRAINING_JOB_TYPE_REWARD_GUIDED" | "TRAINING_JOB_TYPE_OTHER";
+        /**
+         * @default TRAINING_OFFERING_UNSPECIFIED
+         * @enum {string}
+         */
+        gatewayTrainingOffering: "TRAINING_OFFERING_UNSPECIFIED" | "DEDICATED_TRAINING" | "SERVERLESS_TRAINING" | "MANAGED_TRAINING";
         gatewayTransformed: {
-            filter?: string;
             originalFormat?: components["schemas"]["DatasetFormat"];
             sourceDatasetId: string;
         };
+        gatewayUploadValidation: {
+            readonly warnings?: string[];
+        };
         gatewayUsageCostDimensions: {
+            readonly apiKeyDisplayName?: string;
             apiKeyId?: string;
+            jobId?: string;
+            jobType?: components["schemas"]["gatewayTrainingJobType"];
             model?: string;
+            readonly modelTier?: string;
+            offering?: components["schemas"]["gatewayTrainingOffering"];
+            readonly serviceTier?: string;
             /** Format: date-time */
             startTime?: string;
-            readonly unattributedDimensions?: components["schemas"]["QueryUsageCostsRequestDimension"][];
+            trainingSessionId?: string;
+            readonly unattributedDimensions?: components["schemas"]["gatewayQueryUsageCostsRequestDimension"][];
             readonly unknownModel?: boolean;
             user?: string;
         };
         gatewayUsageCostFilter: {
             apiKeyId?: string;
+            jobId?: string;
             model?: string;
+            modelTier?: string;
+            offering?: components["schemas"]["gatewayTrainingOffering"];
+            serviceTier?: string;
             sessionId?: string;
+            trainingSessionId?: string;
             user?: string;
         };
         gatewayUsageCostRow: {
@@ -1412,20 +1517,10 @@ export interface components {
         };
         gatewayWeightedRandomStrategy: Record<string, never>;
         /**
-         * @default KIND_UNSPECIFIED
-         * @enum {string}
-         */
-        ModelKind: "KIND_UNSPECIFIED" | "HF_BASE_MODEL" | "HF_PEFT_ADDON" | "HF_TEFT_ADDON" | "FLUMINA_BASE_MODEL" | "FLUMINA_ADDON" | "DRAFT_ADDON" | "LIVE_MERGE" | "CUSTOM_MODEL" | "EMBEDDING_MODEL" | "SNAPSHOT_MODEL";
-        /**
          * @default FULL_SNAPSHOT
          * @enum {string}
          */
         ModelSnapshotType: "FULL_SNAPSHOT" | "INCREMENTAL_SNAPSHOT";
-        /**
-         * @default DIMENSION_UNSPECIFIED
-         * @enum {string}
-         */
-        QueryUsageCostsRequestDimension: "DIMENSION_UNSPECIFIED" | "HOUR" | "MODEL" | "USER" | "API_KEY" | "DAY";
         /**
          * @default ATTRIBUTION_COMPLETENESS_UNSPECIFIED
          * @enum {string}
@@ -1471,6 +1566,7 @@ export interface operations {
                 pageToken?: string;
                 readMask?: string;
                 startTime?: string;
+                version?: "VERSION_UNSPECIFIED" | "V1" | "V2";
             };
             header?: never;
             path: {
@@ -1840,6 +1936,7 @@ export interface operations {
                     autoTune?: components["schemas"]["gatewayAutoTune"];
                     baseModel?: string;
                     readonly cluster?: string;
+                    readonly createdBy?: string;
                     /** Format: date-time */
                     readonly createTime?: string;
                     /** Format: date-time */
@@ -1861,8 +1958,8 @@ export interface operations {
                     enableHotLoad?: boolean;
                     enableHotReloadLatestAddon?: boolean;
                     enableSessionAffinity?: boolean;
-                    /** Format: date-time */
-                    expireTime?: string;
+                    hideAcceleratorCount?: boolean;
+                    hideReplicaCount?: boolean;
                     hotLoadBucketType?: components["schemas"]["DeploymentHotLoadBucketType"];
                     hotLoadBucketUrl?: string;
                     hotLoadTrainerJob?: string;
@@ -1887,13 +1984,19 @@ export interface operations {
                     pricingPlanId?: string;
                     /** Format: date-time */
                     readonly purgeTime?: string;
+                    rateLimitLoadTargets?: {
+                        [key: string]: number;
+                    };
                     readonly region?: components["schemas"]["gatewayRegion"];
                     /** Format: int32 */
                     readonly replicaCount?: number;
                     readonly replicaStats?: components["schemas"]["gatewayReplicaStats"];
+                    reservationTarget?: string;
                     readonly state?: components["schemas"]["gatewayDeploymentState"];
                     readonly status?: components["schemas"]["gatewayStatus"];
+                    readonly supportsAutoscaling?: boolean;
                     targetModelVersion?: string;
+                    tenantId?: string;
                     /** Format: date-time */
                     readonly updateTime?: string;
                 };
