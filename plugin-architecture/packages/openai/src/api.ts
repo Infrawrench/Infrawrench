@@ -175,10 +175,13 @@ type FieldOf<U, K extends PropertyKey> = U extends unknown
 type AnyMember<U> = { [K in U extends unknown ? keyof U : never]?: FieldOf<U, K> };
 
 /**
- * One usage or cost result. The document unions a result type per endpoint, and
- * the endpoint is what decides which counters a chart picks.
+ * One usage or cost result. The document unions a result type per usage endpoint
+ * and gives the costs endpoint a result type of its own; the endpoint is what
+ * decides which counters a chart picks.
  */
-export type UsageResult = AnyMember<Schemas["UsageTimeBucket"]["results"][number]>;
+export type UsageResult = AnyMember<
+  Schemas["UsageTimeBucket"]["results"][number] | Schemas["PublicOrganizationCostResultModel"]
+>;
 
 export type UsageBucket = Omit<Schemas["UsageTimeBucket"], "results"> & { results: UsageResult[] };
 

@@ -938,6 +938,25 @@ export interface components {
             /** @constant */
             object: "list";
         };
+        ApiKeySpendLimitBody: {
+            /**
+             * @default USD
+             * @enum {string}
+             */
+            currency: "USD";
+            enforcement: components["schemas"]["ApiKeySpendLimitEnforcementBody"];
+            /**
+             * @default month
+             * @enum {string}
+             */
+            interval: "month";
+            threshold_amount: number;
+        };
+        ApiKeySpendLimitEnforcementBody: {
+            status: components["schemas"]["ApiKeySpendLimitEnforcementStatus"];
+        };
+        /** @enum {string} */
+        ApiKeySpendLimitEnforcementStatus: "inactive" | "enforcing";
         /**
          * @default json
          * @enum {string}
@@ -1008,7 +1027,10 @@ export interface components {
             "external_storage.registered"?: {
                 data?: {
                     geography?: string;
-                    provider?: components["schemas"]["provider"];
+                    provider?: components["schemas"]["AwsExternalStorageProviderResponse"] | components["schemas"]["AzureExternalStorageProviderResponse"] | components["schemas"]["GcpExternalStorageProviderResponse"] | components["schemas"]["OciExternalStorageProviderResponse"] | {
+                        /** @constant */
+                        type: "custom_endpoint";
+                    };
                 };
                 id?: string;
             };
@@ -1353,6 +1375,7 @@ export interface components {
             failed: number;
             total: number;
         };
+        completion_window: components["schemas"]["ReportedCompletionWindow"] | null;
         ContainerListResource: {
             data: components["schemas"]["ContainerResource"][];
             first_id: string;
@@ -1473,6 +1496,7 @@ export interface components {
             expires_in_seconds?: number | null;
             name?: string;
             scopes?: string[];
+            spend_limit?: components["schemas"]["CreateSpendLimitParams"] | null;
         };
         CreateSpeechRequest: {
             input: string;
@@ -1501,6 +1525,19 @@ export interface components {
             /** @enum {string} */
             interval: "month";
             notification_channel: components["schemas"]["SpendAlertNotificationChannel"];
+            threshold_amount: number;
+        };
+        CreateSpendLimitParams: {
+            /**
+             * @default USD
+             * @enum {string}
+             */
+            currency: "USD";
+            /**
+             * @default month
+             * @enum {string}
+             */
+            interval: "month";
             threshold_amount: number;
         };
         CreateTranscriptionRequest: {
@@ -1563,6 +1600,7 @@ export interface components {
             metadata?: components["schemas"]["Metadata"];
             name?: string;
         };
+        deleted_at: number | null;
         DeleteFileResponse: {
             deleted: boolean;
             id: string;
@@ -2049,6 +2087,11 @@ export interface components {
             /** @deprecated */
             status_details?: string;
         };
+        OrganizationCostAmountModel: {
+            currency: string;
+            value: number;
+        };
+        OrganizationCostQuantityUnit: string | ("tokens" | "1000_tokens" | "duration_seconds" | "duration_minutes" | "duration_hours" | "gibibyte_hours" | "images" | "characters");
         OrganizationSpendAlert: {
             /** @enum {string} */
             currency: "USD";
@@ -2112,6 +2155,7 @@ export interface components {
         ProjectApiKey: {
             /** Format: unixtime */
             created_at: number;
+            deleted_at?: components["schemas"]["deleted_at"];
             expires_at?: number | null;
             id: string;
             last_used_at: number | null;
@@ -2127,6 +2171,8 @@ export interface components {
             /** @enum {string} */
             owner_project_access: "active" | "inactive";
             redacted_value: string;
+            spend_limit?: components["schemas"]["spend_limit"];
+            status: components["schemas"]["ProjectApiKeyStatus"];
         };
         ProjectApiKeyDeleteResponse: {
             deleted: boolean;
@@ -2157,6 +2203,10 @@ export interface components {
             name: string;
             role: string;
         };
+        /** @enum {string} */
+        ProjectApiKeyStatus: "active" | "inactive";
+        /** @enum {string} */
+        ProjectApiKeyStatusFilter: "active" | "inactive" | "all";
         ProjectCreateRequest: {
             external_key_id?: string | null;
             /** @deprecated */
@@ -2218,12 +2268,14 @@ export interface components {
             name: string;
             /** @constant */
             object: "organization.project.service_account.api_key";
+            spend_limit?: components["schemas"]["spend_limit"];
             value: string;
         };
         ProjectServiceAccountCreateRequest: {
             create_service_account_only?: boolean | null;
             expires_in_seconds?: number | null;
             name: string;
+            spend_limit?: components["schemas"]["properties-spend_limit"];
         };
         ProjectServiceAccountCreateResponse: {
             api_key: components["schemas"]["ProjectServiceAccountApiKey"] | null;
@@ -2341,10 +2393,50 @@ export interface components {
             /** @enum {string} */
             ttl?: "30m" | "12h";
         };
-        provider: components["schemas"]["AwsExternalStorageProviderResponse"] | components["schemas"]["AzureExternalStorageProviderResponse"] | components["schemas"]["GcpExternalStorageProviderResponse"] | components["schemas"]["OciExternalStorageProviderResponse"];
+        "properties-spend_limit": components["schemas"]["CreateSpendLimitParams"] | null;
+        PublicOrganizationCostBucketModel: {
+            end_time: number;
+            /**
+             * @default bucket
+             * @enum {string}
+             */
+            object: "bucket";
+            results: components["schemas"]["PublicOrganizationCostResultModel"][];
+            start_time: number;
+        };
+        PublicOrganizationCostResultModel: {
+            amount: components["schemas"]["OrganizationCostAmountModel"];
+            api_key_id?: string | null;
+            api_source?: string | null;
+            completion_window?: components["schemas"]["ReportedCompletionWindow"] | null;
+            line_item: string | null;
+            model?: string | null;
+            /**
+             * @default organization.costs.result
+             * @enum {string}
+             */
+            object: "organization.costs.result";
+            project_id: string | null;
+            quantity?: number | null;
+            quantity_unit?: components["schemas"]["OrganizationCostQuantityUnit"] | null;
+            token_type?: string | null;
+            user_id?: string | null;
+        };
+        PublicOrganizationCostsResource: {
+            data: components["schemas"]["PublicOrganizationCostBucketModel"][];
+            has_more: boolean;
+            next_page: string | null;
+            /**
+             * @default page
+             * @enum {string}
+             */
+            object: "page";
+        };
         /** @enum {string} */
         PublicProjectResidency: "GLOBAL" | "US_STORAGE_PROCESSING" | "EU_STORAGE_PROCESSING" | "JP_STORAGE" | "JP_STORAGE_PROCESSING" | "KR_STORAGE" | "CA_STORAGE" | "SG_STORAGE" | "IN_STORAGE" | "IN_STORAGE_PROCESSING" | "AU_STORAGE" | "AU_STORAGE_PROCESSING" | "GB_STORAGE" | "AE_STORAGE" | "AE_STORAGE_PROCESSING";
         ReasoningEffort: ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") | null;
+        /** @enum {string} */
+        ReportedCompletionWindow: "2h" | "8h" | "unlabeled";
         ServiceAccountApiKeyBody: {
             /** Format: unixtime */
             created_at: number;
@@ -2356,6 +2448,7 @@ export interface components {
              * @enum {string}
              */
             object: "organization.project.service_account.api_key";
+            spend_limit?: components["schemas"]["ApiKeySpendLimitBody"] | null;
             value: string;
         };
         SkillReferenceParam: {
@@ -2381,6 +2474,7 @@ export interface components {
                 total_tokens: number;
             };
         };
+        spend_limit: components["schemas"]["ApiKeySpendLimitBody"] | null;
         SpendAlertNotificationChannel: {
             recipients: string[];
             subject_prefix?: string | null;
@@ -2575,6 +2669,7 @@ export interface components {
             api_key_id?: string | null;
             api_source?: ("agents_api" | "unlabeled") | null;
             batch?: boolean | null;
+            completion_window?: components["schemas"]["completion_window"];
             input_audio_tokens?: number;
             input_cache_write_12h_tokens?: number;
             input_cache_write_30m_tokens?: number | null;
@@ -3452,7 +3547,7 @@ export interface operations {
                 api_key_ids?: string[];
                 bucket_width?: "1d";
                 end_time?: number;
-                group_by?: ("project_id" | "user_id" | "line_item" | "api_key_id" | "api_source")[];
+                group_by?: ("project_id" | "user_id" | "line_item" | "api_key_id" | "api_source" | "completion_window")[];
                 limit?: number;
                 line_items?: string[];
                 page?: string;
@@ -3470,7 +3565,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UsageResponse"];
+                    "application/json": components["schemas"]["PublicOrganizationCostsResource"];
                 };
             };
         };
@@ -3676,6 +3771,7 @@ export interface operations {
                 after?: string;
                 limit?: number;
                 owner_project_access?: "active" | "inactive" | "any";
+                status?: components["schemas"]["ProjectApiKeyStatusFilter"];
             };
             header?: never;
             path: {
@@ -3697,7 +3793,9 @@ export interface operations {
     };
     "retrieve-project-api-key": {
         parameters: {
-            query?: never;
+            query?: {
+                include_disabled?: boolean;
+            };
             header?: never;
             path: {
                 api_key_id: string;
@@ -4464,7 +4562,7 @@ export interface operations {
                 batch?: boolean;
                 bucket_width?: "1m" | "1h" | "1d";
                 end_time?: number;
-                group_by?: ("project_id" | "user_id" | "api_key_id" | "model" | "batch" | "service_tier" | "api_source")[];
+                group_by?: ("project_id" | "user_id" | "api_key_id" | "model" | "batch" | "service_tier" | "api_source" | "completion_window")[];
                 limit?: number;
                 models?: string[];
                 page?: string;
