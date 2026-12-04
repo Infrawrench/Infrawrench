@@ -124,9 +124,11 @@ export interface operations {
     ListService: {
         parameters: {
             query?: {
+                FriendlyNameQuery?: string;
                 Page?: number;
                 PageSize?: number;
                 PageToken?: string;
+                SenderSidQuery?: string;
             };
             header?: never;
             path?: never;
