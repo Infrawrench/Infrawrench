@@ -11,7 +11,7 @@
  */
 import { MCP_PATH, WELL_KNOWN_PATHS } from "@infrawrench/git-contract";
 import { type RegistrationOptions, registerClient } from "./clients";
-import { type GrantDeps, exchangeCode, refreshGrant, revokeGrant } from "./grants";
+import { type GrantDeps, exchangeCode, refreshGrant, revokeToken } from "./grants";
 import { authorizationServerMetadata, isOurResource, protectedResourceMetadata } from "./metadata";
 import {
   CORS_HEADERS,
@@ -91,7 +91,10 @@ export const handleToken = async (request: Request, deps: TokenDeps): Promise<Re
   );
 };
 
-/** `POST /oauth/revoke` (RFC 7009): 200 whether or not the token was one of ours. */
+/**
+ * `POST /oauth/revoke` (RFC 7009): ends any token this site accepts, for
+ * whoever presents it. 200 whether or not the token was one of ours.
+ */
 export const handleRevoke = async (request: Request, deps: GrantDeps): Promise<Response> => {
   if (request.method === "OPTIONS") return preflight();
   if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
@@ -101,7 +104,7 @@ export const handleRevoke = async (request: Request, deps: GrantDeps): Promise<R
   if (token === null || token === "") {
     return failureAnswer(failure("invalid_request", "token is required"));
   }
-  await revokeGrant(token, deps);
+  await revokeToken(token, deps);
   return jsonAnswer({});
 };
 

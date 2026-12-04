@@ -27,11 +27,16 @@ export interface StoredRow extends StoredGrant {
   prefix: string;
 }
 
-/** `git_access_tokens`, as a map. */
-export const memoryGrantStore = (): GrantStore & { readonly rows: Map<string, StoredRow> } => {
+/** `git_access_tokens`, as a map, and the `iwk_` keys it was asked to revoke. */
+export const memoryGrantStore = (): GrantStore & {
+  readonly rows: Map<string, StoredRow>;
+  readonly revokedApiKeys: string[];
+} => {
   const rows = new Map<string, StoredRow>();
+  const revokedApiKeys: string[] = [];
   return {
     rows,
+    revokedApiKeys,
     async insert(grant) {
       if (rows.has(grant.id)) return false;
       rows.set(grant.id, {
@@ -66,6 +71,9 @@ export const memoryGrantStore = (): GrantStore & { readonly rows: Map<string, St
     async revoke(id) {
       const row = rows.get(id);
       if (row && row.revokedAt === null) rows.set(id, { ...row, revokedAt: new Date() });
+    },
+    async revokeApiKey(key) {
+      revokedApiKeys.push(key);
     },
   };
 };

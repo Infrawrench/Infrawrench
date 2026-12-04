@@ -39,6 +39,7 @@
     "./environment-diff": "./src/environment-diff.ts",
     "./org-accounts": "./src/org-accounts.ts",
     "./organizations/create": "./src/organizations/create.ts",
+    "./api-keys/revoke-by-possession": "./src/api-keys/revoke-by-possession.ts",
     "./preflight": "./src/preflight.ts",
     "./peer-clients": "./src/peer-clients.ts",
     "./resource-ids": "./src/resource-ids.ts",

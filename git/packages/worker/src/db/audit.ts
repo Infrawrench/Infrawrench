@@ -10,7 +10,10 @@ import { db, newId } from "./client";
 
 export interface AuditEntry {
   readonly organizationId: string;
-  readonly userId: string;
+  /** Null when nobody signed in did it: a key revoked by whoever held it. */
+  readonly userId: string | null;
+  /** The API key that acted, when one did. */
+  readonly apiKeyId?: string;
   readonly action: string;
   readonly entityType: string;
   readonly entityId: string;

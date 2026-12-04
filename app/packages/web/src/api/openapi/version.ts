@@ -661,4 +661,8 @@
 // and Front Door profiles, endpoints and domains; Vault transit keys;
 // Kubernetes cert-manager certificates; GitHub deploy keys and member SSH
 // keys), and the `crypto` workspace tab kind in `TabTarget`. Additive.
-export const API_VERSION = "1.138.0";
+// 1.139.0: Revoking an API key by holding it. `POST /api-keys/revoke`
+// (`RevokeApiKeyByPossessionRequest` -> `RevokeApiKeyByPossessionResult`)
+// takes no credentials: the `iwk_` key in the body is the authorization, and
+// the key is revoked whichever organization owns it. Additive.
+export const API_VERSION = "1.139.0";
