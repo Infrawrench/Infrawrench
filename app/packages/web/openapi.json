@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Infrawrench API",
-    "version": "1.139.0",
+    "version": "1.140.0",
     "description": "REST API for the Infrawrench cloud SaaS. Plugin and resource type IDs are enumerated from the live plugin registry at spec-build time, so this document always matches what the running server actually accepts.",
     "license": {
       "name": "BUSL-1.1",
@@ -29967,6 +29967,32 @@
           "seatCount",
           "seatsUsed",
           "canAddSeat"
+        ],
+        "additionalProperties": false
+      },
+      "RevokeApiKeyByPossessionResult": {
+        "type": "object",
+        "properties": {
+          "revoked": {
+            "type": "boolean",
+            "description": "True when this request revoked the key. False when the key was already revoked or is not an Infrawrench API key; either way it no longer authenticates."
+          }
+        },
+        "required": [
+          "revoked"
+        ],
+        "additionalProperties": false
+      },
+      "RevokeApiKeyByPossessionRequest": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The whole plaintext key, `iwk_` prefix included."
+          }
+        },
+        "required": [
+          "key"
         ],
         "additionalProperties": false
       },
@@ -112565,6 +112591,39 @@
         "x-required-permission": "apikeys:write",
         "operationId": "postOrgOrgIdApiKeysIdRotate",
         "description": "_Requires permission: `apikeys:write`._"
+      }
+    },
+    "/api/api-keys/revoke": {
+      "post": {
+        "tags": [
+          "API keys"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The key no longer authenticates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeApiKeyByPossessionResult"
+                }
+              }
+            }
+          }
+        },
+        "description": "Revokes the key in the body, whichever organization it belongs to. No credentials are needed: holding the key is the authorization, so anyone who finds a leaked key can end its access at once. The organization's audit log records the revocation.",
+        "summary": "Revoke an API key you hold",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeApiKeyByPossessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "operationId": "postApiKeysRevoke"
       }
     },
     "/api/org/{orgId}/audit-logs": {

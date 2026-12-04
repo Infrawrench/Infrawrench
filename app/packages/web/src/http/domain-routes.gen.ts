@@ -305,6 +305,7 @@ export const DOMAIN_ROUTES: readonly DomainRoute[] = [
   ["apiKeys","GET","/api/org/:orgId/api-keys"],
   ["apiKeys","POST","/api/org/:orgId/api-keys/:id/revoke"],
   ["apiKeys","POST","/api/org/:orgId/api-keys/:id/rotate"],
+  ["apiKeys","POST","/api/api-keys/revoke"],
   ["audit","GET","/api/org/:orgId/audit-logs"],
   ["sshKeys","GET","/api/org/:orgId/ssh-keys"],
   ["sshKeys","POST","/api/org/:orgId/ssh-keys"],

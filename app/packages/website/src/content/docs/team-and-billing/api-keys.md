@@ -56,6 +56,20 @@ Your own account settings (password, two-factor, email address, active sessions)
 
 Go to **Settings > API keys**, pick the key and click **Revoke**. It stops working straight away. Requests already in progress finish; new ones get `401`.
 
+### Revoke a key you found
+
+Anyone holding a key can revoke it, without signing in and without knowing which organization it belongs to. If a key turns up somewhere it should not be (a log, a paste, a public repository), send it here:
+
+```sh
+curl -X POST https://app.infrawrench.com/api/api-keys/revoke \
+  -H "Content-Type: application/json" \
+  -d '{"key": "<the key>"}'
+```
+
+The answer is `{"revoked": true}` when that request revoked it, and `{"revoked": false}` when it was already revoked or is not an Infrawrench key. Either way it no longer works. The key's organization sees **Revoked API key** in its [audit log](./audit-log.md), attributed to the key rather than to a person.
+
+Holding the key is the only permission this needs, because whoever has it can already use it. A key on git.infrawrench.com's `/oauth/revoke` is revoked the same way (see [Access tokens](../features/git-getting-started.md#revoke-a-token-you-found)).
+
 ## Rotate a key
 
 There is no rotate button. Create a new key, update your scripts, then revoke the old one.

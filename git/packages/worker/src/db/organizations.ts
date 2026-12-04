@@ -16,7 +16,12 @@ import {
   roles,
 } from "@infrawrench/server-core/db/schema";
 import { keyedHash, legacySha256Hex } from "@infrawrench/server-core/encryption";
+import {
+  API_KEY_HASH_DOMAIN,
+  revokeApiKeyByPossession,
+} from "@infrawrench/server-core/api-keys/revoke-by-possession";
 import { intersectPermissions } from "@infrawrench/server-core/permissions/catalog";
+import { recordAudit } from "./audit";
 import { db } from "./client";
 import { type GrantFacts, effectivePermissions } from "./org-permissions";
 import { describeError } from "../http/log";
@@ -153,9 +158,6 @@ export const getOrganization = async (
   return row ?? null;
 };
 
-/** Domain label of the app's API key hash. Must match `web/src/auth/api-auth.ts`. */
-const API_KEY_HASH_DOMAIN = "api-key";
-
 export interface VerifiedApiKey {
   readonly apiKeyId: string;
   readonly organizationId: string;
@@ -205,6 +207,29 @@ export const verifyApiKey = async (
     userId: key.userId,
     permissions: intersectPermissions(role, scopes),
   };
+};
+
+/**
+ * Revoke an `iwk_` key whoever presents it (`/oauth/revoke`), with server-core's
+ * `revokeApiKeyByPossession`, the function the app's `POST /api/api-keys/revoke`
+ * calls. The key's organisation gets the app's `api_key.revoke` row, naming
+ * the key and no person. A failed audit write is logged, not thrown: the key
+ * is already revoked, and saying otherwise would be untrue.
+ */
+export const revokeHeldApiKey = async (key: string): Promise<void> => {
+  const revoked = await revokeApiKeyByPossession(key);
+  if (!revoked) return;
+  await recordAudit({
+    organizationId: revoked.organizationId,
+    userId: null,
+    apiKeyId: revoked.id,
+    action: "api_key.revoke",
+    entityType: "api_key",
+    entityId: revoked.id,
+    metadata: { name: revoked.name, prefix: revoked.prefix, via: "possession" },
+  }).catch((error: unknown) => {
+    console.error(`[oauth] audit of a revoked API key failed: ${describeError(error)}`);
+  });
 };
 
 /** Note that a key just authenticated. Fire-and-forget: wrap in `keepAlive`. */

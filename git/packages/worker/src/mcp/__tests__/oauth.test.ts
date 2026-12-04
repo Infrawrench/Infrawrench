@@ -761,7 +761,7 @@ describe("revoking", () => {
     }
   });
 
-  it("answers 200 for a token it does not know, and leaves a personal token alone", async () => {
+  it("answers 200 for a token it does not know, and ends a personal token whoever holds it", async () => {
     const site = makeSite();
     const personal = await mintAccessToken();
     await site.store.insert({
@@ -775,9 +775,19 @@ describe("revoking", () => {
     });
     expect((await revoke(site, "iwg_unknown")).status).toBe(200);
     expect((await revoke(site, "iwr_unknown")).status).toBe(200);
-    expect((await revoke(site, personal.secret)).status).toBe(200);
     expect(site.store.rows.get("a-token-made-by-hand")!.revokedAt).toBeNull();
+    expect((await revoke(site, personal.secret)).status).toBe(200);
+    expect(site.store.rows.get("a-token-made-by-hand")!.revokedAt).not.toBeNull();
     expect((await revoke(site, "")).status).toBe(400);
+  });
+
+  it("hands one of the app's API keys to the app's revocation", async () => {
+    const site = makeSite();
+    const key = "iwk_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+    expect((await revoke(site, key)).status).toBe(200);
+    expect(site.store.revokedApiKeys).toEqual([key]);
+    expect((await revoke(site, "iwg_unknown")).status).toBe(200);
+    expect(site.store.revokedApiKeys).toEqual([key]);
   });
 });
 

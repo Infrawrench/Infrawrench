@@ -661,7 +661,11 @@
 // and Front Door profiles, endpoints and domains; Vault transit keys;
 // Kubernetes cert-manager certificates; GitHub deploy keys and member SSH
 // keys), and the `crypto` workspace tab kind in `TabTarget`. Additive.
-// 1.139.0: Infrawrench Hosting. `/api/org/:orgId/hosting/...`: locations,
+// 1.139.0: Revoking an API key by holding it. `POST /api-keys/revoke`
+// (`RevokeApiKeyByPossessionRequest` -> `RevokeApiKeyByPossessionResult`)
+// takes no credentials: the `iwk_` key in the body is the authorization, and
+// the key is revoked whichever organization owns it. Additive.
+// 1.140.0: Infrawrench Hosting. `/api/org/:orgId/hosting/...`: locations,
 // placements, usage, projects (with `app.yml` export and apply), services,
 // environments (location resolution, routes, variables, domains, deploy,
 // canary, revoking pins), databases, releases (apply, cancel, rollback,
@@ -669,4 +673,4 @@
 // `hosting:write` and `hosting:deploy` permissions. The live topic `hosting`;
 // the workspace tab kinds `hosting` and `project` (`TabTarget.projectId`,
 // `TabTarget.environmentId`). Additive.
-export const API_VERSION = "1.139.0";
+export const API_VERSION = "1.140.0";

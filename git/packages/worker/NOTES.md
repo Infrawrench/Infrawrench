@@ -851,7 +851,7 @@ Verified against T3 Code 0.1.11; the model tools (`orchestrator_capabilities`, `
   - The form carries the request sealed with the person it was shown to, for ten minutes. The POST rides on the cookie, so `authenticateRequest` takes it only from this origin. The page is its own document with its own policy (`default-src 'none'`, a nonce for its one style block, `form-action 'self'` plus the redirect's origin, which Chromium also holds a form's redirect to, `frame-ancestors 'none'`), which `serve` leaves alone.
 - **PKCE with S256 is required**; `plain` and a missing challenge are refused. Every authorization response carries `iss` (RFC 9207) and the metadata says so.
 - **Scopes**: `repo:read` and `repo:write`. Anything else a client asks for is ignored (`offline_access`, `openid`), `repo:write` brings `repo:read`, and a request naming neither gets both, which the page shows.
-- **`/oauth/revoke`** ends a grant given either of its tokens, answers 200 whatever it was given, and leaves a token a person made by hand alone.
+- **`/oauth/revoke`** ends any credential this site accepts, for whoever presents it: a grant given either of its tokens, a personal access token a person made by hand, and an app `iwk_` API key (server-core's `revokeApiKeyByPossession`, the function the app's `POST /api/api-keys/revoke` calls; the key's organisation gets an `api_key.revoke` audit row naming the key and no person). Holding a token is enough to end it, so whoever finds a leaked one can kill it without knowing whose it is. It answers 200 whatever it was given.
 - **Logging.** `http/log.ts` redacts every `iw?_` value and the `code`, `refresh_token` and `code_verifier` parameters; nothing here logs a request's query or body.
 
 ### Tests

@@ -7,9 +7,9 @@
  * consented), so there is one kind of credential on this site and one place
  * that decides what it may do (`repoAccess`): the same token is the MCP
  * client's bearer and what its `git push` sends. It shows on the person's
- * token page under the client's name and is revoked there, or by the client
- * (`/oauth/revoke`). The row's id starts `mcp_`, which is all that tells it
- * from a token the person made by hand.
+ * token page under the client's name and is revoked there, or by whoever
+ * holds it (`/oauth/revoke`). The row's id starts `mcp_`, which is all that
+ * tells it from a token the person made by hand.
  *
  * Nothing else is stored, and the table needed no new column:
  *
@@ -42,6 +42,8 @@ import {
   rotateGrantedToken,
 } from "../../db/tokens";
 import { findAccessTokenByHash } from "../../db/tokens";
+import { revokeHeldApiKey } from "../../db/organizations";
+import { API_KEY_PREFIX } from "../../auth/credentials";
 import { OAUTH_LIFETIMES, OAuthFailure, failure, grantLapsesAt } from "./protocol";
 import { sealAs, unsealAs } from "./sealed";
 
@@ -79,6 +81,8 @@ export interface GrantStore {
     readonly expiresAt: Date;
   }): Promise<boolean>;
   revoke(id: string): Promise<void>;
+  /** Revoke the app's `iwk_` key this is, if it is one (`revokeHeldApiKey`). */
+  revokeApiKey(key: string): Promise<void>;
 }
 
 export const dbGrantStore: GrantStore = {
@@ -87,6 +91,7 @@ export const dbGrantStore: GrantStore = {
   findByHash: findAccessTokenByHash,
   rotate: rotateGrantedToken,
   revoke: revokeAccessTokenById,
+  revokeApiKey: revokeHeldApiKey,
 };
 
 export interface GrantDeps {
@@ -325,12 +330,14 @@ export const refreshGrant = async (
 };
 
 /**
- * RFC 7009: end the grant a token belongs to. An access token or a refresh
- * token; anything else changes nothing, and the answer is the same either
- * way. Only a grant is ended here: a personal access token a person made is
- * revoked from their settings, not by whoever holds a copy.
+ * RFC 7009, widened to every credential this site accepts: holding one is
+ * enough to end it. A grant's access or refresh token ends the grant; a
+ * personal access token a person made by hand is revoked too, as is one of
+ * the app's `iwk_` API keys, so whoever finds a leaked token can kill it
+ * without knowing whose it is. Anything else changes nothing, and the answer
+ * is the same either way.
  */
-export const revokeGrant = async (token: string, deps: GrantDeps): Promise<void> => {
+export const revokeToken = async (token: string, deps: GrantDeps): Promise<void> => {
   if (token.startsWith(REFRESH_TOKEN_PREFIX)) {
     const claims = await unsealAs(
       "refresh",
@@ -341,6 +348,10 @@ export const revokeGrant = async (token: string, deps: GrantDeps): Promise<void>
     if (isRefreshClaims(claims)) await deps.store.revoke(claims.id);
     return;
   }
+  if (token.startsWith(API_KEY_PREFIX)) {
+    await deps.store.revokeApiKey(token);
+    return;
+  }
   const found = await deps.store.findByHash(await hashAccessToken(token));
-  if (found && isOAuthGrantId(found.id)) await deps.store.revoke(found.id);
+  if (found) await deps.store.revoke(found.id);
 };

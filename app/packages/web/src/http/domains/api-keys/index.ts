@@ -1,15 +1,21 @@
 /**
- * API keys: `/api/org/:orgId/api-keys`, the handlers.
+ * API keys, the handlers: the org tree's `/api/org/:orgId/api-keys` and the
+ * public `/api/api-keys/revoke`.
  *
  * The plaintext key is returned once, at creation or rotation; only its keyed
  * hash is stored, under the `api-key` HMAC domain.
  */
 import { randomBytes } from "node:crypto";
-import { Effect, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { HttpApiBuilder } from "effect/http-api";
 import { v4 as uuid } from "uuid";
 import { eq, and, isNull } from "drizzle-orm";
 import { hasPermission } from "@infrawrench/server-core/permissions/catalog";
+import {
+  API_KEY_HASH_DOMAIN,
+  API_KEY_PREFIX,
+  revokeApiKeyByPossession,
+} from "@infrawrench/server-core/api-keys/revoke-by-possession";
 import {
   ApiKey,
   ApiKeysApi,
@@ -17,6 +23,7 @@ import {
   CreatedApiKey,
   notFound,
   ok,
+  RevokeApiKeyByPossessionResult,
 } from "@infrawrench/api-contract";
 import { db } from "../../../db/client";
 import { apiKeys } from "../../../db/schema";
@@ -27,9 +34,6 @@ import { readJson } from "../../request-body";
 import { fireAndForget, legacy } from "../../legacy";
 import { OrgPrincipal } from "../../principal";
 import { respond } from "../../response";
-
-/** Domain label for HMAC sub-key derivation when hashing API keys. */
-const API_KEY_HASH_DOMAIN = "api-key";
 
 /**
  * What the create handler can use. The route never validated its body beyond
@@ -44,7 +48,7 @@ const CreateBody = Schema.Struct({
 
 async function mintKey() {
   const raw = randomBytes(32);
-  const key = `iwk_${raw.toString("base64url")}`;
+  const key = `${API_KEY_PREFIX}${raw.toString("base64url")}`;
   const hashedKey = await keyedHash(key, API_KEY_HASH_DOMAIN);
   return { key, hashedKey, prefix: key.slice(0, 12) };
 }
@@ -191,4 +195,34 @@ const ApiKeysHandlers = HttpApiBuilder.group(ApiKeysApi, "apiKeys", (handlers) =
     ),
 );
 
-export const apiKeysDomain = makeDomain("apiKeys", ApiKeysApi, ApiKeysHandlers);
+/**
+ * Revocation by possession: no principal, the key is the authorization. The
+ * audit row goes to the key's own organization and names the key as the
+ * credential that acted, with no user: nobody signed in to do it.
+ */
+const ApiKeyRevocationHandlers = HttpApiBuilder.group(ApiKeysApi, "apiKeyRevocation", (handlers) =>
+  handlers.handle("revokeByPossession", ({ payload }) =>
+    Effect.gen(function* () {
+      const revoked = yield* legacy(() => revokeApiKeyByPossession(payload.key));
+      if (revoked) {
+        yield* fireAndForget(() =>
+          logAudit({
+            organizationId: revoked.organizationId,
+            apiKeyId: revoked.id,
+            action: "api_key.revoke",
+            entityType: "api_key",
+            entityId: revoked.id,
+            metadata: { name: revoked.name, prefix: revoked.prefix, via: "possession" },
+          }),
+        );
+      }
+      return yield* respond(RevokeApiKeyByPossessionResult)({ revoked: revoked !== null });
+    }),
+  ),
+);
+
+export const apiKeysDomain = makeDomain(
+  "apiKeys",
+  ApiKeysApi,
+  Layer.mergeAll(ApiKeysHandlers, ApiKeyRevocationHandlers),
+);

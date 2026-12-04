@@ -133,6 +133,16 @@ A personal access token is what Git over HTTPS takes as a password. It is also w
 
 A token never does more than you can, and never administers a repository: a rule that only binds non-administrators still binds a push made with a token. **Revoke** stops a token working at once.
 
+#### Revoke a token you found
+
+Anyone holding a token can revoke it, without signing in. If one turns up somewhere it should not be, send it to `/oauth/revoke`:
+
+```sh
+curl -X POST https://git.infrawrench.com/oauth/revoke --data-urlencode "token=<the token>"
+```
+
+This takes an access token (`iwg_`), a connected application's refresh token, or an Infrawrench [API key](../team-and-billing/api-keys.md#revoke-a-key-you-found) (`iwk_`). The answer is `200` whatever it was given, so it does not say whether the token existed.
+
 <insert [Settings > Access tokens right after creating a token: the new token shown once with a copy button and the note that it is the only time it is shown, above the list of tokens with scopes, expiry and last use] here>
 
 An organization's Infrawrench [API key](../team-and-billing/api-keys.md) (`iwk_`) is also accepted as the password, for that organization's repositories and with the key's own role.

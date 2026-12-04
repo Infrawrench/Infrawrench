@@ -1,13 +1,19 @@
 /**
- * API keys: `/api/org/:orgId/api-keys`, the endpoint definitions.
+ * API keys, the endpoint definitions. Two groups, kept apart on purpose:
  *
- * Keys may never manage keys: `API_KEY_DENY_RULES` closes this prefix to an
- * `iwk_` caller in the auth chain, before any endpoint here runs.
+ * - `apiKeys` (`/api/org/:orgId/api-keys`) is on the org tree and manages the
+ *   org's keys. Keys may never manage keys: `API_KEY_DENY_RULES` closes this
+ *   prefix to an `iwk_` caller in the auth chain, before any endpoint here
+ *   runs.
+ * - `apiKeyRevocation` (`/api/api-keys/revoke`) has **no** auth middleware:
+ *   the key in the body is the whole authorization, and all it can do is
+ *   revoke that one key. Whoever finds a key can kill it without an account
+ *   or knowing whose it is.
  */
 import { Schema } from "effect";
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
 import { minLength } from "../schemas";
-import { RequiredPermission, SuccessDescription } from "../http/annotations";
+import { RequiredPermission, Security, SuccessDescription } from "../http/annotations";
 import { withApiDefaults } from "../http/api-defaults";
 import { BadRequest, NotFound } from "../http/errors";
 import { OrgAuth } from "../http/middleware-tags";
@@ -91,4 +97,40 @@ export class ApiKeysGroup extends HttpApiGroup.make("apiKeys")
   .middleware(OrgAuth)
   .annotate(OpenApi.Title, "API keys") {}
 
-export class ApiKeysApi extends withApiDefaults(HttpApi.make("apiKeys").add(ApiKeysGroup)) {}
+const RevokeApiKeyByPossessionRequest = Schema.Struct({
+  key: Schema.String.annotate({
+    description: "The whole plaintext key, `iwk_` prefix included.",
+  }),
+}).annotate({ identifier: "RevokeApiKeyByPossessionRequest" });
+
+export const RevokeApiKeyByPossessionResult = Schema.Struct({
+  revoked: Schema.Boolean.annotate({
+    description:
+      "True when this request revoked the key. False when the key was already revoked or is not " +
+      "an Infrawrench API key; either way it no longer authenticates.",
+  }),
+}).annotate({ identifier: "RevokeApiKeyByPossessionResult" });
+
+/** Revocation by possession. No middleware: see the module note. */
+export class ApiKeyRevocationGroup extends HttpApiGroup.make("apiKeyRevocation")
+  .add(
+    HttpApiEndpoint.post("revokeByPossession", "/revoke", {
+      payload: RevokeApiKeyByPossessionRequest,
+      success: RevokeApiKeyByPossessionResult,
+    })
+      .annotate(OpenApi.Summary, "Revoke an API key you hold")
+      .annotate(
+        OpenApi.Description,
+        "Revokes the key in the body, whichever organization it belongs to. No credentials are " +
+          "needed: holding the key is the authorization, so anyone who finds a leaked key can end " +
+          "its access at once. The organization's audit log records the revocation.",
+      )
+      .annotate(SuccessDescription, "The key no longer authenticates")
+      .annotate(Security, []),
+  )
+  .prefix("/api/api-keys")
+  .annotate(OpenApi.Title, "API keys") {}
+
+export class ApiKeysApi extends withApiDefaults(
+  HttpApi.make("apiKeys").add(ApiKeysGroup).add(ApiKeyRevocationGroup),
+) {}

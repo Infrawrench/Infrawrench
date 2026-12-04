@@ -552,7 +552,7 @@ func specChecks() []specCheck {
 // It was emptied by the 1.76.0 regeneration, which brought the paging-provider
 // schemas into the document, and again by 1.99.0, which brought in
 // NetworkFlowSettingsInput, by 1.138.0, which brought in the quantum
-// readiness schemas, and by 1.139.0, which described the Infrawrench Hosting
+// readiness schemas, and by 1.140.0, which described the Infrawrench Hosting
 // schemas (wire_hosting.go). Keeping the list and its test rather than
 // deleting them is deliberate: the next object added ahead of a spec refresh
 // goes here, and the test then says out loud when the refresh catches up.
