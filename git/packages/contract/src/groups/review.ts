@@ -36,6 +36,10 @@ import {
   BranchPageState,
   BranchVersion,
   BranchVersionList,
+  DeployStep,
+  DeployStepCreate,
+  DeployStepList,
+  DeployStepUpdate,
   FindingReport,
   FindingStatus,
   FindingsTally,
@@ -72,6 +76,7 @@ const VersionParams = { ...BranchParams, version: VersionSelector } as const;
 const FindingParams = { ...BranchParams, findingId: Schema.String } as const;
 const RunParams = { ...BranchParams, runId: Schema.String } as const;
 const InstructionParams = { ...BranchParams, instructionId: Schema.String } as const;
+const DeployStepParams = { ...BranchParams, stepId: Schema.String } as const;
 const EnvironmentParams = { environmentId: Schema.String } as const;
 
 export class VersionsGroup extends HttpApiGroup.make("versions")
@@ -356,6 +361,65 @@ export class InstructionsGroup extends HttpApiGroup.make("instructions")
   .middleware(RepositoryAccess)
   .middleware(Authentication)
   .annotate(OpenApi.Title, "Instructions") {}
+
+/**
+ * What a person has to do by hand before a branch is merged, shown at the
+ * top of its page. The agent that wrote the branch adds, rewords and
+ * removes the steps an agent wrote, with its branch's marker token; a person
+ * with `write` does all of that and ticks them off. Nothing here blocks a
+ * merge: the page says what is not done yet.
+ */
+export class DeployStepsGroup extends HttpApiGroup.make("deploySteps")
+  .add(
+    HttpApiEndpoint.get("list", "/:branch/deploy-steps", {
+      params: BranchParams,
+      success: DeployStepList,
+    })
+      .annotate(RequiredAccess, "read")
+      .annotate(OpenApi.Summary, "A branch's deployment steps")
+      .annotate(SuccessDescription, "The steps, in the order they were added"),
+    HttpApiEndpoint.post("add", "/:branch/deploy-steps", {
+      params: BranchParams,
+      payload: DeployStepCreate,
+      success: DeployStepList,
+      error: [BadRequest, UnprocessableEntity],
+    })
+      .annotate(RequiredAccess, "write")
+      .annotate(OpenApi.Summary, "Add deployment steps")
+      .annotate(
+        OpenApi.Description,
+        "Adds steps a person has to do by hand before the branch is merged, after the ones already there. Masked before they are stored. 422 when the page is not open or would hold more than its limit.",
+      )
+      .annotate(SuccessDescription, "Every step on the page, the new ones included"),
+    HttpApiEndpoint.patch("update", "/:branch/deploy-steps/:stepId", {
+      params: DeployStepParams,
+      payload: DeployStepUpdate,
+      success: DeployStep,
+      error: [BadRequest, UnprocessableEntity],
+    })
+      .annotate(RequiredAccess, "write")
+      .annotate(OpenApi.Summary, "Reword a deployment step, or tick it off")
+      .annotate(
+        OpenApi.Description,
+        "Ticking a step off, or back on, is a person's. An agent's token rewords the steps an agent wrote.",
+      )
+      .annotate(SuccessDescription, "The step"),
+    HttpApiEndpoint.delete("remove", "/:branch/deploy-steps/:stepId", {
+      params: DeployStepParams,
+      success: Ok,
+    })
+      .annotate(RequiredAccess, "write")
+      .annotate(OpenApi.Summary, "Remove a deployment step")
+      .annotate(
+        OpenApi.Description,
+        "A person removes any step; an agent's token removes the steps an agent wrote.",
+      )
+      .annotate(SuccessDescription, "Removed"),
+  )
+  .prefix("/api/repos/:owner/:repo/branches")
+  .middleware(RepositoryAccess)
+  .middleware(Authentication)
+  .annotate(OpenApi.Title, "Deployment steps") {}
 
 export class AgentsGroup extends HttpApiGroup.make("agents")
   .add(

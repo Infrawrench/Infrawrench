@@ -2,8 +2,9 @@
  * An agent's token for one branch's markers (`iwj_`, the `agent` claim of
  * client-core's `git-job-token.ts`): what an agent working outside the app
  * holds, in a T3 Code thread for one, so that it can record its trace,
- * answer its instructions and report findings without a person signing it
- * in through a browser.
+ * answer its instructions, report findings and say what has to be done by
+ * hand before the branch is merged (its deployment steps) without a person
+ * signing it in through a browser.
  *
  * - **Minted by exchange** (`agents.token`): a person, a personal access
  *   token or an API key with `write` on the repository asks for one for a
@@ -14,8 +15,8 @@
  * - **Six hours**, the longest a job token lives. Asking again is the
  *   renewal.
  * - **What it reaches** is {@link AGENT_ENDPOINTS} and nothing else, on its
- *   own branch and no other (its page to read; its trace, instructions and
- *   findings to work with): the middleware holds it to those endpoints,
+ *   own branch and no other (its page to read; its trace, instructions,
+ *   findings and deployment steps to work with): the middleware holds it to those endpoints,
  *   {@link ownPageOnly} (from `pageOr404`) to its branch's page, and
  *   {@link ownBranchOnly} to its branch's trace. Git never authenticates
  *   one, nor the archive, raw files or Terraform, so it clones and pushes
@@ -36,6 +37,8 @@ export const AGENT_ENDPOINTS: Readonly<Record<string, ReadonlySet<string>>> = {
   branches: new Set(["get", "setReadyWhenChecksPass"]),
   traces: new Set(["record", "list"]),
   instructions: new Set(["list", "markDelivered", "markAnswered"]),
+  // What the person has to do by hand before merging: it writes these, the person ticks them off.
+  deploySteps: new Set(["list", "add", "update", "remove"]),
   findings: new Set(["list", "report"]),
 };
 

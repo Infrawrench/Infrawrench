@@ -35,6 +35,7 @@ const state = (fields: Partial<BranchPageState>): BranchPageState =>
     agent: null,
     openInstructions: 0,
     pendingTraceEntries: 0,
+    deploySteps: { total: 0, done: 0 },
     findings: { found: 0, open: 0, fixed: 0, dismissed: 0, mustFixOpen: 0, needsPerson: 0 },
     checks: null,
     reviewRun: null,

@@ -805,6 +805,77 @@ export const InstructionCreate = Schema.Struct({
 export type InstructionCreate = typeof InstructionCreate.Type;
 
 // ---------------------------------------------------------------------------
+// Deployment steps
+// ---------------------------------------------------------------------------
+
+/** How much a branch page's deployment steps hold. */
+export const DEPLOY_STEP_LIMITS = {
+  /** Characters in one step. */
+  body: 8192,
+  /** Steps on one branch page. */
+  perPage: 50,
+  /** Steps added in one call. */
+  perCall: 20,
+} as const;
+
+const DeployStepBody = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(DEPLOY_STEP_LIMITS.body),
+).annotate({
+  description:
+    "Markdown: one thing a person does by hand before the branch is merged, with the command or the place to do it when there is one.",
+});
+
+/**
+ * Something a person has to do by hand before a branch is merged: run a
+ * migration, set a variable, apply a plan. Written by the agent that wrote
+ * the branch or by a person, and ticked off by a person. It belongs to the
+ * branch page, not to a version, and stands until somebody removes it.
+ */
+export const DeployStep = Schema.Struct({
+  id: Schema.String,
+  body: Schema.String,
+  author: Schema.NullOr(UserRef).annotate({
+    description: "The person whose credential wrote it. Null for an agent's token.",
+  }),
+  agent: Schema.NullOr(AgentIdentity),
+  done: Schema.Boolean,
+  doneBy: Schema.NullOr(UserRef),
+  doneAt: Schema.NullOr(IsoDateTime),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+}).annotate({ identifier: "DeployStep" });
+export type DeployStep = typeof DeployStep.Type;
+
+export const DeployStepList = Schema.Struct({
+  steps: Schema.Array(DeployStep).annotate({ description: "In the order they were added." }),
+}).annotate({ identifier: "DeployStepList" });
+export type DeployStepList = typeof DeployStepList.Type;
+
+export const DeployStepCreate = Schema.Struct({
+  steps: Schema.Array(Schema.Struct({ body: DeployStepBody }))
+    .check(Schema.isMinLength(1), Schema.isMaxLength(DEPLOY_STEP_LIMITS.perCall))
+    .annotate({ description: "In the order they are to be done." }),
+  agent: Schema.optionalKey(AgentIdentityInput),
+}).annotate({ identifier: "DeployStepCreate" });
+export type DeployStepCreate = typeof DeployStepCreate.Type;
+
+export const DeployStepUpdate = Schema.Struct({
+  body: Schema.optionalKey(
+    DeployStepBody.annotate({
+      description:
+        "A new wording. A step that was done is not done any more: it says something else now.",
+    }),
+  ),
+  done: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description: "Ticked off, or not. A person's to say, never an agent's.",
+    }),
+  ),
+}).annotate({ identifier: "DeployStepUpdate" });
+export type DeployStepUpdate = typeof DeployStepUpdate.Type;
+
+// ---------------------------------------------------------------------------
 // The branch page and the inbox
 // ---------------------------------------------------------------------------
 
@@ -839,6 +910,12 @@ export const BranchPageState = Schema.Struct({
   openInstructions: Schema.Int.annotate({ description: "Queued or delivered, not answered." }),
   pendingTraceEntries: Schema.Int.annotate({
     description: "Recorded since the last push, waiting for the next version.",
+  }),
+  deploySteps: Schema.Struct({
+    total: Schema.Int,
+    done: Schema.Int,
+  }).annotate({
+    description: "The deployment steps: how many there are and how many are ticked off.",
   }),
   findings: FindingsTally,
   checks: Schema.NullOr(StatusState).annotate({ description: "The head's combined status." }),

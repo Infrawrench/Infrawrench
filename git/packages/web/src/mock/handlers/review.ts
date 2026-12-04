@@ -13,6 +13,7 @@ import type {
   AgentLinkSet,
   BranchPageState,
   BranchVersion,
+  DeployStep,
   Instruction,
   ReviewInbox,
   ReviewRun,
@@ -401,6 +402,10 @@ function branchState(
     agent: state.agent,
     openInstructions,
     pendingTraceEntries: pending,
+    deploySteps: {
+      total: state.deploySteps.length,
+      done: state.deploySteps.filter((step) => step.done).length,
+    },
     findings,
     checks,
     reviewRun: state.runs.find((item) => item.version === latest)?.status ?? null,
@@ -416,6 +421,12 @@ const findingOrder = (a: StoredFinding, b: StoredFinding): number =>
   (a.path ?? "").localeCompare(b.path ?? "") ||
   (a.startLine ?? 0) - (b.startLine ?? 0) ||
   a.id.localeCompare(b.id);
+
+function deployStepAt(state: ReviewState, id: string): Mutable<DeployStep> {
+  const found = state.deploySteps.find((item) => item.id === id);
+  if (found === undefined) throw notFound("No such deployment step");
+  return found;
+}
 
 function findingAt(state: ReviewState, id: string): StoredFinding {
   const found = state.findings.find((item) => item.id === id);
@@ -921,6 +932,66 @@ export default defineMockHandlers({
       found.dismissedBy = user;
       found.dismissedAt = now();
       return found;
+    },
+  },
+
+  deploySteps: {
+    list: ({ params }) => ({
+      steps: open(params.owner, params.repo, params.branch).state.deploySteps,
+    }),
+    add: ({ params, payload }) => {
+      const { repo, thread, state } = open(params.owner, params.repo, params.branch);
+      const user = requireWrite(repo);
+      if (thread.state !== "open") throw unprocessable("This branch page is not open");
+      if (state.deploySteps.length + payload.steps.length > 50) {
+        throw unprocessable("A branch page holds 50 deployment steps");
+      }
+      const at = now();
+      for (const step of payload.steps) {
+        if (step.body.trim() === "") throw badRequest("Say what has to be done");
+        state.deploySteps.push({
+          id: newId("step"),
+          body: step.body.trim(),
+          author: user,
+          agent: null,
+          done: false,
+          doneBy: null,
+          doneAt: null,
+          createdAt: at,
+          updatedAt: at,
+        });
+      }
+      return { steps: state.deploySteps };
+    },
+    update: ({ params, payload }) => {
+      const { repo, state } = open(params.owner, params.repo, params.branch);
+      const user = requireWrite(repo);
+      const found = deployStepAt(state, params.stepId);
+      const at = now();
+      if (payload.body !== undefined && payload.body.trim() !== found.body) {
+        found.body = payload.body.trim();
+        found.done = false;
+        found.doneBy = null;
+        found.doneAt = null;
+      }
+      if (payload.done === true && !found.done) {
+        found.done = true;
+        found.doneBy = user;
+        found.doneAt = at;
+      } else if (payload.done === false) {
+        found.done = false;
+        found.doneBy = null;
+        found.doneAt = null;
+      }
+      found.updatedAt = at;
+      return found;
+    },
+    remove: ({ params }) => {
+      const { repo, state } = open(params.owner, params.repo, params.branch);
+      requireWrite(repo);
+      deployStepAt(state, params.stepId);
+      state.deploySteps = state.deploySteps.filter((step) => step.id !== params.stepId);
+      return { ok: true as const };
     },
   },
 

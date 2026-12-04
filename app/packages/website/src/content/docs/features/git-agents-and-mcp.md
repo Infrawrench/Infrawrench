@@ -123,6 +123,10 @@ For Codex, set `bearer_token_env_var` on the server in `~/.codex/config.toml`. F
 | `list_instructions`           | Lists what reviewers sent to the agent that writes the branch, and the merge conflicts and failing checks the forge sent.          |
 | `mark_instruction_delivered`  | Says an instruction has reached the agent.                                                                                         |
 | `mark_instruction_answered`   | Says which version answers an instruction. Left out, it is the next push.                                                          |
+| `list_deploy_steps`           | Lists what has to be done by hand before the branch is merged, and which steps are done.                                           |
+| `add_deploy_steps`            | Adds deployment steps: what a person has to do by hand before merging, shown at the top of the page.                               |
+| `update_deploy_step`          | Rewords a deployment step an agent added.                                                                                          |
+| `remove_deploy_step`          | Removes a deployment step an agent added that is no longer needed.                                                                 |
 | `mark_ready_when_checks_pass` | Asks that the branch's draft page be marked ready for review by itself once its checks pass.                                       |
 | `list_findings`               | Lists what review agents and CI jobs found on a branch.                                                                            |
 | `report_finding`              | Reports a review agent's findings on a version.                                                                                    |

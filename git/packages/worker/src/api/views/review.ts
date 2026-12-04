@@ -8,6 +8,7 @@ import type {
   BranchPageStateName,
   BranchVersion,
 } from "@infrawrench/git-contract";
+import { deployStepCounts } from "../../db/deploy-steps";
 import type { PullRequestWithThread } from "../../db/pulls";
 import {
   type AgentLinkRow,
@@ -103,17 +104,27 @@ export const branchPageState = async (
   found: PullRequestWithThread,
 ): Promise<BranchPageState> => {
   const { thread, pull } = found;
-  const [versions, mark, agent, openInstructions, pendingTraceEntries, findings, settings, merge] =
-    await Promise.all([
-      versionsForPull(pull),
-      cx.userId ? getReviewedMark(pull.issueId, cx.userId) : null,
-      getAgentLink(pull.issueId),
-      openInstructionCount(pull.issueId),
-      pull.headRepositoryId ? pendingTraceCount(pull.headRepositoryId, pull.headRef) : 0,
-      findingsCount(pull.issueId),
-      getReviewSettings(cx.repo.repository.id),
-      mergeabilityDetail(cx, found, { trialWaitMs: PAGE_TRIAL_WAIT_MS }),
-    ]);
+  const [
+    versions,
+    mark,
+    agent,
+    openInstructions,
+    pendingTraceEntries,
+    deploySteps,
+    findings,
+    settings,
+    merge,
+  ] = await Promise.all([
+    versionsForPull(pull),
+    cx.userId ? getReviewedMark(pull.issueId, cx.userId) : null,
+    getAgentLink(pull.issueId),
+    openInstructionCount(pull.issueId),
+    pull.headRepositoryId ? pendingTraceCount(pull.headRepositoryId, pull.headRef) : 0,
+    deployStepCounts(pull.issueId),
+    findingsCount(pull.issueId),
+    getReviewSettings(cx.repo.repository.id),
+    mergeabilityDetail(cx, found, { trialWaitMs: PAGE_TRIAL_WAIT_MS }),
+  ]);
   const latest = versions.at(-1) ?? null;
   // A mark from a lineage before this one is of a branch that was made again.
   const reviewed = mark && latest && mark.lineage === latest.lineage ? mark.versionNumber : null;
@@ -140,6 +151,7 @@ export const branchPageState = async (
     agent: agent ? await agentLinkView(agent) : null,
     openInstructions,
     pendingTraceEntries,
+    deploySteps,
     findings,
     checks,
     reviewRun: latest ? await latestRunStatus(pull.issueId, latest.number) : null,

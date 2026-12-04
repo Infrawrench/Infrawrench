@@ -1576,6 +1576,13 @@
       "when": 1796314093652,
       "tag": "0224_crypto_assessment_runs",
       "breakpoints": true
+    },
+    {
+      "idx": 225,
+      "version": "7",
+      "when": 1796340328857,
+      "tag": "0225_git_deploy_steps",
+      "breakpoints": true
     }
   ]
 }

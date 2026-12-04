@@ -17,6 +17,7 @@ import { CryptoGroup, CryptoListsGroup } from "./groups/crypto";
 import { RepositoriesGroup, RepositoryListsGroup } from "./groups/repositories";
 import {
   AgentsGroup,
+  DeployStepsGroup,
   FindingsGroup,
   InstructionsGroup,
   ReviewGroup,
@@ -47,6 +48,7 @@ export const GIT_API_GROUPS = [
   TracesGroup,
   FindingsGroup,
   InstructionsGroup,
+  DeployStepsGroup,
   AgentsGroup,
   ReviewSettingsGroup,
   ReviewGroup,
@@ -83,6 +85,7 @@ export class GitApi extends withApiDefaults(
     .add(TracesGroup)
     .add(FindingsGroup)
     .add(InstructionsGroup)
+    .add(DeployStepsGroup)
     .add(AgentsGroup)
     .add(ReviewSettingsGroup)
     .add(ReviewGroup)
@@ -117,13 +120,14 @@ export class IssuesApi extends withApiDefaults(
   HttpApi.make("git-issues").add(IssuesGroup).add(LabelsGroup).add(MilestonesGroup),
 ) {}
 export class BranchesApi extends withApiDefaults(HttpApi.make("git-branches").add(BranchesGroup)) {}
-/** Versions, traces, findings, instructions, agents and what configures them. */
+/** Versions, traces, findings, instructions, deployment steps, agents and what configures them. */
 export class ReviewApi extends withApiDefaults(
   HttpApi.make("git-review")
     .add(VersionsGroup)
     .add(TracesGroup)
     .add(FindingsGroup)
     .add(InstructionsGroup)
+    .add(DeployStepsGroup)
     .add(AgentsGroup)
     .add(ReviewSettingsGroup)
     .add(ReviewGroup)
