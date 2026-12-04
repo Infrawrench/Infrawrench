@@ -57,6 +57,7 @@ export interface components {
             providers?: components["schemas"]["ModelProvider"][];
             /** Format: int64 */
             retirement_date?: number;
+            service_tiers?: components["schemas"]["ModelServiceTier"][];
             supported_parameters?: string[];
             top_provider?: components["schemas"]["TopProvider"];
         };
@@ -138,6 +139,12 @@ export interface components {
         ModelProvider: {
             id?: string;
             name?: string;
+            service_tiers?: components["schemas"]["ModelServiceTier"][];
+        };
+        ModelServiceTier: {
+            endpoints?: string[];
+            pricing?: components["schemas"]["ModelPricing"];
+            tier?: string;
         };
         TopProvider: {
             context_length?: number;
