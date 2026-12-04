@@ -699,6 +699,7 @@ export interface components {
             expiration_date?: string | null;
             hugging_face_id?: string | null;
             id: string;
+            is_open_weight?: boolean;
             knowledge_cutoff?: string | null;
             links: components["schemas"]["ModelLinks"];
             name: string;
@@ -804,6 +805,7 @@ export interface components {
             p99: number;
         } | null;
         PerfLast30mByWorkload: {
+            "3d_generation"?: components["schemas"]["ThreeDGeneration"];
             decisions?: components["schemas"]["Decisions"];
             embeddings?: components["schemas"]["Embeddings"];
             extractions?: components["schemas"]["Extractions"];
@@ -1428,7 +1430,7 @@ export interface components {
         /** @enum {string} */
         SetFilterOperator: "in" | "not_in";
         SpeechInput: string | components["schemas"]["SpeechTurn"][];
-        SpeechInputReference: components["schemas"]["SpeechInputReferenceAudio"] | components["schemas"]["SpeechInputReferenceText"] | components["schemas"]["SpeechInputReferenceImage"];
+        SpeechInputReference: components["schemas"]["SpeechInputReferenceAudio"] | components["schemas"]["SpeechInputReferenceText"] | components["schemas"]["SpeechInputReferenceImage"] | components["schemas"]["SpeechInputReferenceVideo"];
         SpeechInputReferenceAudio: {
             input_audio: components["schemas"]["SpeechInputReferenceAudioInput"];
             /**
@@ -1462,6 +1464,17 @@ export interface components {
              */
             type: "text";
         };
+        SpeechInputReferenceVideo: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "video_url";
+            video_url: components["schemas"]["SpeechInputReferenceVideoInput"];
+        };
+        SpeechInputReferenceVideoInput: {
+            url: string;
+        };
         SpeechRequest: {
             input: components["schemas"]["SpeechInput"];
             input_references?: components["schemas"]["SpeechInputReference"][];
@@ -1478,6 +1491,7 @@ export interface components {
             session_id?: string;
             /** Format: double */
             speed?: number;
+            timestamp_granularities?: ("word" | "character")[];
             trace?: components["schemas"]["TraceConfig"];
             user?: string;
             voice?: string;
@@ -1587,6 +1601,11 @@ export interface components {
             word: string;
         };
         TextGeneration: {
+            latency: components["schemas"]["PercentileStats"] & unknown;
+            request_count: number | null;
+            throughput: components["schemas"]["PercentileStats"] & unknown;
+        };
+        ThreeDGeneration: {
             latency: components["schemas"]["PercentileStats"] & unknown;
             request_count: number | null;
             throughput: components["schemas"]["PercentileStats"] & unknown;
