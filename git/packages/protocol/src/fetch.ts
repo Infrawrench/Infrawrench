@@ -15,7 +15,7 @@ import {
   iterateBytes,
   writePack,
 } from "@infrawrench/git-core";
-import { type Context, ProtocolError, type RefListing } from "./common";
+import { type Context, KEEPALIVE, ProtocolError, type RefListing } from "./common";
 import { OidSet } from "./oid-set";
 import {
   CommitGraph,
@@ -214,6 +214,75 @@ export interface PackOutput {
   readonly objectCount: number;
 }
 
+/**
+ * Progress text for the client, held until it can be sent. Writing wakes
+ * whoever waits on `written`, so the text goes out as it is written rather
+ * than all at once with the pack.
+ */
+export class ProgressText {
+  readonly pending: string[] = [];
+  private wake: (() => void) | null = null;
+
+  constructor(private readonly enabled: boolean) {}
+
+  write(text: string): void {
+    if (!this.enabled) return;
+    this.pending.push(text);
+    this.wake?.();
+    this.wake = null;
+  }
+
+  /** Settles at the next `write`. */
+  written(): Promise<void> {
+    return new Promise((resolve) => {
+      this.wake = resolve;
+    });
+  }
+}
+
+/**
+ * Waits for a fetch's objects to be chosen and says something while it
+ * does: the progress text as it is written and, after `keepAliveMs` with
+ * nothing to say, an empty data packet, as git's `uploadpack.keepAlive`
+ * does. Choosing walks the history, which takes minutes in a large
+ * repository; a client shown nothing for that long looks hung, and a proxy
+ * that sees nothing drops the connection. Without side-band there is no way
+ * to say anything, so it only waits. Text written after the last packet
+ * here is still in `progress`, for `sendPack`.
+ */
+export async function* whileChoosing<T>(
+  ctx: Context,
+  choosing: Promise<T>,
+  sideBand: number,
+  progress: ProgressText,
+): AsyncGenerator<Uint8Array, T, void> {
+  if (sideBand === 0) return await choosing;
+  // Handled here, so a client that leaves mid-walk leaves no unhandled rejection behind.
+  const settled = choosing.then(
+    () => "settled" as const,
+    () => "settled" as const,
+  );
+  for (;;) {
+    if (progress.pending.length > 0) yield progressPackets(progress.pending.splice(0), sideBand);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const quiet = new Promise<"quiet">((resolve) => {
+      timer = setTimeout(() => resolve("quiet"), ctx.limits.keepAliveMs);
+    });
+    const outcome = await Promise.race([
+      settled,
+      progress.written().then(() => "written" as const),
+      quiet,
+    ]);
+    clearTimeout(timer);
+    if (outcome === "settled") return await choosing;
+    if (outcome === "quiet") yield KEEPALIVE;
+  }
+}
+
+function progressPackets(texts: readonly string[], sideBand: number): Uint8Array {
+  return concatBytes(texts.flatMap((text) => encodeSideBand(SIDE_BAND_PROGRESS, text, sideBand)));
+}
+
 /** Chooses the objects for a fetch and starts the pack. `common` are the haves the repository has. */
 export async function buildPack(
   ctx: Context,
@@ -242,6 +311,8 @@ async function choosePack(
 ): Promise<PackOutput> {
   const { backend } = ctx;
   const whole = common.length === 0 && request.clientShallow.length === 0 && !deepens(request);
+  // Set when the walk below is a full clone's: from every branch and tag tip and nothing else.
+  let walksEverything: ReadonlySet<ObjectId> | null = null;
   if (whole && backend.packEverything) {
     // A clone: everything, provided the client asked for every branch and tag.
     const wanted = new Set(request.wants);
@@ -255,6 +326,8 @@ async function choosePack(
         onProgress(`Sending ${everything.objectCount} objects\n`);
         return everything;
       }
+      const tipOids = new Set(tips.map((ref) => ref.oid));
+      if ([...wanted].every((oid) => tipOids.has(oid))) walksEverything = wanted;
     }
   }
 
@@ -279,6 +352,10 @@ async function choosePack(
     onProgress: (count) => onProgress(`Enumerating objects: ${count}\r`),
   });
   const objects = selection.objects;
+  if (walksEverything !== null && backend.walkedEverything) {
+    // Before `include-tag` adds to the set: what the tips reach, and only that.
+    await backend.walkedEverything({ tips: walksEverything, objectCount: objects.size });
+  }
   if (request.includeTag) {
     // A tag whose commit is going out goes with it, so the client need not ask again.
     for (const ref of listing.refs) {

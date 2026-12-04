@@ -104,6 +104,20 @@ export interface RepositoryBackend extends ObjectReader {
   packEverything?(options: {
     readonly ofsDelta: boolean;
   }): Promise<{ readonly stream: ReadableStream<Uint8Array>; readonly objectCount: number } | null>;
+  /**
+   * Told after `packEverything` returned null and the protocol walked a
+   * full clone itself, when the clone wanted exactly the branch and tag tips
+   * (`tips`, the ids it walked from): `objectCount` objects is everything
+   * those reach, tag objects included. It is the walk a backend would
+   * otherwise make to learn whether its store holds anything no branch or
+   * tag reaches, so the next full clone can be sent the stored packs; a
+   * backend that keeps that answer checks here that nothing changed since
+   * it declined.
+   */
+  walkedEverything?(walk: {
+    readonly tips: ReadonlySet<ObjectId>;
+    readonly objectCount: number;
+  }): void | Promise<void>;
 }
 
 /** One ref change of a push, with what the protocol worked out about it. */

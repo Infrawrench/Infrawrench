@@ -25,6 +25,7 @@ import {
 import {
   type FetchPlan,
   type FetchRequest,
+  ProgressText,
   buildPack,
   deepens,
   emptyFetchRequest,
@@ -32,6 +33,7 @@ import {
   resolveWants,
   sendPack,
   wantsShallowInfo,
+  whileChoosing,
 } from "./fetch";
 import { CommitGraph, wantsCovered } from "./walk";
 
@@ -287,12 +289,16 @@ export async function* uploadPackV0(ctx: Context): AsyncGenerator<Uint8Array, vo
 
   // A stateful connection listed the refs a while ago; what is sent is still what was asked for.
   listing = serve.statelessRpc ? listing : await listRefs(ctx.backend);
-  const progress: string[] = [];
-  const pack = await buildPack(ctx, graph, listing, request, plan, common, (text) => {
-    if (!request.noProgress) progress.push(text);
-  });
+  // From here the response is the pack, in side-band when the client asked for it.
   ctx.errorBand = request.sideBand;
-  yield* sendPack(ctx, pack, request.sideBand, request.noProgress ? [] : progress);
+  const progress = new ProgressText(!request.noProgress);
+  const pack = yield* whileChoosing(
+    ctx,
+    buildPack(ctx, graph, listing, request, plan, common, (text) => progress.write(text)),
+    request.sideBand,
+    progress,
+  );
+  yield* sendPack(ctx, pack, request.sideBand, progress.pending);
   if (request.sideBand !== 0) yield FLUSH_PKT;
 }
 
@@ -401,12 +407,16 @@ async function* fetchV2(
   out.push(encodePktLine("packfile\n"));
   yield concatBytes(out);
 
-  const progress: string[] = [];
-  const pack = await buildPack(ctx, graph, listing, request, plan, common, (text) => {
-    if (!request.noProgress) progress.push(text);
-  });
+  // Everything in the packfile section is side-band, a failure included.
   ctx.errorBand = request.sideBand;
-  yield* sendPack(ctx, pack, request.sideBand, request.noProgress ? [] : progress);
+  const progress = new ProgressText(!request.noProgress);
+  const pack = yield* whileChoosing(
+    ctx,
+    buildPack(ctx, graph, listing, request, plan, common, (text) => progress.write(text)),
+    request.sideBand,
+    progress,
+  );
+  yield* sendPack(ctx, pack, request.sideBand, progress.pending);
   yield FLUSH_PKT;
 }
 

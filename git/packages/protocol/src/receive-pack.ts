@@ -21,6 +21,7 @@ import {
 import type { IngestedPack, ReceiveUpdate } from "./backend";
 import {
   type Context,
+  KEEPALIVE,
   ProtocolError,
   lineOf,
   listRefs,
@@ -127,13 +128,6 @@ async function validate(
   }
   return null;
 }
-
-/**
- * An empty side-band packet on the data band (`0005\x01`): what git's
- * receive-pack sends for `receive.keepAlive`. The client adds nothing to the
- * report for it.
- */
-const KEEPALIVE = new Uint8Array([0x30, 0x30, 0x30, 0x35, 0x01]);
 
 /** Whether `promise` settles (either way) within `ms`. Never rejects. */
 async function settledWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {

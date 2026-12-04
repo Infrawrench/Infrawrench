@@ -13,6 +13,14 @@ import type { ReceiveHooks, RepositoryBackend, ServeLimits, ServeRequest } from 
 export const DEFAULT_AGENT = "infrawrench";
 
 /**
+ * An empty side-band packet on the data band (`0005\x01`): what git's
+ * receive-pack sends for `receive.keepAlive` and its upload-pack for
+ * `uploadpack.keepAlive`. The client adds nothing to the pack or the report
+ * for it; it only tells the proxies on the way that the connection is alive.
+ */
+export const KEEPALIVE = new Uint8Array([0x30, 0x30, 0x30, 0x35, 0x01]);
+
+/**
  * Something the client did that ends the conversation. The message is sent
  * to the client (`ERR <message>`), so it only ever describes the request.
  */

@@ -106,6 +106,37 @@ describeGit.each(transports)("clone and fetch over $name", ({ url, version }) =>
     expect(server.requests.some((request) => request.stats.packSource === "rebuilt")).toBe(true);
   });
 
+  it("says something while it chooses what to send, before the pack starts", async () => {
+    const { backend, source } = current;
+    backend.serveStoredPack = false;
+    // Every object read takes a while, as from a bucket: choosing them all takes many keepalive periods.
+    const slow = Object.create(backend) as RepositoryBackend;
+    slow.read = async (oid) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return backend.read(oid);
+    };
+    const server = await startServer(slow, { limits: { keepAliveMs: 20 } });
+    try {
+      const clone = join(tempDir("clone"), "clone");
+      const result = await git([...v, "clone", "--progress", url(server), clone], {
+        env: { GIT_TRACE_PACKET: "1" },
+      });
+      expect(result.status).toBe(0);
+      await git(["fsck", "--strict", "--full"], { cwd: clone });
+      expect(await allObjects(clone)).toBe(await allObjects(source));
+      // git traces a side-band packet by its band byte, `\1` alone being an empty data packet,
+      // and the pack's first packet by what it starts with.
+      const lines = result.stderr.split("\n");
+      const firstPack = lines.findIndex((line) => /< PACK/.test(line));
+      const keepalives = lines.filter((line, index) => index < firstPack && /< \\1$/.test(line));
+      expect(keepalives.length).toBeGreaterThanOrEqual(3);
+      expect(result.stderr).toContain("Enumerating objects");
+      expect(server.errors).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
   it("makes a shallow clone, deepens it and unshallows it", async () => {
     const { server, source, commits } = current;
     const clone = join(tempDir("shallow"), "clone");
