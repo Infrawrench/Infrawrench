@@ -1020,6 +1020,7 @@ export interface components {
             placement?: components["schemas"]["DE.Placement"];
         };
         "DE.CreateEndpointRequest": {
+            ipAllowlist?: components["schemas"]["DE.IPAllowlist"];
             name: string;
             /**
              * @default VISIBILITY_PRIVATE
@@ -1112,6 +1113,7 @@ export interface components {
             readonly endpointType: "ENDPOINT_TYPE_DEDICATED" | "ENDPOINT_TYPE_SERVERLESS" | "ENDPOINT_TYPE_RESERVED";
             etag: string;
             readonly id: string;
+            ipAllowlist?: components["schemas"]["DE.IPAllowlist"];
             name: string;
             readonly projectId: string;
             trafficSplit: components["schemas"]["DE.TrafficSplitEntry"][];
@@ -1164,6 +1166,7 @@ export interface components {
         };
         "DE.EndpointUpdate": {
             etag?: string;
+            ipAllowlist?: components["schemas"]["DE.IPAllowlist"];
             name?: string;
             trafficSplit?: components["schemas"]["DE.TrafficSplitEntry"][];
             /**
@@ -1198,6 +1201,9 @@ export interface components {
             /** @enum {string} */
             constraint?: "ENFORCEMENT_REQUIRED" | "ENFORCEMENT_PREFERRED";
             regions?: string[];
+        };
+        "DE.IPAllowlist": {
+            cidrs: string[];
         };
         "DE.LatencyMetrics": {
             itlP50Ms?: number;
