@@ -681,11 +681,13 @@ export interface components {
             teams?: components["schemas"]["AutomationSessionTeamsConfig"] | null;
         };
         "AutomationSessionSettings-Input": {
+            billing_tag_id?: string | null;
             devin_mode?: string | null;
             fallback_devin_mode?: ("normal" | "fast" | "lite" | "ultra" | "fusion" | "fast-ultra") | null;
             net_policy?: components["schemas"]["AutomationNetPolicy"] | null;
         };
         "AutomationSessionSettings-Output": {
+            billing_tag_id?: string | null;
             devin_mode?: string | null;
             fallback_devin_mode?: ("normal" | "fast" | "lite" | "ultra" | "fusion" | "fast-ultra") | null;
             net_policy?: components["schemas"]["AutomationNetPolicy"] | null;
