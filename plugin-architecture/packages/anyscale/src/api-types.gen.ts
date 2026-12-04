@@ -1225,7 +1225,6 @@ export interface components {
             priority?: number | null;
         };
         KubeRayWorkspaceDetails: {
-            claim_name?: string | null;
             cr_name?: string | null;
             kind?: string | null;
             namespace?: string | null;
