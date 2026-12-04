@@ -158,7 +158,7 @@ const ENDPOINT: RpEndpoint = {
   scaling: { type: "QUEUE_DELAY", queueDelay: 4 },
   dataCenterIds: ["US-KS-2"],
   networkVolumes: ["2q9m7x4c"],
-  mounts: { network: [{ volumeId: "2q9m7x4c" }], global: [] },
+  mounts: { network: [{ volumeId: "2q9m7x4c" }], global: [], external: [] },
   timeout: 300000,
   flashboot: "OFF",
   createdAt: "2026-06-01T12:00:00Z",
@@ -209,6 +209,7 @@ const CPU: RpCpuType = {
   group: "Gen 5",
   vcpu: { min: 2, max: 32 },
   ramGbPerVcpu: 2,
+  maxContainerDiskGbPerVcpu: 10,
   price: { securePerVcpu: 0.04, serverlessPerVcpu: 0.03 },
 };
 

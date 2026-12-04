@@ -427,6 +427,7 @@ export interface components {
             dataCenters?: components["schemas"]["DataCenterAvailability"][];
             group: string;
             id: string;
+            maxContainerDiskGbPerVcpu: number;
             name: string;
             price: {
                 /** Format: float */
@@ -482,7 +483,7 @@ export interface components {
             size: number;
             type?: components["schemas"]["VolumeType"];
         };
-        CreatePodRequest: components["schemas"]["ContainerConfig"] & {
+        CreatePodRequest: components["schemas"]["ContainerConfig"] & unknown & {
             /** @default SECURE */
             cloud?: components["schemas"]["Cloud"];
             cpu?: components["schemas"]["CreateCpuConfig"];
@@ -572,10 +573,12 @@ export interface components {
             volumeId: string;
         };
         EndpointMounts: {
+            external: components["schemas"]["EndpointMount"][];
             global: components["schemas"]["EndpointMount"][];
             network: components["schemas"]["EndpointMount"][];
         };
         EndpointMountsInput: {
+            external?: components["schemas"]["EndpointMount"][];
             global?: components["schemas"]["EndpointMount"][];
             network?: components["schemas"]["EndpointMount"][];
         };
@@ -595,6 +598,15 @@ export interface components {
             errors?: string[];
             status: number;
             title: string;
+        };
+        ExternalMount: {
+            path?: string;
+            volumeId: string;
+        };
+        ExternalMountPatch: {
+            path?: string;
+            remove?: boolean;
+            volumeId: string;
         };
         /** @enum {string} */
         FlashBoot: "OFF" | "FLASHBOOT" | "PRIORITY_FLASHBOOT";
@@ -704,6 +716,7 @@ export interface components {
             health: string;
         };
         Mounts: components["schemas"]["BaseMounts"] & {
+            external?: components["schemas"]["ExternalMount"][];
             global?: components["schemas"]["GlobalMount"][];
             network?: components["schemas"]["NetworkMount"][];
         };
@@ -743,7 +756,10 @@ export interface components {
             networkVolumeId?: string | null;
         };
         NetworkVolumeBillingRecord: components["schemas"]["BillingTimeRange"] & components["schemas"]["NetworkVolumeBillingAmounts"] & {
+            diskSpaceBilledGb: number;
             networkVolumeId: string;
+            /** Format: int64 */
+            timeBilledMs: number;
         };
         Paginated: {
             pagination: components["schemas"]["Pagination"];
@@ -809,10 +825,14 @@ export interface components {
             uniquePodCount: number;
         };
         PodBillingQuery: components["schemas"]["BillingQuery"] & {
+            gpuTypeId?: string | null;
             podId?: string | null;
         };
         PodBillingRecord: components["schemas"]["BillingTimeRange"] & components["schemas"]["PodBillingAmounts"] & {
+            diskSpaceBilledGb: number;
             podId: string;
+            /** Format: int64 */
+            timeBilledMs: number;
         };
         PodCluster: {
             id: string;
@@ -980,10 +1000,14 @@ export interface components {
             uniqueServerlessCount: number;
         };
         ServerlessBillingQuery: components["schemas"]["BillingQuery"] & {
+            gpuTypeId?: string | null;
             serverlessId?: string | null;
         };
         ServerlessBillingRecord: components["schemas"]["BillingTimeRange"] & components["schemas"]["ServerlessBillingAmounts"] & {
+            diskSpaceBilledGb: number;
             serverlessId: string;
+            /** Format: int64 */
+            timeBilledMs: number;
         };
         SshKeys: {
             keys: string[];
@@ -1040,6 +1064,7 @@ export interface components {
             size?: number;
         };
         UpdatePodMounts: {
+            external?: components["schemas"]["ExternalMountPatch"][];
             global?: components["schemas"]["GlobalMountPatch"][];
             network?: components["schemas"]["NetworkMountPatch"][];
             persistent?: components["schemas"]["PersistentMountPatch"];
@@ -1154,6 +1179,7 @@ export interface components {
     parameters: {
         BillingBucketSize: components["schemas"]["BillingBucketSize"];
         BillingEndTime: string;
+        BillingGpuTypeId: string;
         BillingLastN: number;
         BillingStartTime: string;
         CatalogIncludeParam: components["schemas"]["CatalogInclude"][];
@@ -1262,6 +1288,7 @@ export interface operations {
             query?: {
                 bucketSize?: components["parameters"]["BillingBucketSize"];
                 endTime?: components["parameters"]["BillingEndTime"];
+                gpuTypeId?: components["parameters"]["BillingGpuTypeId"];
                 lastN?: components["parameters"]["BillingLastN"];
                 podId?: string;
                 startTime?: components["parameters"]["BillingStartTime"];
@@ -1289,6 +1316,7 @@ export interface operations {
             query?: {
                 bucketSize?: components["parameters"]["BillingBucketSize"];
                 endTime?: components["parameters"]["BillingEndTime"];
+                gpuTypeId?: components["parameters"]["BillingGpuTypeId"];
                 lastN?: components["parameters"]["BillingLastN"];
                 serverlessId?: string;
                 startTime?: components["parameters"]["BillingStartTime"];
