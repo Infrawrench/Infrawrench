@@ -1549,10 +1549,10 @@ export interface components {
         };
         /** @enum {string} */
         BreakdownTypes: "none" | "voice" | "voice_multiplier" | "user" | "groups" | "api_keys" | "all_api_keys" | "product_type" | "model" | "resource" | "request_queue" | "region" | "subresource_id" | "reporting_workspace_id" | "has_api_key" | "request_source";
-        "BuiltInTools-Input": Shared_ec0dc24a;
-        "BuiltInTools-Output": Shared_182eff6d;
-        "BuiltInToolsWorkflowOverride-Input": Shared_ec0dc24a;
-        "BuiltInToolsWorkflowOverride-Output": Shared_182eff6d;
+        "BuiltInTools-Input": Shared_5cd54ba1;
+        "BuiltInTools-Output": Shared_40281099;
+        "BuiltInToolsWorkflowOverride-Input": Shared_5cd54ba1;
+        "BuiltInToolsWorkflowOverride-Output": Shared_40281099;
         CancelCalendarEventParams: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -1856,7 +1856,7 @@ export interface components {
          * @default unknown
          * @enum {string}
          */
-        ConversationInitiationSource: "unknown" | "android_sdk" | "node_js_sdk" | "react_native_sdk" | "react_sdk" | "js_sdk" | "python_sdk" | "widget" | "sip_trunk" | "twilio" | "exotel" | "genesys" | "avaya" | "audiocodes" | "swift_sdk" | "whatsapp" | "twilio_sms" | "flutter_sdk" | "unity_sdk" | "zendesk_integration" | "slack_integration" | "telegram_integration" | "intercom_integration" | "freshdesk_integration" | "plain_integration" | "salesforce_integration" | "template_preview" | "genesys_bot_connector" | "subagent_tool" | "agent_messages_api" | "websocket_api";
+        ConversationInitiationSource: "unknown" | "android_sdk" | "node_js_sdk" | "react_native_sdk" | "react_sdk" | "js_sdk" | "python_sdk" | "dotnet_sdk" | "go_sdk" | "java_sdk" | "php_sdk" | "ruby_sdk" | "rust_sdk" | "widget" | "sip_trunk" | "twilio" | "exotel" | "genesys" | "avaya" | "audiocodes" | "swift_sdk" | "whatsapp" | "twilio_sms" | "flutter_sdk" | "unity_sdk" | "zendesk_integration" | "slack_integration" | "telegram_integration" | "intercom_integration" | "freshdesk_integration" | "plain_integration" | "salesforce_integration" | "template_preview" | "genesys_bot_connector" | "subagent_tool" | "agent_messages_api" | "websocket_api";
         /** @enum {string} */
         ConversationProduct: "agents" | "speech_engine";
         ConversationSentimentAnalysis: {
@@ -2622,6 +2622,13 @@ export interface components {
              * @enum {string}
              */
             smb_tool_type: "get_client_orders";
+        };
+        GetConversationDetailsParams: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            smb_tool_type: "get_conversation_details";
         };
         GetConversationsPageResponseModel: {
             conversations: components["schemas"]["ConversationSummaryResponseModel"][];
@@ -4397,7 +4404,7 @@ export interface components {
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
             name: string;
-            params: components["schemas"]["SearchClientsParams"] | components["schemas"]["SendCustomEmailParams"] | components["schemas"]["ListClientsParams"] | components["schemas"]["GetClientByPhoneParams"] | components["schemas"]["CreateClientParams"] | components["schemas"]["UpdateClientParams"] | components["schemas"]["DeleteClientParams"] | components["schemas"]["ListStaffParams"] | components["schemas"]["CreateStaffParams"] | components["schemas"]["UpdateStaffParams"] | components["schemas"]["DeleteStaffParams"] | components["schemas"]["ListAssetsParams"] | components["schemas"]["CreateAssetParams"] | components["schemas"]["UpdateAssetParams"] | components["schemas"]["DeleteAssetParams"] | components["schemas"]["ListServicesParams"] | components["schemas"]["CreateServiceParams"] | components["schemas"]["UpdateServiceParams"] | components["schemas"]["DeleteServiceParams"] | components["schemas"]["ListProductsParams"] | components["schemas"]["CreateProductParams"] | components["schemas"]["UpdateProductParams"] | components["schemas"]["DeleteProductParams"] | components["schemas"]["CheckServiceAvailabilityParams"] | components["schemas"]["CreateClientAppointmentParams"] | components["schemas"]["GetClientAppointmentsParams"] | components["schemas"]["GetAppointmentByConfirmationNumberParams"] | components["schemas"]["CreateOrderParams"] | components["schemas"]["GetOrderByConfirmationNumberParams"] | components["schemas"]["GetClientOrdersParams"] | components["schemas"]["UpdateOrderParams"] | components["schemas"]["CancelOrderParams"] | components["schemas"]["ListGroupSessionsParams"] | components["schemas"]["ScheduleGroupSessionParams"] | components["schemas"]["RegisterForGroupSessionParams"] | components["schemas"]["CancelGroupSessionRegistrationParams"] | components["schemas"]["UpdateGroupSessionSeatsParams"] | components["schemas"]["CancelGroupSessionForAllParams"] | components["schemas"]["DeleteGroupSessionParams"] | components["schemas"]["ListCalendarEventsParams"] | components["schemas"]["UpdateCalendarEventParams"] | components["schemas"]["CancelCalendarEventParams"] | components["schemas"]["RestoreCalendarEventParams"] | components["schemas"]["DeleteCalendarEventParams"] | components["schemas"]["ListCustomerFacingAgentsParams"] | components["schemas"]["GetAgentConfigParams"] | components["schemas"]["ListAgentRulesParams"] | components["schemas"]["CreateAgentRuleParams"] | components["schemas"]["UpdateAgentRuleParams"] | components["schemas"]["DeleteAgentRuleParams"] | components["schemas"]["ListTransferRulesParams"] | components["schemas"]["CreateTransferRuleParams"] | components["schemas"]["UpdateTransferRuleParams"] | components["schemas"]["DeleteTransferRuleParams"] | components["schemas"]["ListAgentProceduresParams"] | components["schemas"]["ListAgentReferencesParams"] | components["schemas"]["CreateAgentProcedureParams"] | components["schemas"]["UpdateAgentProcedureParams"] | components["schemas"]["DeleteAgentProcedureParams"] | components["schemas"]["ListHolidaysParams"] | components["schemas"]["CreateHolidayParams"] | components["schemas"]["UpdateHolidayParams"] | components["schemas"]["DeleteHolidayParams"] | components["schemas"]["GetScheduleParams"] | components["schemas"]["SubmitBusinessInfoParams"] | components["schemas"]["UpdateBusinessInfoParams"] | components["schemas"]["UpdateAgentConfigParams"] | components["schemas"]["GetAnalyticsSummaryParams"] | components["schemas"]["GetWorkspacePlanParams"] | components["schemas"]["GetBookingPageSettingsParams"] | components["schemas"]["UpdateBookingPageSettingsParams"] | components["schemas"]["UpdateBookingPageAppearanceParams"] | components["schemas"]["GetBookingSlugStatusParams"] | components["schemas"]["ConfirmChangeParams"] | components["schemas"]["SetBookingSlugParams"] | components["schemas"]["ListClientInteractionsParams"] | components["schemas"]["CreateClientInteractionParams"] | components["schemas"]["DeleteClientInteractionParams"] | components["schemas"]["ListLocationsParams"] | components["schemas"]["CreateLocationParams"] | components["schemas"]["UpdateLocationParams"] | components["schemas"]["DeleteLocationParams"] | components["schemas"]["LeaveMessageParams"] | components["schemas"]["CreateServiceQuoteRequestParams"] | components["schemas"]["CreateProductQuoteRequestParams"] | components["schemas"]["ReportKnowledgeGapParams"] | components["schemas"]["OptInSmsReminderParams"] | components["schemas"]["OptOutSmsReminderParams"] | components["schemas"]["TriggerUserVerificationParams"] | components["schemas"]["ValidateUserVerificationCodeParams"] | components["schemas"]["OwnerListStaffParams"] | components["schemas"]["OwnerListAssetsParams"] | components["schemas"]["OwnerListLocationsParams"] | components["schemas"]["OwnerListServicesParams"] | components["schemas"]["OwnerListProductsParams"] | components["schemas"]["OwnerGetClientAppointmentsParams"];
+            params: components["schemas"]["SearchClientsParams"] | components["schemas"]["SendCustomEmailParams"] | components["schemas"]["ListClientsParams"] | components["schemas"]["GetClientByPhoneParams"] | components["schemas"]["CreateClientParams"] | components["schemas"]["UpdateClientParams"] | components["schemas"]["DeleteClientParams"] | components["schemas"]["ListStaffParams"] | components["schemas"]["CreateStaffParams"] | components["schemas"]["UpdateStaffParams"] | components["schemas"]["DeleteStaffParams"] | components["schemas"]["ListAssetsParams"] | components["schemas"]["CreateAssetParams"] | components["schemas"]["UpdateAssetParams"] | components["schemas"]["DeleteAssetParams"] | components["schemas"]["ListServicesParams"] | components["schemas"]["CreateServiceParams"] | components["schemas"]["UpdateServiceParams"] | components["schemas"]["DeleteServiceParams"] | components["schemas"]["ListProductsParams"] | components["schemas"]["CreateProductParams"] | components["schemas"]["UpdateProductParams"] | components["schemas"]["DeleteProductParams"] | components["schemas"]["CheckServiceAvailabilityParams"] | components["schemas"]["CreateClientAppointmentParams"] | components["schemas"]["GetClientAppointmentsParams"] | components["schemas"]["GetAppointmentByConfirmationNumberParams"] | components["schemas"]["CreateOrderParams"] | components["schemas"]["GetOrderByConfirmationNumberParams"] | components["schemas"]["GetClientOrdersParams"] | components["schemas"]["UpdateOrderParams"] | components["schemas"]["CancelOrderParams"] | components["schemas"]["ListGroupSessionsParams"] | components["schemas"]["ScheduleGroupSessionParams"] | components["schemas"]["RegisterForGroupSessionParams"] | components["schemas"]["CancelGroupSessionRegistrationParams"] | components["schemas"]["UpdateGroupSessionSeatsParams"] | components["schemas"]["CancelGroupSessionForAllParams"] | components["schemas"]["DeleteGroupSessionParams"] | components["schemas"]["ListCalendarEventsParams"] | components["schemas"]["UpdateCalendarEventParams"] | components["schemas"]["CancelCalendarEventParams"] | components["schemas"]["RestoreCalendarEventParams"] | components["schemas"]["DeleteCalendarEventParams"] | components["schemas"]["ListCustomerFacingAgentsParams"] | components["schemas"]["GetAgentConfigParams"] | components["schemas"]["ListAgentRulesParams"] | components["schemas"]["CreateAgentRuleParams"] | components["schemas"]["UpdateAgentRuleParams"] | components["schemas"]["DeleteAgentRuleParams"] | components["schemas"]["ListTransferRulesParams"] | components["schemas"]["CreateTransferRuleParams"] | components["schemas"]["UpdateTransferRuleParams"] | components["schemas"]["DeleteTransferRuleParams"] | components["schemas"]["ListAgentProceduresParams"] | components["schemas"]["ListAgentReferencesParams"] | components["schemas"]["GetConversationDetailsParams"] | components["schemas"]["CreateAgentProcedureParams"] | components["schemas"]["UpdateAgentProcedureParams"] | components["schemas"]["DeleteAgentProcedureParams"] | components["schemas"]["ListHolidaysParams"] | components["schemas"]["CreateHolidayParams"] | components["schemas"]["UpdateHolidayParams"] | components["schemas"]["DeleteHolidayParams"] | components["schemas"]["GetScheduleParams"] | components["schemas"]["SubmitBusinessInfoParams"] | components["schemas"]["UpdateBusinessInfoParams"] | components["schemas"]["UpdateAgentConfigParams"] | components["schemas"]["GetAnalyticsSummaryParams"] | components["schemas"]["GetWorkspacePlanParams"] | components["schemas"]["GetBookingPageSettingsParams"] | components["schemas"]["UpdateBookingPageSettingsParams"] | components["schemas"]["UpdateBookingPageAppearanceParams"] | components["schemas"]["GetBookingSlugStatusParams"] | components["schemas"]["ConfirmChangeParams"] | components["schemas"]["SetBookingSlugParams"] | components["schemas"]["ListClientInteractionsParams"] | components["schemas"]["CreateClientInteractionParams"] | components["schemas"]["DeleteClientInteractionParams"] | components["schemas"]["ListLocationsParams"] | components["schemas"]["CreateLocationParams"] | components["schemas"]["UpdateLocationParams"] | components["schemas"]["DeleteLocationParams"] | components["schemas"]["LeaveMessageParams"] | components["schemas"]["CreateServiceQuoteRequestParams"] | components["schemas"]["CreateProductQuoteRequestParams"] | components["schemas"]["ReportKnowledgeGapParams"] | components["schemas"]["OptInSmsReminderParams"] | components["schemas"]["OptOutSmsReminderParams"] | components["schemas"]["TriggerUserVerificationParams"] | components["schemas"]["ValidateUserVerificationCodeParams"] | components["schemas"]["OwnerListStaffParams"] | components["schemas"]["OwnerListAssetsParams"] | components["schemas"]["OwnerListLocationsParams"] | components["schemas"]["OwnerListServicesParams"] | components["schemas"]["OwnerListProductsParams"] | components["schemas"]["OwnerGetClientAppointmentsParams"];
             /** @default auto */
             pre_tool_speech?: components["schemas"]["PreToolSpeechMode"];
             /** @default 20 */
@@ -4664,7 +4671,7 @@ export interface components {
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
             name: string;
-            params: components["schemas"]["EndCallToolConfig"] | components["schemas"]["LanguageDetectionToolConfig"] | components["schemas"]["TransferToAgentToolConfig-Input"] | components["schemas"]["TransferToNumberToolConfig-Input"] | components["schemas"]["SkipTurnToolConfig"] | components["schemas"]["PlayDTMFToolConfig"] | components["schemas"]["VoicemailDetectionToolConfig"] | components["schemas"]["KnowledgeBaseRagToolConfig"] | components["schemas"]["KnowledgeBaseToolConfig"] | components["schemas"]["StartProcedureToolConfig"] | components["schemas"]["EndProcedureToolConfig"];
+            params: components["schemas"]["EndCallToolConfig"] | components["schemas"]["LanguageDetectionToolConfig"] | components["schemas"]["TransferToAgentToolConfig-Input"] | components["schemas"]["TransferToNumberToolConfig-Input"] | components["schemas"]["SkipTurnToolConfig"] | components["schemas"]["PlayDTMFToolConfig"] | components["schemas"]["VoicemailDetectionToolConfig"] | components["schemas"]["UpdateStateToolConfig-Input"] | components["schemas"]["KnowledgeBaseRagToolConfig"] | components["schemas"]["KnowledgeBaseToolConfig"] | components["schemas"]["StartProcedureToolConfig"] | components["schemas"]["EndProcedureToolConfig"];
             /** @default auto */
             pre_tool_speech?: components["schemas"]["PreToolSpeechMode"];
             /** @default 20 */
@@ -4697,7 +4704,7 @@ export interface components {
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
             name: string;
-            params: components["schemas"]["EndCallToolConfig"] | components["schemas"]["LanguageDetectionToolConfig"] | components["schemas"]["TransferToAgentToolConfig-Output"] | components["schemas"]["TransferToNumberToolConfig-Output"] | components["schemas"]["SkipTurnToolConfig"] | components["schemas"]["PlayDTMFToolConfig"] | components["schemas"]["VoicemailDetectionToolConfig"] | components["schemas"]["KnowledgeBaseRagToolConfig"] | components["schemas"]["KnowledgeBaseToolConfig"] | components["schemas"]["StartProcedureToolConfig"] | components["schemas"]["EndProcedureToolConfig"];
+            params: components["schemas"]["EndCallToolConfig"] | components["schemas"]["LanguageDetectionToolConfig"] | components["schemas"]["TransferToAgentToolConfig-Output"] | components["schemas"]["TransferToNumberToolConfig-Output"] | components["schemas"]["SkipTurnToolConfig"] | components["schemas"]["PlayDTMFToolConfig"] | components["schemas"]["VoicemailDetectionToolConfig"] | components["schemas"]["UpdateStateToolConfig-Output"] | components["schemas"]["KnowledgeBaseRagToolConfig"] | components["schemas"]["KnowledgeBaseToolConfig"] | components["schemas"]["StartProcedureToolConfig"] | components["schemas"]["EndProcedureToolConfig"];
             /** @default auto */
             pre_tool_speech?: components["schemas"]["PreToolSpeechMode"];
             /** @default 20 */
@@ -4833,7 +4840,7 @@ export interface components {
             clone_strength?: number;
             /** @default true */
             enable_phoneme_tags?: boolean;
-            /** @default true */
+            /** @default false */
             expressive_mode?: boolean;
             model_id?: string;
             /**
@@ -4863,7 +4870,7 @@ export interface components {
             clone_strength?: number;
             /** @default true */
             enable_phoneme_tags?: boolean;
-            /** @default true */
+            /** @default false */
             expressive_mode?: boolean;
             /** @default eleven_v4_turbo */
             model_id?: components["schemas"]["TTSConversationalModel"];
@@ -5226,6 +5233,22 @@ export interface components {
              * @enum {string}
              */
             smb_tool_type: "update_staff";
+        };
+        "UpdateStateToolConfig-Input": {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            system_tool_type: "update_state";
+            updates: components["schemas"]["StateUpdate-Input"][];
+        };
+        "UpdateStateToolConfig-Output": {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            system_tool_type: "update_state";
+            updates: components["schemas"]["StateUpdate-Output"][];
         };
         UpdateTransferRuleParams: {
             /** @default false */
@@ -5630,6 +5653,12 @@ export interface components {
             compact_sheet_radius?: number | null;
             dropdown_sheet_radius?: number | null;
             input_radius?: number | null;
+            launcher_base?: string | null;
+            launcher_base_active?: string | null;
+            launcher_base_border?: string | null;
+            launcher_base_hover?: string | null;
+            launcher_base_primary?: string | null;
+            launcher_base_subtle?: string | null;
             overlay_padding?: number | null;
             sheet_radius?: number | null;
         };
@@ -6886,15 +6915,6 @@ type Shared_1177e83d = {
     source_attribution?: boolean | null;
     text_only?: boolean | null;
 };
-type Shared_182eff6d = {
-    end_call?: components["schemas"]["SystemToolConfig-Output"] | null;
-    language_detection?: components["schemas"]["SystemToolConfig-Output"] | null;
-    play_keypad_touch_tone?: components["schemas"]["SystemToolConfig-Output"] | null;
-    skip_turn?: components["schemas"]["SystemToolConfig-Output"] | null;
-    transfer_to_agent?: components["schemas"]["SystemToolConfig-Output"] | null;
-    transfer_to_number?: components["schemas"]["SystemToolConfig-Output"] | null;
-    voicemail_detection?: components["schemas"]["SystemToolConfig-Output"] | null;
-};
 type Shared_1d16de7b = {
     knowledge_base?: components["schemas"]["KnowledgeBaseLocator"][] | null;
     llm?: components["schemas"]["LLM"] | null;
@@ -6927,6 +6947,26 @@ type Shared_2d2add3a = {
     /** @default false */
     preserve_voice_settings?: boolean;
     transfer_message?: string | null;
+};
+type Shared_40281099 = {
+    end_call?: components["schemas"]["SystemToolConfig-Output"] | null;
+    language_detection?: components["schemas"]["SystemToolConfig-Output"] | null;
+    play_keypad_touch_tone?: components["schemas"]["SystemToolConfig-Output"] | null;
+    skip_turn?: components["schemas"]["SystemToolConfig-Output"] | null;
+    transfer_to_agent?: components["schemas"]["SystemToolConfig-Output"] | null;
+    transfer_to_number?: components["schemas"]["SystemToolConfig-Output"] | null;
+    update_state?: components["schemas"]["SystemToolConfig-Output"] | null;
+    voicemail_detection?: components["schemas"]["SystemToolConfig-Output"] | null;
+};
+type Shared_5cd54ba1 = {
+    end_call?: components["schemas"]["SystemToolConfig-Input"] | null;
+    language_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
+    play_keypad_touch_tone?: components["schemas"]["SystemToolConfig-Input"] | null;
+    skip_turn?: components["schemas"]["SystemToolConfig-Input"] | null;
+    transfer_to_agent?: components["schemas"]["SystemToolConfig-Input"] | null;
+    transfer_to_number?: components["schemas"]["SystemToolConfig-Input"] | null;
+    update_state?: components["schemas"]["SystemToolConfig-Input"] | null;
+    voicemail_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
 };
 type Shared_5ec3a305 = {
     action_text?: string | null;
@@ -7050,15 +7090,6 @@ type Shared_80e4f007 = {
 };
 type Shared_9fbc5792 = components["schemas"]["WebhookToolConfig-Input"] | components["schemas"]["ClientToolConfig-Input"] | components["schemas"]["SystemToolConfig-Input"] | components["schemas"]["MCPToolConfig-Input"] | components["schemas"]["ApiIntegrationWebhookToolConfig-Input"] | components["schemas"]["SMBToolConfig"];
 type Shared_b9492024 = components["schemas"]["WebhookToolConfig-Output"] | components["schemas"]["ClientToolConfig-Output"] | components["schemas"]["SystemToolConfig-Output"] | components["schemas"]["MCPToolConfig-Output"] | components["schemas"]["ApiIntegrationWebhookToolConfig-Output"] | components["schemas"]["SMBToolConfig"];
-type Shared_ec0dc24a = {
-    end_call?: components["schemas"]["SystemToolConfig-Input"] | null;
-    language_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
-    play_keypad_touch_tone?: components["schemas"]["SystemToolConfig-Input"] | null;
-    skip_turn?: components["schemas"]["SystemToolConfig-Input"] | null;
-    transfer_to_agent?: components["schemas"]["SystemToolConfig-Input"] | null;
-    transfer_to_number?: components["schemas"]["SystemToolConfig-Input"] | null;
-    voicemail_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
-};
 type Shared_f139dc22 = {
     embedding_model?: components["schemas"]["EmbeddingModelEnum"] | null;
     enabled?: boolean | null;

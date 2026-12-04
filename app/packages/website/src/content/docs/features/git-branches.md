@@ -94,7 +94,7 @@ The **Branches** tab lists the pages of the repository, open, merged and closed,
 
 <insert [A repository's Branches tab on git.infrawrench.com: the top bar reading "acme / infra" with a lock and Branches current, the open, merged and closed filter, two one-line rows of open branches with their state icons, and one row marked "from fork"] here>
 
-A branch's page is at its name: `git.infrawrench.com/acme/infra/branches/feature/rate-limits`. From the top it shows the title, what the branch needs next, the ask it was started from, its versions (one for each push), the notes on the picked version, and its changed files with a tree of them beside. Findings, the merge box and the conversation follow, with the agent, instructions, reviewers and labels beside them. The page has three tabs:
+A branch's page is at its name: `git.infrawrench.com/acme/infra/branches/feature/rate-limits`. From the top it shows the title, what the branch needs next, the ask it was started from, what has to be done by hand before merging, its versions (one for each push), the notes on the picked version, and its changed files with a tree of them beside. Findings, the merge box and the conversation follow, with the agent, instructions, reviewers and labels beside them. The page has three tabs:
 
 | Tab         | What it shows                                                           |
 | ----------- | ----------------------------------------------------------------------- |
@@ -105,6 +105,18 @@ A branch's page is at its name: `git.infrawrench.com/acme/infra/branches/feature
 <insert [A branch's page on git.infrawrench.com: the title and the line under it with the branch and its base, the version strip with three versions, the notes with "Doubts and decisions" first, the list of files all closed with the file tree beside it, and below it the merge box showing "1 of 1 required approval" and "No conflicts with main"] here>
 
 Each push to the branch makes a new version and updates the page: its commits, its diff and whether it still merges cleanly. The diff can show the whole change, what one version changed, or everything since the version you last marked as reviewed.
+
+### Before merging
+
+Some changes need a person to do something the branch cannot do by itself: run a database migration, set an environment variable or a secret, apply Terraform that CI does not apply, turn on a flag. Those are the branch's **deployment steps**, listed under the ask in a **Before merging** checklist, above the versions and the code, so they are read before anything else.
+
+- **The agent writes them.** An agent working on the branch adds them through the MCP server (`add_deploy_steps`) or the API, one step for each thing to do, in order. It can reword or remove the steps an agent wrote, but never tick one off.
+- **You tick them off.** Anyone who can write to the repository ticks a step off when it is done, and can add, edit or remove steps too. Editing a step that was ticked off unticks it, since it now asks for something else.
+- **They do not block the merge.** The merge box says how many steps are not done yet; merging is still your call, since some steps are done as or after the branch is merged.
+
+A step belongs to the page, not to one version: it stays through later pushes until someone removes it. Steps are masked like the rest of an agent's record, so a secret's value never shows in one.
+
+<insert [The top of a branch page: the ask, then a "Before merging" box with "1 of 2 done", the first step ticked and struck through with "done by mara", the second unticked, each marked with the agent that added it, and an "Add a step" link under them] here>
 
 ### Notes before the code
 
@@ -229,7 +241,7 @@ The names are CI's own: a reviewer that reports through the API cannot call itse
 
 ### Merge
 
-The merge box lists what stands in the way: missing approvals, failing required checks, conflicts with the base branch, open must-fix findings. When the base has moved on, **Update branch** brings it into the branch.
+The merge box lists what stands in the way: missing approvals, failing required checks, conflicts with the base branch, open must-fix findings. It also says how many [deployment steps](#before-merging) are not done yet, without holding the merge on them. When the base has moved on, **Update branch** brings it into the branch.
 
 | Method           | What lands on the base branch                                           |
 | ---------------- | ----------------------------------------------------------------------- |
@@ -298,6 +310,7 @@ A repository's **Cryptography** tab is an inventory of the public-key cryptograp
 
 - A push to the default branch scans it again, reading only the files that changed. Anyone with write access can press **Scan now**.
 - The page says what a scan left out: the limits it reached and how many files it did not read, by reason (too large, binary, generated, lockfiles, dependency directories).
+- The list starts without uses in test files: under a test or fixture directory (`__tests__`, `test`, `spec`, `testdata`, `fixtures`, ...) or named as a test (`auth.test.ts`, `keys_test.go`, `test_keys.py`, `KeysTest.java`). Test keys and algorithms are there on purpose. **Show tests** lists them. They are still scanned, and the counts and the CBOM still include them.
 - **Dismiss** sets a use aside with a reason, and **Restore** brings it back. A dismissal is remembered when the code moves or the branch is scanned again. Both need write access.
 - **CBOM** downloads the inventory as a [CycloneDX](https://cyclonedx.org/capabilities/cbom/) 1.7 cryptography bill of materials. It holds algorithms, sizes and places, and no key.
 - Anyone who can read the repository can read its inventory. For a private repository, nobody else can tell that it has one.

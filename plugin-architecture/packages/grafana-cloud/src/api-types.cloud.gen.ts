@@ -703,6 +703,7 @@ export interface components {
             wpPlan: string;
         };
         FormattedApiStackRegion: {
+            acceptingNewStacks: boolean;
             createdAt: string;
             description: string;
             id: number;
@@ -716,6 +717,7 @@ export interface components {
             updatedAt: string | null;
             visibility: string;
         } | {
+            acceptingNewStacks: boolean;
             agentO11YUrl: string;
             agmClusterId: number;
             agmClusterName: string;

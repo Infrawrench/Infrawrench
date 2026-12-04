@@ -400,6 +400,38 @@ export const gitInstructions = pgTable(
 );
 
 /**
+ * What a person has to do by hand before a branch is merged (run a
+ * migration, set a variable, apply a plan), written by the agent that wrote
+ * the branch or by a person, and ticked off by a person. Shown at the top of
+ * the branch page. Not tied to a version: a step stands until somebody
+ * removes it. Masked before it is stored, like a trace entry.
+ */
+export const gitDeploySteps = pgTable(
+  "git_deploy_steps",
+  {
+    id: text("id").primaryKey(),
+    repositoryId: text("repository_id")
+      .notNull()
+      .references(() => gitRepositories.id, { onDelete: "cascade" }),
+    pullRequestId: text("pull_request_id")
+      .notNull()
+      .references(() => gitPullRequests.issueId, { onDelete: "cascade" }),
+    /** Markdown. */
+    body: text("body").notNull(),
+    /** The person whose credential wrote it. Null for an agent's token. */
+    authorUserId: text("author_user_id").references(() => users.id, { onDelete: "set null" }),
+    agent: jsonb("agent").$type<GitAgentIdentity>(),
+    doneByUserId: text("done_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    doneAt: timestamp("done_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    pullIdx: index("git_deploy_steps_pull_idx").on(t.pullRequestId, t.createdAt),
+  }),
+);
+
+/**
  * A person's connection to a T3 Code environment, where the forge is an
  * OAuth client of that environment's MCP server. The client secret, the
  * tokens and the PKCE verifier of a sign-in in progress are one JSON object

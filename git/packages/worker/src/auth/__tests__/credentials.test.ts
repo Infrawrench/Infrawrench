@@ -535,6 +535,9 @@ describe("authenticateRequest before any credential is looked up", () => {
       "/api/repos/acme/infra/branches/work%2Fa",
       // Asking that its draft be marked ready once its checks pass.
       "/api/repos/acme/infra/branches/work%2Fa/ready-when-checks-pass",
+      // What has to be done by hand before merging, and each step of it.
+      "/api/repos/acme/infra/branches/work%2Fa/deploy-steps",
+      "/api/repos/acme/infra/branches/work%2Fa/deploy-steps/s_1",
     ]) {
       expect(apiAcceptsAgentTokens(path), path).toBe(true);
     }
@@ -547,6 +550,7 @@ describe("authenticateRequest before any credential is looked up", () => {
       "/api/repos/acme/infra/branches/work%2Fa/merge",
       "/api/repos/acme/infra/branches/work%2Fa/draft",
       "/api/repos/acme/infra/branches/work%2Fa/versions",
+      "/api/repos/acme/infra/branches/work%2Fa/deploy-steps/s_1/more",
       "/api/repos/acme/infra/branches",
       "/api/repos/acme/infra",
       "/api/session",
@@ -657,6 +661,8 @@ describe("authenticateRequest before any credential is looked up", () => {
     expect(apiAcceptsRefTokens("/api/repos/acme/infra/branches/work%2Fa/findings")).toBe(false);
     // The key is one segment: a path that spreads it over several is no instructions path.
     expect(apiAcceptsRefTokens("/api/repos/acme/infra/branches/work/a/instructions")).toBe(false);
+    // An app agent session's token is not the marker token: no deployment steps.
+    expect(apiAcceptsRefTokens("/api/repos/acme/infra/branches/work%2Fa/deploy-steps")).toBe(false);
     expect(apiAcceptsRefTokens("/api/repos/acme/infra/branches")).toBe(false);
     expect(apiAcceptsRefTokens("/api/repos/acme/infra/ci/runs")).toBe(false);
   });

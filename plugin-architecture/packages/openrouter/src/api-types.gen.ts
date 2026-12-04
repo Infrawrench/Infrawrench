@@ -3,12 +3,7 @@
 /* eslint-disable */
 export interface paths {
     "/activity": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["getUserActivity"];
         put?: never;
         post?: never;
@@ -19,12 +14,7 @@ export interface paths {
         trace?: never;
     };
     "/analytics/query": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get?: never;
         put?: never;
         post: operations["queryAnalytics"];
@@ -35,12 +25,7 @@ export interface paths {
         trace?: never;
     };
     "/audio/speech": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get?: never;
         put?: never;
         post: operations["createAudioSpeech"];
@@ -51,12 +36,7 @@ export interface paths {
         trace?: never;
     };
     "/audio/transcriptions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get?: never;
         put?: never;
         post: operations["createAudioTranscriptions"];
@@ -67,12 +47,7 @@ export interface paths {
         trace?: never;
     };
     "/byok": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["listBYOKKeys"];
         put?: never;
         post: operations["createBYOKKey"];
@@ -83,12 +58,7 @@ export interface paths {
         trace?: never;
     };
     "/byok/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["getBYOKKey"];
         put?: never;
         post?: never;
@@ -99,12 +69,7 @@ export interface paths {
         trace?: never;
     };
     "/credits": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["getCredits"];
         put?: never;
         post?: never;
@@ -115,12 +80,7 @@ export interface paths {
         trace?: never;
     };
     "/guardrails": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["listGuardrails"];
         put?: never;
         post: operations["createGuardrail"];
@@ -131,12 +91,7 @@ export interface paths {
         trace?: never;
     };
     "/guardrails/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["getGuardrail"];
         put?: never;
         post?: never;
@@ -147,12 +102,7 @@ export interface paths {
         trace?: never;
     };
     "/guardrails/{id}/assignments/keys": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["listGuardrailKeyAssignments"];
         put?: never;
         post: operations["bulkAssignKeysToGuardrail"];
@@ -163,12 +113,7 @@ export interface paths {
         trace?: never;
     };
     "/keys": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["list"];
         put?: never;
         post: operations["createKeys"];
@@ -179,12 +124,7 @@ export interface paths {
         trace?: never;
     };
     "/keys/{hash}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["getKey"];
         put?: never;
         post?: never;
@@ -195,12 +135,7 @@ export interface paths {
         trace?: never;
     };
     "/models": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["getModels"];
         put?: never;
         post?: never;
@@ -211,12 +146,7 @@ export interface paths {
         trace?: never;
     };
     "/models/{author}/{slug}/endpoints": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["listEndpoints"];
         put?: never;
         post?: never;
@@ -227,12 +157,7 @@ export interface paths {
         trace?: never;
     };
     "/providers": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["listProviders"];
         put?: never;
         post?: never;
@@ -243,12 +168,7 @@ export interface paths {
         trace?: never;
     };
     "/workspaces": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["listWorkspaces"];
         put?: never;
         post: operations["createWorkspace"];
@@ -259,12 +179,7 @@ export interface paths {
         trace?: never;
     };
     "/workspaces/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["getWorkspace"];
         put?: never;
         post?: never;
@@ -275,12 +190,7 @@ export interface paths {
         trace?: never;
     };
     "/workspaces/{id}/members": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["listWorkspaceMembers"];
         put?: never;
         post?: never;
@@ -291,12 +201,7 @@ export interface paths {
         trace?: never;
     };
     "/workspaces/{workspace_ref}/budgets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get: operations["listWorkspaceBudgets"];
         put?: never;
         post?: never;
@@ -307,12 +212,7 @@ export interface paths {
         trace?: never;
     };
     "/workspaces/{workspace_ref}/budgets/{interval}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         get?: never;
         put: operations["upsertWorkspaceBudget"];
         post?: never;
@@ -437,7 +337,7 @@ export interface components {
             workspace_id: string | null;
         };
         /** @enum {string} */
-        BYOKProviderSlug: BYOKProviderSlug_1254e9ed;
+        BYOKProviderSlug: BYOKProviderSlug_ac4af679;
         ClassifierFiltersFilter: components["schemas"]["ClassifierScalarFilter"] | components["schemas"]["ClassifierSetFilter"];
         ClassifierScalarFilter: {
             field: string;
@@ -584,16 +484,16 @@ export interface components {
         };
         DefaultParameters: {
             /** Format: double */
-            frequency_penalty?: number | null;
+            frequency_penalty?: ((number | null) | null) | null;
             /** Format: double */
-            presence_penalty?: number | null;
+            presence_penalty?: ((number | null) | null) | null;
             /** Format: double */
-            repetition_penalty?: number | null;
+            repetition_penalty?: ((number | null) | null) | null;
             /** Format: double */
-            temperature?: number | null;
+            temperature?: ((number | null) | null) | null;
             top_k?: number | null;
             /** Format: double */
-            top_p?: number | null;
+            top_p?: ((number | null) | null) | null;
         } | null;
         DeleteBYOKKeyResponse: {
             /** @constant */
@@ -799,6 +699,7 @@ export interface components {
             expiration_date?: string | null;
             hugging_face_id?: string | null;
             id: string;
+            is_open_weight?: boolean;
             knowledge_cutoff?: string | null;
             links: components["schemas"]["ModelLinks"];
             name: string;
@@ -904,6 +805,7 @@ export interface components {
             p99: number;
         } | null;
         PerfLast30mByWorkload: {
+            "3d_generation"?: components["schemas"]["ThreeDGeneration"];
             decisions?: components["schemas"]["Decisions"];
             embeddings?: components["schemas"]["Embeddings"];
             extractions?: components["schemas"]["Extractions"];
@@ -939,7 +841,7 @@ export interface components {
         /** @enum {string} */
         PromptInjectionScanScope: "user_only" | "all_messages";
         /** @enum {string} */
-        ProviderName: "Modal" | "AkashML" | "AI21" | "AionLabs" | "Alibaba" | "Ambient" | "Ant Digital" | "Baidu" | "Amazon Bedrock" | "Amazon Nova" | "Anthropic" | "Arcee AI" | "AssemblyAI" | "AtlasCloud" | "Avian" | "Azure" | "BaseTen" | "BytePlus" | "Black Forest Labs" | "Cerebras" | "Chutes" | "Cirrascale" | "Claude Platform on AWS" | "Clarifai" | "Cloudflare" | "Cohere" | "CoreWeave" | "Cosine" | "Crucible" | "Crusoe" | "Darkbloom" | "Databricks" | "Decart" | "Deepgram" | "DeepInfra" | "DeepSeek" | "DekaLLM" | "DigitalOcean" | "Doubleword" | "ElevenLabs" | "Featherless" | "Fireworks" | "Fish Audio" | "Friendli" | "GMICloud" | "Google" | "Google AI Studio" | "Groq" | "HeyGen" | "Inception" | "Inceptron" | "InferenceNet" | "Ionstream" | "Infermatic" | "Io Net" | "Inferact vLLM" | "Inflection" | "KT" | "Liquid" | "Makora" | "Mara" | "Mancer 2" | "Meta" | "Minimax" | "ModelRun" | "Mistral" | "Modular" | "Moonshot AI" | "Morph" | "VoyageAI by MongoDB" | "TypeSafe" | "Near AI" | "Nebius" | "Nex AGI" | "NextBit" | "Novita" | "Nvidia" | "Ollama" | "OpenAI" | "OpenInference" | "Parallel" | "Parasail" | "ParetoAlpha" | "Pareto Inference" | "Particle AI" | "Pearl Research" | "Poolside" | "PrimaLabs" | "PrimeIntellect" | "Perceptron" | "Perplexity" | "Phala" | "Recraft" | "Recursive" | "Reka" | "Relace" | "Respan" | "River" | "Sail Research" | "Sakana AI" | "SambaNova" | "ScaleDown" | "Seed" | "SiliconFlow" | "Sourceful" | "Speechify" | "StepFun" | "Stealth" | "StreamLake" | "Switchpoint" | "Tencent" | "Tenstorrent" | "Thinking Machines" | "Together" | "Unbiased" | "Upstage" | "Venice" | "Wafer" | "WandB" | "Quiver" | "Krea" | "Runway" | "Xiaomi" | "xAI" | "Z.AI" | "FakeProvider";
+        ProviderName: "Modal" | "AkashML" | "AI21" | "AionLabs" | "Alibaba" | "Ambient" | "Ant Digital" | "Baidu" | "Amazon Bedrock" | "Amazon Nova" | "Anthropic" | "Arcee AI" | "AssemblyAI" | "AtlasCloud" | "Avian" | "Azure" | "BaseTen" | "BytePlus" | "Black Forest Labs" | "Celeris" | "Cerebras" | "Chutes" | "Cirrascale" | "Claude Platform on AWS" | "Clarifai" | "Cloudflare" | "Cohere" | "CoreWeave" | "Cosine" | "Crucible" | "Crusoe" | "Darkbloom" | "Databricks" | "Decart" | "Deepgram" | "DeepInfra" | "DeepSeek" | "DekaLLM" | "DigitalOcean" | "Doubleword" | "ElevenLabs" | "Featherless" | "Fireworks" | "Fish Audio" | "Friendli" | "GMICloud" | "Google" | "Google AI Studio" | "Groq" | "HeyGen" | "Inception" | "Inceptron" | "InferenceNet" | "Ionstream" | "Infermatic" | "Io Net" | "Inferact vLLM" | "Inflection" | "KT" | "LangChain" | "Liquid" | "Makora" | "Mara" | "Mancer 2" | "Meta" | "Minimax" | "ModelRun" | "Mistral" | "Modular" | "Moonshot AI" | "Morph" | "VoyageAI by MongoDB" | "TypeSafe" | "Near AI" | "Nebius" | "Nex AGI" | "NextBit" | "Novita" | "Nvidia" | "Ollama" | "OpenAI" | "OpenInference" | "Parallel" | "Parasail" | "ParetoAlpha" | "Pareto Inference" | "Particle AI" | "Pearl Research" | "Poolside" | "PrimaLabs" | "PrimeIntellect" | "Perceptron" | "Perplexity" | "Phala" | "Recraft" | "Recursive" | "Reka" | "Relace" | "Respan" | "River" | "Sail Research" | "Sakana AI" | "SambaNova" | "ScaleDown" | "Seed" | "SiliconFlow" | "Sourceful" | "Speechify" | "StepFun" | "Stealth" | "StreamLake" | "Switchpoint" | "Tencent" | "Tenstorrent" | "Thinking Machines" | "Together" | "Unbiased" | "Upstage" | "Venice" | "Wafer" | "WandB" | "Quiver" | "Krea" | "Runway" | "Xiaomi" | "xAI" | "Z.AI" | "FakeProvider";
         ProviderOptions: {
             "01ai"?: {
                 [key: string]: unknown;
@@ -1008,6 +910,9 @@ export interface components {
                 [key: string]: unknown;
             };
             byteplus?: {
+                [key: string]: unknown;
+            };
+            celeris?: {
                 [key: string]: unknown;
             };
             centml?: {
@@ -1161,6 +1066,9 @@ export interface components {
                 [key: string]: unknown;
             };
             lambda?: {
+                [key: string]: unknown;
+            };
+            langchain?: {
                 [key: string]: unknown;
             };
             lepton?: {
@@ -1522,7 +1430,7 @@ export interface components {
         /** @enum {string} */
         SetFilterOperator: "in" | "not_in";
         SpeechInput: string | components["schemas"]["SpeechTurn"][];
-        SpeechInputReference: components["schemas"]["SpeechInputReferenceAudio"] | components["schemas"]["SpeechInputReferenceText"] | components["schemas"]["SpeechInputReferenceImage"];
+        SpeechInputReference: components["schemas"]["SpeechInputReferenceAudio"] | components["schemas"]["SpeechInputReferenceText"] | components["schemas"]["SpeechInputReferenceImage"] | components["schemas"]["SpeechInputReferenceVideo"];
         SpeechInputReferenceAudio: {
             input_audio: components["schemas"]["SpeechInputReferenceAudioInput"];
             /**
@@ -1556,6 +1464,17 @@ export interface components {
              */
             type: "text";
         };
+        SpeechInputReferenceVideo: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "video_url";
+            video_url: components["schemas"]["SpeechInputReferenceVideoInput"];
+        };
+        SpeechInputReferenceVideoInput: {
+            url: string;
+        };
         SpeechRequest: {
             input: components["schemas"]["SpeechInput"];
             input_references?: components["schemas"]["SpeechInputReference"][];
@@ -1572,6 +1491,7 @@ export interface components {
             session_id?: string;
             /** Format: double */
             speed?: number;
+            timestamp_granularities?: ("word" | "character")[];
             trace?: components["schemas"]["TraceConfig"];
             user?: string;
             voice?: string;
@@ -1685,6 +1605,11 @@ export interface components {
             request_count: number | null;
             throughput: components["schemas"]["PercentileStats"] & unknown;
         };
+        ThreeDGeneration: {
+            latency: components["schemas"]["PercentileStats"] & unknown;
+            request_count: number | null;
+            throughput: components["schemas"]["PercentileStats"] & unknown;
+        };
         ToolChoiceSupport: {
             auto: boolean;
             function: boolean;
@@ -1706,9 +1631,9 @@ export interface components {
             } | null;
         };
         TopProviderInfo: {
-            context_length?: number | null;
+            context_length?: ((number | null) | null) | null;
             is_moderated: boolean;
-            max_completion_tokens?: number | null;
+            max_completion_tokens?: ((number | null) | null) | null;
         };
         TraceConfig: {
             generation_name?: string;
@@ -1875,7 +1800,11 @@ export interface components {
         };
     };
     responses: never;
-    parameters: never;
+    parameters: {
+        AppCategories: string;
+        AppDisplayName: string;
+        AppIdentifier: string;
+    };
     requestBodies: never;
     headers: never;
     pathItems: never;
@@ -1891,7 +1820,11 @@ export interface operations {
                 user_id?: string;
                 workspace_id?: string;
             };
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -1908,12 +1841,7 @@ export interface operations {
         };
     };
     queryAnalytics: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody: {
             content: {
                 "application/json": {
@@ -1975,12 +1903,7 @@ export interface operations {
         };
     };
     createAudioSpeech: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SpeechRequest"];
@@ -1998,12 +1921,7 @@ export interface operations {
         };
     };
     createAudioTranscriptions: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["STTRequest"];
@@ -2044,10 +1962,14 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number | null;
-                provider?: BYOKProviderSlug_1254e9ed;
+                provider?: BYOKProviderSlug_ac4af679;
                 workspace_id?: string;
             };
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -2064,12 +1986,7 @@ export interface operations {
         };
     };
     createBYOKKey: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["CreateBYOKKeyRequest"];
@@ -2087,14 +2004,7 @@ export interface operations {
         };
     };
     getBYOKKey: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody?: never;
         responses: {
             200: {
@@ -2108,14 +2018,7 @@ export interface operations {
         };
     };
     deleteBYOKKey: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody?: never;
         responses: {
             200: {
@@ -2129,14 +2032,7 @@ export interface operations {
         };
     };
     updateBYOKKey: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["UpdateBYOKKeyRequest"];
@@ -2154,12 +2050,7 @@ export interface operations {
         };
     };
     getCredits: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody?: never;
         responses: {
             200: {
@@ -2186,7 +2077,11 @@ export interface operations {
                 offset?: number | null;
                 workspace_id?: string;
             };
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -2203,12 +2098,7 @@ export interface operations {
         };
     };
     createGuardrail: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["CreateGuardrailRequest"];
@@ -2226,14 +2116,7 @@ export interface operations {
         };
     };
     getGuardrail: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody?: never;
         responses: {
             200: {
@@ -2247,14 +2130,7 @@ export interface operations {
         };
     };
     deleteGuardrail: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody?: never;
         responses: {
             200: {
@@ -2268,14 +2144,7 @@ export interface operations {
         };
     };
     updateGuardrail: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["UpdateGuardrailRequest"];
@@ -2293,17 +2162,7 @@ export interface operations {
         };
     };
     listGuardrailKeyAssignments: {
-        parameters: {
-            query?: {
-                limit?: number;
-                offset?: number | null;
-            };
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_b9a1e3be;
         requestBody?: never;
         responses: {
             200: {
@@ -2317,14 +2176,7 @@ export interface operations {
         };
     };
     bulkAssignKeysToGuardrail: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["BulkAssignKeysRequest"];
@@ -2350,7 +2202,11 @@ export interface operations {
                 offset?: number | null;
                 workspace_id?: string;
             };
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -2369,12 +2225,7 @@ export interface operations {
         };
     };
     createKeys: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody: {
             content: {
                 "application/json": {
@@ -2410,26 +2261,12 @@ export interface operations {
         };
     };
     getKey: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                hash: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_6fad7972;
         requestBody?: never;
         responses: responses_476b8fc6;
     };
     deleteKeys: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                hash: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_6fad7972;
         requestBody?: never;
         responses: {
             200: {
@@ -2446,14 +2283,7 @@ export interface operations {
         };
     };
     updateKeys: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                hash: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_6fad7972;
         requestBody: {
             content: {
                 "application/json": {
@@ -2528,7 +2358,11 @@ export interface operations {
                 supported_parameters?: string;
                 zdr?: "true";
             };
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -2547,7 +2381,11 @@ export interface operations {
     listEndpoints: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path: {
                 author: string;
                 slug: string;
@@ -2569,12 +2407,7 @@ export interface operations {
         };
     };
     listProviders: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody?: never;
         responses: {
             200: {
@@ -2604,7 +2437,11 @@ export interface operations {
                 limit?: number;
                 offset?: number | null;
             };
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -2621,12 +2458,7 @@ export interface operations {
         };
     };
     createWorkspace: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: parameters_c13c81c9;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["CreateWorkspaceRequest"];
@@ -2644,14 +2476,7 @@ export interface operations {
         };
     };
     getWorkspace: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody?: never;
         responses: {
             200: {
@@ -2669,7 +2494,11 @@ export interface operations {
             query?: {
                 confirm_default_workspace_deletion?: "true" | "false";
             };
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path: {
                 id: string;
             };
@@ -2688,14 +2517,7 @@ export interface operations {
         };
     };
     updateWorkspace: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_3c194877;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["UpdateWorkspaceRequest"];
@@ -2713,17 +2535,7 @@ export interface operations {
         };
     };
     listWorkspaceMembers: {
-        parameters: {
-            query?: {
-                limit?: number;
-                offset?: number | null;
-            };
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_b9a1e3be;
         requestBody?: never;
         responses: {
             200: {
@@ -2739,7 +2551,11 @@ export interface operations {
     listWorkspaceBudgets: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+                "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+                "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+            };
             path: {
                 workspace_ref: string;
             };
@@ -2758,15 +2574,7 @@ export interface operations {
         };
     };
     upsertWorkspaceBudget: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                interval: components["schemas"]["WorkspaceBudgetInterval"];
-                workspace_ref: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_439e6f24;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["UpsertWorkspaceBudgetRequest"];
@@ -2784,15 +2592,7 @@ export interface operations {
         };
     };
     deleteWorkspaceBudget: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                interval: components["schemas"]["WorkspaceBudgetInterval"];
-                workspace_ref: string;
-            };
-            cookie?: never;
-        };
+        parameters: parameters_439e6f24;
         requestBody?: never;
         responses: {
             200: {
@@ -2806,8 +2606,70 @@ export interface operations {
         };
     };
 }
-type BYOKProviderSlug_1254e9ed = "ai21" | "aion-labs" | "akashml" | "alibaba" | "amazon-bedrock" | "amazon-bedrock/claude-on-aws" | "amazon-nova" | "ambient" | "antdigital" | "anthropic" | "anthropic/2" | "arcee-ai" | "assemblyai" | "atlas-cloud" | "avian" | "azure" | "baidu" | "baseten" | "black-forest-labs" | "byteplus" | "cerebras" | "chutes" | "cirrascale" | "clarifai" | "claude-on-aws" | "cloudflare" | "cohere" | "coreweave" | "cosine" | "crusoe" | "darkbloom" | "databricks" | "decart" | "deepgram" | "deepinfra" | "deepseek" | "dekallm" | "digitalocean" | "doubleword" | "elevenlabs" | "featherless" | "fireworks" | "fish-audio" | "friendli" | "gmicloud" | "google-ai-studio" | "google-vertex" | "groq" | "heygen" | "inception" | "inceptron" | "inferact-vllm" | "inference-net" | "infermatic" | "inflection" | "io-net" | "ionstream" | "krea" | "kt" | "liquid" | "makora" | "mancer" | "mara" | "meta" | "minimax" | "mistral" | "modal" | "modelrun" | "modular" | "moonshotai" | "morph" | "near-ai" | "nebius" | "nex-agi" | "nextbit" | "novita" | "nvidia" | "ollama" | "open-inference" | "openai" | "parallel" | "parasail" | "pareto-alpha" | "pareto-inference" | "particle-ai" | "pearl-research" | "perceptron" | "perplexity" | "phala" | "poolside" | "primalabs" | "primeintellect" | "quiver" | "recraft" | "recursive" | "reka" | "relace" | "respan" | "river" | "runway" | "sail-research" | "sakana" | "sakana-ai" | "sambanova" | "scaledown" | "seed" | "siliconflow" | "sourceful" | "speechify" | "stepfun" | "streamlake" | "switchpoint" | "tencent" | "tenstorrent" | "thinkingmachines" | "together" | "typesafe" | "unbiased" | "upstage" | "venice" | "voyageai" | "wafer" | "wandb" | "wandb-legacy" | "xai" | "xiaomi" | "z-ai";
+type BYOKProviderSlug_ac4af679 = "ai21" | "aion-labs" | "akashml" | "alibaba" | "amazon-bedrock" | "amazon-bedrock/claude-on-aws" | "amazon-nova" | "ambient" | "antdigital" | "anthropic" | "anthropic/2" | "arcee-ai" | "assemblyai" | "atlas-cloud" | "avian" | "azure" | "baidu" | "baseten" | "black-forest-labs" | "byteplus" | "celeris" | "cerebras" | "chutes" | "cirrascale" | "clarifai" | "claude-on-aws" | "cloudflare" | "cohere" | "coreweave" | "cosine" | "crusoe" | "darkbloom" | "databricks" | "decart" | "deepgram" | "deepinfra" | "deepseek" | "dekallm" | "digitalocean" | "doubleword" | "elevenlabs" | "featherless" | "fireworks" | "fish-audio" | "friendli" | "gmicloud" | "google-ai-studio" | "google-vertex" | "groq" | "heygen" | "inception" | "inceptron" | "inferact-vllm" | "inference-net" | "infermatic" | "inflection" | "io-net" | "ionstream" | "krea" | "kt" | "langchain" | "liquid" | "makora" | "mancer" | "mara" | "meta" | "minimax" | "mistral" | "modal" | "modelrun" | "modular" | "moonshotai" | "morph" | "near-ai" | "nebius" | "nex-agi" | "nextbit" | "novita" | "nvidia" | "ollama" | "open-inference" | "openai" | "parallel" | "parasail" | "pareto-alpha" | "pareto-inference" | "particle-ai" | "pearl-research" | "perceptron" | "perplexity" | "phala" | "poolside" | "primalabs" | "primeintellect" | "quiver" | "recraft" | "recursive" | "reka" | "relace" | "respan" | "river" | "runway" | "sail-research" | "sakana" | "sakana-ai" | "sambanova" | "scaledown" | "seed" | "siliconflow" | "sourceful" | "speechify" | "stepfun" | "streamlake" | "switchpoint" | "tencent" | "tenstorrent" | "thinkingmachines" | "together" | "typesafe" | "unbiased" | "upstage" | "venice" | "voyageai" | "wafer" | "wandb" | "wandb-legacy" | "xai" | "xiaomi" | "z-ai";
 type disabled_server_tools_4df4dc51 = ("openrouter:advisor" | "openrouter:apply_patch" | "openrouter:bash" | "openrouter:datetime" | "openrouter:fusion" | "openrouter:image_generation" | "openrouter:mcp" | "openrouter:experimental__search_models" | "openrouter:shell" | "openrouter:subagent" | "openrouter:tool_search" | "openrouter:web_fetch" | "openrouter:web_search")[] | null;
+type parameters_3c194877 = {
+    query?: never;
+    header?: {
+        "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+        "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+        "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+    };
+    path: {
+        id: string;
+    };
+    cookie?: never;
+};
+type parameters_439e6f24 = {
+    query?: never;
+    header?: {
+        "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+        "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+        "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+    };
+    path: {
+        interval: components["schemas"]["WorkspaceBudgetInterval"];
+        workspace_ref: string;
+    };
+    cookie?: never;
+};
+type parameters_6fad7972 = {
+    query?: never;
+    header?: {
+        "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+        "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+        "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+    };
+    path: {
+        hash: string;
+    };
+    cookie?: never;
+};
+type parameters_b9a1e3be = {
+    query?: {
+        limit?: number;
+        offset?: number | null;
+    };
+    header?: {
+        "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+        "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+        "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+    };
+    path: {
+        id: string;
+    };
+    cookie?: never;
+};
+type parameters_c13c81c9 = {
+    query?: never;
+    header?: {
+        "HTTP-Referer"?: components["parameters"]["AppIdentifier"];
+        "X-OpenRouter-Categories"?: components["parameters"]["AppCategories"];
+        "X-OpenRouter-Title"?: components["parameters"]["AppDisplayName"];
+    };
+    path?: never;
+    cookie?: never;
+};
 type Pricing_9346715d = {
     audio?: string;
     audio_output?: string;

@@ -30,12 +30,14 @@ import { countThreads } from "../branch-page/review-threads";
 import { AgentPanel } from "./Agent";
 import { EMPTY_VIEW } from "./diff/focus";
 import { Ask } from "./Ask";
+import { DeploySteps } from "./DeploySteps";
 import { DIFF_MODES, isLive, pickVersion, showsFindings, type DiffMode } from "./branch";
 import { LIVE_MS, useBranchState } from "./BranchNeeds";
 import { FindingsPanel } from "./Findings";
 import { InstructionsPanel, InstructionsProvider } from "./Instructions";
 import { isUnavailable } from "./optional";
 import {
+  deployStepsQuery,
   findingsQuery,
   instructionsQuery,
   reviewsQuery,
@@ -53,6 +55,8 @@ const signature = (state: BranchPageState): string =>
     state.latestVersion,
     state.pendingTraceEntries,
     state.openInstructions,
+    state.deploySteps.total,
+    state.deploySteps.done,
     state.reviewRun,
     state.findings.open,
     state.findings.fixed,
@@ -84,6 +88,7 @@ export function BranchPage({
   });
   const findings = useQuery(findingsQuery(repo, key));
   const instructions = useQuery(instructionsQuery(repo, key));
+  const deploySteps = useQuery(deployStepsQuery(repo, key));
   const reviews = useQuery(reviewsQuery(repo, key));
   const threads = useQuery(threadsQuery(repo, key));
   const allThreads = useMemo(() => threads.data?.threads ?? [], [threads.data]);
@@ -100,6 +105,7 @@ export function BranchPage({
       void invalidate("traces");
       void invalidate("findings");
       void invalidate("instructions");
+      void invalidate("deploySteps");
       refreshBranchPage();
     }
     before.current = mark;
@@ -209,6 +215,11 @@ export function BranchPage({
           attachTo={repo}
         />
 
+        {/* Hoisted: what the person has to do by hand before merging, read before the change. */}
+        {deploySteps.data !== undefined ? (
+          <DeploySteps branchKey={key} steps={deploySteps.data.steps} canEdit={canSend} />
+        ) : null}
+
         {list.versions.length === 0 ? (
           <EmptyState>
             {state.data?.state === "agent_working"
@@ -277,7 +288,11 @@ export function BranchPage({
 
             <DeploymentBox branchKey={key} />
             <InfrastructureBox branchKey={key} />
-            <MergeBox page={page} tally={findings.data?.tally ?? null} />
+            <MergeBox
+              page={page}
+              tally={findings.data?.tally ?? null}
+              deploySteps={state.data?.deploySteps ?? null}
+            />
 
             <section aria-labelledby="branch-conversation" className="space-y-3 pt-4">
               <h2 id="branch-conversation" className="text-base font-semibold text-on-surface">

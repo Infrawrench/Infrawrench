@@ -28,20 +28,20 @@ export const DeployReleaseStatus = Schema.Literals(DEPLOY_RELEASE_STATUSES).anno
 export type DeployReleaseStatus = typeof DeployReleaseStatus.Type;
 
 export const DEPLOY_STEP_STATUSES = ["pending", "running", "done", "failed", "skipped"] as const;
-export const DeployStepStatus = Schema.Literals(DEPLOY_STEP_STATUSES).annotate({
-  identifier: "DeployStepStatus",
+export const HostingDeployStepStatus = Schema.Literals(DEPLOY_STEP_STATUSES).annotate({
+  identifier: "HostingDeployStepStatus",
 });
-export type DeployStepStatus = typeof DeployStepStatus.Type;
+export type HostingDeployStepStatus = typeof HostingDeployStepStatus.Type;
 
-export const DeployStep = Schema.Struct({
+export const HostingDeployStep = Schema.Struct({
   step: Schema.String.annotate({
     description: "`build`, `plan`, `provision`, `expand`, `upload`, `flip` or `retain`.",
   }),
   label: Schema.String.annotate({ description: "The step in words, for display." }),
-  status: DeployStepStatus,
+  status: HostingDeployStepStatus,
   message: Schema.NullOr(Schema.String),
-}).annotate({ identifier: "DeployStep" });
-export type DeployStep = typeof DeployStep.Type;
+}).annotate({ identifier: "HostingDeployStep" });
+export type HostingDeployStep = typeof HostingDeployStep.Type;
 
 export const BranchRelease = Schema.Struct({
   number: Schema.Int.annotate({ description: "1, 2, 3... per environment." }),
@@ -51,7 +51,7 @@ export const BranchRelease = Schema.Struct({
   commitMessage: Schema.NullOr(Schema.String),
   createdAt: IsoDateTime,
   liveAt: Schema.NullOr(IsoDateTime),
-  steps: Schema.Array(DeployStep),
+  steps: Schema.Array(HostingDeployStep),
   planSummary: Schema.NullOr(Schema.String).annotate({
     description: "`2 services changed, 1 route added`, or null before the plan is made.",
   }),

@@ -16,6 +16,7 @@
 import type {
   AgentIdentity,
   AgentLink,
+  DeployStep,
   FindingsTally,
   Instruction,
   MergeOverride,
@@ -67,6 +68,7 @@ export interface ReviewState {
   findings: StoredFinding[];
   overrides: Array<Mutable<MergeOverride>>;
   instructions: Array<Mutable<Instruction>>;
+  deploySteps: Array<Mutable<DeployStep>>;
   agent: Mutable<AgentLink> | null;
   runs: Array<Mutable<ReviewRun>>;
   work: Work[];
@@ -81,6 +83,7 @@ const blank = (): ReviewState => ({
   findings: [],
   overrides: [],
   instructions: [],
+  deploySteps: [],
   agent: null,
   runs: [],
   work: [],
@@ -532,7 +535,40 @@ function seedPeering(fx: GitFixture, repo: RepositoryRecord): ReviewState {
       createdAt: hoursAgo(48),
     },
   ];
+  state.deploySteps = [
+    deployStep(
+      "Accept the peering request in the shared services account (VPC console, Peering connections) once `terraform apply` has made it.",
+      INFRAWRENCH_AGENT,
+      70,
+      { by: person("mara"), at: 20 },
+    ),
+    deployStep(
+      "Add `10.20.0.0/16` to the shared services security groups for the registry and the metrics gateway.",
+      INFRAWRENCH_AGENT,
+      69.9,
+    ),
+  ];
   return state;
+}
+
+/** A deployment step as the mock stores it. */
+function deployStep(
+  body: string,
+  agent: AgentIdentity,
+  hours: number,
+  done?: { by: UserRef; at: number },
+): Mutable<DeployStep> {
+  return {
+    id: newId("step"),
+    body,
+    author: null,
+    agent,
+    done: done !== undefined,
+    doneBy: done?.by ?? null,
+    doneAt: done === undefined ? null : hoursAgo(done.at),
+    createdAt: hoursAgo(hours),
+    updatedAt: hoursAgo(done?.at ?? hours),
+  };
 }
 
 /** `acme/infra` #14: `fix/database-backups`, a T3 Code thread with an instruction in hand. */

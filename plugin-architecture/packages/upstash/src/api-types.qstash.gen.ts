@@ -48,22 +48,7 @@ export interface paths {
         post?: never;
         delete: {
             parameters: {
-                query?: {
-                    callerIp?: string[];
-                    count?: number;
-                    cursor?: string;
-                    dlqIds?: string[];
-                    flowControlKey?: string[];
-                    fromDate?: number;
-                    label?: string[];
-                    messageId?: string;
-                    queueName?: string[];
-                    responseStatus?: number[];
-                    scheduleId?: string[];
-                    toDate?: number;
-                    topicName?: string[];
-                    url?: string[];
-                };
+                query?: query_91396be4;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -133,27 +118,14 @@ export interface paths {
         put?: never;
         post: {
             parameters: {
-                query?: {
-                    callerIp?: string[];
-                    dlqIds?: string[];
-                    flowControlKey?: string[];
-                    fromDate?: number;
-                    label?: string[];
-                    messageId?: string;
-                    queueName?: string[];
-                    responseStatus?: number[];
-                    scheduleId?: string[];
-                    toDate?: number;
-                    topicName?: string[];
-                    url?: string[];
-                };
-                header?: never;
+                query?: query_91396be4;
+                header?: header_3c43a344;
                 path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
-                201: {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -184,7 +156,7 @@ export interface paths {
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: header_3c43a344;
                 path: {
                     dlqId: string;
                 };
@@ -1019,13 +991,53 @@ export interface components {
         };
     };
     responses: never;
-    parameters: never;
+    parameters: {
+        DLQOverrideCallback: string;
+        DLQOverrideDelay: string;
+        DLQOverrideFailureCallback: string;
+        DLQOverrideFlowControlKey: string;
+        DLQOverrideFlowControlValue: string;
+        DLQOverrideLabel: string;
+        DLQOverrideMethod: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+        DLQOverrideNotBefore: number;
+        DLQOverrideRetries: number;
+        DLQOverrideRetryDelay: string;
+        DLQOverrideTimeout: string;
+    };
     requestBodies: never;
     headers: never;
     pathItems: never;
 }
 export type $defs = Record<string, never>;
 export type operations = Record<string, never>;
+type header_3c43a344 = {
+    "Upstash-Callback"?: components["parameters"]["DLQOverrideCallback"];
+    "Upstash-Delay"?: components["parameters"]["DLQOverrideDelay"];
+    "Upstash-Failure-Callback"?: components["parameters"]["DLQOverrideFailureCallback"];
+    "Upstash-Flow-Control-Key"?: components["parameters"]["DLQOverrideFlowControlKey"];
+    "Upstash-Flow-Control-Value"?: components["parameters"]["DLQOverrideFlowControlValue"];
+    "Upstash-Label"?: components["parameters"]["DLQOverrideLabel"];
+    "Upstash-Method"?: components["parameters"]["DLQOverrideMethod"];
+    "Upstash-Not-Before"?: components["parameters"]["DLQOverrideNotBefore"];
+    "Upstash-Retries"?: components["parameters"]["DLQOverrideRetries"];
+    "Upstash-Retry-Delay"?: components["parameters"]["DLQOverrideRetryDelay"];
+    "Upstash-Timeout"?: components["parameters"]["DLQOverrideTimeout"];
+};
+type query_91396be4 = {
+    callerIp?: string[];
+    count?: number;
+    cursor?: string;
+    flowControlKey?: string[];
+    fromDate?: number;
+    label?: string[];
+    messageId?: string;
+    queueName?: string[];
+    responseStatus?: number[];
+    scheduleId?: string[];
+    toDate?: number;
+    topicName?: string[];
+    url?: string[];
+};
 type Shared_7c2389d9 = {
     parameters: {
         query?: never;

@@ -3,8 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import type {
   BranchDeployment,
   DeployReleaseStatus,
-  DeployStep,
-  DeployStepStatus,
+  HostingDeployStep,
+  HostingDeployStepStatus,
 } from "@infrawrench/git-contract";
 import { queries } from "../../api/queries";
 import { Button } from "../../components/Button";
@@ -26,7 +26,7 @@ const RELEASE_DOT: Record<DeployReleaseStatus, string> = {
   cancelled: "bg-on-surface-faint",
 };
 
-const STEP_BAR: Record<DeployStepStatus, string> = {
+const STEP_BAR: Record<HostingDeployStepStatus, string> = {
   pending: "bg-surface-sunken",
   running: "bg-warning",
   done: "bg-success",
@@ -34,7 +34,7 @@ const STEP_BAR: Record<DeployStepStatus, string> = {
   skipped: "bg-border-strong",
 };
 
-const STEP_STATUS: Record<DeployStepStatus, string> = {
+const STEP_STATUS: Record<HostingDeployStepStatus, string> = {
   pending: "waiting",
   running: "running",
   done: "done",
@@ -42,7 +42,7 @@ const STEP_STATUS: Record<DeployStepStatus, string> = {
   skipped: "skipped",
 };
 
-function StepStrip({ steps }: { steps: ReadonlyArray<DeployStep> }) {
+function StepStrip({ steps }: { steps: ReadonlyArray<HostingDeployStep> }) {
   if (steps.length === 0) return null;
   return (
     <ol aria-label="Steps" className="flex items-center gap-0.5">

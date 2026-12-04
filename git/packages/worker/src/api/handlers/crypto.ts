@@ -253,6 +253,7 @@ export const CryptoHandlers = HttpApiBuilder.group(GitApi, "crypto", (handlers) 
           view: query.view ?? "open",
           status: query.status,
           path: query.path,
+          hideTests: query.tests === "hide",
           offset,
           limit: limit + 1,
         });

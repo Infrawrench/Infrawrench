@@ -878,7 +878,7 @@ export interface components {
             /** Format: int64 */
             status: number;
             /** @enum {string} */
-            type: "invalid_request_error" | "authentication_error" | "resource_forbidden" | "not_found" | "not_acceptable" | "method_not_allowed" | "request_timeout" | "conflict" | "precondition_failed" | "payload_too_large" | "validation_error" | "too_many_requests" | "api_error" | "rate_limit_reached" | "client_timeout";
+            type: "invalid_request_error" | "authentication_error" | "resource_forbidden" | "payment_required" | "not_found" | "not_acceptable" | "method_not_allowed" | "request_timeout" | "conflict" | "precondition_failed" | "payload_too_large" | "validation_error" | "too_many_requests" | "api_error" | "rate_limit_reached" | "client_timeout";
         };
         ErrorSingle: {
             code: string;

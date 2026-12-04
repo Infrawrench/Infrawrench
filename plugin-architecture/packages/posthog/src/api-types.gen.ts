@@ -1234,7 +1234,7 @@ export interface components {
         /** @enum {string} */
         CohortRealtimeStateEnum: "static" | "person_properties" | "daily" | "off" | "building" | "rebuilding" | "ready" | "needs_attention";
         /** @enum {string} */
-        CohortRealtimeUnavailableReasonEnum: "history_over_limit" | "too_large_to_build" | "unsupported_criteria" | "action_criteria" | "includes_non_realtime_cohort" | "members_over_limit" | "test_account_filter" | "unsupported_time_range";
+        CohortRealtimeUnavailableReasonEnum: "history_over_limit" | "too_large_to_build" | "unsupported_criteria" | "action_criteria" | "includes_non_realtime_cohort" | "members_over_limit" | "test_account_filter" | "unsupported_time_range" | "negated_criteria";
         /** @enum {string} */
         CohortTypeEnum: "static" | "person_property" | "behavioral" | "realtime" | "analytical";
         CompareFilter: {
@@ -2157,7 +2157,7 @@ export interface components {
             title: string;
         };
         /** @enum {string} */
-        ExperimentHealthFindingActionKindEnum: "open_feature_flag" | "open_feature_flag_history" | "adjust_distribution" | "use_first_seen_variant" | "add_primary_metric" | "add_secondary_metric" | "edit_exposure_criteria" | "edit_release_conditions" | "end_experiment" | "freeze_exposure" | "move_start_date";
+        ExperimentHealthFindingActionKindEnum: "open_feature_flag" | "open_feature_flag_history" | "adjust_distribution" | "use_first_seen_variant" | "add_primary_metric" | "add_secondary_metric" | "edit_exposure_criteria" | "edit_release_conditions" | "end_experiment" | "freeze_exposure" | "move_start_date" | "show_setup_code";
         /** @enum {string} */
         ExperimentHealthFindingCodeEnum: "flag_off_while_running" | "variant_shipped_while_running" | "flag_live_after_end" | "flag_live_before_launch" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filter_on_dynamic_cohort" | "srm" | "zero_exposures" | "test_account_filter_removes_exposures" | "unserved_variant_exposures" | "events_billing_limit" | "feature_flags_billing_limit" | "forced_variant_release_condition" | "flag_variants_mismatch" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "new_flag_no_traffic" | "early_significance" | "metrics_not_matured" | "result_ready" | "flag_shared" | "stale_experiment" | "exposure_rows_left_out";
         /** @enum {string} */
@@ -2801,6 +2801,7 @@ export interface components {
             events?: {
                 [key: string]: unknown;
             }[];
+            filter_group?: unknown;
             filter_test_accounts?: boolean;
             properties?: {
                 [key: string]: unknown;
@@ -3018,7 +3019,7 @@ export interface components {
             type: components["schemas"]["InputsSchemaItemTypeEnum"];
         };
         /** @enum {string} */
-        InputsSchemaItemTypeEnum: "string" | "number" | "boolean" | "dictionary" | "choice" | "json" | "integration" | "integration_multi" | "integration_field" | "email" | "native_email" | "posthog_assignee" | "posthog_ticket_tags" | "posthog_business_hours" | "non_failure_status_codes" | "customer_analytics_account_properties" | "customer_analytics_account_relationships" | "task_model" | "task_repository" | "task_mcp_installations" | "signals_scout" | "posthog_survey" | "task_skills" | "replay_vision_scan";
+        InputsSchemaItemTypeEnum: "string" | "number" | "boolean" | "dictionary" | "choice" | "json" | "integration" | "integration_multi" | "integration_field" | "email" | "native_email" | "posthog_assignee" | "posthog_ticket_tags" | "posthog_business_hours" | "non_failure_status_codes" | "customer_analytics_account_properties" | "customer_analytics_account_relationships" | "task_model" | "task_repository" | "task_mcp_installations" | "task_sandbox_environment" | "signals_scout" | "posthog_survey" | "task_skills" | "replay_vision_scan";
         Insight: {
             _create_in_folder?: string;
             readonly action_names: {
@@ -4507,9 +4508,12 @@ export interface components {
             is_email_verified?: boolean | null;
             last_name?: string;
             role_at_organization?: components["schemas"]["RoleAtOrganizationEnum"] | components["schemas"]["BlankEnum"] | components["schemas"]["NullEnum"];
+            readonly type: components["schemas"]["UserTypeEnum"];
             /** Format: uuid */
             readonly uuid: string;
         };
+        /** @enum {string} */
+        UserTypeEnum: "human" | "service_account";
         /** @enum {integer} */
         WeekStartDayEnum: 0 | 1;
         WidgetAssigneeFilter: {
@@ -5172,6 +5176,7 @@ export interface operations {
                 ordering?: "-last_viewed_at";
                 pinned?: boolean;
                 search?: string;
+                tags?: string;
             };
             header?: never;
             path: {

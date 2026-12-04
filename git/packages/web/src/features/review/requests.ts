@@ -35,6 +35,9 @@ export const findingsQuery = (repo: RepoRef, key: string) =>
 export const instructionsQuery = (repo: RepoRef, key: string) =>
   optional(queries.instructions.list({ params: branchParams(repo, key) }));
 
+export const deployStepsQuery = (repo: RepoRef, key: string) =>
+  optional(queries.deploySteps.list({ params: branchParams(repo, key) }));
+
 export const reviewsQuery = (repo: RepoRef, key: string) =>
   queries.branches.listReviews({ params: branchParams(repo, key) });
 

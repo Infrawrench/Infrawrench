@@ -145,7 +145,7 @@ export const AuthenticationLive = Layer.succeed(Authentication)((httpEffect, { e
     // An agent's token for one branch's markers: those endpoints and no others.
     if (!agentMayCall(principal, group.identifier, endpoint.identifier)) {
       return yield* forbidden(
-        "An agent's token records a trace, answers instructions and reports findings on its branch",
+        "An agent's token records a trace, answers instructions, reports findings and writes deployment steps on its branch",
       );
     }
     const isPerson = principal.kind === "user";

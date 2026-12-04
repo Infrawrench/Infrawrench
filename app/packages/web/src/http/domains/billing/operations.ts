@@ -264,6 +264,10 @@ export async function openCapacityCheckout(
     // A $200 purchase needs a document for the org's own books; subscription
     // invoices come for free, one-time payments do not unless asked for.
     invoice_creation: { enabled: true },
+    // Promotion codes created in the Stripe Dashboard apply here with no code
+    // change. Seats are read from the settled line items, so a discount only
+    // changes what was paid, never what is granted.
+    allow_promotion_codes: true,
     metadata: {
       ...metadata,
       ...(measurement.anonymousId ? { revnu_anonymous_id: measurement.anonymousId } : {}),

@@ -225,7 +225,7 @@ const whoami: ToolDefinition = {
   name: "whoami",
   title: "Who this connection acts as",
   description:
-    "Says whose credential this connection uses and what it may do: a person (username, and the token's scopes when it is a token), an organisation's API key, a CI job (one repository, one run), or an agent's token (one repository, one branch: `branch` names it, and the trace, instructions and findings tools work for that branch only). Call it once when you are unsure whether you can write: `can_write` false means recording traces, answering instructions and reporting findings will be refused.",
+    "Says whose credential this connection uses and what it may do: a person (username, and the token's scopes when it is a token), an organisation's API key, a CI job (one repository, one run), or an agent's token (one repository, one branch: `branch` names it, and the trace, instructions, findings and deployment steps tools work for that branch only). Call it once when you are unsure whether you can write: `can_write` false means recording traces, answering instructions and reporting findings will be refused.",
   inputSchema: object({}),
   outputSchema: output(
     {
@@ -341,7 +341,7 @@ const getBranch: ToolDefinition = {
   name: "get_branch",
   title: "A branch's state",
   description:
-    "Reads where a branch stands: its page (title, the branch it merges into, draft or not), its state (`agent_working`, `checks_failing`, `must_fix_open`, `needs_your_review`, `ready_to_merge`, `waiting`, `merged`, `closed`), its versions (one per push, oldest first), how many instructions are waiting for the agent (`openInstructions`), the findings tally, trace entries recorded since the last push, and the agent linked to it. Call it before you start on a branch someone else opened, and after a push to see what the reviewers and review agents made of it. When the branch has secret files, `secretFiles` lists them (path, mode, whether you can read them) and `secretRules` says what you must never do with their values.",
+    "Reads where a branch stands: its page (title, the branch it merges into, draft or not), its state (`agent_working`, `checks_failing`, `must_fix_open`, `needs_your_review`, `ready_to_merge`, `waiting`, `merged`, `closed`), its versions (one per push, oldest first), how many instructions are waiting for the agent (`openInstructions`), the findings tally, trace entries recorded since the last push, how many deployment steps there are and how many are done (`deploySteps`), and the agent linked to it. Call it before you start on a branch someone else opened, and after a push to see what the reviewers and review agents made of it. When the branch has secret files, `secretFiles` lists them (path, mode, whether you can read them) and `secretRules` says what you must never do with their values.",
   inputSchema: object({ repository: REPOSITORY, branch: BRANCH }, ["repository", "branch"]),
   outputSchema: output(
     {
@@ -746,6 +746,160 @@ const markInstructionAnswered: ToolDefinition = {
         ),
       ),
     };
+  },
+};
+
+const STEP_ID = {
+  type: "string",
+  minLength: 1,
+  description: "The step's `id`, from list_deploy_steps or add_deploy_steps.",
+} as const;
+
+const STEP_BODY = {
+  type: "string",
+  minLength: 1,
+  maxLength: 8192,
+  description:
+    "Markdown: one thing to do, in the imperative, with the exact command or the place to do it, for example: Run `pnpm db:migrate` against production. Name a secret by where it lives and its key, never by its value.",
+} as const;
+
+const listDeploySteps: ToolDefinition = {
+  name: "list_deploy_steps",
+  title: "What has to be done by hand before merging",
+  description:
+    "Lists a branch's deployment steps: the things a person has to do by hand before the branch is merged (run a migration, set a variable, apply a plan), shown at the top of its page, in order, with `done` true for the ones the person has ticked off. Call it before add_deploy_steps so you do not add a step twice, and when you pick a branch up.",
+  inputSchema: object({ repository: REPOSITORY, branch: BRANCH }, ["repository", "branch"]),
+  outputSchema: output({ branch: { type: "string" }, steps: LIST }, ["steps"]),
+  readOnly: true,
+  idempotent: true,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const found = await pageOf(input, repo, cx);
+    const listed = record(
+      expectOk(await cx.api("GET", `${found.path}/deploy-steps`), "Reading the deployment steps"),
+    );
+    return { branch: found.key, steps: Array.isArray(listed["steps"]) ? listed["steps"] : [] };
+  },
+};
+
+const addDeploySteps: ToolDefinition = {
+  name: "add_deploy_steps",
+  title: "Say what has to be done by hand before merging",
+  description: [
+    "Adds deployment steps to a branch: things a person has to do by hand before (or as) the branch is merged, which nothing in the branch does by itself. They are shown at the top of the branch page as a checklist the person ticks off, so they are not lost in the trace.",
+    "",
+    "Add one when your change needs, for example: a database migration run, an environment variable or secret set, `terraform apply` in a root CI does not apply, a feature flag turned on, a DNS record, a webhook registered, a service restarted, or something deployed before something else. Not for what CI or the merge already does, and not for review notes: those are trace entries.",
+    "",
+    "One step per action, in the order they are to be done. Steps are added after the ones already there and belong to the branch, not to a version: call list_deploy_steps first so you do not repeat one, use update_deploy_step to reword one that changed, and remove_deploy_step when your work no longer needs it. You cannot tick a step off: the person does that. Never put a secret's value in a step. Needs write access to the repository.",
+  ].join("\n"),
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      branch: BRANCH,
+      steps: { type: "array", minItems: 1, maxItems: 20, items: STEP_BODY },
+      agent_name: {
+        type: "string",
+        maxLength: 200,
+        description:
+          "What you are called (`Claude Code`, `Codex`). Your client's name when omitted.",
+      },
+      session: {
+        type: "string",
+        maxLength: 500,
+        description: "Your own name or id for this session or thread.",
+      },
+    },
+    ["repository", "branch", "steps"],
+  ),
+  outputSchema: output({ url: { type: "string" }, steps: LIST }, ["url", "steps"]),
+  readOnly: false,
+  idempotent: false,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const found = await pageOf(input, repo, cx);
+    const name = string(input["agent_name"]) ?? cx.clientName ?? "MCP client";
+    const listed = record(
+      expectOk(
+        await cx.api("POST", `${found.path}/deploy-steps`, {
+          body: {
+            steps: (Array.isArray(input["steps"]) ? input["steps"] : []).map((body) => ({ body })),
+            agent: {
+              kind: "mcp",
+              name: name.slice(0, 200),
+              ...(typeof input["session"] === "string" ? { sessionRef: input["session"] } : {}),
+            },
+          },
+        }),
+        "Adding the deployment steps",
+      ),
+    );
+    return {
+      url: pageUrl(cx.origin, repo, found.key),
+      steps: Array.isArray(listed["steps"]) ? listed["steps"] : [],
+    };
+  },
+};
+
+const updateDeployStep: ToolDefinition = {
+  name: "update_deploy_step",
+  title: "Reword a deployment step",
+  description:
+    "Rewords one of a branch's deployment steps when what has to be done changed (a renamed variable, a different command). Agents reword only the steps an agent added. A step the person had ticked off is no longer ticked once it says something else. A person can also tick a step off with `done`; an agent cannot.",
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      branch: BRANCH,
+      step_id: STEP_ID,
+      body: STEP_BODY,
+      done: { type: "boolean", description: "Ticked off, or not. A person's to say." },
+    },
+    ["repository", "branch", "step_id"],
+  ),
+  outputSchema: output({ step: ANY_OBJECT }, ["step"]),
+  readOnly: false,
+  idempotent: true,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const found = await pageOf(input, repo, cx);
+    const id = encode(String(input["step_id"]));
+    return {
+      step: record(
+        expectOk(
+          await cx.api("PATCH", `${found.path}/deploy-steps/${id}`, {
+            body: {
+              ...(typeof input["body"] === "string" ? { body: input["body"] } : {}),
+              ...(typeof input["done"] === "boolean" ? { done: input["done"] } : {}),
+            },
+          }),
+          "Updating the deployment step",
+        ),
+      ),
+    };
+  },
+};
+
+const removeDeployStep: ToolDefinition = {
+  name: "remove_deploy_step",
+  title: "Remove a deployment step",
+  description:
+    "Removes one of a branch's deployment steps that is no longer needed, because the work changed or the branch now does it by itself. Agents remove only the steps an agent added.",
+  inputSchema: object({ repository: REPOSITORY, branch: BRANCH, step_id: STEP_ID }, [
+    "repository",
+    "branch",
+    "step_id",
+  ]),
+  outputSchema: output({ removed: { type: "boolean" } }, ["removed"]),
+  readOnly: false,
+  idempotent: true,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const found = await pageOf(input, repo, cx);
+    const id = encode(String(input["step_id"]));
+    expectOk(
+      await cx.api("DELETE", `${found.path}/deploy-steps/${id}`),
+      "Removing the deployment step",
+    );
+    return { removed: true };
   },
 };
 
@@ -2678,6 +2832,10 @@ export const TOOLS: readonly ToolDefinition[] = [
   listInstructions,
   markInstructionDelivered,
   markInstructionAnswered,
+  listDeploySteps,
+  addDeploySteps,
+  updateDeployStep,
+  removeDeployStep,
   markReadyWhenChecksPass,
   listFindings,
   reportFinding,

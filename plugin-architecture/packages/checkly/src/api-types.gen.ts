@@ -4029,6 +4029,8 @@ export interface components {
             privateLocations?: string[] | null;
             project?: components["schemas"]["ChecksV1CheckProject"];
             projectBindings?: components["schemas"]["ProjectBindingsV1"];
+            /** @enum {string} */
+            resolvedEngine: "node" | "bun";
             resolvedEngineVersion: string | null;
             /** @default false */
             runParallel?: boolean;

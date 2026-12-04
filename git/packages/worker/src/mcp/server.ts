@@ -12,7 +12,7 @@ import { TOOLS, type ToolContext } from "./tools";
 export const MCP_SERVER_NAME = "infrawrench-git";
 export const MCP_SERVER_TITLE = "git.infrawrench.com";
 /** Bumped when a tool is added, removed or changes what it takes. */
-export const MCP_SERVER_VERSION = "1.3.0";
+export const MCP_SERVER_VERSION = "1.4.0";
 
 /**
  * The agent skill for the forge and Infrawrench CI together, as one file an
@@ -28,6 +28,7 @@ export const MCP_INSTRUCTIONS = [
   "1. Call record_trace as you work: the ask, each step, each decision, evidence for what you ran (command, exit code, the output that shows the result), and any doubt. Record before you push; entries are attached to the version the next push makes.",
   "2. After a push, call get_branch to see the branch's state, list_instructions for what reviewers sent back, and list_findings for what review agents found.",
   "3. For each instruction you take on: mark_instruction_delivered, do the work, record it, mark_instruction_answered, then push.",
+  "4. When merging needs a person to do something by hand (run a migration, set a variable, apply Terraform), say so with add_deploy_steps: the steps show at the top of the branch page as a checklist the person ticks off.",
   "",
   "If you review code here: read the change with get_branch and get_version_diff, then report_finding.",
   "",

@@ -217,6 +217,11 @@ export type CryptoInventory = typeof CryptoInventory.Type;
 
 export const CRYPTO_ASSET_VIEWS = ["open", "dismissed", "all"] as const;
 
+/** Whether a list of assets keeps those in test files (client-core `isTestScanPath`). */
+export const CRYPTO_ASSET_TESTS = ["show", "hide"] as const;
+
+export { CRYPTO_TEST_PATH_PATTERN, isTestScanPath } from "@infrawrench/client-core";
+
 export const CryptoDismiss = Schema.Struct({
   assetKey: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
   reason: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(2000))),

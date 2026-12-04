@@ -31,6 +31,7 @@ import { json } from "./errors";
 import { AgentsHandlers, ReviewSettingsHandlers } from "./handlers/agents";
 import { CiHandlers, StatusesHandlers, TerraformHandlers } from "./handlers/automation";
 import { ContentsHandlers } from "./handlers/contents";
+import { DeployStepsHandlers } from "./handlers/deploy-steps";
 import { HostingHandlers } from "./handlers/hosting";
 import { FindingsHandlers } from "./handlers/findings";
 import { IssueImportsHandlers } from "./handlers/imports";
@@ -68,6 +69,7 @@ export const HandlersLive = Layer.mergeAll(
   TracesHandlers,
   FindingsHandlers,
   InstructionsHandlers,
+  DeployStepsHandlers,
   AgentsHandlers,
   ReviewSettingsHandlers,
   ReviewHandlers,

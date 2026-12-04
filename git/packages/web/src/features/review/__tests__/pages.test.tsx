@@ -363,13 +363,47 @@ describe("the branch page", () => {
     );
   });
 
+  it("puts the deployment steps above the change, and ticks them off", async () => {
+    serve();
+    open(`${PEERING}?v=3&diff=whole`);
+    const steps = await screen.findByRole("region", { name: /Before merging/ }, wait);
+    const ask = screen.getByRole("region", { name: "Ask" });
+    const rail = await screen.findByRole("navigation", { name: "Versions" }, wait);
+    // Read after the ask and before the versions and the change.
+    expect(ask.compareDocumentPosition(steps) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(steps.compareDocumentPosition(rail) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(steps.textContent).toContain("1 of 2 done");
+    expect(steps.textContent).toContain("Accept the peering request");
+    const merge = screen.getByRole("region", { name: "Merge" });
+    expect(within(merge).getByText("1 of 2 deployment steps not done")).toBeTruthy();
+
+    const boxes = within(steps).getAllByRole("checkbox");
+    expect(boxes.map((box) => (box as HTMLInputElement).checked)).toEqual([true, false]);
+    fireEvent.click(boxes[1]!);
+    await waitFor(() => expect(steps.textContent).toContain("2 of 2 done"), wait);
+    await waitFor(
+      () => expect(within(merge).getByText("Every deployment step is done")).toBeTruthy(),
+      wait,
+    );
+
+    // A person adds one of their own.
+    fireEvent.click(within(steps).getByRole("button", { name: "Add a step" }));
+    fireEvent.change(within(steps).getByLabelText("New step"), {
+      target: { value: "Tell the platform channel" },
+    });
+    fireEvent.click(within(steps).getByRole("button", { name: "Add step" }));
+    await waitFor(() => expect(steps.textContent).toContain("2 of 3 done"), wait);
+    expect(steps.textContent).toContain("Tell the platform channel");
+  });
+
   it("leaves out what the server does not serve yet instead of failing", async () => {
-    serve(["traces", "findings", "instructions", "t3"]);
+    serve(["traces", "findings", "instructions", "deploySteps", "t3"]);
     open(`${PEERING}?v=3&diff=whole`);
     expect(await screen.findByRole("navigation", { name: "Versions" }, wait)).toBeTruthy();
     expect(await screen.findByText("v3 against its base", { exact: false }, wait)).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Findings" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Instructions" })).toBeNull();
+    expect(screen.queryByRole("region", { name: /Before merging/ })).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("region", { name: "Merge" })).toBeTruthy();
   });
@@ -1031,11 +1065,28 @@ describe("static checks", () => {
     const table = await screen.findByRole("table", { name: "Cryptography assets by path" }, wait);
     expect(within(table).getByText("RSA-2048")).toBeTruthy();
     expect(within(table).getByText("ECDSA P-256")).toBeTruthy();
+    // Assets in test files are hidden until asked for.
+    expect(within(table).queryByText(/__tests__/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Tests"), { target: { value: "show" } });
+    await waitFor(
+      () =>
+        expect(
+          within(screen.getByRole("table", { name: "Cryptography assets by path" })).getByText(
+            /__tests__\/tokens\.test\.ts/,
+          ),
+        ).toBeTruthy(),
+      wait,
+    );
+    fireEvent.change(screen.getByLabelText("Tests"), { target: { value: "hide" } });
+    await waitFor(() => expect(screen.queryByText(/__tests__/)).toBeNull(), wait);
     // The timeline is printed with where it is from.
     expect(screen.getByRole("link", { name: /NIST IR 8547/ })).toBeTruthy();
     expect(screen.getByText(/Deprecated after/)).toBeTruthy();
     expect(screen.getByText("Static scan")).toBeTruthy();
-    const row = within(table).getByText("RSA-2048").closest("tr") as HTMLElement;
+    const listed = await screen.findByRole("table", { name: "Cryptography assets by path" }, wait);
+    const row = (await within(listed).findByText("RSA-2048", {}, wait)).closest(
+      "tr",
+    ) as HTMLElement;
     fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
     const dialog = await screen.findByRole("dialog", {}, wait);
     fireEvent.change(within(dialog).getByLabelText(/Reason/), {

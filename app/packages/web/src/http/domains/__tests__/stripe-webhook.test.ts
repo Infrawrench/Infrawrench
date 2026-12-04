@@ -177,6 +177,24 @@ describe("Stripe webhook", () => {
     );
   });
 
+  it("grants capacity a promotion code paid for in full", async () => {
+    mockConstruct.mockReturnValue(
+      event("checkout.session.completed", {
+        id: "cs_slot_free",
+        payment_status: "no_payment_required",
+        mode: "payment",
+        amount_total: 0,
+        metadata: { organizationId: "org-1", kind: "capacity_slot" },
+      }),
+    );
+    const res = await post("t=1,v1=ok");
+    expect(res.status).toBe(200);
+    expect(mockRecordCapacity).toHaveBeenCalledWith(
+      expect.objectContaining({ stripeCheckoutSessionId: "cs_slot_free", amountPaidCents: 0 }),
+    );
+    expect(mockRetrieve).not.toHaveBeenCalled();
+  });
+
   it("does not report invoice.paid", async () => {
     mockConstruct.mockReturnValue(event("invoice.paid", { id: "in_1", subscription: "sub_1" }));
     const res = await post("t=1,v1=ok");

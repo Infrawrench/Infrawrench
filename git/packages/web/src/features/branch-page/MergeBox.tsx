@@ -180,10 +180,13 @@ function FindingsRow({
 export function MergeBox({
   page,
   tally,
+  deploySteps,
 }: {
   page: BranchPage;
   /** The findings tally, where the page has it: the findings row then says more. */
   tally?: FindingsTally | null;
+  /** How many deployment steps the page has and how many are ticked off, where it has them. */
+  deploySteps?: { readonly total: number; readonly done: number } | null;
 }) {
   const repo = useRepoRef();
   const repository = useRepository();
@@ -337,6 +340,23 @@ export function MergeBox({
       ) : null}
       {model.reviews !== null ? <Row row={model.reviews} /> : null}
       <FindingsRow page={page} tally={tally} />
+      {deploySteps != null && deploySteps.total > 0 ? (
+        <Row
+          row={
+            deploySteps.done === deploySteps.total
+              ? {
+                  tone: "success",
+                  title: "Every deployment step is done",
+                  detail: null,
+                }
+              : {
+                  tone: "warning",
+                  title: `${deploySteps.total - deploySteps.done} of ${deploySteps.total} deployment ${deploySteps.total === 1 ? "step" : "steps"} not done`,
+                  detail: "Listed under the ask. They do not hold the merge.",
+                }
+          }
+        />
+      ) : null}
       {model.checks !== null ? (
         <Row
           row={model.checks}

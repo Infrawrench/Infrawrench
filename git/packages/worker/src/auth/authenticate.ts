@@ -78,7 +78,7 @@ export interface AuthenticateOptions {
   readonly refTokens?: boolean;
   /**
    * The caller accepts an agent's token for one branch's markers: the JSON
-   * API on its trace, instructions and findings paths, and the MCP server,
+   * API on its trace, instructions, findings and deployment steps paths, and the MCP server,
    * whose tools are requests to those paths. Everywhere else, Git above
    * all, such a token is a refused credential.
    */
@@ -222,6 +222,7 @@ const AGENT_TOKEN_API_PATHS = [
   ...REF_TOKEN_API_PATHS,
   new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}$`),
   new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}/findings$`),
+  new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}/deploy-steps(?:/[^/]+)?$`),
   new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}/ready-when-checks-pass$`),
 ];
 

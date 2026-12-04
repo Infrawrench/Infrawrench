@@ -1580,8 +1580,15 @@
     {
       "idx": 225,
       "version": "7",
-      "when": 1796317364862,
-      "tag": "0225_hosting",
+      "when": 1796340328857,
+      "tag": "0225_git_deploy_steps",
+      "breakpoints": true
+    },
+    {
+      "idx": 226,
+      "version": "7",
+      "when": 1796390887763,
+      "tag": "0226_hosting",
       "breakpoints": true
     }
   ]

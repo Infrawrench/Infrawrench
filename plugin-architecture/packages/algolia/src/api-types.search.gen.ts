@@ -380,7 +380,7 @@ export interface components {
             };
             userData?: Record<string, never>;
         };
-        consequenceParams: components["schemas"]["baseSearchParamsWithoutQuery"] & components["schemas"]["indexSettingsAsSearchParams"] & components["schemas"]["params"] & components["schemas"]["searchParamsAllowReRanking"];
+        consequenceParams: components["schemas"]["baseSearchParamsWithoutQuery"] & components["schemas"]["indexSettingsAsSearchParams"] & components["schemas"]["params"] & components["schemas"]["searchParamsAllowReRanking"] & components["schemas"]["searchParamsDisableNeuralSearch"];
         consequenceQuery: components["schemas"]["consequenceQueryObject"] | string;
         consequenceQueryObject: {
             edits?: components["schemas"]["edit"][];
@@ -395,6 +395,8 @@ export interface components {
         deletedAt: string;
         /** @default [] */
         disableExactOnAttributes: string[];
+        /** @default false */
+        disableNeuralSearch: boolean;
         /** @default [] */
         disableTypoToleranceOnAttributes: string[];
         distinct: boolean | number;
@@ -672,6 +674,9 @@ export interface components {
         scopeType: string;
         searchParamsAllowReRanking: {
             allowReRankingOnPersonalization?: components["schemas"]["allowReRankingOnPersonalization"];
+        };
+        searchParamsDisableNeuralSearch: {
+            disableNeuralSearch?: components["schemas"]["disableNeuralSearch"];
         };
         searchSynonymsResponse: {
             hits: components["schemas"]["synonymHits"];

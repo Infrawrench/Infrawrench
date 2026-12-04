@@ -135,6 +135,12 @@ export const API_ROUTES = {
     markAnswered: ["PUT", "/api/repos/:owner/:repo/branches/:branch/instructions/:instructionId/answered"],
     dismiss: ["PUT", "/api/repos/:owner/:repo/branches/:branch/instructions/:instructionId/dismiss"],
   },
+  deploySteps: {
+    list: ["GET", "/api/repos/:owner/:repo/branches/:branch/deploy-steps"],
+    add: ["POST", "/api/repos/:owner/:repo/branches/:branch/deploy-steps"],
+    update: ["PATCH", "/api/repos/:owner/:repo/branches/:branch/deploy-steps/:stepId"],
+    remove: ["DELETE", "/api/repos/:owner/:repo/branches/:branch/deploy-steps/:stepId"],
+  },
   agents: {
     get: ["GET", "/api/repos/:owner/:repo/branches/:branch/agent"],
     set: ["PUT", "/api/repos/:owner/:repo/branches/:branch/agent"],

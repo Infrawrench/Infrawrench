@@ -934,6 +934,7 @@ export interface components {
         ExtractTimestampParameters: {
             format: string;
             standard?: components["schemas"]["FormatStandard"];
+            timezone?: string;
         };
         /** @enum {string} */
         FilterValuesOperator: "FILTER_VALUES_OPERATOR_UNSPECIFIED" | "FILTER_VALUES_OPERATOR_OR" | "FILTER_VALUES_OPERATOR_AND";
