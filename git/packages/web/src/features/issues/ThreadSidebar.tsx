@@ -27,7 +27,7 @@ export interface ThreadTriage {
   readonly milestone: number | null;
 }
 
-function Section({
+export function Section({
   title,
   picker,
   children,

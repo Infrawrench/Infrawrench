@@ -126,6 +126,8 @@ export const ERROR_CODES = [
   "ci_unavailable",
   "chat_unavailable",
   "must_fix_findings",
+  "blocked",
+  "blocks_cycle",
   "version_pruned",
   "not_implemented",
   "ask_missing",

@@ -43,11 +43,13 @@ import {
 import { pageKeys } from "../../db/branch-pages";
 import { visibleRepositoriesById } from "../../db/repository-lists";
 import { findingsCount, getReviewSettings, latestVersionNumbers } from "../../db/review";
+import { openBlockerCount } from "../../db/thread-blocks";
 import { type ReaderMergeability, RepoReaderError } from "../../repo/reader";
 import type { RepoCx } from "../context";
 import { bypasses, mayPush } from "../protection";
 import { headRepositoryOf } from "../repos";
 import { closedIssues } from "./references";
+import { threadBlocksView } from "./thread-blocks";
 import { iso, isoOrNull, peopleById, toRepositoryRef } from "./repositories";
 import { mayChangeOwn, threadBody, threadFieldsFor, threadViewer } from "./threads";
 
@@ -152,6 +154,7 @@ const BLOCKER_MESSAGES: Record<Blocker["code"], string> = {
   archived: "This repository is archived",
   no_permission: "Merging needs write access",
   must_fix_findings: "Review agents found problems that must be fixed",
+  blocked: "It waits on threads that are still open",
 };
 
 export const allowedMethodsOf = (repository: RepoCx["repo"]["repository"]): MergeMethod[] =>
@@ -231,15 +234,17 @@ export const mergeabilityDetail = async (
           trial,
           new Promise<null>((resolve) => setTimeout(() => resolve(null), options.trialWaitMs)),
         ]);
-  const [rules, statusRows, standing, head, findings, reviewSettings, tried] = await Promise.all([
-    listProtectedBranches(repository.id),
-    statusesForCommit(repository.id, pull.headOid),
-    standingReviews(pull.issueId),
-    headRepositoryOf(cx, pull.headRepositoryId),
-    findingsCount(pull.issueId),
-    getReviewSettings(repository.id),
-    waited,
-  ]);
+  const [rules, statusRows, standing, head, findings, reviewSettings, openBlockers, tried] =
+    await Promise.all([
+      listProtectedBranches(repository.id),
+      statusesForCommit(repository.id, pull.headOid),
+      standingReviews(pull.issueId),
+      headRepositoryOf(cx, pull.headRepositoryId),
+      findingsCount(pull.issueId),
+      getReviewSettings(repository.id),
+      open ? openBlockerCount(pull.issueId) : Promise.resolve(0),
+      waited,
+    ]);
   const protection = protectionFor(rules, pull.baseRef);
   const headExists = pull.headRepositoryId !== null && pull.headRefExists;
 
@@ -306,6 +311,8 @@ export const mergeabilityDetail = async (
     if (reviewSettings.mustFixBlocksMerge && findings.mustFixOpen > 0) {
       codes.push("must_fix_findings");
     }
+    // Held until every thread it waits on, wherever it is, is closed or merged.
+    if (openBlockers > 0) codes.push("blocked");
   }
 
   const allowedMethods = allowedMethodsOf(repository);
@@ -355,8 +362,8 @@ export const mergeabilityDetail = async (
 
 export const pageDetail = async (cx: RepoCx, found: PullRequestWithThread): Promise<BranchPage> => {
   const { thread, pull } = found;
-  const [[summary], { person }, { mergeability }, head, pending, extra, closes] = await Promise.all(
-    [
+  const [[summary], { person }, { mergeability }, head, pending, extra, closes, blocks] =
+    await Promise.all([
       pageSummaries(cx, [found]),
       threadFieldsFor([thread]),
       mergeabilityDetail(cx, found, { trialWaitMs: PAGE_TRIAL_WAIT_MS }),
@@ -364,8 +371,8 @@ export const pageDetail = async (cx: RepoCx, found: PullRequestWithThread): Prom
       cx.userId ? getPendingReview(pull.issueId, cx.userId) : Promise.resolve(null),
       peopleById([pull.mergedByUserId]),
       closedIssues(cx, thread),
-    ],
-  );
+      threadBlocksView(cx, thread),
+    ]);
   const viewer = threadViewer(cx, thread);
   const canReview = viewer.canComment || (cx.userId !== null && cx.username !== null);
   return {
@@ -385,6 +392,7 @@ export const pageDetail = async (cx: RepoCx, found: PullRequestWithThread): Prom
     mergeMethod: pull.mergeMethod,
     mergeability,
     closes,
+    blocks,
     viewer: {
       ...viewer,
       canReview,

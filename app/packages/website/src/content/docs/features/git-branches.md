@@ -42,6 +42,26 @@ Type `#` in any of those boxes to pick an issue or a branch without knowing its 
 
 <insert [The comment box of an issue on git.infrawrench.com with "This is being done on #peer" typed, and the list under the caret offering the branch "Peer with the shared services VPC" (feature/vpc-peering) and the issue "Document how the peering routes are laid out" #3] here>
 
+### Blocked by another thread
+
+An issue or a branch page can wait on other issues and branch pages, in the same repository or another one you can read. Under **Blocked by** beside it, click **+** and name the one it waits on:
+
+| You type                            | It names                              |
+| ----------------------------------- | ------------------------------------- |
+| `#12` or `12`                       | Issue 12 of this repository           |
+| `acme/api#12`                       | Issue 12 of `acme/api`                |
+| `feature/schema`                    | The page of that branch, here         |
+| A link to an issue or a branch page | That issue or page, in its repository |
+
+- **A branch page that waits on an open thread does not merge.** The merge box says how many it waits on, and the merge is refused until each is closed or merged. An administrator cannot merge past it: take the link away instead.
+- **Both ends show it.** The thread that waits lists what it is **Blocked by**, the other lists what it is **Blocking**, and each timeline says who linked them and when.
+- **Who can change it:** the thread's author and anyone who can triage the repository. A thread can wait on at most 50 others, and a link that would leave two threads waiting on each other, directly or through others, is refused.
+- **A private repository stays private.** Someone who cannot read the repository a blocker is in sees only that the thread waits on an open thread they cannot see, and can still remove the link. Once that blocker is closed it is not listed to them at all.
+
+Agents do the same through the [MCP server](./git-agents-and-mcp.md) with `list_blockers`, `add_blocker` and `remove_blocker`.
+
+<insert [The column beside a branch page on git.infrawrench.com: the Blocked by section listing the open branch page "Add the schema version header" with acme/api under it and an x to remove it, a second row reading "An open thread you cannot see" with a lock, and the Blocking section below listing issue #7] here>
+
 ### Import issues from GitHub
 
 An administrator of a repository can bring in the issues of a GitHub repository under **Settings > Import**. Enter the GitHub repository as `owner/name`, paste a token and click **Start**. The import runs in the background, and the page shows what it is reading and how much it has written. **Cancel** stops it and keeps what it has written so far.
@@ -241,7 +261,7 @@ The names are CI's own: a reviewer that reports through the API cannot call itse
 
 ### Merge
 
-The merge box lists what stands in the way: missing approvals, failing required checks, conflicts with the base branch, open must-fix findings. It also says how many [deployment steps](#before-merging) are not done yet, without holding the merge on them. When the base has moved on, **Update branch** brings it into the branch.
+The merge box lists what stands in the way: missing approvals, failing required checks, conflicts with the base branch, open must-fix findings, and open threads it is [blocked by](#blocked-by-another-thread). It also says how many [deployment steps](#before-merging) are not done yet, without holding the merge on them. When the base has moved on, **Update branch** brings it into the branch.
 
 | Method           | What lands on the base branch                                           |
 | ---------------- | ----------------------------------------------------------------------- |

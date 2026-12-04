@@ -10,6 +10,7 @@ import type {
 } from "@infrawrench/git-contract";
 import { deployStepCounts } from "../../db/deploy-steps";
 import type { PullRequestWithThread } from "../../db/pulls";
+import { openBlockerCount } from "../../db/thread-blocks";
 import {
   type AgentLinkRow,
   type VersionRow,
@@ -114,6 +115,7 @@ export const branchPageState = async (
     findings,
     settings,
     merge,
+    openBlockers,
   ] = await Promise.all([
     versionsForPull(pull),
     cx.userId ? getReviewedMark(pull.issueId, cx.userId) : null,
@@ -124,6 +126,7 @@ export const branchPageState = async (
     findingsCount(pull.issueId),
     getReviewSettings(cx.repo.repository.id),
     mergeabilityDetail(cx, found, { trialWaitMs: PAGE_TRIAL_WAIT_MS }),
+    thread.state === "open" ? openBlockerCount(pull.issueId) : 0,
   ]);
   const latest = versions.at(-1) ?? null;
   // A mark from a lineage before this one is of a branch that was made again.
@@ -140,6 +143,7 @@ export const branchPageState = async (
   else if (checks === "failure" || checks === "error") state = "checks_failing";
   else if (findings.mustFixOpen > 0) state = "must_fix_open";
   else if (cx.userId !== null && unreviewed > 0 && !theirs) state = "needs_your_review";
+  else if (openBlockers > 0) state = "blocked";
   else if (merge.mergeability.canMerge) state = "ready_to_merge";
 
   return {
@@ -156,6 +160,7 @@ export const branchPageState = async (
     checks,
     reviewRun: latest ? await latestRunStatus(pull.issueId, latest.number) : null,
     canMerge: merge.mergeability.canMerge,
+    openBlockers,
     settings: {
       reviewAgentsEnabled: settings.reviewAgentsEnabled,
       mustFixBlocksMerge: settings.mustFixBlocksMerge,

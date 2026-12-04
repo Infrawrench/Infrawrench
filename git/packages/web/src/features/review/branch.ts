@@ -125,6 +125,11 @@ export function needsNow(state: BranchPageState): { tone: Tone; text: string } {
             ? "Needs your review"
             : `${plural(state.unreviewedVersions, "version")} since you last looked`,
       };
+    case "blocked":
+      return {
+        tone: "warning",
+        text: `Waiting on ${plural(state.openBlockers, "open thread")}`,
+      };
     case "ready_to_merge":
       return { tone: "success", text: "Ready to merge" };
     default:

@@ -886,13 +886,14 @@ export const BRANCH_PAGE_STATES = [
   "checks_failing",
   "must_fix_open",
   "needs_your_review",
+  "blocked",
   "ready_to_merge",
   "waiting",
 ] as const;
 export const BranchPageStateName = Schema.Literals(BRANCH_PAGE_STATES).annotate({
   identifier: "BranchPageStateName",
   description:
-    "The first that holds, in this order: `merged`, `closed`, `agent_working` (an instruction is with the agent, or it has recorded work not pushed yet), `checks_failing`, `must_fix_open`, `needs_your_review` (a version the viewer has not reviewed), `ready_to_merge`, else `waiting`.",
+    "The first that holds, in this order: `merged`, `closed`, `agent_working` (an instruction is with the agent, or it has recorded work not pushed yet), `checks_failing`, `must_fix_open`, `needs_your_review` (a version the viewer has not reviewed), `blocked` (a thread it waits on is still open: `openBlockers`), `ready_to_merge`, else `waiting`.",
 });
 export type BranchPageStateName = typeof BranchPageStateName.Type;
 
@@ -923,6 +924,10 @@ export const BranchPageState = Schema.Struct({
     description: "The newest review run on the newest version.",
   }),
   canMerge: Schema.Boolean,
+  openBlockers: Schema.Int.annotate({
+    description:
+      "Open threads the page waits on, in any repository (`issues.listBlocks`). While above 0 it cannot merge.",
+  }),
   settings: Schema.Struct({
     reviewAgentsEnabled: Schema.Boolean,
     mustFixBlocksMerge: Schema.Boolean,

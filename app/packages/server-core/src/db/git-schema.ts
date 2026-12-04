@@ -993,6 +993,37 @@ export const gitReviewComments = pgTable(
   }),
 );
 
+/**
+ * One thread waiting on another: `blockedIssueId` cannot merge (a branch
+ * page) or is not ready to start (an issue) until `blockingIssueId` is
+ * closed, which for a branch page is merged or closed. The two may be in
+ * different repositories: that is what this is for, work spread over several
+ * repositories. An open blocker holds a branch page's merge
+ * (worker `api/views/thread-blocks.ts`).
+ */
+export const gitThreadBlocks = pgTable(
+  "git_thread_blocks",
+  {
+    id: text("id").primaryKey(),
+    blockedIssueId: text("blocked_issue_id")
+      .notNull()
+      .references(() => gitIssues.id, { onDelete: "cascade" }),
+    blockingIssueId: text("blocking_issue_id")
+      .notNull()
+      .references(() => gitIssues.id, { onDelete: "cascade" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    // A thread's blockers, and one pair once.
+    pairIdx: uniqueIndex("git_thread_blocks_pair_idx").on(t.blockedIssueId, t.blockingIssueId),
+    // The threads a thread blocks.
+    blockingIdx: index("git_thread_blocks_blocking_idx").on(t.blockingIssueId),
+  }),
+);
+
 export const gitStars = pgTable(
   "git_stars",
   {
@@ -1113,7 +1144,13 @@ export type GitTimelineEventType =
   | "converted_to_draft"
   | "review_dismissed"
   /** A Terraform workspace's plan or apply for the pull request reported its result. */
-  | "terraform_run";
+  | "terraform_run"
+  /** This thread was marked as waiting on another (`git_thread_blocks`), or no longer. */
+  | "blocked_by_added"
+  | "blocked_by_removed"
+  /** Another thread was marked as waiting on this one, or no longer. */
+  | "blocking_added"
+  | "blocking_removed";
 
 /**
  * What each event type carries. Ids, never copies of what they name (a
@@ -1143,6 +1180,8 @@ export interface GitTimelineEventPayload {
   afterOid?: string;
   /** `cross_referenced`: the `git_issues.id` that mentions this one. */
   sourceIssueId?: string;
+  /** `blocked_by_*`: the thread this one waits on; `blocking_*`: the thread that waits on this one. */
+  linkedIssueId?: string;
   /** `review_dismissed`. */
   reviewId?: string;
   reason?: string | null;

@@ -133,13 +133,20 @@ const isBranchOrTag = (name: string): boolean =>
  * `meta` keys behind the full-clone fast path. `unreachable` is `0` while
  * every stored object is known to be reachable from a branch or a tag, and
  * anything else once that may not hold. `generation` counts changes to refs
- * and packs, and `unreachable_checked` is the generation a walk last found
- * objects nothing reaches at, so the next clone does not walk to learn it
- * again.
+ * and packs. (Older objects also hold `unreachable_checked`, which nothing
+ * reads any more.)
  */
 const UNREACHABLE = "unreachable";
 const GENERATION = "generation";
-const CHECKED = "unreachable_checked";
+
+/**
+ * What a full clone's walk is checked against (`walkedEverything`): the
+ * repository as it was when the stored packs were declined.
+ */
+interface DeclinedClone {
+  readonly generation: string;
+  readonly tips: ReadonlySet<ObjectId>;
+}
 
 export interface RepositoryDeps {
   readonly bucket: Bucket;
@@ -723,6 +730,8 @@ export class Repository {
 
   backend(): RepositoryBackend {
     const store = this.packs;
+    // One conversation's backend: the clone this one declined to send the stored packs to.
+    let declined: DeclinedClone | null = null;
     return {
       read: (oid) => this.readObject(oid),
       has: (oid) => this.hasObject(oid),
@@ -759,9 +768,14 @@ export class Repository {
         });
       },
       packEverything: async ({ ofsDelta }) => {
+        // Before the packs are listed: a push while they are makes the answer below stale, not wrong.
+        const before = this.declinedClone();
         const packs = await store.live();
         if (packs.length === 0) return null;
-        if (!(await this.everythingReachable(packs))) return null;
+        if (!(await this.everythingReachable(packs, before))) {
+          declined = before;
+          return null;
+        }
         const only = packs.length === 1 ? packs[0]! : null;
         if (only && only.selfContained && ofsDelta) {
           // One pack that stands alone is already the answer: R2 to the client, untouched.
@@ -773,23 +787,42 @@ export class Repository {
           objectCount: selection.count,
         };
       },
+      walkedEverything: async (walk) => {
+        const at = declined;
+        declined = null;
+        if (at) await this.learnReachable(at, walk.tips, walk.objectCount);
+      },
     };
+  }
+
+  /** The generation and the branch and tag tips, read together. */
+  private declinedClone(): DeclinedClone {
+    const tips = new Set<ObjectId>();
+    for (const ref of this.listRefs()) if (isBranchOrTag(ref.name)) tips.add(ref.oid);
+    return { generation: getMeta(this.sql, GENERATION) ?? "0", tips };
   }
 
   /**
    * Whether every object in `packs` is reachable from a branch or a tag,
    * which is when a full clone may be sent the stored packs as they are.
    * Known without a walk while nothing has happened since that could leave
-   * an object behind (`changed`); otherwise one walk over the history
-   * decides, and its answer is kept until refs or packs change again. A
-   * repository that holds leftovers is walked by every full clone, as git
-   * does, rather than sending them: what a forced push removed, what only
-   * `refs/pull/*` reaches, and commits copied in from forks.
+   * an object behind (`changed`). Otherwise the clone walks from every
+   * branch and tag, as git does, rather than send what a forced push
+   * removed, what only `refs/pull/*` reaches or commits copied in from
+   * forks; that walk tells `learnReachable` what the tips reach.
+   *
+   * Only a repository with no answer yet (a new one, or one from before
+   * the answer was kept) is walked here to get one, once. Asking again with
+   * a walk of its own after every change, as this once did, cost a busy
+   * repository holding leftovers a second walk of its whole history on
+   * every clone after every push, before the client heard a word.
    */
-  private async everythingReachable(packs: readonly PackHandle[]): Promise<boolean> {
-    if (getMeta(this.sql, UNREACHABLE) === "0") return true;
-    const generation = getMeta(this.sql, GENERATION) ?? "0";
-    if (getMeta(this.sql, CHECKED) === generation) return false;
+  private async everythingReachable(
+    packs: readonly PackHandle[],
+    before: DeclinedClone,
+  ): Promise<boolean> {
+    const known = getMeta(this.sql, UNREACHABLE);
+    if (known !== null) return known === "0";
     let reachable: number;
     try {
       reachable = await this.countReachable(packs);
@@ -799,9 +832,8 @@ export class Repository {
     }
     const clean = reachable === selectEverything(packs).count;
     this.deps.storage.transactionSync(() => {
-      if ((getMeta(this.sql, GENERATION) ?? "0") !== generation) return;
-      if (clean) setMeta(this.sql, UNREACHABLE, "0");
-      else setMeta(this.sql, CHECKED, generation);
+      if ((getMeta(this.sql, GENERATION) ?? "0") !== before.generation) return;
+      setMeta(this.sql, UNREACHABLE, clean ? "0" : "1");
     });
     return clean;
   }
@@ -833,6 +865,30 @@ export class Repository {
       blobs,
     });
     return objects.size;
+  }
+
+  /**
+   * After a full clone that `everythingReachable` turned down walked from
+   * every branch and tag: when what it reached is every object stored, and
+   * nothing has changed since it was turned down, the next full clone is
+   * sent the stored packs.
+   */
+  private async learnReachable(
+    declined: DeclinedClone,
+    tips: ReadonlySet<ObjectId>,
+    reached: number,
+  ): Promise<void> {
+    if (tips.size !== declined.tips.size || [...tips].some((oid) => !declined.tips.has(oid))) {
+      return;
+    }
+    const unchanged = (): boolean => (getMeta(this.sql, GENERATION) ?? "0") === declined.generation;
+    if (!unchanged()) return;
+    // Listed after the generation was read: a pack published since makes it differ below.
+    const stored = selectEverything(await this.packs.live()).count;
+    if (reached !== stored) return;
+    this.deps.storage.transactionSync(() => {
+      if (unchanged()) setMeta(this.sql, UNREACHABLE, "0");
+    });
   }
 
   /**

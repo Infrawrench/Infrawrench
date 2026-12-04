@@ -15,7 +15,7 @@ import {
   serializeCommit,
   serializeTree,
 } from "@infrawrench/git-core";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tarArchive } from "../src/repo/do/archive";
 import { Repository } from "../src/repo/do/repository";
 import {
@@ -438,6 +438,22 @@ describeGit("what a repository gives out, and what a push may write", () => {
     // The next clone knows without walking twice, and still walks.
     await clone();
     expect(repo.requests.at(-1)?.packSource).toBe("objects");
+    // A push in between does not make a clone walk twice either: a busy
+    // repository's clones once walked the whole history before choosing a
+    // single object, after every push.
+    const counting = vi.spyOn(
+      Repository.prototype as unknown as { countReachable: () => Promise<number> },
+      "countReachable",
+    );
+    try {
+      await commitFile(work, "c.txt", "c\n", "c");
+      await git(["push", "-q", "origin", "main"], { cwd: work });
+      await clone();
+      expect(repo.requests.at(-1)?.packSource).toBe("objects");
+      expect(counting).not.toHaveBeenCalled();
+    } finally {
+      counting.mockRestore();
+    }
 
     const fetched = await git(["fetch", repo.url, secret], { cwd: cloned, allowFailure: true });
     expect(fetched.status).not.toBe(0);
@@ -451,11 +467,48 @@ describeGit("what a repository gives out, and what a push may write", () => {
     // A branch deleted after its work was merged leaves nothing behind.
     await git(["push", "-q", "origin", "main:refs/heads/done"], { cwd: work });
     await git(["push", "-q", "origin", ":done"], { cwd: work });
+    // The clone after the deletion walks, and its walk is what tells.
+    await clone();
+    expect(repo.requests.at(-1)?.packSource).toBe("objects");
     await clone();
     expect(repo.requests.at(-1)?.packSource).toBe("everything");
     // A push of a fast-forward keeps that known without a walk.
     await commitFile(work, "d.txt", "d\n", "d");
     await git(["push", "-q", "origin", "main"], { cwd: work });
+    await clone();
+    expect(repo.requests.at(-1)?.packSource).toBe("everything");
+  });
+
+  it("learns nothing from a clone's walk that something changed under", async () => {
+    await git(["push", "-q", "origin", "main:refs/heads/done"], { cwd: work });
+    await git(["push", "-q", "origin", ":done"], { cwd: work });
+    const tips = async (): Promise<Set<string>> =>
+      new Set(
+        (await repo.repository.backend().listRefs())
+          .filter((ref) => ref.name.startsWith("refs/heads/") || ref.name.startsWith("refs/tags/"))
+          .map((ref) => ref.oid),
+      );
+    // What every pushed object counts as, the pushes having sent nothing twice.
+    const stored = (): number => repo.repository.stats().objects;
+
+    // Turned down, then a push lands before the walk reports.
+    const raced = repo.repository.backend();
+    expect(await raced.packEverything!({ ofsDelta: true })).toBeNull();
+    const walked = await tips();
+    await commitFile(work, "c.txt", "c\n", "c");
+    await git(["push", "-q", "origin", "main"], { cwd: work });
+    await raced.walkedEverything!({ tips: walked, objectCount: stored() });
+
+    // A walk from other tips, or one that reached less than is stored, says nothing either.
+    const partial = repo.repository.backend();
+    expect(await partial.packEverything!({ ofsDelta: true })).toBeNull();
+    await partial.walkedEverything!({ tips: walked, objectCount: stored() });
+    const short = repo.repository.backend();
+    expect(await short.packEverything!({ ofsDelta: true })).toBeNull();
+    await short.walkedEverything!({ tips: await tips(), objectCount: stored() - 1 });
+
+    await clone();
+    expect(repo.requests.at(-1)?.packSource).toBe("objects");
     await clone();
     expect(repo.requests.at(-1)?.packSource).toBe("everything");
   });

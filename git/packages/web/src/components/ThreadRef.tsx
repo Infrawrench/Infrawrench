@@ -5,7 +5,7 @@
  * tooltip.
  */
 import { useQuery } from "@tanstack/react-query";
-import type { ThreadReference } from "@infrawrench/git-contract";
+import type { ThreadMention, ThreadReference } from "@infrawrench/git-contract";
 import { queries } from "../api/queries";
 import { paths, type RepoRef } from "../lib/paths";
 import { AppLink } from "./AppLink";
@@ -89,4 +89,76 @@ export function ThreadRefLink({
   const reference = known.get(number);
   if (reference === undefined) return <span>#{number}</span>;
   return <ThreadRefChip repo={repo} reference={reference} />;
+}
+
+/** The glyph of a thread that may be in another repository. */
+export const mentionKind = (mention: ThreadMention) =>
+  mention.branch === null
+    ? issueKind(mention.state === "open" ? "open" : "closed", null)
+    : pageKind(mention.state, false);
+
+/** Where a thread that may be in another repository is. */
+export const mentionHref = (mention: ThreadMention): string => {
+  const repo = { owner: mention.repository.owner, repo: mention.repository.name };
+  return mention.branch === null
+    ? paths.issue(repo, mention.number)
+    : paths.branchPage(repo, mention.branch);
+};
+
+/**
+ * A thread named by a link between threads (one waiting on another): its
+ * state's glyph, its title, and, when it is in another repository than
+ * `here`, that repository. An issue keeps its number; a branch's page is
+ * named by its branch, never its number. `stacked` puts what is beside the
+ * title on a line of its own, for a narrow column.
+ */
+export function ThreadMentionLink({
+  here,
+  mention,
+  stacked = false,
+  className = "",
+}: {
+  here: RepoRef;
+  mention: ThreadMention;
+  stacked?: boolean;
+  className?: string;
+}) {
+  const elsewhere =
+    mention.repository.owner !== here.owner || mention.repository.name !== here.repo;
+  const where = elsewhere ? `${mention.repository.owner}/${mention.repository.name}` : "";
+  const suffix = mention.branch === null ? `${where}#${mention.number}` : where;
+  const title = (
+    <AppLink
+      href={mentionHref(mention)}
+      title={mention.branch ?? undefined}
+      className={`min-w-0 truncate font-medium text-on-surface hover:underline ${stacked ? "block" : ""}`}
+    >
+      {mention.title}
+    </AppLink>
+  );
+  if (stacked) {
+    const detail = suffix !== "" ? suffix : (mention.branch ?? "");
+    return (
+      <span className={`flex min-w-0 items-start gap-1.5 ${className}`}>
+        <span className="mt-0.5 shrink-0">
+          <ThreadStateIcon kind={mentionKind(mention)} size={12} />
+        </span>
+        <span className="min-w-0 flex-1">
+          {title}
+          {detail !== "" ? (
+            <span className="block truncate font-mono text-[11px] text-on-surface-muted">
+              {detail}
+            </span>
+          ) : null}
+        </span>
+      </span>
+    );
+  }
+  return (
+    <span className={`inline-flex min-w-0 items-center gap-1 align-middle ${className}`}>
+      <ThreadStateIcon kind={mentionKind(mention)} size={12} />
+      {title}
+      {suffix !== "" ? <span className="shrink-0 text-on-surface-muted">{suffix}</span> : null}
+    </span>
+  );
 }

@@ -20,6 +20,7 @@ import { CommentForm } from "./CommentForm";
 import { ImportedAuthor, ImportedNote } from "./ImportedFrom";
 import { LinkedBranches, openLinkedBranch } from "./LinkedBranches";
 import { StartWorkDialog } from "./StartWorkDialog";
+import { ThreadBlocksSection } from "./ThreadBlocks";
 import { ThreadHeader } from "./ThreadHeader";
 import { LockControl, TriageFields } from "./ThreadSidebar";
 import { Timeline } from "./Timeline";
@@ -222,6 +223,7 @@ function IssueView({ issue }: { issue: Issue }) {
               })
             }
           />
+          <ThreadBlocksSection number={number} blocks={issue.blocks} />
           {issue.viewer.canTriage ? <LockControl number={number} locked={issue.locked} /> : null}
         </aside>
       </div>

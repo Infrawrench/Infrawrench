@@ -5,6 +5,7 @@
 import { HttpApiBuilder } from "effect/http-api";
 import {
   GitApi,
+  THREAD_BLOCKERS_LIMIT,
   badRequest,
   conflict,
   forbidden,
@@ -13,6 +14,7 @@ import {
   unprocessable,
 } from "@infrawrench/git-contract";
 import { db } from "../../db/client";
+import { pageNumberOf } from "../../db/branch-pages";
 import { getPullRequest } from "../../db/pulls";
 import {
   type IssueRow,
@@ -38,7 +40,15 @@ import {
   updateLabel,
   updateMilestone,
 } from "../../db/threads";
+import {
+  addThreadBlock,
+  blockersOf,
+  getThreadBlock,
+  removeThreadBlock,
+  waitsOn,
+} from "../../db/thread-blocks";
 import { userByUsername } from "../../db/users";
+import { otherRepository } from "../repos";
 import { type RepoCx, repoOp } from "../context";
 import {
   applyState,
@@ -61,6 +71,7 @@ import {
   mayChangeOwn,
   milestoneView,
 } from "../views/threads";
+import { mayEditBlocks, threadBlocksView } from "../views/thread-blocks";
 import { timelinePage } from "../views/timeline";
 
 /** `#number`, whichever kind it is, or a 404. */
@@ -257,6 +268,69 @@ export const IssuesHandlers = HttpApiBuilder.group(GitApi, "issues", (handlers) 
           });
         }
         return ok;
+      }),
+    )
+    .handle(
+      "listBlocks",
+      repoOp(async (cx, { params }) => threadBlocksView(cx, await threadOr404(cx, params.number))),
+    )
+    .handle(
+      "addBlock",
+      repoOp(async (cx, { params, payload }) => {
+        const thread = await threadOr404(cx, params.number);
+        if (!mayEditBlocks(cx, thread)) {
+          throw forbidden(
+            "Only its author or someone with triage access can change what it waits on",
+          );
+        }
+        // Another repository is named like a fork's: one the caller cannot read does not exist.
+        const other = payload.repository ? await otherRepository(cx, payload.repository) : cx.repo;
+        if ((payload.number === undefined) === (payload.branch === undefined)) {
+          throw badRequest("Give the blocking thread's number or its branch, not both");
+        }
+        const number =
+          payload.number ?? (await pageNumberOf(other.repository.id, payload.branch ?? ""));
+        const blocking = number === null ? null : await getThread(other.repository.id, number);
+        if (!blocking) throw unprocessable("No such issue or branch page", "issue_not_found");
+        if (blocking.id === thread.id) {
+          throw unprocessable("A thread cannot wait on itself", "blocks_cycle");
+        }
+        const existing = await blockersOf(thread.id);
+        if (existing.some((link) => link.blockingIssueId === blocking.id)) {
+          throw conflict("It already waits on that thread");
+        }
+        if (existing.length >= THREAD_BLOCKERS_LIMIT) {
+          throw unprocessable(
+            `A thread can wait on at most ${THREAD_BLOCKERS_LIMIT} others`,
+            "too_large",
+          );
+        }
+        if (await waitsOn(blocking.id, thread.id)) {
+          throw unprocessable(
+            "That thread already waits on this one, so neither could ever finish",
+            "blocks_cycle",
+          );
+        }
+        if (!(await addThreadBlock(thread, blocking, cx.userId))) {
+          throw conflict("It already waits on that thread");
+        }
+        return threadBlocksView(cx, thread);
+      }),
+    )
+    .handle(
+      "removeBlock",
+      repoOp(async (cx, { params }) => {
+        const thread = await threadOr404(cx, params.number);
+        if (!mayEditBlocks(cx, thread)) {
+          throw forbidden(
+            "Only its author or someone with triage access can change what it waits on",
+          );
+        }
+        const link = await getThreadBlock(thread.id, params.blockId);
+        if (!link) throw notFound("It does not wait on that thread");
+        const blocking = (await threadsById([link.blockingIssueId])).get(link.blockingIssueId);
+        await removeThreadBlock(link, { blocked: thread, blocking: blocking ?? null }, cx.userId);
+        return threadBlocksView(cx, thread);
       }),
     )
     .handle(

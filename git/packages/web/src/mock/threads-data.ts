@@ -48,6 +48,7 @@ import { combine, statusesFor } from "./ci-data";
 import { copyObjects, mergeCommits, textAt } from "./git-write";
 import { SECRET_PAGE_BRANCH } from "./secrets-seed";
 import { findingsGate } from "./review-data";
+import { openBlockerCount, threadBlocksOf } from "./blocks-data";
 import { hoursAgo, newId, person, ruleFor } from "./settings-data";
 import { terraformOf } from "./terraform-data";
 
@@ -1165,6 +1166,7 @@ export function toIssue(repo: RepositoryRecord, thread: ThreadRecord): Issue {
     closedBy: thread.closedBy,
     lockReason: thread.lockReason,
     linkedBranches: linkedBranchesOf(repo, thread).map((page) => toBranchPageSummary(repo, page)),
+    blocks: threadBlocksOf(repo, thread),
     viewer: threadViewer(repo, thread),
   };
 }
@@ -1433,6 +1435,10 @@ export function mergeabilityOf(repo: RepositoryRecord, thread: ThreadRecord): Me
       block("push_restricted", `Only some people may merge into ${page.baseRef}`);
     }
   }
+  // What it waits on, in this repository or another.
+  if (open && !page.merged && openBlockerCount(repo, thread) > 0) {
+    block("blocked", "It waits on threads that are still open");
+  }
   // What review agents hold the merge on: never one of the soft blockers.
   const gate = findingsGate(repo, thread.number);
   if (open && !page.merged && gate !== null && gate.blocks && gate.mustFixOpen > 0) {
@@ -1531,6 +1537,7 @@ export function toBranchPage(repo: RepositoryRecord, thread: ThreadRecord): Bran
     mergeMethod: page.merged?.method ?? null,
     mergeability: mergeabilityOf(repo, thread),
     closes: closedIssuesOf(repo, thread).map((issue) => toThreadReference(repo, issue)),
+    blocks: threadBlocksOf(repo, thread),
     viewer: {
       ...threadViewer(repo, thread),
       canEdit: own || viewer.canWrite,

@@ -55,6 +55,7 @@ import {
   type StoredVersion,
 } from "../review-data";
 import { newId } from "../settings-data";
+import { openBlockerCount } from "../blocks-data";
 import {
   commitsOf,
   findPage,
@@ -378,6 +379,7 @@ function branchState(
   const checks = mergeability.checks.state;
   const settings = reviewSettingsOf(repo);
   const unreviewed = latest === null ? 0 : latest - (state.reviewed ?? 0);
+  const openBlockers = thread.state === "open" ? openBlockerCount(repo, thread) : 0;
   const name: BranchPageState["state"] = page.merged
     ? "merged"
     : thread.state === "closed"
@@ -390,9 +392,11 @@ function branchState(
             ? "must_fix_open"
             : currentUser() !== null && unreviewed > 0
               ? "needs_your_review"
-              : mergeability.canMerge
-                ? "ready_to_merge"
-                : "waiting";
+              : openBlockers > 0
+                ? "blocked"
+                : mergeability.canMerge
+                  ? "ready_to_merge"
+                  : "waiting";
   return {
     state: name,
     latestVersion: latest,
@@ -410,6 +414,7 @@ function branchState(
     checks,
     reviewRun: state.runs.find((item) => item.version === latest)?.status ?? null,
     canMerge: mergeability.canMerge,
+    openBlockers,
     settings: {
       reviewAgentsEnabled: settings.reviewAgentsEnabled,
       mustFixBlocksMerge: settings.mustFixBlocksMerge,

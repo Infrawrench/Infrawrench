@@ -18,6 +18,7 @@ import { EmptyState, ErrorState, InlineError, Loading } from "../../components/s
 import { useRepoRef, useRepository } from "../../layout/RepoLayout";
 import { paths } from "../../lib/paths";
 import { CommentForm } from "../issues/CommentForm";
+import { ThreadBlocksSection } from "../issues/ThreadBlocks";
 import { LockControl, TriageFields } from "../issues/ThreadSidebar";
 import { Timeline } from "../issues/Timeline";
 import { ReviewEntry, Reviewers } from "../branch-page/Reviews";
@@ -365,6 +366,9 @@ export function BranchPage({
                   })
                 }
               />
+            </div>
+            <div className="border-t border-border pt-3">
+              <ThreadBlocksSection number={number} blocks={page.blocks} />
             </div>
             {page.state === "open" && !page.draft && page.viewer.canEdit ? (
               <section className="border-t border-border py-3">
