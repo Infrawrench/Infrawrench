@@ -801,6 +801,7 @@ export interface components {
             num_loops?: number;
             /** @enum {string} */
             on_call_handoff_notifications?: "if_has_services" | "always";
+            send_ochons_through_level?: number | null;
             readonly services?: components["schemas"]["ServiceReference"][];
             teams?: components["schemas"]["TeamReference"][];
             /**
