@@ -1014,6 +1014,40 @@ Settings > Mirrors keeps another Git host equal to a repository here. `git/MIGRA
 - **A single commit over `maxPackBytes`** cannot be mirrored.
 - **The workerd path is not run by a test**: the suites drive `Repository` on the Node stand-ins and the real `git http-backend`. `RepoDO.mirrorPack` returning a stream over RPC is the same shape as `exportPack`, which `test/e2e` does cover.
 
+## Push hooks (`src/hooks/`)
+
+Settings > Hooks: checks run on the files a push changes, before any ref moves. The website's `features/git-hooks.md` is what a person reads.
+
+| File                         | Job                                                                                                                  |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `hooks/push.ts`              | `runPushHooks`: which files, the batches, the output lines and the refusals. Called from `Repository.hooks().check`. |
+| `hooks/checks/*`             | One `HookRunner` per built-in check (`BUILT_IN_CHECKS`) and `toolRunner` for a repository's own tool.                |
+| `hooks/loader.ts`            | `runInIsolate`: a Dynamic Worker per tool, its entry module, the CPU and wall limits.                                |
+| `hooks/sandbox/*`            | What runs inside the isolate: an in-memory file system, a WASI preview 1 host, the tsc-host ABI, Prettier's check.   |
+| `hooks/sandbox.gen.ts`       | The sandbox as JavaScript modules (`pnpm generate:hook-host`); `host-gen.test.ts` fails while it is stale.           |
+| `hooks/sources.ts`, `tar.ts` | Where modules come from: the CI runners' builtin store (`CI_TOOLS`), kept address modules, Prettier's npm tarball.   |
+| `hooks/store.ts`             | `git_repository_hooks` (migration `0227`): one row of rules and tools per repository.                                |
+| `api/handlers/hooks.ts`      | The settings API: validates rules and tools, fetches and keeps a module from an address.                             |
+
+- **Where it runs.** In the repository's object, after the protected-branch and secret checks, on the updates those passed. The front Worker reads the row with the push policy (`directory-db.ts`), so a repository with no enabled rule costs nothing. Only `refs/heads/*` is checked; tags and deletions are not.
+- **Which files.** The tip's changes against the old tip, or for a new branch against the first existing tip with the default branch first, or every file for a repository's first push. Only the tip's state counts, as a pre-commit hook leaves you. Symbolic links, submodules, binary files and files over 1 MiB are left out, and 32 MiB in all; a branch with more than 5 000 changed files is not checked and says so.
+- **One run per tool.** Rules are grouped by `uses` and, for Prettier, by the root files it reads (its configuration). Their files are unioned across every branch of the push, and each rule gets back the problems in its own files. A path the push gives two contents (two branches) goes in a second batch, since a run's files are one tree. Isolates are named by the sandbox's digest and the tool's (module sha256, or Prettier's version), so the same tool reuses one warm isolate across rules, refs and pushes.
+- **Why Dynamic Workers.** A Worker cannot compile wasm from bytes at run time; a Dynamic Worker takes a module as `{ wasm }` and compiles it when it loads. It also keeps a repository's own module, and Prettier, out of the isolate holding the forge's bindings: `globalOutbound: null`, no bindings, `cpuMs` 30 s a call, and the push gives up after 60 s of wall time. Four runs at a time.
+- **The WASI host** (`sandbox/wasi.ts`) is preview 1 over the in-memory file system, preopened at `/` with the working directory `/work`, a virtual clock that `poll_oneoff` advances, and `ENOSYS` for everything else, including every `wasix_32v1`/`wasix_64v1` import, so a WASIX module that only uses the WASI subset links and runs. Output is capped per stream. No threads, sockets or processes.
+- **TypeScript** is ts-rust's compiler (the CI builtin `typescript`, `abi: tsc-host`), driven by the same `ts_input`/`ts_run` and `ts_host.fs` ABI as `ci-runner/crates/iwci-runtime/src/tsc.rs`; `sandbox/tsc-host.ts` is a port of it and the op numbers must stay equal. It runs with `--noResolve --noLib` on the changed files, so only syntax codes (TS1xxx, TS17xxx) are kept: types need the project, which is CI's. Its tests are `test/ts-rust.test.ts`, in Node and in a Dynamic Worker under workerd, and need a built module (`IW_TEST_TS_RUST_WASM`).
+- **Prettier** is the npm package at a pinned version and integrity (`sources.ts` `PRETTIER`), fetched from the registry on first use and kept in `OBJECTS` under `hooks/prettier/<version>.json`. Its configuration is read from the commit's root (package.json, `.prettierrc` JSON or flat YAML, `.json`/`.yaml`/`.yml`, with `overrides`); a configuration that is code or loads plugins skips the check with the reason, rather than refusing every file. Nested configuration files are not read.
+- **A repository's own tool** is a CI builtin with `abi` `wasi` or `wasix` (resolved by version prefix, newest first, cached five minutes), or a module from an address. An address is fetched once, at save, by the API: public `https` only (`blockedHost`, not this site), no redirect, no credential, at most 48 MiB, `\0asm` checked and kept only when its SHA-256 is the one entered, under `hooks/modules/<sha256>.wasm`. A push never fetches anything.
+- **Fails open.** A tool that is not available, cannot be loaded, traps or runs out of time is printed as skipped and the push goes on. Hooks are a first look, not a gate CI should stop being.
+- **Skipping.** `git push -o skip-hooks` skips them for an administrator, and says so; anyone else is told they cannot and the hooks run.
+- **Output.** Lines go out on side band 2 even when the client asked for `quiet` (Git does the same for hook output; it sends `quiet` whenever stderr is not a terminal), and `receive-pack.ts` sends keepalives while the hooks run.
+
+### Known gaps
+
+- **The TypeScript tests skip in CI**: the module is built from source with Rust and its store is private, so `test/ts-rust.test.ts` is on the forge pipeline's `--allow` list and runs where `IW_TEST_TS_RUST_WASM` names a module. It passed in Node and in workerd on a release build (16 MB) when this landed. Keep every other hook test out of that file: gofmt and Prettier must not skip in CI.
+- **`CI_TOOLS` is the CI runners' bucket, bound read-write**: R2 has no read-only binding. The hooks code only reads it.
+- **No nested Prettier configuration, plugins or JS configuration.**
+- **A new branch is diffed against the default branch's tip**, not its merge base, so a branch made from an old commit is checked on more files than it changed.
+
 ## Issue import (`src/import/`)
 
 Settings > Import brings a GitHub repository's issues in. It runs in the forge, as an administrator's action, rather than as a client of the API: an import writes other people's issues with their original dates, which the API rightly lets no caller do, and the jobs queue gives it paging, resuming and rate-limit waits. `github.ts` is the client, `store.ts` the rows, `job.ts` one step; `api/handlers/imports.ts` starts, lists and cancels.

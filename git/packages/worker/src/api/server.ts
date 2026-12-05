@@ -36,6 +36,7 @@ import { FindingsHandlers } from "./handlers/findings";
 import { IssueImportsHandlers } from "./handlers/imports";
 import { InstructionsHandlers } from "./handlers/instructions";
 import { IssuesHandlers, LabelsHandlers, MilestonesHandlers } from "./handlers/issues";
+import { HooksHandlers } from "./handlers/hooks";
 import { MirrorsHandlers } from "./handlers/mirrors";
 import { SecretsHandlers } from "./handlers/secrets";
 import { BranchesHandlers } from "./handlers/branches";
@@ -80,6 +81,7 @@ export const HandlersLive = Layer.mergeAll(
   ProtectedBranchesHandlers,
   DeployKeysHandlers,
   MirrorsHandlers,
+  HooksHandlers,
   SecretsHandlers,
   ChatsHandlers,
   CryptoHandlers,

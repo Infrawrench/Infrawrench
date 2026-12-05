@@ -321,6 +321,7 @@ Administrators of a repository get a **Settings** tab:
 | **Collaborators**          | People added to this repository alone, each with a role: **Read**, **Triage**, **Write** or **Admin**.                  |
 | **Branches**               | [Protected branches](./git-branches.md#protected-branches).                                                             |
 | **Deploy keys**            | SSH keys that reach this one repository, for a server or a deploy script. Each reads only, unless pushes are allowed.   |
+| **Hooks**                  | [Push hooks](./git-hooks.md): checks run on the files a push changes, before it lands.                                  |
 | **Mirrors**                | [Push mirrors](./git-mirrors.md): other Git hosts kept equal to this repository.                                        |
 | **Import**                 | [Import issues from GitHub](./git-branches.md#import-issues-from-github).                                               |
 | **Labels**, **Milestones** | What issues and branch pages can be filed under.                                                                        |

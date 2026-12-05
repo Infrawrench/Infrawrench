@@ -62,8 +62,12 @@ const GATEWAY_ONLY = fileURLToPath(
  * prompts and assessment schema (`crypto/assess.ts`) and the generated
  * Terraform attribute map (3.5 kB of data, and none of the plugin code it
  * is derived from), about 88 kB together, and the bound moved to 8 200 000.
+ * Push hooks took it to 8 271 297: 103 kB by the metafile, of which 41 kB is
+ * the code a hook tool's isolate runs (`hooks/sandbox.gen.ts`, the WASI host
+ * and Prettier's runner as strings, which are only parsed as string
+ * literals here), and the bound moved to 8 350 000.
  */
-const MAX_BUNDLE_BYTES = 8_200_000;
+const MAX_BUNDLE_BYTES = 8_350_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [

@@ -4,6 +4,7 @@
  * them here, because only it knows whether an update is a fast-forward.
  * Pure: no database, no bindings.
  */
+import type { HookConfig } from "../../hooks/push";
 import type { ReceiveUpdate } from "@infrawrench/git-protocol";
 import type { Principal } from "../../auth/principal";
 import { type ProtectedBranchRule, protectionFor } from "../../db/policy-rules";
@@ -31,6 +32,11 @@ export interface PushPolicy {
    * Absent or null for every other pusher.
    */
   readonly onlyRef?: string | null;
+  /**
+   * The repository's push hooks (`hooks/push.ts`), when it has an enabled
+   * rule. Absent or null: none run.
+   */
+  readonly hooks?: HookConfig | null;
 }
 
 /** The one branch a ref-bound job token may push, or null when the principal is not confined to one. */

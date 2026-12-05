@@ -221,12 +221,16 @@ jobs:
       cd git/packages/worker
       GIT_WORKER_E2E=1 pnpm exec vitest run \
         --reporter=default --reporter=json --outputFile=/tmp/vitest-report.json
-      # The five that measure this repository's history (GIT_WORKER_BENCH), and the
-      # clone bench, which needs a copy of a production store (GIT_WORKER_CLONE_BENCH).
+      # The five that measure this repository's history (GIT_WORKER_BENCH), the
+      # clone bench, which needs a copy of a production store (GIT_WORKER_CLONE_BENCH),
+      # and ts-rust's push hook cases, which need the CI builtin's module: it is
+      # built from source with Rust and its store is private (IW_TEST_TS_RUST_WASM;
+      # ci-runner-builtins.yml tests the builtin itself).
       node "$root/.infrawrench/ci/no-skips.mjs" /tmp/vitest-report.json \
         --allow test/memory.test.ts --allow test/e2e/monorepo.test.ts \
         --allow test/pack-bench.test.ts --allow test/reader-bench.test.ts \
-        --allow test/e2e/reader.test.ts --allow test/clone-bench.test.ts
+        --allow test/e2e/reader.test.ts --allow test/clone-bench.test.ts \
+        --allow test/ts-rust.test.ts
 
       # Over TCP: the image's first, socket-only server answers on its socket
       # while it is still initialising.

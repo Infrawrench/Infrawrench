@@ -16,6 +16,7 @@ import {
 } from "@infrawrench/git-protocol";
 import type { GitEvent, GitPushEvent } from "../../src/env";
 import type { PushPolicy } from "../../src/repo/do/policy";
+import type { HookEnv } from "../../src/hooks/checks";
 import {
   type PeerRepository,
   Repository,
@@ -53,6 +54,7 @@ export async function startNodeRepo(
     now?: () => number;
     peer?: (repoId: string) => PeerRepository;
     sealer?: SecretSealer;
+    hookEnv?: HookEnv;
   } = {},
 ): Promise<NodeRepo> {
   const bucket = options.bucket ?? new MemoryBucket();
@@ -68,6 +70,7 @@ export async function startNodeRepo(
     ...(options.now ? { now: options.now } : {}),
     ...(options.peer ? { peer: options.peer } : {}),
     sealer: options.sealer ?? testSealer(),
+    ...(options.hookEnv ? { hookEnv: options.hookEnv } : {}),
   });
   repository.open(repoId);
   const state: { policy: PushPolicy | null } = { policy: null };

@@ -63,6 +63,11 @@ export function RepoSettingsLayout({ children }: { children: ReactNode }) {
                 ]
               : []),
             {
+              label: "Hooks",
+              href: paths.repoSettings(repo, "hooks"),
+              icon: <Icon name="zap" size={13} />,
+            },
+            {
               label: "Mirrors",
               href: paths.repoSettings(repo, "mirrors"),
               icon: <Icon name="refresh" size={13} />,

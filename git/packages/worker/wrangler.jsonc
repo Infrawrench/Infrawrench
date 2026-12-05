@@ -113,7 +113,17 @@
   // something, so none of them may be stale. `infra/git/setup.mjs hyperdrive`
   // checks that it exists and that caching stays off.
   "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "0cd6725dd92e4ea4966237ee1f503780" }],
-  "r2_buckets": [{ "binding": "OBJECTS", "bucket_name": "infrawrench-git" }],
+  "r2_buckets": [
+    { "binding": "OBJECTS", "bucket_name": "infrawrench-git" },
+    // The CI runners' builtin store, the bucket ci-proxy binds: push hooks
+    // read gofmt, TypeScript and the builtins a repository names from it, as
+    // a runner does (`src/hooks/sources.ts`). Read, never written.
+    { "binding": "CI_TOOLS", "bucket_name": "infrawrench-ci-runners" },
+  ],
+
+  // Dynamic Workers: the isolates push hooks run their tools in, with no
+  // network and a CPU limit per call (`src/hooks/loader.ts`).
+  "worker_loaders": [{ "binding": "LOADER" }],
 
   // One Durable Object per repository (`idFromName(repoId)`) and one per
   // Terraform workspace (`idFromName(workspaceId)`), both SQLite classes that

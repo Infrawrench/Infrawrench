@@ -16,6 +16,7 @@ import { type WaitUntil, withDb } from "../db/client";
 import { listProtectedBranches } from "../db/policy";
 import { getRepository, getRepositoryById, toRepoForAccess } from "../db/repositories";
 import { userRefs } from "../db/users";
+import { pushHooks } from "../hooks/store";
 import { gitPushRefusal } from "@infrawrench/server-core/git/quota";
 import type { Env } from "../env";
 import { onlyRefOf, type PushPolicy } from "../repo/do/policy";
@@ -77,6 +78,7 @@ export function databaseDirectory(env: Env, ctx: WaitUntil): GitDirectory {
               admin: hasAccess(access, "admin"),
               quotaRefusal: await gitPushRefusal(found.owner, found.repository.visibility),
               onlyRef: onlyRefOf(principal),
+              hooks: await pushHooks(id),
             })),
         };
       }),

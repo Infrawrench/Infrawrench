@@ -148,6 +148,14 @@ export interface ReceiveHooks {
       readonly pushOptions: readonly string[];
       /** The repository's objects with the pushed pack's, for a check that reads what was pushed. */
       readonly reader: ObjectReader;
+      /**
+       * Prints a line to the pusher (`remote: ...`), as a server-side hook's
+       * output is printed. Sent while the check still runs, on the progress
+       * band, even to a client that asked for `quiet` (as Git sends a hook's
+       * output); a client without side-band sees nothing. One call is one
+       * line: a newline inside it is kept.
+       */
+      readonly say: (line: string) => void;
     },
   ): Promise<Map<string, string>>;
   /** After refs moved. Fire-and-forget from the protocol's point of view. */
