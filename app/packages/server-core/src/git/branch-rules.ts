@@ -94,9 +94,14 @@ export const protectionFor = (
   };
 };
 
+/** Whether a status lets a required check through: it passed, or it was skipped. */
+export const statusPasses = (state: GitStatusState | null | undefined): boolean =>
+  state === "success" || state === "skipped";
+
 /**
  * What a set of statuses adds up to: `failure` if any failed or errored,
- * else `pending` if any is pending, else `success`. Null for none.
+ * else `pending` if any is pending, else `success`, skipped ones counting
+ * as passed. Null for none.
  */
 export const combinedState = (states: readonly GitStatusState[]): GitStatusState | null => {
   if (states.length === 0) return null;

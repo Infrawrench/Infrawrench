@@ -46,6 +46,16 @@ describe("checksPassed", () => {
         ["deploy"],
       ),
     ).toBe(true);
+    // A skipped check passes, a required one included.
+    expect(
+      checksPassed(
+        [
+          { context: "ci", state: "success" },
+          { context: "deploy", state: "skipped" },
+        ],
+        ["deploy"],
+      ),
+    ).toBe(true);
   });
 });
 

@@ -28,7 +28,12 @@ import {
   gitPullRequests,
   gitTimelineEvents,
 } from "../db/schema.js";
-import { combinedState, protectionFor, type ProtectedBranchRule } from "./branch-rules.js";
+import {
+  combinedState,
+  protectionFor,
+  statusPasses,
+  type ProtectedBranchRule,
+} from "./branch-rules.js";
 
 /** One status on a commit, as the rule reads it. */
 export interface ReportedStatus {
@@ -46,7 +51,7 @@ export const checksPassed = (
 ): boolean =>
   combinedState(statuses.map((status) => status.state)) === "success" &&
   requiredContexts.every((context) =>
-    statuses.some((status) => status.context === context && status.state === "success"),
+    statuses.some((status) => status.context === context && statusPasses(status.state)),
   );
 
 /**

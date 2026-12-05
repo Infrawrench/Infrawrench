@@ -32,6 +32,7 @@ const COUNTED: ReadonlyArray<readonly [StatusState, string]> = [
   ["error", "errored"],
   ["pending", "running"],
   ["success", "passed"],
+  ["skipped", "skipped"],
 ];
 
 export function summarizeChecks(
@@ -49,9 +50,15 @@ export function summarizeChecks(
   };
 }
 
-const RANK: Record<StatusState, number> = { failure: 0, error: 0, pending: 1, success: 2 };
+const RANK: Record<StatusState, number> = {
+  failure: 0,
+  error: 0,
+  pending: 1,
+  success: 2,
+  skipped: 3,
+};
 
-/** Failures first, then what is still running, then what passed; by name within each. */
+/** Failures first, then what is still running, then what passed, then what was skipped; by name within each. */
 export function sortChecks<S extends Pick<CommitStatus, "state" | "context">>(
   statuses: ReadonlyArray<S>,
 ): S[] {

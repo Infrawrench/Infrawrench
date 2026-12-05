@@ -572,7 +572,8 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
           spend();
           const sent = valueOf(
             await app.createStatus(status.sha, {
-              state: status.state,
+              // GitHub's statuses have no `skipped`; a skipped check passes a required one there too.
+              state: status.state === "skipped" ? "success" : status.state,
               context: status.context,
               description: status.description,
               targetUrl: status.targetUrl,

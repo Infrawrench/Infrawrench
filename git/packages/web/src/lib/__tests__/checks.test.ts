@@ -43,6 +43,12 @@ describe("a list of checks", () => {
       detail: "1 passed",
     });
     expect(summarizeChecks([])).toEqual({ title: "0 checks", detail: "" });
+    expect(
+      summarizeChecks([{ state: "success" }, { state: "skipped" }, { state: "skipped" }]),
+    ).toEqual({
+      title: "3 checks",
+      detail: "1 passed, 2 skipped",
+    });
   });
 
   test("shows failures first, then what runs, then what passed", () => {
@@ -53,6 +59,12 @@ describe("a list of checks", () => {
       "ci / fmt",
       "ci / lint",
     ]);
+    expect(
+      sortChecks([
+        { context: "a skipped", state: "skipped" },
+        { context: "b passed", state: "success" },
+      ] as const).map((check) => check.context),
+    ).toEqual(["b passed", "a skipped"]);
   });
 });
 

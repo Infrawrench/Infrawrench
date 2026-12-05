@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { languageColor, type StatusState, type Visibility } from "@infrawrench/git-contract";
 import { Icon, Spinner } from "./icons";
+import { CiStatusIcon } from "./StatusIcons";
 
 export type BadgeTone = "neutral" | "success" | "warning" | "danger" | "notice" | "outline";
 
@@ -56,6 +57,7 @@ const STATUS_LABEL: Record<StatusState, string> = {
   failure: "Checks failed",
   error: "Checks errored",
   pending: "Checks running",
+  skipped: "Checks skipped",
 };
 
 export const commitStatusLabel = (state: StatusState): string => STATUS_LABEL[state];
@@ -68,6 +70,8 @@ export function CommitStatusGlyph({ state, size = 13 }: { state: StatusState; si
     <Icon name="checkCircle" size={size} className="text-success" />
   ) : state === "failure" ? (
     <Icon name="xCircle" size={size} className="text-danger" />
+  ) : state === "skipped" ? (
+    <CiStatusIcon status="skipped" size={size} />
   ) : (
     <Icon name="alertCircle" size={size} className="text-danger" />
   );

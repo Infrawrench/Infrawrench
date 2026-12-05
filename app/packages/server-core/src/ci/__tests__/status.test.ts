@@ -68,8 +68,8 @@ describe("commitStatusState", () => {
   it("maps a finished check's conclusion", () => {
     expect(commitStatusState("completed", "success")).toBe("success");
     expect(commitStatusState("completed", "failure")).toBe("failure");
-    // A skipped check satisfies a required one, so a skipped status must too.
-    expect(commitStatusState("completed", "skipped")).toBe("success");
+    // Skipped stays skipped: it satisfies a required check like a success (`statusPasses`).
+    expect(commitStatusState("completed", "skipped")).toBe("skipped");
     // Not run, or stopped: did not finish, which is not "the code is wrong".
     expect(commitStatusState("completed", "cancelled")).toBe("error");
     expect(commitStatusState("completed", "neutral")).toBe("error");

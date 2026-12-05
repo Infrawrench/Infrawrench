@@ -138,8 +138,9 @@ export const checkRunState = (
   switch (conclusion) {
     case "success":
     case "neutral":
-    case "skipped":
       return "success";
+    case "skipped":
+      return "skipped";
     case "cancelled":
     case "stale":
       return "error";
@@ -148,6 +149,7 @@ export const checkRunState = (
   }
 };
 
+/** What GitHub's statuses API reports; `skipped` is only ever a check run's. */
 const STATUS_STATES = new Set<GitStatusState>(["pending", "success", "failure", "error"]);
 const SHA = /^[0-9a-f]{40}$/;
 /** A link GitHub gave, kept as the API keeps one a person reports: `http(s)`, at most 2 000 characters. */

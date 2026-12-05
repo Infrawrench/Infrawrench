@@ -101,6 +101,7 @@ const CHECK_OF: Record<StatusState, CiGlyphStatus> = {
   failure: "failed",
   error: "error",
   pending: "running",
+  skipped: "skipped",
 };
 
 /** One status context's state in a checks list. `null` is a check nothing has reported yet. */

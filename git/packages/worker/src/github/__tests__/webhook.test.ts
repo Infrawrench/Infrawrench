@@ -74,7 +74,7 @@ describe("checkRunState", () => {
     expect(checkRunState("in_progress", "success")).toBe("pending");
     expect(checkRunState("completed", "success")).toBe("success");
     expect(checkRunState("completed", "neutral")).toBe("success");
-    expect(checkRunState("completed", "skipped")).toBe("success");
+    expect(checkRunState("completed", "skipped")).toBe("skipped");
     expect(checkRunState("completed", "cancelled")).toBe("error");
     expect(checkRunState("completed", "stale")).toBe("error");
     expect(checkRunState("completed", "failure")).toBe("failure");

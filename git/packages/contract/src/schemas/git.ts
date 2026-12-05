@@ -23,7 +23,8 @@ export const Signature = Schema.Struct({
 }).annotate({ identifier: "Signature" });
 export type Signature = typeof Signature.Type;
 
-export const STATUS_STATES = ["pending", "success", "failure", "error"] as const;
+/** `skipped`: the check was not needed; it satisfies a required check like `success`. */
+export const STATUS_STATES = ["pending", "success", "failure", "error", "skipped"] as const;
 export const StatusState = Schema.Literals(STATUS_STATES).annotate({
   identifier: "StatusState",
 });
@@ -478,7 +479,8 @@ export type CommitStatus = typeof CommitStatus.Type;
 
 /**
  * Every status of a commit and the one state they add up to: `failure` if any
- * failed or errored, else `pending` if any is pending, else `success`.
+ * failed or errored, else `pending` if any is pending, else `success`
+ * (skipped ones count as passed).
  */
 export const CombinedStatus = Schema.Struct({
   sha: Oid,
