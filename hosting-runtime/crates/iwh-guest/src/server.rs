@@ -52,6 +52,9 @@ impl Listener for std::net::TcpListener {
 /// Lines held while no host is connected. Log lines are dropped oldest
 /// first beyond this; state messages never are.
 const OUTBOX_LIMIT: usize = 10_000;
+/// How long an exit waits for the app's last output lines. Readers normally
+/// finish at once; something the app left running can keep a pipe open.
+const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 
 struct State {
     phase: GuestPhase,
@@ -261,8 +264,8 @@ impl Guest {
             });
         });
         let started = Instant::now();
-        let mut child = match crate::app::spawn(&config, &self.inner.app_cwd, sink) {
-            Ok(child) => child,
+        let (mut child, drained) = match crate::app::spawn(&config, &self.inner.app_cwd, sink) {
+            Ok(running) => running,
             Err(e) => {
                 state.phase = GuestPhase::Exited;
                 state.config = Some(config);
@@ -285,6 +288,8 @@ impl Guest {
         let waiter = self.clone();
         std::thread::spawn(move || {
             let status = child.wait();
+            // Its last lines go out before its exit does.
+            drained.wait(OUTPUT_DRAIN);
             let (code, signal) = match status {
                 Ok(s) => (s.code(), exit_signal(&s)),
                 Err(_) => (None, None),

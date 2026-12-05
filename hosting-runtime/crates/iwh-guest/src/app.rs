@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use iwh_proto::guest::{AppConfig, Stream, clip_log_line};
 
@@ -43,19 +45,46 @@ pub fn command(config: &AppConfig, cwd: &Path) -> Command {
     command
 }
 
-/// Start the app; each output line goes to `sink`.
-pub fn spawn(config: &AppConfig, cwd: &Path, sink: LineSink) -> std::io::Result<Child> {
-    let mut child = command(config, cwd).spawn()?;
-    if let Some(out) = child.stdout.take() {
-        pump(out, Stream::Stdout, sink.clone());
-    }
-    if let Some(err) = child.stderr.take() {
-        pump(err, Stream::Stderr, sink);
-    }
-    Ok(child)
+/// The end of an app's output: its readers say when they have passed on
+/// every line, so that its exit is reported after its last words.
+pub struct Drained {
+    done: Receiver<()>,
+    pumps: usize,
 }
 
-fn pump(source: impl Read + Send + 'static, stream: Stream, sink: LineSink) {
+impl Drained {
+    /// Wait until both readers have finished, or `limit` has passed. Something
+    /// the app left running can hold its pipes open after it exits, so this
+    /// never waits longer than `limit`.
+    pub fn wait(mut self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while self.pumps > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if self.done.recv_timeout(left).is_err() {
+                return;
+            }
+            self.pumps -= 1;
+        }
+    }
+}
+
+/// Start the app; each output line goes to `sink`.
+pub fn spawn(config: &AppConfig, cwd: &Path, sink: LineSink) -> std::io::Result<(Child, Drained)> {
+    let mut child = command(config, cwd).spawn()?;
+    let (tx, done) = channel();
+    let mut pumps = 0;
+    if let Some(out) = child.stdout.take() {
+        pump(out, Stream::Stdout, sink.clone(), tx.clone());
+        pumps += 1;
+    }
+    if let Some(err) = child.stderr.take() {
+        pump(err, Stream::Stderr, sink, tx);
+        pumps += 1;
+    }
+    Ok((child, Drained { done, pumps }))
+}
+
+fn pump(source: impl Read + Send + 'static, stream: Stream, sink: LineSink, done: Sender<()>) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(source);
         let mut buf = Vec::new();
@@ -74,6 +103,7 @@ fn pump(source: impl Read + Send + 'static, stream: Stream, sink: LineSink) {
                 }
             }
         }
+        let _ = done.send(());
     });
 }
 
@@ -156,12 +186,9 @@ mod tests {
             health_check_path: "/".into(),
             health_timeout_seconds: 1,
         };
-        let mut child = spawn(&config, Path::new("/"), sink).unwrap();
+        let (mut child, drained) = spawn(&config, Path::new("/"), sink).unwrap();
         child.wait().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while lines.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        drained.wait(Duration::from_secs(5));
         let mut got = lines.lock().unwrap().clone();
         got.sort_by_key(|(s, _)| *s == Stream::Stderr);
         assert_eq!(
@@ -171,5 +198,46 @@ mod tests {
                 (Stream::Stderr, "oops".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn the_output_is_drained_before_the_exit_is_known() {
+        // A slow sink: the process is long gone before its line is handled,
+        // so only waiting on the readers can see it.
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let sink: LineSink = Arc::new(move |_, line| {
+            std::thread::sleep(Duration::from_millis(300));
+            seen.lock().unwrap().push(line);
+        });
+        let config = AppConfig {
+            start: Some("echo last; exit 3".into()),
+            port: 4321,
+            env: Default::default(),
+            health_check_path: String::new(),
+            health_timeout_seconds: 1,
+        };
+        let (mut child, drained) = spawn(&config, Path::new("/"), sink).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+        drained.wait(Duration::from_secs(5));
+        assert_eq!(*lines.lock().unwrap(), ["last"]);
+    }
+
+    #[test]
+    fn draining_gives_up_when_a_pipe_stays_open() {
+        // The shell exits; the sleep it left behind still holds stdout.
+        let sink: LineSink = Arc::new(|_, _| {});
+        let config = AppConfig {
+            start: Some("sleep 5 & exit 0".into()),
+            port: 4321,
+            env: Default::default(),
+            health_check_path: String::new(),
+            health_timeout_seconds: 1,
+        };
+        let (mut child, drained) = spawn(&config, Path::new("/"), sink).unwrap();
+        child.wait().unwrap();
+        let started = Instant::now();
+        drained.wait(Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
