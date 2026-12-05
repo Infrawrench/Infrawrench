@@ -92,7 +92,7 @@ The push says that hooks were skipped. Anyone else who passes it is told they ca
 ## What is checked
 
 - Branches only. Tags and deletions are not checked.
-- For an updated branch, the files its new tip changes since the old tip. For a new branch, the files it changes from the default branch. For a repository's first push, every file.
+- For an updated branch, the files its new tip changes since the old tip. For a new branch, the files it changes since it left the default branch, so a branch cut from a checkout that has not pulled is not charged with what the default branch did since. For a repository's first push, every file.
 - Not symbolic links, submodules, binary files or files over 1 MiB.
 
 A push that changes more than 5,000 files on a branch is not checked, and says so.

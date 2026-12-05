@@ -271,6 +271,21 @@ describe.skipIf(!hasGit)("push hooks", () => {
     expect(result.stderr).toContain("Running push hooks: prettier (1 file)");
   });
 
+  it("checks a new branch against where it left the default branch, not its tip", async () => {
+    repo.policy = null;
+    await commitFile(work, "a.ts", "export const a = 1;\n", "a");
+    expect((await push(work)).ok).toBe(true);
+    await commitFile(work, "a.ts", "export const a = 2;\n", "a moves on");
+    expect((await push(work)).ok).toBe(true);
+    // A branch cut before main's last commit, as from a checkout that has not pulled.
+    await git(["checkout", "-q", "-b", "feature", "HEAD~1"], { cwd: work });
+    await commitFile(work, "b.ts", "export const b = 1;\n", "b");
+    repo.policy = policy({ rules: [rule("prettier", ["**/*.ts"])], tools: [] });
+    const result = await git(["push", "origin", "HEAD:feature"], { cwd: work, allowFailure: true });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("Running push hooks: prettier (1 file)");
+  });
+
   it("gives rules that use the same check one run, each seeing its own files", async () => {
     repo.policy = policy({
       rules: [
