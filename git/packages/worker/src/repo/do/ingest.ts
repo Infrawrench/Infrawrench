@@ -17,9 +17,12 @@ import {
   type ObjectReader,
   ObjectFsck,
   PackIndex,
+  type PackIndexRecord,
   PackIndexer,
   memoryRangeReader,
+  packIndexSource,
   readPackObjectAt,
+  toHex,
   writePackIndex,
 } from "@infrawrench/git-core";
 import { ConnectivityCheck } from "@infrawrench/git-protocol";
@@ -129,62 +132,13 @@ export async function ingestPack(
     now,
   );
 
-  let upload: MultipartUpload | null = null;
-  const parts: UploadedPart[] = [];
-  const inflight = new Set<Promise<void>>();
-  const concurrency = options.whole === true ? WHOLE_PART_CONCURRENCY : 1;
-  let buffer = new Uint8Array(PART_BYTES);
-  let filled = 0;
-  let total = 0;
-  /** The whole pack, when it turned out smaller than one part. */
-  let memory: Uint8Array | null = null;
-  let stored = false;
-
-  let partCount = 0;
-  /** The first part upload that failed: it fails the push at the next part or at the end. */
-  let partFailure: { readonly error: unknown } | null = null;
-  const flushPart = async (bytes: Uint8Array): Promise<void> => {
-    if (partFailure) throw partFailure.error;
-    if (!upload) {
-      upload = await bucket.createMultipartUpload(key);
-      sql.exec("UPDATE packs SET upload_id = ? WHERE id = ?", upload.uploadId, id);
-    }
-    const number = ++partCount;
-    const sending: Promise<void> = (upload as MultipartUpload).uploadPart(number, bytes).then(
-      (part) => {
-        parts[number - 1] = part;
-      },
-      (error: unknown) => {
-        partFailure ??= { error };
-      },
-    );
-    const tracked: Promise<void> = sending.finally(() => inflight.delete(tracked));
-    inflight.add(tracked);
-    if (inflight.size >= concurrency) await Promise.race([...inflight]);
-    if (partFailure) throw (partFailure as { readonly error: unknown }).error;
-  };
-  const drain = async (): Promise<void> => {
-    await Promise.all([...inflight]);
-    if (partFailure) throw (partFailure as { readonly error: unknown }).error;
-  };
-  const append = async (chunk: Uint8Array): Promise<void> => {
-    total += chunk.length;
-    if (total > options.maxPackBytes) throw new GitError("limit", "pack is over the size limit");
-    let at = 0;
-    while (at < chunk.length) {
-      const take = Math.min(chunk.length - at, PART_BYTES - filled);
-      buffer.set(chunk.subarray(at, at + take), filled);
-      filled += take;
-      at += take;
-      if (filled === PART_BYTES) {
-        // The upload owns this buffer until it settles; the next part gets its own.
-        const full = buffer;
-        buffer = new Uint8Array(PART_BYTES);
-        filled = 0;
-        await flushPart(full);
-      }
-    }
-  };
+  const upload = new PackUpload(
+    store,
+    id,
+    options.whole === true ? WHOLE_PART_CONCURRENCY : 1,
+    options.maxPackBytes,
+  );
+  const append = (chunk: Uint8Array): Promise<void> => upload.append(chunk);
 
   const check = new ConnectivityCheck();
   const fsck = options.fsck && !options.trusted ? new ObjectFsck() : null;
@@ -212,30 +166,15 @@ export async function ingestPack(
         }),
   });
 
-  const cleanup = async (): Promise<void> => {
-    await Promise.allSettled([...inflight]);
-    const pending = upload as MultipartUpload | null;
-    if (pending && !stored) await pending.abort().catch(() => undefined);
-    await store.deleteFiles(id).catch(() => undefined);
-    sql.exec("DELETE FROM packs WHERE id = ?", id);
-    store.forget(id);
-  };
+  const cleanup = (): Promise<void> => upload.abort();
 
-  /** Stores what has been appended: one `put` when it fits a part, else the multipart upload. */
+  /** Stores what has been appended, and reads it back from where it went. */
   const storeAppended = async (): Promise<void> => {
-    if (upload === null) {
-      memory = buffer.slice(0, filled);
-      await bucket.put(key, memory);
-      range = memoryRangeReader(memory);
-    } else {
-      if (filled > 0) await flushPart(buffer.subarray(0, filled));
-      await drain();
-      await (upload as MultipartUpload).complete(parts);
-    }
-    stored = true;
-    // Free the part buffer before the indexer needs the room.
-    buffer = new Uint8Array(0);
-    if (memory === null) range = rangeFetcher(bucket, key, total);
+    await upload.finish();
+    range =
+      upload.memory !== null
+        ? memoryRangeReader(upload.memory)
+        : rangeFetcher(bucket, key, upload.total);
   };
 
   try {
@@ -254,8 +193,8 @@ export async function ingestPack(
       await storeAppended();
       options.onReceived?.();
       const saved =
-        memory !== null
-          ? new Blob([memory as Uint8Array<ArrayBuffer>]).stream()
+        upload.memory !== null
+          ? new Blob([upload.memory as Uint8Array<ArrayBuffer>]).stream()
           : (await bucket.get(key))?.body;
       if (!saved) throw new Error(`${key} is missing from storage`);
       const replay = bigReads(saved, { bytes: REPLAY_PIECE_BYTES }).getReader();
@@ -298,7 +237,7 @@ export async function ingestPack(
     const result = await indexer.finish();
     if (result.objectCount === 0) {
       await cleanup();
-      return { handle: null, objectCount: 0, size: total, idxSize: 0, roots: [] };
+      return { handle: null, objectCount: 0, size: upload.total, idxSize: 0, roots: [] };
     }
     const idx = writePackIndex(result.objects, result.checksum);
     const index = new PackIndex(idx);
@@ -334,17 +273,207 @@ export async function ingestPack(
     sql.exec(
       "UPDATE packs SET checksum = ?, size = ?, idx_size = ?, objects = ?, self_contained = ?, upload_id = NULL WHERE id = ?",
       result.checksum,
-      total,
+      upload.total,
       idx.length,
       result.objectCount,
       selfContained ? 1 : 0,
       id,
     );
-    const handle = store.handle(id, total, selfContained, index, memory);
+    const handle = store.handle(id, upload.total, selfContained, index, upload.memory);
     store.adopt(handle);
-    return { handle, objectCount: result.objectCount, size: total, idxSize: idx.length, roots };
+    return {
+      handle,
+      objectCount: result.objectCount,
+      size: upload.total,
+      idxSize: idx.length,
+      roots,
+    };
   } catch (error) {
     await cleanup();
+    throw error;
+  }
+}
+
+/**
+ * A pack on its way to R2, as it is appended: one `put` when it turns out
+ * smaller than a part, otherwise a multipart upload with `concurrency` parts
+ * in flight. Its row (`id`) is told the upload's id, so an abandoned upload
+ * is aborted by the maintenance that removes the row.
+ */
+class PackUpload {
+  total = 0;
+  /** The whole pack, when it turned out smaller than one part. Set by `finish`. */
+  memory: Uint8Array | null = null;
+  private upload: MultipartUpload | null = null;
+  private readonly parts: UploadedPart[] = [];
+  private readonly inflight = new Set<Promise<void>>();
+  private buffer = new Uint8Array(PART_BYTES);
+  private filled = 0;
+  private partCount = 0;
+  private stored = false;
+  /** The first part upload that failed: it fails the upload at the next part or at the end. */
+  private failure: { readonly error: unknown } | null = null;
+  private readonly key: string;
+
+  constructor(
+    private readonly store: PackStore,
+    private readonly id: string,
+    private readonly concurrency: number,
+    private readonly maxBytes: number,
+  ) {
+    this.key = packKey(store.repoId, id);
+  }
+
+  async append(chunk: Uint8Array): Promise<void> {
+    this.total += chunk.length;
+    if (this.total > this.maxBytes) throw new GitError("limit", "pack is over the size limit");
+    let at = 0;
+    while (at < chunk.length) {
+      const take = Math.min(chunk.length - at, PART_BYTES - this.filled);
+      this.buffer.set(chunk.subarray(at, at + take), this.filled);
+      this.filled += take;
+      at += take;
+      if (this.filled === PART_BYTES) {
+        // The upload owns this buffer until it settles; the next part gets its own.
+        const full = this.buffer;
+        this.buffer = new Uint8Array(PART_BYTES);
+        this.filled = 0;
+        await this.flushPart(full);
+      }
+    }
+  }
+
+  /** Stores what has been appended. */
+  async finish(): Promise<void> {
+    if (this.upload === null) {
+      this.memory = this.buffer.slice(0, this.filled);
+      await this.store.bucket.put(this.key, this.memory);
+    } else {
+      if (this.filled > 0) await this.flushPart(this.buffer.subarray(0, this.filled));
+      await Promise.all([...this.inflight]);
+      this.throwFailure();
+      await this.upload.complete(this.parts);
+    }
+    this.stored = true;
+    // Free the part buffer before whatever reads the pack back needs the room.
+    this.buffer = new Uint8Array(0);
+  }
+
+  /** Leaves nothing behind: the upload aborted, the files deleted and the row removed. */
+  async abort(): Promise<void> {
+    await Promise.allSettled([...this.inflight]);
+    if (this.upload && !this.stored) await this.upload.abort().catch(() => undefined);
+    await this.store.deleteFiles(this.id).catch(() => undefined);
+    this.store.sql.exec("DELETE FROM packs WHERE id = ?", this.id);
+    this.store.forget(this.id);
+  }
+
+  private async flushPart(bytes: Uint8Array): Promise<void> {
+    this.throwFailure();
+    if (!this.upload) {
+      this.upload = await this.store.bucket.createMultipartUpload(this.key);
+      this.store.sql.exec(
+        "UPDATE packs SET upload_id = ? WHERE id = ?",
+        this.upload.uploadId,
+        this.id,
+      );
+    }
+    const number = ++this.partCount;
+    const sending: Promise<void> = this.upload.uploadPart(number, bytes).then(
+      (part) => {
+        this.parts[number - 1] = part;
+      },
+      (error: unknown) => {
+        this.failure ??= { error };
+      },
+    );
+    const tracked: Promise<void> = sending.finally(() => this.inflight.delete(tracked));
+    this.inflight.add(tracked);
+    if (this.inflight.size >= this.concurrency) await Promise.race([...this.inflight]);
+    this.throwFailure();
+  }
+
+  private throwFailure(): void {
+    if (this.failure) throw this.failure.error;
+  }
+}
+
+/** Parts uploading at once while a pack the server writes is stored. */
+const WRITTEN_PART_CONCURRENCY = 3;
+
+/**
+ * Stores a pack the server writes out of objects it already holds, in
+ * state `incoming`, without indexing it. `write` makes the pack, telling
+ * each entry as it goes (`PackStreamOptions.onEntry`); the index is built
+ * from what it told, which is the id each entry was read as, out of packs
+ * whose indexes were checked when they were stored. Reading the pack back
+ * to work out what it holds would inflate, rebuild and hash every object
+ * again: seconds of CPU for every hundred thousand objects. `expected` is
+ * how many entries it must hold. On any failure nothing is left behind.
+ */
+export async function storeWrittenPack(
+  store: PackStore,
+  write: (
+    onEntry: (oid: ObjectId, offset: number, crc: number) => void,
+  ) => ReadableStream<Uint8Array>,
+  expected: number,
+): Promise<Ingested> {
+  const id = newPackId();
+  const now = Date.now();
+  store.sql.exec(
+    "INSERT INTO packs (id, state, created_at, state_at) VALUES (?, 'incoming', ?, ?)",
+    id,
+    now,
+    now,
+  );
+  const upload = new PackUpload(store, id, WRITTEN_PART_CONCURRENCY, Number.MAX_SAFE_INTEGER);
+  try {
+    const records: PackIndexRecord[] = [];
+    const reader = write((oid, offset, crc) =>
+      records.push({ oid, offset, crc32: crc }),
+    ).getReader();
+    const tail = new Uint8Array(20);
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await upload.append(value);
+        // The last 20 bytes are the trailer, the pack's checksum.
+        if (value.length >= 20) tail.set(value.subarray(value.length - 20));
+        else {
+          tail.copyWithin(0, value.length);
+          tail.set(value, 20 - value.length);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (records.length !== expected) {
+      throw new GitError("bad-pack", `wrote ${records.length} entries of ${expected}`);
+    }
+    await upload.finish();
+    if (records.length === 0) {
+      await upload.abort();
+      return { handle: null, objectCount: 0, size: upload.total, idxSize: 0, roots: [] };
+    }
+    const checksum = toHex(tail);
+    const idx = writePackIndex(packIndexSource(records), checksum);
+    const index = new PackIndex(idx);
+    if (index.count !== expected) throw new GitError("bad-pack", "an object was written twice");
+    await store.bucket.put(idxKey(store.repoId, id), idx);
+    store.sql.exec(
+      "UPDATE packs SET checksum = ?, size = ?, idx_size = ?, objects = ?, self_contained = 1, upload_id = NULL WHERE id = ?",
+      checksum,
+      upload.total,
+      idx.length,
+      expected,
+      id,
+    );
+    const handle = store.handle(id, upload.total, true, index, upload.memory);
+    store.adopt(handle);
+    return { handle, objectCount: expected, size: upload.total, idxSize: idx.length, roots: null };
+  } catch (error) {
+    await upload.abort();
     throw error;
   }
 }

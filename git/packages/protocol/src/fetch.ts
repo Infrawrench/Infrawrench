@@ -15,6 +15,7 @@ import {
   iterateBytes,
   writePack,
 } from "@infrawrench/git-core";
+import { reachableObjects } from "./adds";
 import { type Context, KEEPALIVE, ProtocolError, type RefListing } from "./common";
 import { OidSet } from "./oid-set";
 import {
@@ -28,6 +29,14 @@ import {
   shallowEdges,
   shallowByRule,
 } from "./walk";
+
+/**
+ * Commits a clone diffs itself when the backend has no record of them
+ * (`reachableObjects`). A diff reads a few trees and its parent's, scattered
+ * over the packs; past a few hundred, walking every tree reads less, and the
+ * backend is left to record the history in the background.
+ */
+const MAX_UNKNOWN_COMMITS = 256;
 
 /** `--unshallow` asks for this depth (`INFINITE_DEPTH` in git). */
 const INFINITE_DEPTH = 0x7fffffff;
@@ -331,26 +340,7 @@ async function choosePack(
     }
   }
 
-  const commits = await selectCommits(
-    graph,
-    plan.wants.commits,
-    common,
-    plan.shallow.wantStops,
-    new Set(request.clientShallow),
-    new Set(plan.shallow.unshallow),
-  );
-  // A shallow client's history is cut, so what it has is not found by walking down to it.
-  const edges = wantsShallowInfo(request)
-    ? await shallowEdges(graph, commits.edges, common)
-    : commits.edges;
-  const selection = await selectObjects(graph, {
-    commits: commits.commits,
-    edges,
-    tags: plan.wants.tags,
-    trees: plan.wants.trees,
-    blobs: plan.wants.blobs,
-    onProgress: (count) => onProgress(`Enumerating objects: ${count}\r`),
-  });
+  const selection = await chooseObjects(graph, backend, request, plan, common, onProgress);
   const objects = selection.objects;
   if (walksEverything !== null && backend.walkedEverything) {
     // Before `include-tag` adds to the set: what the tips reach, and only that.
@@ -380,6 +370,59 @@ async function choosePack(
   }
   ctx.stats.packSource = "rebuilt";
   return { stream: rebuildPack(ctx, objects), objectCount: objects.size };
+}
+
+/**
+ * The objects a fetch sends, and those the client is known to have. A fetch
+ * with nothing to subtract (no haves, no shallow boundary) is everything its
+ * wants reach, read from what each commit adds when the backend keeps that;
+ * anything else is walked.
+ */
+async function chooseObjects(
+  graph: CommitGraph,
+  backend: Context["backend"],
+  request: FetchRequest,
+  plan: FetchPlan,
+  common: readonly ObjectId[],
+  onProgress: (text: string) => void,
+): Promise<{ readonly objects: OidSet; readonly have: OidSet | null }> {
+  const progress = (count: number): void => onProgress(`Enumerating objects: ${count}\r`);
+  const whole = common.length === 0 && !wantsShallowInfo(request);
+  if (whole && backend.commitRecords) {
+    const objects = await reachableObjects(
+      graph,
+      backend.commitRecords,
+      {
+        commits: plan.wants.commits,
+        tags: plan.wants.tags,
+        trees: plan.wants.trees,
+        blobs: plan.wants.blobs,
+        onProgress: progress,
+      },
+      { maxUnknown: MAX_UNKNOWN_COMMITS },
+    );
+    if (objects) return { objects, have: null };
+  }
+  const commits = await selectCommits(
+    graph,
+    plan.wants.commits,
+    common,
+    plan.shallow.wantStops,
+    new Set(request.clientShallow),
+    new Set(plan.shallow.unshallow),
+  );
+  // A shallow client's history is cut, so what it has is not found by walking down to it.
+  const edges = wantsShallowInfo(request)
+    ? await shallowEdges(graph, commits.edges, common)
+    : commits.edges;
+  return selectObjects(graph, {
+    commits: commits.commits,
+    edges,
+    tags: plan.wants.tags,
+    trees: plan.wants.trees,
+    blobs: plan.wants.blobs,
+    onProgress: progress,
+  });
 }
 
 /** The slow path: every object read whole and compressed again. */

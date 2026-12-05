@@ -23,6 +23,7 @@ import {
   GitError,
   type ObjectId,
   Sha1,
+  crc32,
   decodeEntryHeader,
   deflate,
   encodeEntryHeader,
@@ -132,6 +133,12 @@ export interface PackStreamOptions {
   readonly thinBases: OidSet | null;
   /** The client reads `ofs-delta`; otherwise every delta names its base by id. */
   readonly ofsDelta: boolean;
+  /**
+   * Told each entry once it is written: the object, where its entry starts
+   * and the CRC-32 of the entry's bytes. What a pack index holds, so a pack
+   * the server writes for itself is indexed without reading it back.
+   */
+  readonly onEntry?: (oid: ObjectId, offset: number, crc: number) => void;
 }
 
 export function streamPack(
@@ -348,13 +355,32 @@ async function* generate(
     }
   };
 
-  const hash = new Sha1();
+  // The trailer only checks that the bytes arrived as written, and names no object: collision
+  // detection guards ids, and costs here as much as the rest of the copying.
+  const hash = new Sha1({ detectCollisions: false });
   let position = 0;
+  const { onEntry } = options;
+  /** The entry being written, when `onEntry` is listening. */
+  let entryOid: ObjectId | null = null;
+  let entryOffset = 0;
+  let entryCrc = 0;
+  const endEntry = (): void => {
+    if (entryOid !== null) onEntry!(entryOid, entryOffset, entryCrc);
+    entryOid = null;
+  };
+  const beginEntry = (place: number): void => {
+    if (!onEntry) return;
+    endEntry();
+    entryOid = selection.oid(order[place]!);
+    entryOffset = position;
+    entryCrc = 0;
+  };
   let chunk = new Uint8Array(OUT_CHUNK_BYTES);
   let filled = 0;
   const ready: Uint8Array[] = [];
   const emit = (bytes: Uint8Array): void => {
     hash.update(bytes);
+    if (entryOid !== null) entryCrc = crc32(bytes, entryCrc);
     position += bytes.length;
     if (bytes.length >= OUT_CHUNK_BYTES) {
       if (filled > 0) {
@@ -391,6 +417,7 @@ async function* generate(
       continue;
     }
     written[place] = position;
+    beginEntry(place);
     if (entry.header !== null) emit(entry.header);
     // A base sent whole at the end is named by id: an offset cannot point forward.
     else if (entry.basePlace >= 0 && options.ofsDelta && isDeferred[entry.basePlace] === 0) {
@@ -430,11 +457,17 @@ async function* generate(
   if (deferred.length > 0) {
     await sweep.run();
     // Rebuilt one after another from what the sweep holds; compressed several at once.
-    const compressing: Array<{ header: Uint8Array; body: Promise<Uint8Array>; size: number }> = [];
+    const compressing: Array<{
+      place: number;
+      header: Uint8Array;
+      body: Promise<Uint8Array>;
+      size: number;
+    }> = [];
     let compressingBytes = 0;
     const writeOldest = async (): Promise<void> => {
       const done = compressing.shift()!;
       compressingBytes -= done.size;
+      beginEntry(done.place);
       emit(done.header);
       emit(await done.body);
     };
@@ -448,6 +481,7 @@ async function* generate(
         sweep.entries,
       );
       compressing.push({
+        place,
         header: encodeEntryHeader(object.type, object.data.length),
         body: quiet(deflate(object.data)),
         size: object.data.length,
@@ -466,6 +500,7 @@ async function* generate(
       if (ready.length > 0) yield* ready.splice(0);
     }
   }
+  endEntry();
   const trailer = hash.digest();
   if (filled > 0) ready.push(chunk.subarray(0, filled));
   ready.push(trailer);
