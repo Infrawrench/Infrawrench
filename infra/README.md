@@ -320,6 +320,44 @@ put` and deleted from disk. Both are made only when absent and never
    failed sign-ins is keyed by (`transport/ssh/rate-limit.ts`); `wrangler
 tail` shows it if in doubt.
 
+### GitHub sync (optional, once)
+
+GitHub sync (`git/packages/worker/NOTES.md`, "GitHub sync") acts through a
+GitHub App of the forge's own; the app's CI GitHub App sends its webhooks to
+app.infrawrench.com and is not used. Make it under the GitHub organization
+that should own it (Settings > Developer settings > GitHub Apps > New):
+
+- **Callback URL** `https://git.infrawrench.com/auth/github/callback`, with
+  **Expire user authorization tokens** on and **Request user authorization
+  (OAuth) during installation** off (people connect from Settings > GitHub).
+- **Webhook URL** `https://git.infrawrench.com/-/github/webhook`, with a
+  secret of 32 random bytes.
+- **Repository permissions**: Contents, Issues, Pull requests and Commit
+  statuses read and write; Workflows write (a push that changes
+  `.github/workflows` is refused without it); Checks read; Metadata read.
+- **Events**: Push, Create, Delete, Issues, Issue comment, Pull request,
+  Label, Status, Check run, Repository. GitHub sends installation events by
+  itself.
+- **Where it can be installed**: any account.
+
+Then set the Worker's six secrets from its page (the numeric App ID, the
+URL name, the client id, a new client secret, a new private key as GitHub
+downloads it, and the webhook secret). They are the Worker's own and no
+deploy touches them:
+
+```sh
+cd git/packages/worker
+for name in GITHUB_SYNC_APP_ID GITHUB_SYNC_APP_SLUG GITHUB_SYNC_CLIENT_ID \
+  GITHUB_SYNC_CLIENT_SECRET GITHUB_SYNC_WEBHOOK_SECRET; do
+  pnpm exec wrangler secret put "$name"
+done
+pnpm exec wrangler secret put GITHUB_SYNC_PRIVATE_KEY < /path/to/the-app.private-key.pem
+```
+
+Delete the downloaded key afterwards. Without all six, Settings > GitHub
+says sync is not set up and nothing else changes. Rotating the private key
+or the client secret is the same `wrangler secret put`.
+
 ### Day-2
 
 - **Deploys** follow pushes to `main` that touch `git/**` or what the Worker

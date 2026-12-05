@@ -40,6 +40,7 @@ import { zipArchive } from "@infrawrench/git-ops";
 import type { Env } from "../../env";
 import { describeError } from "../../http/log";
 import type { MirrorPlan, MirrorPlanOptions } from "../../mirror/plan";
+import type { TwoWayPlan, TwoWayPlanOptions } from "../../github/refs";
 import { tarArchive } from "./archive";
 import { SEALER } from "./sealer";
 import { bigReads } from "./big-reads";
@@ -290,6 +291,26 @@ export class RepoDO extends DurableObject<Env> {
     haves: readonly ObjectId[],
   ): Promise<ReadableStream<Uint8Array> | null> {
     return this.at(repoId).exportPack(wants, haves);
+  }
+
+  // RPC: a linked GitHub repository (`github/`)
+
+  /** Which way each branch and tag goes between here and the linked GitHub repository. */
+  async githubPlan(repoId: string, options: TwoWayPlanOptions): Promise<TwoWayPlan> {
+    return this.at(repoId).githubPlan(options);
+  }
+
+  /** Stores a pack fetched from the linked GitHub repository; no ref moves. */
+  async takeFetched(
+    repoId: string,
+    pack: ReadableStream<Uint8Array>,
+  ): Promise<{ readonly objects: number }> {
+    return this.at(repoId).takeFetched(pack);
+  }
+
+  /** Moves refs to the linked GitHub repository's values, as a push would. */
+  async applyFetched(repoId: string, updates: readonly RefUpdate[]): Promise<RefUpdateResult[]> {
+    return this.at(repoId).applyFetched(updates);
   }
 
   // RPC: push mirrors (`mirror/`)

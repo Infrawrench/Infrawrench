@@ -60,6 +60,11 @@ export function SettingsLayout({ children }: { children: ReactNode }) {
                 icon: <Icon name="lock" size={13} />,
               },
               {
+                label: "GitHub",
+                href: paths.settings("github"),
+                icon: <Icon name="link" size={13} />,
+              },
+              {
                 label: "T3 Code",
                 href: paths.settings("t3"),
                 icon: <Icon name="code" size={13} />,

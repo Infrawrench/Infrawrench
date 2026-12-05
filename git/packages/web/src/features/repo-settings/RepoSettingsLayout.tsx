@@ -73,6 +73,11 @@ export function RepoSettingsLayout({ children }: { children: ReactNode }) {
               icon: <Icon name="refresh" size={13} />,
             },
             {
+              label: "GitHub",
+              href: paths.repoSettings(repo, "github"),
+              icon: <Icon name="link" size={13} />,
+            },
+            {
               label: "Import",
               href: paths.repoSettings(repo, "import"),
               icon: <Icon name="download" size={13} />,

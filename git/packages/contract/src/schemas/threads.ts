@@ -8,6 +8,7 @@
 import { Schema } from "effect";
 import { BranchKey, IsoDateTime, Oid } from "./common";
 import { CommitStatus, CommitSummary, DiffHunk, DiffStats, StatusState } from "./git";
+import { GithubCounterpart } from "./github";
 import { ImportedFrom } from "./imports";
 import { UserRef } from "./people";
 import { MergeMethod, RepositoryRef } from "./repository";
@@ -347,6 +348,12 @@ export const Issue = Schema.Struct({
   }),
   blocks: ThreadBlocks,
   viewer: Schema.Struct(threadViewerFields),
+  github: Schema.optionalKey(
+    Schema.NullOr(GithubCounterpart).annotate({
+      description:
+        "The issue it is on GitHub, when the repository is linked to one there and the two are kept in step.",
+    }),
+  ),
 }).annotate({ identifier: "Issue" });
 export type Issue = typeof Issue.Type;
 
@@ -496,6 +503,12 @@ export const BranchPage = Schema.Struct({
     }),
     canDeleteHeadBranch: Schema.Boolean,
   }),
+  github: Schema.optionalKey(
+    Schema.NullOr(GithubCounterpart).annotate({
+      description:
+        "The pull request it is on GitHub, when the repository is linked to one there and the two are kept in step.",
+    }),
+  ),
 }).annotate({ identifier: "BranchPage" });
 export type BranchPage = typeof BranchPage.Type;
 

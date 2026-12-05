@@ -115,6 +115,14 @@ function IssueView({ issue }: { issue: Issue }) {
           opened this <RelativeTime iso={issue.createdAt} />
         </span>
         {issue.imported ? <ImportedNote imported={issue.imported} number={number} /> : null}
+        {issue.github && !issue.imported ? (
+          <span>
+            ·{" "}
+            <a href={issue.github.url} target="_blank" rel="noreferrer" className="hover:underline">
+              GitHub #{issue.github.number}
+            </a>
+          </span>
+        ) : null}
         <span>· {plural(issue.commentCount, "comment")}</span>
         {issue.locked ? (
           <span className="inline-flex items-center gap-1">

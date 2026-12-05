@@ -12,6 +12,7 @@ import type { RepoCx } from "../context";
 import { pageSummaries } from "./branch-pages";
 import { threadBlocksView } from "./thread-blocks";
 import { importedFrom, threadBody, threadFieldsFor, threadViewer } from "./threads";
+import { githubCounterpartOf } from "../../github/threads-store";
 
 /** The most mentions read to find an issue's branches. */
 const MENTIONS_READ = 200;
@@ -54,10 +55,11 @@ export const linkedBranches = async (
 };
 
 export const issueDetail = async (cx: RepoCx, row: IssueRow): Promise<Issue> => {
-  const [{ fields, person }, branches, blocks] = await Promise.all([
+  const [{ fields, person }, branches, blocks, github] = await Promise.all([
     threadFieldsFor([row]),
     linkedBranches(cx, row),
     threadBlocksView(cx, row),
+    githubCounterpartOf(row.id),
   ]);
   return {
     ...fields(row),
@@ -68,5 +70,6 @@ export const issueDetail = async (cx: RepoCx, row: IssueRow): Promise<Issue> => 
     linkedBranches: branches,
     blocks,
     viewer: threadViewer(cx, row),
+    github,
   };
 };

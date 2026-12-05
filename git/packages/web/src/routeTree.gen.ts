@@ -20,6 +20,7 @@ import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
 import { Route as OnboardingUsernameRouteImport } from './routes/onboarding.username'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
+import { Route as SettingsGithubRouteImport } from './routes/settings.github'
 import { Route as SettingsKeysRouteImport } from './routes/settings.keys'
 import { Route as SettingsOrganisationsRouteImport } from './routes/settings.organisations'
 import { Route as SettingsT3RouteImport } from './routes/settings.t3'
@@ -54,6 +55,7 @@ import { Route as OwnerRepoSettingsIndexRouteImport } from './routes/$owner/$rep
 import { Route as OwnerRepoSettingsBranchesRouteImport } from './routes/$owner/$repo/settings.branches'
 import { Route as OwnerRepoSettingsCiRouteImport } from './routes/$owner/$repo/settings.ci'
 import { Route as OwnerRepoSettingsCollaboratorsRouteImport } from './routes/$owner/$repo/settings.collaborators'
+import { Route as OwnerRepoSettingsGithubRouteImport } from './routes/$owner/$repo/settings.github'
 import { Route as OwnerRepoSettingsHooksRouteImport } from './routes/$owner/$repo/settings.hooks'
 import { Route as OwnerRepoSettingsImportRouteImport } from './routes/$owner/$repo/settings.import'
 import { Route as OwnerRepoSettingsKeysRouteImport } from './routes/$owner/$repo/settings.keys'
@@ -127,6 +129,11 @@ const OnboardingUsernameRoute = OnboardingUsernameRouteImport.update({
 const SettingsIndexRoute = SettingsIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsGithubRoute = SettingsGithubRouteImport.update({
+  id: '/github',
+  path: '/github',
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsKeysRoute = SettingsKeysRouteImport.update({
@@ -303,6 +310,11 @@ const OwnerRepoSettingsCollaboratorsRoute =
     path: '/collaborators',
     getParentRoute: () => OwnerRepoSettingsRoute,
   } as any)
+const OwnerRepoSettingsGithubRoute = OwnerRepoSettingsGithubRouteImport.update({
+  id: '/github',
+  path: '/github',
+  getParentRoute: () => OwnerRepoSettingsRoute,
+} as any)
 const OwnerRepoSettingsHooksRoute = OwnerRepoSettingsHooksRouteImport.update({
   id: '/hooks',
   path: '/hooks',
@@ -420,6 +432,7 @@ export interface FileRoutesByFullPath {
   '/settings': typeof SettingsRouteWithChildren
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/onboarding/username': typeof OnboardingUsernameRoute
+  '/settings/github': typeof SettingsGithubRoute
   '/settings/keys': typeof SettingsKeysRoute
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
@@ -447,6 +460,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/settings/branches': typeof OwnerRepoSettingsBranchesRoute
   '/$owner/$repo/settings/ci': typeof OwnerRepoSettingsCiRoute
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
+  '/$owner/$repo/settings/github': typeof OwnerRepoSettingsGithubRoute
   '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
@@ -484,6 +498,7 @@ export interface FileRoutesByTo {
   '/new': typeof NewRoute
   '/reviews': typeof ReviewsRoute
   '/onboarding/username': typeof OnboardingUsernameRoute
+  '/settings/github': typeof SettingsGithubRoute
   '/settings/keys': typeof SettingsKeysRoute
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
@@ -509,6 +524,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/settings/branches': typeof OwnerRepoSettingsBranchesRoute
   '/$owner/$repo/settings/ci': typeof OwnerRepoSettingsCiRoute
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
+  '/$owner/$repo/settings/github': typeof OwnerRepoSettingsGithubRoute
   '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
@@ -549,6 +565,7 @@ export interface FileRoutesById {
   '/settings': typeof SettingsRouteWithChildren
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/onboarding/username': typeof OnboardingUsernameRoute
+  '/settings/github': typeof SettingsGithubRoute
   '/settings/keys': typeof SettingsKeysRoute
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
@@ -576,6 +593,7 @@ export interface FileRoutesById {
   '/$owner/$repo/settings/branches': typeof OwnerRepoSettingsBranchesRoute
   '/$owner/$repo/settings/ci': typeof OwnerRepoSettingsCiRoute
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
+  '/$owner/$repo/settings/github': typeof OwnerRepoSettingsGithubRoute
   '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
@@ -617,6 +635,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/$owner/$repo'
     | '/onboarding/username'
+    | '/settings/github'
     | '/settings/keys'
     | '/settings/organisations'
     | '/settings/t3'
@@ -644,6 +663,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/branches'
     | '/$owner/$repo/settings/ci'
     | '/$owner/$repo/settings/collaborators'
+    | '/$owner/$repo/settings/github'
     | '/$owner/$repo/settings/hooks'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
@@ -681,6 +701,7 @@ export interface FileRouteTypes {
     | '/new'
     | '/reviews'
     | '/onboarding/username'
+    | '/settings/github'
     | '/settings/keys'
     | '/settings/organisations'
     | '/settings/t3'
@@ -706,6 +727,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/branches'
     | '/$owner/$repo/settings/ci'
     | '/$owner/$repo/settings/collaborators'
+    | '/$owner/$repo/settings/github'
     | '/$owner/$repo/settings/hooks'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
@@ -745,6 +767,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/$owner/$repo'
     | '/onboarding/username'
+    | '/settings/github'
     | '/settings/keys'
     | '/settings/organisations'
     | '/settings/t3'
@@ -772,6 +795,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/branches'
     | '/$owner/$repo/settings/ci'
     | '/$owner/$repo/settings/collaborators'
+    | '/$owner/$repo/settings/github'
     | '/$owner/$repo/settings/hooks'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
@@ -892,6 +916,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/settings/'
       preLoaderRoute: typeof SettingsIndexRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/github': {
+      id: '/settings/github'
+      path: '/github'
+      fullPath: '/settings/github'
+      preLoaderRoute: typeof SettingsGithubRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/settings/keys': {
@@ -1132,6 +1163,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoSettingsCollaboratorsRouteImport
       parentRoute: typeof OwnerRepoSettingsRoute
     }
+    '/$owner/$repo/settings/github': {
+      id: '/$owner/$repo/settings/github'
+      path: '/github'
+      fullPath: '/$owner/$repo/settings/github'
+      preLoaderRoute: typeof OwnerRepoSettingsGithubRouteImport
+      parentRoute: typeof OwnerRepoSettingsRoute
+    }
     '/$owner/$repo/settings/hooks': {
       id: '/$owner/$repo/settings/hooks'
       path: '/hooks'
@@ -1269,6 +1307,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface SettingsRouteChildren {
+  SettingsGithubRoute: typeof SettingsGithubRoute
   SettingsKeysRoute: typeof SettingsKeysRoute
   SettingsOrganisationsRoute: typeof SettingsOrganisationsRoute
   SettingsT3Route: typeof SettingsT3Route
@@ -1277,6 +1316,7 @@ interface SettingsRouteChildren {
 }
 
 const SettingsRouteChildren: SettingsRouteChildren = {
+  SettingsGithubRoute: SettingsGithubRoute,
   SettingsKeysRoute: SettingsKeysRoute,
   SettingsOrganisationsRoute: SettingsOrganisationsRoute,
   SettingsT3Route: SettingsT3Route,
@@ -1292,6 +1332,7 @@ interface OwnerRepoSettingsRouteChildren {
   OwnerRepoSettingsBranchesRoute: typeof OwnerRepoSettingsBranchesRoute
   OwnerRepoSettingsCiRoute: typeof OwnerRepoSettingsCiRoute
   OwnerRepoSettingsCollaboratorsRoute: typeof OwnerRepoSettingsCollaboratorsRoute
+  OwnerRepoSettingsGithubRoute: typeof OwnerRepoSettingsGithubRoute
   OwnerRepoSettingsHooksRoute: typeof OwnerRepoSettingsHooksRoute
   OwnerRepoSettingsImportRoute: typeof OwnerRepoSettingsImportRoute
   OwnerRepoSettingsKeysRoute: typeof OwnerRepoSettingsKeysRoute
@@ -1307,6 +1348,7 @@ const OwnerRepoSettingsRouteChildren: OwnerRepoSettingsRouteChildren = {
   OwnerRepoSettingsBranchesRoute: OwnerRepoSettingsBranchesRoute,
   OwnerRepoSettingsCiRoute: OwnerRepoSettingsCiRoute,
   OwnerRepoSettingsCollaboratorsRoute: OwnerRepoSettingsCollaboratorsRoute,
+  OwnerRepoSettingsGithubRoute: OwnerRepoSettingsGithubRoute,
   OwnerRepoSettingsHooksRoute: OwnerRepoSettingsHooksRoute,
   OwnerRepoSettingsImportRoute: OwnerRepoSettingsImportRoute,
   OwnerRepoSettingsKeysRoute: OwnerRepoSettingsKeysRoute,

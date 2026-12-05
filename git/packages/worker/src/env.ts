@@ -75,14 +75,15 @@ export type GitReviewMessage =
 /**
  * What waits on `infrawrench-git-jobs`: work that talks to another host and
  * can take minutes, one message an invocation (`jobs/consumer.ts`). A push
- * mirror's run (`mirror/job.ts`), a step of an issue import
- * (`import/job.ts`) and a T3 Code thread's launch (`t3/launch-job.ts`, the
+ * mirror's run (`mirror/job.ts`), a linked GitHub repository's run
+ * (`github/job.ts`), a step of an issue import (`import/job.ts`) and a T3 Code thread's launch (`t3/launch-job.ts`, the
  * branch page's agent link by its pull request). A message names a row and
  * nothing else: the row says what there is to do, so a message delivered
  * twice does the work once.
  */
 export type GitJobMessage =
   | { readonly type: "mirror"; readonly mirrorId: string }
+  | { readonly type: "github-sync"; readonly linkId: string }
   | { readonly type: "issue-import"; readonly importId: string }
   | { readonly type: "t3-launch"; readonly pullRequestId: string };
 
@@ -198,6 +199,20 @@ export interface Env {
   readonly CLOUDFLARE_ACCOUNT_ID?: string;
   readonly AI_GATEWAY_ID?: string;
   readonly AI_GATEWAY_TOKEN?: string;
+
+  /**
+   * The forge's own GitHub App, which links between repositories here and
+   * on GitHub act through (`github/`): its numeric id, its URL name, its
+   * OAuth client, its private key (PEM, as GitHub hands it out) and the
+   * secret its webhooks are signed with. Optional, all six or none: without
+   * them Settings > GitHub says sync is not set up, and nothing else changes.
+   */
+  readonly GITHUB_SYNC_APP_ID?: string;
+  readonly GITHUB_SYNC_APP_SLUG?: string;
+  readonly GITHUB_SYNC_CLIENT_ID?: string;
+  readonly GITHUB_SYNC_CLIENT_SECRET?: string;
+  readonly GITHUB_SYNC_PRIVATE_KEY?: string;
+  readonly GITHUB_SYNC_WEBHOOK_SECRET?: string;
 
   // Variables (`vars` in wrangler.jsonc).
   /**

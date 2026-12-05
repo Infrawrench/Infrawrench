@@ -41,6 +41,8 @@ export const AUTH_PATHS = {
   signOut: "/auth/sign-out",
   /** Where a T3 Code environment sends the browser back with `code` and `state`. */
   t3Callback: "/auth/t3/callback",
+  /** Where GitHub sends the browser back after the person authorizes the forge's GitHub App. */
+  githubCallback: "/auth/github/callback",
 } as const;
 
 /**
@@ -172,6 +174,12 @@ export const terraformStatePath = (ref: RepoRef, workspace: string): string =>
  * to it (`worker/src/ci/secret-files.ts`).
  */
 export const CI_SECRET_FILES_PATH = "/-/ci/secret-files";
+
+/**
+ * Where the forge's GitHub App sends its webhooks (`worker/src/github/webhook.ts`).
+ * Set as the app's webhook URL on GitHub; no page links to it.
+ */
+export const GITHUB_WEBHOOK_PATH = "/-/github/webhook";
 
 export const IMAGE_PROXY_PATH = "/-/image";
 

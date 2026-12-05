@@ -49,6 +49,7 @@ import {
 } from "@infrawrench/git-protocol";
 import type { GitEvent, GitEventActor } from "../../env";
 import { type MirrorPlan, type MirrorPlanOptions, planMirror } from "../../mirror/plan";
+import { type TwoWayPlan, type TwoWayPlanOptions, planTwoWay } from "../../github/refs";
 import { type Ingested, ingestPack, storeWrittenPack } from "./ingest";
 import type { ArchiveReader } from "./archive";
 import { EntryPrefetch, type PackHandle, type PackRow, PackStore, repoPrefix } from "./pack-store";
@@ -1313,6 +1314,85 @@ export class Repository {
       thinBases: null,
       ofsDelta: true,
     });
+  }
+
+  // A linked GitHub repository (`github/`)
+
+  /**
+   * Which way each branch and tag goes between this repository and the
+   * GitHub repository it is linked to (`github/refs.ts`). Read here, beside
+   * the commit graph, after GitHub's new objects are stored.
+   */
+  async githubPlan(options: TwoWayPlanOptions): Promise<TwoWayPlan> {
+    const store = this.packs;
+    const packs = await store.live();
+    return planTwoWay(
+      {
+        graph: new CommitGraph(this.reader(packs)),
+        refs: this.listRefs(),
+        has: (oid) => isObjectId(oid) && store.has(packs, oid),
+      },
+      options,
+    );
+  }
+
+  /**
+   * Stores a pack fetched from the linked GitHub repository. Held to the
+   * checks a push is (`fsck`), and unreachable until `applyFetched` moves a
+   * ref to it, so it clears the "every stored object is reachable" answer
+   * as any import does. Answers how many objects it brought.
+   */
+  async takeFetched(pack: ReadableStream<Uint8Array>): Promise<{ readonly objects: number }> {
+    const staged = await this.ingest(pack, false, this.limits.maxPackBytes, true);
+    await this.adopt(staged);
+    return { objects: staged.objectCount };
+  }
+
+  /**
+   * Moves refs to what the linked GitHub repository has, as a push would:
+   * branches and tags only, each compared with the value the run saw, the
+   * secret-file check a push gets (no plaintext at a marked path, no id this
+   * store does not hold), and the push event announced with no actor, so
+   * pull requests, CI and the review follow as for any push. Protected
+   * branches are the caller's to leave out.
+   */
+  async applyFetched(updates: readonly RefUpdate[]): Promise<RefUpdateResult[]> {
+    const reader = this.reader(await this.packs.live());
+    const graph = new CommitGraph(reader);
+    const refused = new Map<string, string>();
+    const classified: ReceiveUpdate[] = [];
+    for (const update of updates) {
+      if (!isBranchOrTag(update.name)) {
+        refused.set(update.name, "only branches and tags are taken from GitHub");
+        continue;
+      }
+      const kind =
+        update.oldOid === ZERO_OID ? "create" : update.newOid === ZERO_OID ? "delete" : "update";
+      const forced = kind === "update" && !(await isAncestor(graph, update.oldOid, update.newOid));
+      classified.push({ ...update, kind, forced });
+    }
+    const secrets = await checkSecretPush({
+      reader,
+      updates: classified,
+      existing: [...new Set(this.listRefs().map((ref) => ref.peeled ?? ref.oid))],
+      store: this.secrets,
+    });
+    for (const [name, reason] of secrets.refused) refused.set(name, reason);
+    const allowed = classified.filter((update) => !refused.has(update.name));
+    const results = new Map(
+      (allowed.length > 0 ? await this.applyUpdates(allowed, { actor: null }) : []).map(
+        (result) => [result.name, result.error],
+      ),
+    );
+    if (secrets.reached.length > 0 && [...results.values()].some((error) => error === null)) {
+      this.secrets.markReached(secrets.reached);
+    }
+    // As after a push: the trees in memory for the fetch that follows, and the new commits recorded.
+    this.warm(allowed.filter((update) => results.get(update.name) === null));
+    return updates.map((update) => ({
+      name: update.name,
+      error: refused.get(update.name) ?? results.get(update.name) ?? null,
+    }));
   }
 
   // Push mirrors
