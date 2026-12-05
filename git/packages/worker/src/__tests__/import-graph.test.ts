@@ -62,8 +62,13 @@ const GATEWAY_ONLY = fileURLToPath(
  * prompts and assessment schema (`crypto/assess.ts`) and the generated
  * Terraform attribute map (3.5 kB of data, and none of the plugin code it
  * is derived from), about 88 kB together, and the bound moved to 8 200 000.
+ * Infrawrench Hosting took it to 8 223 053: the push hook that plans a
+ * deploy (`server-core/src/hosting/push.ts`) and the tables it reads
+ * (`db/hosting-schema.ts`, 21 kB), the branch page's Deployment endpoint and
+ * the hosting half of client-core's barrel, about 54 kB together, and the
+ * bound moved to 8 300 000.
  */
-const MAX_BUNDLE_BYTES = 8_200_000;
+const MAX_BUNDLE_BYTES = 8_300_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [
