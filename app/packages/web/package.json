@@ -55,7 +55,7 @@
     "effect": "catalog:",
     "gt-react": "^11.1.6",
     "jose": "^6.2.8",
-    "kill-emudhra": "^0.1.1",
+    "kill-emudhra": "^0.1.2",
     "mysql2": "^3.23.2",
     "node-pty": "^1.1.0",
     "pg": "^8.22.0",

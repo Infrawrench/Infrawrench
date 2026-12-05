@@ -120,8 +120,8 @@ importers:
   app/packages/bastion-agent:
     dependencies:
       kill-emudhra:
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.1.2
+        version: 0.1.2
       ws:
         specifier: ^8.21.3
         version: 8.21.3
@@ -210,8 +210,8 @@ importers:
         specifier: ^5.11.1
         version: 5.11.1(supports-color@10.2.2)
       kill-emudhra:
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.1.2
+        version: 0.1.2
       memjs:
         specifier: ^1.3.2
         version: 1.3.2
@@ -865,8 +865,8 @@ importers:
         specifier: ^0.45.2
         version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09))(sql.js@1.14.1)
       kill-emudhra:
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.1.2
+        version: 0.1.2
       postgres:
         specifier: ^3.4.9
         version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
@@ -902,8 +902,8 @@ importers:
         specifier: ^22.20.1
         version: 22.20.1
       kill-emudhra:
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.1.2
+        version: 0.1.2
       tsdown:
         specifier: ^0.22.14
         version: 0.22.14(@tsc-rs/typescript@0.8.0(patch_hash=9cc9538baa11d2f109137f7adaf757cc7023c5f87f7414fa612203a3b6eaea8b))(@volar/typescript@2.4.28(@tsc-rs/typescript@0.8.0(patch_hash=9cc9538baa11d2f109137f7adaf757cc7023c5f87f7414fa612203a3b6eaea8b)))(oxc-resolver@11.24.2)(tsx@4.23.11)(unrun@0.3.1)
@@ -1190,8 +1190,8 @@ importers:
         specifier: ^0.45.2
         version: 0.45.2(@cloudflare/workers-types@5.20260808.1)(@libsql/client@0.14.0)(@opentelemetry/api@1.9.1)(@types/better-sqlite3@7.6.13)(@types/pg@8.21.0)(@types/sql.js@1.4.11)(better-sqlite3@11.10.0)(gel@2.2.0(supports-color@10.2.2))(mysql2@3.23.2(@types/node@22.20.1))(pg@8.22.0)(postgres@3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09))(sql.js@1.14.1)
       kill-emudhra:
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.1.2
+        version: 0.1.2
       postgres:
         specifier: ^3.4.9
         version: 3.4.9(patch_hash=ad1e3f61febd1db0e19c512d6a16d8b9af5337d8705ec362c56402d78d620d09)
@@ -1236,8 +1236,8 @@ importers:
         specifier: ^2.3.2
         version: 2.3.2(@raycast/api@2.7.3(@types/node@22.19.17)(@types/react@19.2.18)(supports-color@8.1.1))(react@19.0.0)
       kill-emudhra:
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.1.2
+        version: 0.1.2
     devDependencies:
       '@types/node':
         specifier: 22.19.17
@@ -1906,8 +1906,8 @@ importers:
         specifier: workspace:*
         version: link:../client-core
       kill-emudhra:
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.1.2
+        version: 0.1.2
     devDependencies:
       '@types/node':
         specifier: ^22.20.1
@@ -2018,8 +2018,8 @@ importers:
         specifier: ^6.2.8
         version: 6.2.8
       kill-emudhra:
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.1.2
+        version: 0.1.2
       mysql2:
         specifier: ^3.23.2
         version: 3.23.2(@types/node@22.20.1)
@@ -13643,8 +13643,8 @@ packages:
   keyv@4.5.4:
     resolution: {integrity: sha512-oxVHkHR/EJf2CNXnWxRLW6mg7JyCCUcG0DtEGmL2ctUo1PNTin1PUil+r/+4r5MpVgC/fn1kjsx7mjSujKqIpw==}
 
-  kill-emudhra@0.1.1:
-    resolution: {integrity: sha512-OrEsgwDcxPAHS2kk9RKmD9jIqtbn0ynVSTPjzUScsNPEJsP3fCyLd+GDquQur5/DYgTjhAPnmBjTRo2IWJwfoA==}
+  kill-emudhra@0.1.2:
+    resolution: {integrity: sha512-Z0auMe3T0XWm6r/Qoi5Bp9sjCfFWc4qm7tLKF7vp8pp7O2HzGt2O7rpOP6Q42bpbJydC10/8f5WIfvpgGCepqQ==}
     engines: {node: '>=16'}
 
   kleur@3.0.3:
@@ -26941,7 +26941,7 @@ snapshots:
     dependencies:
       json-buffer: 3.0.1
 
-  kill-emudhra@0.1.1: {}
+  kill-emudhra@0.1.2: {}
 
   kleur@3.0.3: {}
 

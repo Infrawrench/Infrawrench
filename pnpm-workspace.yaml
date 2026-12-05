@@ -169,4 +169,4 @@ allowBuilds:
 # compromised eMudhra intermediate CAs, published the day it was needed.
 # Drop the entry once it has aged past the window.
 minimumReleaseAgeExclude:
-  - kill-emudhra@0.1.1
+  - kill-emudhra@0.1.2

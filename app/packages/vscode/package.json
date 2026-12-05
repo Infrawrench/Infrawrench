@@ -266,7 +266,7 @@
   },
   "dependencies": {
     "@infrawrench/client-core": "workspace:*",
-    "kill-emudhra": "^0.1.1"
+    "kill-emudhra": "^0.1.2"
   },
   "devDependencies": {
     "@types/node": "^22.20.1",
