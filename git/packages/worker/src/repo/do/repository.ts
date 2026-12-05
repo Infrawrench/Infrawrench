@@ -57,6 +57,8 @@ import type { Bucket, EventSink, RepoStorage, Sql } from "./platform";
 import { type PushPolicy, checkPush } from "./policy";
 import { getMeta, migrate, setMeta } from "./schema";
 import { checkSecretPush } from "./secret-push";
+import type { HookEnv } from "../../hooks/checks";
+import { runPushHooks } from "../../hooks/push";
 import { type SecretSealer, SecretStore } from "./secrets";
 import {
   type StoredVersion,
@@ -201,6 +203,11 @@ export interface RepositoryDeps {
    * the secret store refuses to store or read anything.
    */
   readonly sealer?: SecretSealer;
+  /**
+   * What push hooks run with (`hooks/push.ts`): Dynamic Workers and the
+   * buckets their code comes from. Without it a push runs no hooks.
+   */
+  readonly hookEnv?: HookEnv;
 }
 
 export interface InitOptions {
@@ -1010,7 +1017,7 @@ export class Repository {
     let reached: readonly string[] = [];
     return {
       // Without a policy the namespace rule still holds: a push never writes `refs/pull/*`.
-      check: async (updates, { reader }) => {
+      check: async (updates, { reader, say, pushOptions }) => {
         const refused = checkPush(policy, updates);
         const allowed = updates.filter((update) => !refused.has(update.name));
         if (allowed.length === 0) return refused;
@@ -1025,6 +1032,26 @@ export class Repository {
         });
         reached = secrets.reached;
         for (const [name, reason] of secrets.refused) refused.set(name, reason);
+        // Push hooks, on what is still allowed: the repository's own checks of the files.
+        const hookEnv = this.deps.hookEnv;
+        const passing = allowed.filter((update) => !refused.has(update.name));
+        if (policy?.hooks && hookEnv && passing.length > 0) {
+          const head = this.head();
+          const tips = this.listRefs()
+            .filter((ref) => !isHiddenRef(ref.name))
+            .sort((a, b) => Number(b.name === head) - Number(a.name === head));
+          const hooked = await runPushHooks({
+            reader,
+            updates: passing,
+            existing: tips.map((ref) => ref.peeled ?? ref.oid),
+            config: policy.hooks,
+            env: hookEnv,
+            say,
+            pushOptions,
+            admin: policy.admin,
+          });
+          for (const [name, reason] of hooked) refused.set(name, reason);
+        }
         return refused;
       },
       after: async (applied) => {

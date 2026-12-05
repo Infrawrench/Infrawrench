@@ -91,6 +91,7 @@ export class RepoDO extends DurableObject<Env> {
       events: env.EVENTS,
       peer: (repoId) => this.peer(repoId),
       sealer: SEALER,
+      hookEnv: { loader: env.LOADER, ciTools: env.CI_TOOLS, objects: env.OBJECTS },
     });
   }
 

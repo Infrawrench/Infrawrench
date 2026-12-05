@@ -13,6 +13,7 @@ import type {
   Hyperdrive,
   Queue,
   R2Bucket,
+  WorkerLoader,
 } from "@cloudflare/workers-types/index";
 
 /**
@@ -108,6 +109,19 @@ export interface Env {
   readonly HYPERDRIVE: Hyperdrive;
   /** R2 bucket `infrawrench-git`: `repos/<repoId>/packs/...`, Terraform state versions. */
   readonly OBJECTS: R2Bucket;
+  /**
+   * Dynamic Workers (`worker_loaders`): the isolates push hooks run their
+   * tools in (`hooks/loader.ts`). Absent under tests and where the account
+   * does not have them: hooks that need one are then skipped and say why.
+   */
+  readonly LOADER?: WorkerLoader;
+  /**
+   * The CI runners' builtin store (R2 `infrawrench-ci-runners`, the bucket
+   * ci-proxy binds), read for gofmt, TypeScript and the builtins a
+   * repository's hooks name (`hooks/sources.ts`). Never written. Absent:
+   * those hooks are skipped and say why.
+   */
+  readonly CI_TOOLS?: R2Bucket;
   /** One Durable Object per repository, `idFromName(repoId)`. Class `RepoDO`. */
   readonly REPO: DurableObjectNamespace;
   /** One Durable Object per Terraform workspace (state lock and serial). Class `TerraformStateDO`. */

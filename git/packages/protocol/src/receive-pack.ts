@@ -219,7 +219,46 @@ export async function* receivePack(ctx: Context): AsyncGenerator<Uint8Array, voi
     }
     const candidates = commands.filter((command) => command.error === null);
     if (ctx.hooks && candidates.length > 0) {
-      const refused = await ctx.hooks.check(candidates.map(toUpdate), { pushOptions, reader });
+      // What the check says goes out as it is said, and a check that takes a
+      // while (a push's hooks run tools) keeps the connection alive like
+      // indexing does.
+      const said: string[] = [];
+      let wake: (() => void) | null = null;
+      const pending = ctx.hooks.check(candidates.map(toUpdate), {
+        pushOptions,
+        reader,
+        // Sent even when the client asked for `quiet`, as Git sends a hook's output:
+        // `quiet` only stops progress, and Git asks for it whenever stderr is not a terminal.
+        say: (line) => {
+          if (sideBand === 0) return;
+          said.push(line);
+          wake?.();
+        },
+      });
+      let settled = false;
+      void pending.then(
+        () => {
+          settled = true;
+          wake?.();
+        },
+        () => {
+          settled = true;
+          wake?.();
+        },
+      );
+      while (sideBand > 0) {
+        if (said.length > 0) {
+          const lines = said.splice(0).map((line) => `${line}\n`);
+          yield concatBytes(encodeSideBand(SIDE_BAND_PROGRESS, lines.join(""), sideBand));
+        }
+        if (settled) break;
+        const woken = new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+        if (!(await settledWithin(woken, ctx.limits.keepAliveMs))) yield KEEPALIVE;
+        wake = null;
+      }
+      const refused = await pending;
       for (const command of candidates) command.error = refused.get(command.name) ?? null;
     }
     const atomic = capabilities.has("atomic");

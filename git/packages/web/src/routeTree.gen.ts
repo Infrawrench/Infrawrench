@@ -54,6 +54,7 @@ import { Route as OwnerRepoSettingsIndexRouteImport } from './routes/$owner/$rep
 import { Route as OwnerRepoSettingsBranchesRouteImport } from './routes/$owner/$repo/settings.branches'
 import { Route as OwnerRepoSettingsCiRouteImport } from './routes/$owner/$repo/settings.ci'
 import { Route as OwnerRepoSettingsCollaboratorsRouteImport } from './routes/$owner/$repo/settings.collaborators'
+import { Route as OwnerRepoSettingsHooksRouteImport } from './routes/$owner/$repo/settings.hooks'
 import { Route as OwnerRepoSettingsImportRouteImport } from './routes/$owner/$repo/settings.import'
 import { Route as OwnerRepoSettingsKeysRouteImport } from './routes/$owner/$repo/settings.keys'
 import { Route as OwnerRepoSettingsLabelsRouteImport } from './routes/$owner/$repo/settings.labels'
@@ -302,6 +303,11 @@ const OwnerRepoSettingsCollaboratorsRoute =
     path: '/collaborators',
     getParentRoute: () => OwnerRepoSettingsRoute,
   } as any)
+const OwnerRepoSettingsHooksRoute = OwnerRepoSettingsHooksRouteImport.update({
+  id: '/hooks',
+  path: '/hooks',
+  getParentRoute: () => OwnerRepoSettingsRoute,
+} as any)
 const OwnerRepoSettingsImportRoute = OwnerRepoSettingsImportRouteImport.update({
   id: '/import',
   path: '/import',
@@ -441,6 +447,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/settings/branches': typeof OwnerRepoSettingsBranchesRoute
   '/$owner/$repo/settings/ci': typeof OwnerRepoSettingsCiRoute
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
+  '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
   '/$owner/$repo/settings/labels': typeof OwnerRepoSettingsLabelsRoute
@@ -502,6 +509,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/settings/branches': typeof OwnerRepoSettingsBranchesRoute
   '/$owner/$repo/settings/ci': typeof OwnerRepoSettingsCiRoute
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
+  '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
   '/$owner/$repo/settings/labels': typeof OwnerRepoSettingsLabelsRoute
@@ -568,6 +576,7 @@ export interface FileRoutesById {
   '/$owner/$repo/settings/branches': typeof OwnerRepoSettingsBranchesRoute
   '/$owner/$repo/settings/ci': typeof OwnerRepoSettingsCiRoute
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
+  '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
   '/$owner/$repo/settings/labels': typeof OwnerRepoSettingsLabelsRoute
@@ -635,6 +644,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/branches'
     | '/$owner/$repo/settings/ci'
     | '/$owner/$repo/settings/collaborators'
+    | '/$owner/$repo/settings/hooks'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
     | '/$owner/$repo/settings/labels'
@@ -696,6 +706,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/branches'
     | '/$owner/$repo/settings/ci'
     | '/$owner/$repo/settings/collaborators'
+    | '/$owner/$repo/settings/hooks'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
     | '/$owner/$repo/settings/labels'
@@ -761,6 +772,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/branches'
     | '/$owner/$repo/settings/ci'
     | '/$owner/$repo/settings/collaborators'
+    | '/$owner/$repo/settings/hooks'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
     | '/$owner/$repo/settings/labels'
@@ -1120,6 +1132,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoSettingsCollaboratorsRouteImport
       parentRoute: typeof OwnerRepoSettingsRoute
     }
+    '/$owner/$repo/settings/hooks': {
+      id: '/$owner/$repo/settings/hooks'
+      path: '/hooks'
+      fullPath: '/$owner/$repo/settings/hooks'
+      preLoaderRoute: typeof OwnerRepoSettingsHooksRouteImport
+      parentRoute: typeof OwnerRepoSettingsRoute
+    }
     '/$owner/$repo/settings/import': {
       id: '/$owner/$repo/settings/import'
       path: '/import'
@@ -1273,6 +1292,7 @@ interface OwnerRepoSettingsRouteChildren {
   OwnerRepoSettingsBranchesRoute: typeof OwnerRepoSettingsBranchesRoute
   OwnerRepoSettingsCiRoute: typeof OwnerRepoSettingsCiRoute
   OwnerRepoSettingsCollaboratorsRoute: typeof OwnerRepoSettingsCollaboratorsRoute
+  OwnerRepoSettingsHooksRoute: typeof OwnerRepoSettingsHooksRoute
   OwnerRepoSettingsImportRoute: typeof OwnerRepoSettingsImportRoute
   OwnerRepoSettingsKeysRoute: typeof OwnerRepoSettingsKeysRoute
   OwnerRepoSettingsLabelsRoute: typeof OwnerRepoSettingsLabelsRoute
@@ -1287,6 +1307,7 @@ const OwnerRepoSettingsRouteChildren: OwnerRepoSettingsRouteChildren = {
   OwnerRepoSettingsBranchesRoute: OwnerRepoSettingsBranchesRoute,
   OwnerRepoSettingsCiRoute: OwnerRepoSettingsCiRoute,
   OwnerRepoSettingsCollaboratorsRoute: OwnerRepoSettingsCollaboratorsRoute,
+  OwnerRepoSettingsHooksRoute: OwnerRepoSettingsHooksRoute,
   OwnerRepoSettingsImportRoute: OwnerRepoSettingsImportRoute,
   OwnerRepoSettingsKeysRoute: OwnerRepoSettingsKeysRoute,
   OwnerRepoSettingsLabelsRoute: OwnerRepoSettingsLabelsRoute,

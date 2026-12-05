@@ -210,6 +210,10 @@ export const API_ROUTES = {
     delete: ["DELETE", "/api/repos/:owner/:repo/mirrors/:mirrorId"],
     sync: ["POST", "/api/repos/:owner/:repo/mirrors/:mirrorId/sync"],
   },
+  hooks: {
+    get: ["GET", "/api/repos/:owner/:repo/hooks"],
+    update: ["PUT", "/api/repos/:owner/:repo/hooks"],
+  },
   secrets: {
     access: ["GET", "/api/repos/:owner/:repo/secrets/access"],
     key: ["GET", "/api/repos/:owner/:repo/secrets/key"],

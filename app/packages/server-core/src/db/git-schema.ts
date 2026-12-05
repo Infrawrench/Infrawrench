@@ -1278,6 +1278,46 @@ export const gitPushMirrors = pgTable(
   }),
 );
 
+/** One push hook rule (worker `hooks/`): what it runs, on which paths, and whether a failure refuses. */
+export interface GitHookRule {
+  readonly id: string;
+  readonly name: string | null;
+  /** A built-in check's id, or `tool:<id>` for one of the repository's tools. */
+  readonly uses: string;
+  readonly paths: readonly string[];
+  readonly exclude: readonly string[];
+  readonly mode: "block" | "warn";
+  readonly enabled: boolean;
+}
+
+/** A tool a repository's hook rules may run: a WASI module, from the CI builtins or an address. */
+export interface GitHookTool {
+  readonly id: string;
+  readonly name: string;
+  readonly source:
+    | { readonly kind: "builtin"; readonly name: string; readonly version: string }
+    | { readonly kind: "url"; readonly url: string; readonly sha256: string };
+  readonly abi: "wasi" | "wasix";
+  readonly args: readonly string[];
+}
+
+/**
+ * A repository's push hooks, as one document: the front Worker reads it for
+ * every push and hands it to the repository's Durable Object, which runs the
+ * rules before any ref moves. No row: no hooks.
+ */
+export const gitRepositoryHooks = pgTable("git_repository_hooks", {
+  repositoryId: text("repository_id")
+    .primaryKey()
+    .references(() => gitRepositories.id, { onDelete: "cascade" }),
+  rules: jsonb("rules").$type<GitHookRule[]>().notNull().default([]),
+  tools: jsonb("tools").$type<GitHookTool[]>().notNull().default([]),
+  updatedByUserId: text("updated_by_user_id").references(() => users.id, {
+    onDelete: "set null",
+  }),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
 /**
  * One import of a repository's issues from another host (worker
  * `import/`). A job reads a page at a time and writes where it has got to
