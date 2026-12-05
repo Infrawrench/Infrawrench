@@ -59,6 +59,8 @@ Commits are never rewritten, so every commit and tag has the same id on both sid
 
 Anyone who can push to the GitHub repository can therefore push here: their pushes arrive like any other and start [Infrawrench CI](./ci.md) here with this repository's settings and secrets. Pull requests from forks are not brought here. Link only a GitHub repository whose writers you would let write here.
 
+A branch or tag GitHub refuses, such as one a [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) blocks, is listed under the link with GitHub's reason, and the sync carries on with everything else: issues, pull requests and statuses still sync, and the link still shows **In sync**. It is tried again on every sync. For a ruleset, add the git.infrawrench.com GitHub App to the ruleset's bypass list on GitHub, or leave the branch out of the ruleset.
+
 An archived repository is not kept in step until it is unarchived. When private storage is over its quota, nothing new is brought from GitHub, and the branches that would have moved are listed with the reason.
 
 A pull request merged on GitHub moves its base branch on GitHub, and that change comes here like any other. If the base branch is protected here, it is listed as a conflict unless **Let changes on GitHub move branches protected here** is on.

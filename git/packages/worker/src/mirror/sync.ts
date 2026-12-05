@@ -105,6 +105,12 @@ export interface MirrorSyncOutcome {
   readonly status: "ok" | "partial" | "error" | "superseded";
   readonly error: string | null;
   readonly result: GitMirrorResult;
+  /**
+   * Set on an `error` whose only cause is the target refusing refs one by
+   * one (a hook, a branch rule): everything else was sent, and
+   * `result.refused` says what was not and why.
+   */
+  readonly targetRefused?: true;
 }
 
 /** Entries kept of the refs that moved and of those refused. */
@@ -312,11 +318,14 @@ export async function syncMirror(
     if (unreachable) return { status: "partial", error: null, result: result() };
     const refusedByTarget = [...refused.keys()].filter((ref) => stuck.has(ref)).length;
     if (refusedByTarget > 0) {
-      return failed(
-        refusedByTarget === 1
-          ? "The target refused one ref"
-          : `The target refused ${refusedByTarget} refs`,
-      );
+      return {
+        ...failed(
+          refusedByTarget === 1
+            ? "The target refused one ref"
+            : `The target refused ${refusedByTarget} refs`,
+        ),
+        targetRefused: true,
+      };
     }
     return { status: "ok", error: null, result: result() };
   }

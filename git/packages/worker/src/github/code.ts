@@ -104,6 +104,15 @@ export const codeSentence = (error: unknown): string => {
   return "GitHub could not be reached";
 };
 
+/**
+ * GitHub's reason for refusing one ref, with what to do about the ones a
+ * person can act on. The reason is GitHub's own words from the push report.
+ */
+export const refusalSentence = (reason: string): string =>
+  /repository rule violations/i.test(reason)
+    ? `${reason}. A ruleset on GitHub blocks it: add this link's GitHub App to the ruleset's bypass list, or exclude the branch from the ruleset`
+    : reason;
+
 const BRANCH = "refs/heads/";
 
 /** Tips to offer GitHub as what this repository has: the default branch's first, then branches, then tags. */
@@ -226,7 +235,7 @@ export async function syncCode(source: CodeSource, input: CodeSyncInput): Promis
   );
   pushed = mirrored.result.created + mirrored.result.updated + mirrored.result.deleted;
   for (const { ref, reason } of mirrored.result.refused) {
-    conflicts.set(ref, `not sent to GitHub: ${reason}`);
+    conflicts.set(ref, `not sent to GitHub: ${refusalSentence(reason)}`);
   }
   if (mirrored.status === "superseded") return outcome("superseded", null, null);
 
@@ -244,7 +253,12 @@ export async function syncCode(source: CodeSource, input: CodeSyncInput): Promis
   } catch {
     // The next run reads them again; the old base still holds for every ref that did not move.
   }
-  if (mirrored.status === "error") return outcome("error", mirrored.error, synced);
+  // A ref GitHub refuses on its own (a ruleset, a hook) is listed with the
+  // conflicts and left for the next run; it does not hold back the others,
+  // the issues or the statuses.
+  if (mirrored.status === "error" && mirrored.targetRefused !== true) {
+    return outcome("error", mirrored.error, synced);
+  }
   if (mirrored.status === "partial") return outcome("partial", null, synced);
   return outcome("ok", null, synced);
 }

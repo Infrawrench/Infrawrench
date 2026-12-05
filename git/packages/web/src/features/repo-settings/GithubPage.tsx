@@ -371,7 +371,7 @@ function LinkView({ link }: { link: GithubLink }) {
           {conflicts.length > 0 ? (
             <ul className="space-y-0.5 text-xs text-on-surface-muted" aria-label="Conflicts">
               {conflicts.map((entry) => (
-                <li key={entry.ref} className="truncate">
+                <li key={entry.ref} className="break-words">
                   <span className="font-mono">{entry.ref}</span>: {entry.reason}
                 </li>
               ))}
