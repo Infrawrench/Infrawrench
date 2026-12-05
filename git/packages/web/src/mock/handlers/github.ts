@@ -64,6 +64,7 @@ const advance = (link: LinkRecord): void => {
   const now = new Date().toISOString();
   if (link.running) {
     link.running = false;
+    link.progress = null;
     link.pending = false;
     link.lastStatus = "ok";
     link.lastError = null;
@@ -79,6 +80,11 @@ const advance = (link: LinkRecord): void => {
   } else if (link.pending) {
     link.running = true;
     link.lastAttemptAt = now;
+    link.progress = {
+      step: "githubThreads",
+      startedAt: now,
+      result: { pulled: 2, pushed: 1, conflicts: [], issues: 6, comments: 12, statuses: 0 },
+    };
   }
 };
 
@@ -140,6 +146,7 @@ export default defineMockHandlers({
         enabled: true,
         pending: true,
         running: false,
+        progress: null,
         lastStatus: null,
         lastError: null,
         lastResult: null,

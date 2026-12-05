@@ -1,6 +1,11 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import type { GithubLink, GithubRepositoryChoice } from "@infrawrench/git-contract";
+import type {
+  GithubLink,
+  GithubRepositoryChoice,
+  GithubSyncResult,
+  GithubSyncStep,
+} from "@infrawrench/git-contract";
 import { api } from "../../api/client";
 import { invalidate, queries } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
@@ -259,8 +264,17 @@ const statusOf = (link: GithubLink): { label: string; tone: BadgeTone } => {
   return { label: "Not run", tone: "outline" };
 };
 
-const summaryOf = (link: GithubLink): string | null => {
-  const result = link.lastResult;
+/** What a run under way is doing, as the end of "Syncing …". */
+const STEP_TEXT: Record<GithubSyncStep, string> = {
+  code: "branches and tags",
+  githubThreads: "GitHub's issues and pull requests",
+  githubComments: "GitHub's comments",
+  localThreads: "issues and branch pages here",
+  localComments: "comments here",
+  localStatuses: "commit statuses",
+};
+
+const summaryOf = (result: GithubSyncResult | null): string | null => {
   if (result === null) return null;
   const parts = [
     result.pulled > 0 ? `${plural(result.pulled, "ref")} from GitHub` : null,
@@ -320,8 +334,14 @@ function LinkView({ link }: { link: GithubLink }) {
     },
   });
   const status = statusOf(link);
-  const summary = summaryOf(link);
-  const conflicts = link.lastResult?.conflicts ?? [];
+  const progress = link.running ? link.progress : null;
+  const summary = summaryOf(link.lastResult);
+  const soFar = progress === null ? null : summaryOf(progress.result);
+  // Once a run is past the branches, its own conflicts replace the last run's.
+  const conflicts =
+    progress !== null && progress.step !== "code"
+      ? progress.result.conflicts
+      : (link.lastResult?.conflicts ?? []);
   const kept = [
     link.syncCode ? "branches and tags" : null,
     link.syncIssues ? "issues" : null,
@@ -363,7 +383,15 @@ function LinkView({ link }: { link: GithubLink }) {
               </>
             ) : null}
           </p>
-          {link.lastError !== null ? (
+          {progress !== null ? (
+            <p className="text-xs text-on-surface" aria-live="polite">
+              Syncing {STEP_TEXT[progress.step]}, started <RelativeTime iso={progress.startedAt} />
+              {soFar !== null && soFar !== "Nothing to do" ? ` · so far ${soFar}` : ""}
+            </p>
+          ) : null}
+          {link.lastError !== null && link.running ? (
+            <p className="text-xs text-on-surface-muted">Last try: {link.lastError}</p>
+          ) : link.lastError !== null ? (
             <p role="alert" className="text-xs text-danger">
               {link.lastError}
             </p>
@@ -371,7 +399,7 @@ function LinkView({ link }: { link: GithubLink }) {
           {conflicts.length > 0 ? (
             <ul className="space-y-0.5 text-xs text-on-surface-muted" aria-label="Conflicts">
               {conflicts.map((entry) => (
-                <li key={entry.ref} className="truncate">
+                <li key={entry.ref} className="break-words">
                   <span className="font-mono">{entry.ref}</span>: {entry.reason}
                 </li>
               ))}

@@ -67,6 +67,7 @@ const linkView = async (row: LinkRow): Promise<GithubLink> => {
   const person = await peopleById([row.createdByUserId]);
   const now = Date.now();
   const pending = row.enabled && row.pendingGeneration > row.syncedGeneration;
+  const running = row.leaseUntil !== null && row.leaseUntil.getTime() > now;
   return {
     githubRepositoryId: row.githubRepoId,
     owner: row.githubOwner,
@@ -80,7 +81,8 @@ const linkView = async (row: LinkRow): Promise<GithubLink> => {
     exclude: row.exclude,
     enabled: row.enabled,
     pending,
-    running: row.leaseUntil !== null && row.leaseUntil.getTime() > now,
+    running,
+    progress: running ? row.progress : null,
     lastStatus: row.lastStatus,
     lastError: row.lastStatus === "error" ? row.lastError : null,
     lastResult: row.lastResult,

@@ -13,7 +13,11 @@
  * **What is logged**: the link's id and the kind of outcome. Never a token,
  * a ref, or anything GitHub said.
  */
-import type { GitGithubConflict } from "@infrawrench/server-core/db/schema";
+import type {
+  GitGithubConflict,
+  GitGithubSyncResult,
+  GitGithubSyncStep,
+} from "@infrawrench/server-core/db/schema";
 import type { Env } from "../env";
 import { siteOrigin } from "../env";
 import { getRepositoryById } from "../db/repositories";
@@ -38,10 +42,14 @@ import {
   type LinkRunRecord,
   claimLink,
   finishLinkRun,
+  recordLinkProgress,
   releaseLinkLease,
   renewLinkLease,
 } from "./links";
 import { type ThreadsDeps, syncThreads } from "./threads";
+
+/** Progress is written at most this often within one step; a new step is written at once. */
+const PROGRESS_EVERY_MS = 2_000;
 
 /** A run stops starting steps after this long, inside a queue consumer's fifteen minutes. */
 export const GITHUB_RUN_MS = 10 * 60 * 1000;
@@ -94,6 +102,26 @@ export const runGithubSyncJob = async (
   const deadline = startedAt + (deps.runMs ?? GITHUB_RUN_MS);
   const stillMine = () => renewLinkLease(claimed, leaseToken);
 
+  // What the run has done so far, for Settings > GitHub while it runs.
+  const startedIso = new Date(startedAt).toISOString();
+  let lastStep: GitGithubSyncStep | null = null;
+  let lastWritten = 0;
+  const progress = async (
+    step: GitGithubSyncStep,
+    result: GitGithubSyncResult,
+    force = false,
+  ): Promise<void> => {
+    const now = deps.app.now();
+    if (!force && step === lastStep && now - lastWritten < PROGRESS_EVERY_MS) return;
+    lastStep = step;
+    lastWritten = now;
+    // Progress is only shown: a failed write leaves the last one and the run carries on.
+    await recordLinkProgress(linkId, leaseToken, { step, startedAt: startedIso, result }).catch(
+      () => undefined,
+    );
+  };
+  const empty = { pulled: 0, pushed: 0, conflicts: [], issues: 0, comments: 0, statuses: 0 };
+
   const finish = async (record: LinkRunRecord, kind: string): Promise<JobOutcome> => {
     const finished = await finishLinkRun(claimed, leaseToken, record);
     if (record.status === "error") console.warn(`[git] GitHub link ${linkId} failed: ${kind}`);
@@ -130,6 +158,7 @@ export const runGithubSyncJob = async (
   }
 
   if (claimed.syncCode) {
+    await progress("code", empty, true);
     const rules = await listProtectedBranches(claimed.repositoryId);
     const quotaRefusal = await gitPushRefusal(repository.owner, repository.repository.visibility);
     const code = await syncCode(deps.source(claimed.repositoryId), {
@@ -171,6 +200,7 @@ export const runGithubSyncJob = async (
     }
     if (code.status === "partial") partial = true;
   }
+  const codeResult = { pulled, pushed, conflicts };
 
   const threads = await syncThreads(claimed, {
     token,
@@ -183,6 +213,7 @@ export const runGithubSyncJob = async (
     botLogin: config ? `${config.slug}[bot]` : null,
     userToken: (userId) => (config ? userToken(config, deps.app, userId) : Promise.resolve(null)),
     repositoryPath: `${repository.owner.slug}/${repository.repository.name}`,
+    progress: (step, counts) => progress(step, { ...codeResult, ...counts }),
     ...deps.threads,
   });
   if (threads.status === "superseded") {

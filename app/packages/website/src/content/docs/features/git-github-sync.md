@@ -59,6 +59,8 @@ Commits are never rewritten, so every commit and tag has the same id on both sid
 
 Anyone who can push to the GitHub repository can therefore push here: their pushes arrive like any other and start [Infrawrench CI](./ci.md) here with this repository's settings and secrets. Pull requests from forks are not brought here. Link only a GitHub repository whose writers you would let write here.
 
+A branch or tag GitHub refuses, such as one a [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) blocks, is listed under the link with GitHub's reason, and the sync carries on with everything else: issues, pull requests and statuses still sync, and the link still shows **In sync**. It is tried again on every sync. For a ruleset, add the git.infrawrench.com GitHub App to the ruleset's bypass list on GitHub, or leave the branch out of the ruleset.
+
 An archived repository is not kept in step until it is unarchived. When private storage is over its quota, nothing new is brought from GitHub, and the branches that would have moved are listed with the reason.
 
 A pull request merged on GitHub moves its base branch on GitHub, and that change comes here like any other. If the base branch is protected here, it is listed as a conflict unless **Let changes on GitHub move branches protected here** is on.
@@ -100,7 +102,7 @@ When the repository here runs [Infrawrench CI](./ci.md) and the GitHub repositor
 - When you click **Sync now**.
 - Once an hour, as a check, which also catches anything GitHub did not report.
 
-The link shows its state and what its last sync did, with any conflicts.
+The link shows its state and what its last sync did, with any conflicts. While a sync runs, the page follows it: which part it is on (branches and tags, then issues, pull requests, comments and statuses) and what it has written so far. Once it is past branches and tags, the conflicts shown are its own, so a branch that has just gone through drops off the list before the sync ends.
 
 <insert [A repository's Settings > GitHub page with a link: the GitHub repository name linking to GitHub, an In sync badge, "Keeps branches and tags, issues, pull requests, statuses in step", "In sync 2 minutes ago · 1 ref from GitHub, 3 threads written", a Conflicts list with one branch and its reason, and Sync now, Edit, Turn off and Unlink buttons] here>
 
@@ -108,7 +110,7 @@ The link shows its state and what its last sync did, with any conflicts.
 | ----------- | ---------------------------------------------------------------------------------------------- |
 | **In sync** | The last sync finished.                                                                        |
 | **Waiting** | Something changed on either side and a sync is about to start.                                 |
-| **Syncing** | A sync is under way.                                                                           |
+| **Syncing** | A sync is under way. The link shows what it is on and what it has done so far, live.           |
 | **Failed**  | The last sync did not finish. The message says why, and when the next try is.                  |
 | **Off**     | The link is turned off, or the app lost access to the GitHub repository. Turn it on to resume. |
 

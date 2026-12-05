@@ -6042,7 +6042,7 @@ Every judgement the control plane, router, CLI, mobile and forge share is a pure
 
 ### Store and API
 
-`server-core/src/hosting/` has two halves: the **store** (`store.ts` over `store-*.ts`) owns configuration rows; the **engine** (`engine.ts`) owns everything that reaches a provider, the router or the fleet. Tables are `db/hosting-schema.ts` (migration `0229_hosting`), with the documents the pure code works on whole (build, scaling, route targets, steps, plan) as jsonb. The contract is `api-contract/src/domains/hosting.ts` (`hosting`, plus `hosting-ingest`); handlers are `web/src/http/domains/hosting/`.
+`server-core/src/hosting/` has two halves: the **store** (`store.ts` over `store-*.ts`) owns configuration rows; the **engine** (`engine.ts`) owns everything that reaches a provider, the router or the fleet. Tables are `db/hosting-schema.ts` (migration `0230_hosting`), with the documents the pure code works on whole (build, scaling, route targets, steps, plan) as jsonb. The contract is `api-contract/src/domains/hosting.ts` (`hosting`, plus `hosting-ingest`); handlers are `web/src/http/domains/hosting/`.
 
 - **Errors are `HostingError(kind, message)`**, answered by `hostingCall` as 400/403/404/409. A plan limit is 403; a missing server variable is a 409 naming it.
 - **A foreign id is a 404 before the engine is asked**: handlers check the row through the store first, so the engine never decides whose a row is.

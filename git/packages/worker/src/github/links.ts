@@ -17,6 +17,7 @@
 import { and, asc, eq, gt, isNull, lt, lte, or, sql } from "drizzle-orm";
 import {
   type GitGithubCursors,
+  type GitGithubSyncProgress,
   type GitGithubSyncResult,
   type GitGithubSyncStatus,
   gitGithubLinks,
@@ -237,7 +238,7 @@ const leaseEnd = sql`now() + make_interval(secs => ${LEASE_MS / 1000})`;
 export const claimLink = async (id: string, token: string): Promise<LinkRow | null> => {
   const [row] = await db
     .update(gitGithubLinks)
-    .set({ leaseToken: token, leaseUntil: leaseEnd, lastAttemptAt: sql`now()` })
+    .set({ leaseToken: token, leaseUntil: leaseEnd, lastAttemptAt: sql`now()`, progress: null })
     .where(
       and(
         eq(gitGithubLinks.id, id),
@@ -268,11 +269,23 @@ export const renewLinkLease = async (claimed: LinkRow, token: string): Promise<b
   return rows.length > 0;
 };
 
+/** Records where the run under way is, while it still holds the lease. */
+export const recordLinkProgress = async (
+  id: string,
+  token: string,
+  progress: GitGithubSyncProgress,
+): Promise<void> => {
+  await db
+    .update(gitGithubLinks)
+    .set({ progress })
+    .where(and(eq(gitGithubLinks.id, id), eq(gitGithubLinks.leaseToken, token)));
+};
+
 /** Gives the link back without recording a run. True when it was still this run's. */
 export const releaseLinkLease = async (id: string, token: string): Promise<boolean> => {
   const rows = await db
     .update(gitGithubLinks)
-    .set({ leaseToken: null, leaseUntil: null })
+    .set({ leaseToken: null, leaseUntil: null, progress: null })
     .where(and(eq(gitGithubLinks.id, id), eq(gitGithubLinks.leaseToken, token)))
     .returning({ id: gitGithubLinks.id });
   return rows.length > 0;
@@ -316,6 +329,7 @@ export const finishLinkRun = async (
     .set({
       leaseToken: null,
       leaseUntil: null,
+      progress: null,
       attempts,
       nextAttemptAt,
       ...(record.syncedRefs !== undefined ? { syncedRefs: record.syncedRefs } : {}),
@@ -329,7 +343,11 @@ export const finishLinkRun = async (
           }
         : record.status === "error"
           ? { lastStatus: "error" as const, lastError: record.error }
-          : {}),
+          : record.status === "partial"
+            ? // It got as far as its budget with nothing failing: an earlier
+              // failure no longer stands, and the next run carries on at once.
+              { lastStatus: null, lastError: null }
+            : {}),
       ...(record.result !== null ? { lastResult: record.result } : {}),
     })
     .where(and(eq(gitGithubLinks.id, claimed.id), eq(gitGithubLinks.leaseToken, token)))

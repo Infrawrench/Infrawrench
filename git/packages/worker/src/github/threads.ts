@@ -107,6 +107,20 @@ export interface ThreadsDeps {
   readonly repositoryPath: string;
   readonly maxRequests?: number;
   readonly rest?: (token: string) => GithubRest;
+  /**
+   * Told which listing the run is on and what it has done so far: as each
+   * listing starts and after each item. It may skip writes it finds too
+   * frequent.
+   */
+  readonly progress?: (step: Listing, counts: ThreadCounts) => Promise<void>;
+}
+
+/** What a run of the threads half has written so far. */
+export interface ThreadCounts {
+  readonly issues: number;
+  readonly comments: number;
+  readonly statuses: number;
+  readonly skipped: number;
 }
 
 export interface ThreadsOutcome {
@@ -135,7 +149,7 @@ const GITHUB_SLACK_MS = 120_000;
  */
 const STATUS_SLACK_MS = 5_000;
 
-type Listing = keyof GitGithubCursors;
+export type Listing = keyof GitGithubCursors;
 
 const SLACK: Record<Listing, number> = {
   githubThreads: GITHUB_SLACK_MS,
@@ -280,6 +294,11 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
   let skipped = 0;
   let refusedInARow = 0;
   const touched = new Set<string>();
+  let step: Listing = "githubThreads";
+  const report = (): Promise<void> =>
+    deps.progress
+      ? deps.progress(step, { issues, comments, statuses, skipped })
+      : Promise.resolve();
   /** One item's work: a refusal of that item alone is counted and passed over. */
   const each = async (work: () => Promise<void>): Promise<void> => {
     try {
@@ -292,6 +311,7 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
         throw error instanceof GitHubError ? error : new GitHubError("forbidden", 0);
       }
     }
+    await report();
   };
   /**
    * Where each listing got to: `done` once it reached its end, else the
@@ -305,6 +325,12 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
     const entry = { done: false, at: null as number | null, id: null as string | null };
     listings.set(name, entry);
     return entry;
+  };
+  /** A listing the run starts on now, said to `progress`. */
+  const enter = async (name: Listing) => {
+    step = name;
+    await report();
+    return listing(name);
   };
   /** Where a listing of GitHub's starts: ISO, or null for the start. */
   const githubFrom = (name: Listing): string | null => link.cursors[name] ?? null;
@@ -419,7 +445,7 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
 
     // GitHub's issues and pull requests.
     if (threadsWanted) {
-      const position = listing("githubThreads");
+      const position = await enter("githubThreads");
       const since = githubFrom("githubThreads");
       for (let page = 1; ; page++) {
         spend();
@@ -443,7 +469,7 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
 
     // GitHub's comments.
     if (threadsWanted) {
-      const position = listing("githubComments");
+      const position = await enter("githubComments");
       const since = githubFrom("githubComments");
       for (let page = 1; ; page++) {
         spend();
@@ -476,7 +502,7 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
 
     if (threadsWanted) {
       // This repository's threads.
-      const threadsHere = listing("localThreads");
+      const threadsHere = await enter("localThreads");
       const changed = await threadsChangedSince(
         repositoryId,
         localFrom("localThreads"),
@@ -494,7 +520,7 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
       threadsHere.done = changed.length < LOCAL_BATCH;
 
       // This repository's comments.
-      const commentsHere = listing("localComments");
+      const commentsHere = await enter("localComments");
       const written = await commentsChangedSince(
         repositoryId,
         localFrom("localComments"),
@@ -535,7 +561,7 @@ export async function syncThreads(link: LinkRow, deps: ThreadsDeps): Promise<Thr
 
     // Statuses reported here.
     if (link.syncStatuses) {
-      const statusesHere = listing("localStatuses");
+      const statusesHere = await enter("localStatuses");
       const reported = await statusesChangedSince(
         repositoryId,
         localFrom("localStatuses"),

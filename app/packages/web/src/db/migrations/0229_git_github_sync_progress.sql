@@ -1,0 +1,1 @@
+ALTER TABLE "git_github_links" ADD COLUMN "progress" jsonb;

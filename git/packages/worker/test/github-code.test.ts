@@ -7,6 +7,7 @@
  * test moves either side the way a person would.
  */
 import { spawnSync } from "node:child_process";
+import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type HttpBackend, startHttpBackend } from "../../protocol/test/http-backend";
@@ -303,6 +304,33 @@ describeGit("a linked GitHub repository's branches and tags, both ways", () => {
     expect(forgeRefs()["refs/heads/topic"]).toBe(theirs);
     expect((await githubRefs())["refs/heads/main"]).toBe(theirs);
     expect(synced["refs/heads/main"]).toBe(before);
+  });
+
+  it("lists a branch GitHub refuses and sends the rest, without failing the run", async () => {
+    await history();
+    await pushAll("origin");
+    await agree();
+    // GitHub's rulesets refuse in the push report, per ref, as this hook does.
+    const hook = join(bare, "hooks", "update");
+    writeFileSync(
+      hook,
+      '#!/bin/sh\ncase "$1" in refs/heads/blocked) echo "rule" >&2; exit 1;; esac\nexit 0\n',
+    );
+    chmodSync(hook, 0o755);
+
+    await git(["push", "-q", "origin", "HEAD:refs/heads/blocked"], { cwd: work });
+    const ours = await commitFile(work, "here.txt", "here\n", "made here");
+    await git(["push", "-q", "origin", "main"], { cwd: work });
+
+    const outcome = await run();
+    expect(outcome).toMatchObject({ status: "ok", error: null, pushed: 1 });
+    expect(outcome.conflicts).toEqual([
+      { ref: "refs/heads/blocked", reason: expect.stringMatching(/^not sent to GitHub: /) },
+    ]);
+    expect((await githubRefs())["refs/heads/main"]).toBe(ours);
+    expect(await githubRefs()).not.toHaveProperty("refs/heads/blocked");
+    expect(synced["refs/heads/main"]).toBe(ours);
+    expect(synced).not.toHaveProperty("refs/heads/blocked");
   });
 
   it("creates a tag made on either side on the other", async () => {
