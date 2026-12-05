@@ -6203,6 +6203,7 @@ export * from "./git-chat-schema.js";
 export * from "./git-crypto-schema.js";
 export * from "./crypto-schema.js";
 export * from "./code-crypto-schema.js";
+export * from "./git-github-schema.js";
 export * from "./analytics-schema.js";
 export * from "./terraform-schema.js";
 export * from "./open-source-schema.js";

@@ -6,7 +6,7 @@ sidebar_order: 11
 
 A push mirror keeps a repository on another Git host equal to one on [git.infrawrench.com](./git-getting-started.md). After every push here, the same branches and tags are pushed there, with the same commit ids. Use it to keep a GitHub repository as a copy while its workflows, releases or integrations still run from GitHub.
 
-A mirror only pushes. Nothing is ever fetched from the target, so work pushed there directly is not brought back.
+A mirror only pushes. Nothing is ever fetched from the target, so work pushed there directly is not brought back. To keep a GitHub repository in step both ways, with its issues, pull requests and statuses too, use [GitHub sync](./git-github-sync.md) instead.
 
 ## Add a mirror
 

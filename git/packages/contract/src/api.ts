@@ -11,6 +11,7 @@ import { IssueImportsGroup } from "./groups/imports";
 import { IssuesGroup, LabelsGroup, MilestonesGroup } from "./groups/issues";
 import { HooksGroup } from "./groups/hooks";
 import { MirrorsGroup } from "./groups/mirrors";
+import { GithubAccountGroup, GithubLinkGroup } from "./groups/github";
 import { SecretsGroup } from "./groups/secrets";
 import { NamespacesGroup } from "./groups/namespaces";
 import { BranchesGroup } from "./groups/branches";
@@ -63,12 +64,14 @@ export const GIT_API_GROUPS = [
   DeployKeysGroup,
   MirrorsGroup,
   HooksGroup,
+  GithubLinkGroup,
   SecretsGroup,
   ChatsGroup,
   CryptoGroup,
   CryptoListsGroup,
   IssueImportsGroup,
   AccountGroup,
+  GithubAccountGroup,
   StatusesGroup,
   CiGroup,
   TerraformGroup,
@@ -102,12 +105,14 @@ export class GitApi extends withApiDefaults(
     .add(DeployKeysGroup)
     .add(MirrorsGroup)
     .add(HooksGroup)
+    .add(GithubLinkGroup)
     .add(SecretsGroup)
     .add(ChatsGroup)
     .add(CryptoGroup)
     .add(CryptoListsGroup)
     .add(IssueImportsGroup)
     .add(AccountGroup)
+    .add(GithubAccountGroup)
     .add(StatusesGroup)
     .add(CiGroup)
     .add(TerraformGroup)
@@ -147,6 +152,7 @@ export class RepositorySettingsApi extends withApiDefaults(
     .add(DeployKeysGroup)
     .add(MirrorsGroup)
     .add(HooksGroup)
+    .add(GithubLinkGroup)
     .add(SecretsGroup)
     .add(IssueImportsGroup),
 ) {}
@@ -154,7 +160,9 @@ export class CryptoApi extends withApiDefaults(
   HttpApi.make("git-crypto").add(CryptoGroup).add(CryptoListsGroup),
 ) {}
 export class ChatsApi extends withApiDefaults(HttpApi.make("git-chats").add(ChatsGroup)) {}
-export class AccountApi extends withApiDefaults(HttpApi.make("git-account").add(AccountGroup)) {}
+export class AccountApi extends withApiDefaults(
+  HttpApi.make("git-account").add(AccountGroup).add(GithubAccountGroup),
+) {}
 export class StatusesApi extends withApiDefaults(HttpApi.make("git-statuses").add(StatusesGroup)) {}
 export class CiApi extends withApiDefaults(HttpApi.make("git-ci").add(CiGroup)) {}
 export class TerraformApi extends withApiDefaults(

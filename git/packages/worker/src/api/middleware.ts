@@ -70,8 +70,8 @@ const resolveRepository = async (principal: Principal, owner: string, name: stri
 
 /** Groups a signed-in person may call before they have a username. */
 const BEFORE_USERNAME = new Set(["session"]);
-/** Groups only a session reaches: a token cannot mint or revoke credentials. */
-const SESSION_ONLY = new Set(["account", "t3"]);
+/** Groups only a session reaches: a token cannot mint or revoke credentials, or read a person's GitHub. */
+const SESSION_ONLY = new Set(["account", "t3", "githubAccount", "githubLink"]);
 /**
  * The only groups a CI job token reaches: it reports statuses on its
  * repository's commits, an agent running in a job records its trace

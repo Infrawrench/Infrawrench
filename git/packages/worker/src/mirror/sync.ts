@@ -55,6 +55,9 @@ export interface MirrorTarget {
   readonly authorization: string;
   readonly exclude: readonly string[];
   readonly force: boolean;
+  /** With `force` off: refs that may be overwritten or deleted all the same (`plan.ts`). */
+  readonly overwrite?: Readonly<Record<string, ObjectId>>;
+  readonly remove?: Readonly<Record<string, ObjectId>>;
 }
 
 export interface MirrorSyncLimits {
@@ -187,6 +190,8 @@ export async function syncMirror(
         remote: [...advertised.refs].map(([name, oid]) => ({ name, oid })),
         exclude: target.exclude,
         force: target.force,
+        ...(target.overwrite ? { overwrite: target.overwrite } : {}),
+        ...(target.remove ? { remove: target.remove } : {}),
         stepCommits,
         maxTagsPerPush: limits.maxTagsPerPush,
         maxRefsPerPush: limits.maxRefsPerPush,

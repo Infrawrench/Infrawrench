@@ -8,6 +8,7 @@ import type { RefUpdateResult } from "@infrawrench/git-protocol";
 import type { Env } from "../../env";
 import { ARCHIVE_URL, type ArchiveCall, CALL_HEADER, type GitCall, SERVE_URL } from "./call";
 import type { MirrorPlan, MirrorPlanOptions } from "../../mirror/plan";
+import type { TwoWayPlan, TwoWayPlanOptions } from "../../github/refs";
 import type { ReaderReply } from "../queries";
 import type { PathEntry, RepoDO } from "./repo-do";
 import type { InitOptions, RepoStats, UpdateRefsOptions } from "./repository";
@@ -43,6 +44,12 @@ export interface RepoClient {
     haves: readonly ObjectId[],
     options: { readonly ofsDelta: boolean },
   ): Promise<ReadableStream<Uint8Array> | null>;
+  /** Which way each branch and tag goes between here and the linked GitHub repository (`github/refs.ts`). */
+  githubPlan(options: TwoWayPlanOptions): Promise<TwoWayPlan>;
+  /** Stores a pack fetched from the linked GitHub repository; no ref moves. */
+  takeFetched(pack: ReadableStream<Uint8Array>): Promise<{ readonly objects: number }>;
+  /** Moves refs to the linked GitHub repository's values, as a push would. */
+  applyFetched(updates: readonly RefUpdate[]): Promise<RefUpdateResult[]>;
   /**
    * One `RepoReader` method, run in the object beside the data. `locator` is
    * the owner and name, for URLs. Go through `durableRepoReader`
@@ -110,6 +117,9 @@ export function repoClient(env: Pick<Env, "REPO">, repoId: string): RepoClient {
     mirrorPlan: (options) => rpc.mirrorPlan(repoId, options),
     mirrorPack: (wants, haves, options) =>
       rpc.mirrorPack(repoId, wants, haves, options) as Promise<ReadableStream<Uint8Array> | null>,
+    githubPlan: (options) => rpc.githubPlan(repoId, options),
+    takeFetched: (pack) => rpc.takeFetched(repoId, pack),
+    applyFetched: (updates) => rpc.applyFetched(repoId, updates),
     reader: (locator, method, args) => rpc.reader(repoId, locator, method, args),
     serve: (call, input, signal) =>
       send(SERVE_URL, { ...call, repoId } satisfies GitCall, {

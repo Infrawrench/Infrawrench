@@ -8,7 +8,7 @@
  * | `POST /api/repos/:owner/:repo/chats/:id/turn` | `chat-turn`     |
  * | `/api`, `/api/...`                           | `api`             |
  * | `/auth/sign-in`, `/callback`, `/sign-out`    | `auth`            |
- * | `/auth/t3/callback`                          | `auth`            |
+ * | `/auth/t3/callback`, `/auth/github/callback` | `auth`            |
  * | `/:owner/:repo.git/...`                      | `smart-http`      |
  * | `/:owner/:repo/raw/...`                      | `raw`             |
  * | `/:owner/:repo/archive/...`                  | `archive`         |
@@ -20,6 +20,7 @@
  * | `/-/uploads/:repositoryId/:name`             | `upload-file`     |
  * | `/-/og/:version[/...]`                       | `og-image`        |
  * | `/-/ci/secret-files[/list]`                  | `ci-secret-files` |
+ * | `/-/github/webhook`                          | `github-webhook`  |
  * | `/mcp`                                       | `mcp`             |
  * | `/oauth/authorize`, `/token`, `/register`, `/revoke` | `oauth`   |
  * | `/.well-known/...`                           | `well-known`      |
@@ -36,6 +37,7 @@ import {
   AUTH_PATHS,
   AVATAR_PATH,
   CI_SECRET_FILES_PATH,
+  GITHUB_WEBHOOK_PATH,
   IMAGE_PROXY_PATH,
   MCP_PATH,
   OAUTH_PATHS,
@@ -66,7 +68,7 @@ export type Route =
     }
   | {
       readonly kind: "auth";
-      readonly action: "sign-in" | "callback" | "sign-out" | "t3-callback";
+      readonly action: "sign-in" | "callback" | "sign-out" | "t3-callback" | "github-callback";
     }
   | ({ readonly kind: "smart-http" } & RepoPath)
   | ({ readonly kind: "raw" } & RepoPath)
@@ -83,6 +85,7 @@ export type Route =
   | { readonly kind: "upload-file" }
   | { readonly kind: "og-image" }
   | { readonly kind: "ci-secret-files"; readonly action: "read" | "list" }
+  | { readonly kind: "github-webhook" }
   | { readonly kind: "mcp" }
   | { readonly kind: "oauth"; readonly action: "authorize" | "token" | "register" | "revoke" }
   | { readonly kind: "well-known" }
@@ -128,6 +131,7 @@ export const routeOf = (pathname: string): Route => {
     if (pathname === `${CI_SECRET_FILES_PATH}/list`) {
       return { kind: "ci-secret-files", action: "list" };
     }
+    if (pathname === GITHUB_WEBHOOK_PATH) return { kind: "github-webhook" };
     return { kind: "not-found" };
   }
   if (first === "auth") {
@@ -135,6 +139,7 @@ export const routeOf = (pathname: string): Route => {
     if (pathname === AUTH_PATHS.callback) return { kind: "auth", action: "callback" };
     if (pathname === AUTH_PATHS.signOut) return { kind: "auth", action: "sign-out" };
     if (pathname === AUTH_PATHS.t3Callback) return { kind: "auth", action: "t3-callback" };
+    if (pathname === AUTH_PATHS.githubCallback) return { kind: "auth", action: "github-callback" };
     return { kind: "not-found" };
   }
   // A namespace cannot be called `.well-known`, `mcp` or `oauth` (client-core
@@ -241,6 +246,8 @@ export interface Routes {
   readonly ogImage?: Handler<Extract<Route, { kind: "og-image" }>>;
   /** `/-/ci/secret-files[/list]`: a CI run's secret files, for the app (`ci/mount.ts`). */
   readonly ciSecretFiles?: Handler<Extract<Route, { kind: "ci-secret-files" }>>;
+  /** `/-/github/webhook`: the forge's GitHub App's webhooks (`github/webhook.ts`). */
+  readonly githubWebhook?: Handler<Extract<Route, { kind: "github-webhook" }>>;
   /**
    * A page of the UI: its shell as the asset layer answered it, given back
    * with the page's link preview tags (`og/mount.ts`). Only a `GET` the shell
@@ -346,6 +353,10 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
       return routes.ciSecretFiles
         ? routes.ciSecretFiles(request, env, ctx, route)
         : Promise.resolve(notReady("Secret files for CI"));
+    case "github-webhook":
+      return routes.githubWebhook
+        ? routes.githubWebhook(request, env, ctx, route)
+        : Promise.resolve(text("Not Found\n", 404));
     case "mcp":
       return routes.mcp
         ? routes.mcp(request, env, ctx, route)

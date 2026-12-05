@@ -1109,6 +1109,12 @@ export const gitCommitStatuses = pgTable(
     creatorUserId: text("creator_user_id").references(() => users.id, { onDelete: "set null" }),
     /** The `ci_runs.id` behind it, when CI reported it. Not a foreign key: runs are pruned on their own schedule. */
     ciRunId: text("ci_run_id"),
+    /**
+     * `github` for a status or check run that GitHub reported and a linked
+     * repository's sync copied here (worker `github/`); null for one reported
+     * here. A copied one is never sent back.
+     */
+    source: text("source").$type<"github">(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
     updatedAt: timestamp("updated_at").notNull().defaultNow(),
   },

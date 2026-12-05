@@ -70,6 +70,16 @@ const routes: Routes = {
       database(),
       import("./db/users"),
     ]);
+    // GitHub's redirect after a person authorizes the forge's GitHub App (`github/callback.ts`).
+    if (route.action === "github-callback") {
+      const [{ handleGithubCallback }, { authenticateRequest }] = await Promise.all([
+        import("./github/callback"),
+        import("./auth/authenticate"),
+      ]);
+      return withDb(env, ctx, () =>
+        handleGithubCallback(request, env, { authenticate: authenticateRequest }),
+      );
+    }
     // A T3 Code environment's OAuth redirect (`t3/callback.ts`): the session says whose sign-in it is.
     if (route.action === "t3-callback") {
       const [{ handleT3Callback }, { authenticateRequest }] = await Promise.all([
@@ -102,6 +112,15 @@ const routes: Routes = {
   // One turn of a chat with a repository, streamed; its tools call the API in this process (`chat/route.ts`).
   chatTurn: async (request, env, ctx, route) =>
     (await import("./chat/route")).chatTurnFetch(request, env, ctx, route),
+
+  // The forge's GitHub App's webhooks: a linked repository is owed a run (`github/webhook.ts`).
+  githubWebhook: async (request, env, ctx) => {
+    const [{ withDb }, { handleGithubWebhook }] = await Promise.all([
+      database(),
+      import("./github/webhook"),
+    ]);
+    return withDb(env, ctx, () => handleGithubWebhook(request, env));
+  },
 
   // The MCP server agents connect to. Its tools call the API above, in this process (`mcp/mount.ts`).
   mcp: async (request, env, ctx) => {

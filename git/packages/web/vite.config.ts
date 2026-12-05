@@ -39,6 +39,9 @@ export default defineConfig({
       // A CI run's secret files, which the app reads at dispatch (contract `urls.ts`
       // `CI_SECRET_FILES_PATH`, worker `ci/secret-files.ts`), when `GIT_BASE_URL` is this server.
       "^/-/ci/secret-files(/list)?$": WORKER,
+      // The forge's GitHub App's webhooks (contract `urls.ts` `GITHUB_WEBHOOK_PATH`,
+      // worker `github/webhook.ts`). Its OAuth redirect is under `/auth`, above.
+      "^/-/github/webhook$": WORKER,
       // Terraform writes and unlocks with a query (`state?ID=<lock>`), and Vite matches the URL with it.
       "^/[^/]+/[^/]+/terraform/[^/]+/state(/|\\?|$)": WORKER,
       // The MCP server, the authorization server its clients sign in through, and where

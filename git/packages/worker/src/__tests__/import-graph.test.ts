@@ -65,14 +65,17 @@ const GATEWAY_ONLY = fileURLToPath(
  * Push hooks took it to 8 271 297: 103 kB by the metafile, of which 41 kB is
  * the code a hook tool's isolate runs (`hooks/sandbox.gen.ts`, the WASI host
  * and Prettier's runner as strings, which are only parsed as string
- * literals here), and the bound moved to 8 350 000. Infrawrench Hosting took
- * it to 8 330 816: the push hook that plans a deploy
+ * literals here), and the bound moved to 8 350 000.
+ * Two-way GitHub sync (`github/`, the fetch client in git-protocol and their
+ * contract) added about 173 kB of the forge's own code on top, measured at
+ * 8 444 737, and the bound moved to 8 550 000. Infrawrench Hosting took it
+ * to 8 504 838: the push hook that plans a deploy
  * (`server-core/src/hosting/push.ts`) and the tables it reads
  * (`db/hosting-schema.ts`, 21 kB), the branch page's Deployment endpoint and
  * the hosting half of client-core's barrel, about 54 kB together, and the
- * bound moved to 8 400 000.
+ * bound moved to 8 600 000.
  */
-const MAX_BUNDLE_BYTES = 8_400_000;
+const MAX_BUNDLE_BYTES = 8_600_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [

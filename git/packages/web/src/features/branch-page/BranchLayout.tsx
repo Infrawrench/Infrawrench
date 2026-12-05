@@ -164,6 +164,16 @@ function BranchMeta({ data }: { data: BranchPage }) {
           <Icon name="lock" size={11} /> Locked
         </span>
       ) : null}
+      {data.github ? (
+        <>
+          <span aria-hidden="true" className="text-on-surface-faint">
+            ·
+          </span>
+          <a href={data.github.url} target="_blank" rel="noreferrer" className="hover:underline">
+            GitHub #{data.github.number}
+          </a>
+        </>
+      ) : null}
       {data.closes.length > 0 ? (
         <>
           <span aria-hidden="true" className="text-on-surface-faint">

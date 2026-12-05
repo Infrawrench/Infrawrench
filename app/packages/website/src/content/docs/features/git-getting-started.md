@@ -323,6 +323,7 @@ Administrators of a repository get a **Settings** tab:
 | **Deploy keys**            | SSH keys that reach this one repository, for a server or a deploy script. Each reads only, unless pushes are allowed.   |
 | **Hooks**                  | [Push hooks](./git-hooks.md): checks run on the files a push changes, before it lands.                                  |
 | **Mirrors**                | [Push mirrors](./git-mirrors.md): other Git hosts kept equal to this repository.                                        |
+| **GitHub**                 | [GitHub sync](./git-github-sync.md): a GitHub repository kept in step both ways, issues and pull requests included.     |
 | **Import**                 | [Import issues from GitHub](./git-branches.md#import-issues-from-github).                                               |
 | **Labels**, **Milestones** | What issues and branch pages can be filed under.                                                                        |
 | **CI**                     | Whether [Infrawrench CI](./ci.md) runs for this repository, and its pipelines.                                          |
