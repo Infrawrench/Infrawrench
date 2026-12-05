@@ -71,7 +71,7 @@
   "devDependencies": {
     "@infrawrench/client-core": "workspace:*",
     "@types/node": "^22.20.1",
-    "kill-emudhra": "^0.1.1",
+    "kill-emudhra": "^0.1.2",
     "tsdown": "^0.22.14",
     "typescript": "catalog:",
     "vitest": "^4.1.10"

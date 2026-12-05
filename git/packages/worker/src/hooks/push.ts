@@ -5,9 +5,11 @@
  *
  * **Which files.** For each branch the push moves (`refs/heads/*`; tags and
  * deletions are not checked), the files its new tip changes: against the
- * old tip for an update, against the default branch's tip (or the first
- * existing ref's) for a new branch, and every file for a repository's first
- * push. Only the tip's state is checked, as a pre-commit hook leaves you
+ * old tip for an update, against where a new branch left the default
+ * branch (their merge base, or the first existing ref's that shares
+ * history; the default branch's tip when none does) for a new branch, and
+ * every file for a repository's first push. A new branch cut from an older
+ * default branch is not charged with what the default branch did since. Only the tip's state is checked, as a pre-commit hook leaves you
  * with: a commit in the middle that a later one fixed is fine. Symbolic
  * links, submodules, binary files and files over {@link HOOK_PUSH_LIMITS}'
  * size are left out.
@@ -34,7 +36,7 @@
  */
 import type { HookRule, HookTool } from "@infrawrench/git-contract";
 import { type ObjectId, type ObjectReader, ZERO_OID, peelTags } from "@infrawrench/git-core";
-import { ObjectCache, diffTreeEntries, isBinary } from "@infrawrench/git-ops";
+import { ObjectCache, diffTreeEntries, isBinary, mergeBase } from "@infrawrench/git-ops";
 import type { ReceiveUpdate } from "@infrawrench/git-protocol";
 import { type HookEnv, type HookFile, type HookProblem, runnerFor } from "./checks";
 import type { HookRunner } from "./checks/types";
@@ -145,10 +147,13 @@ export async function runPushHooks(input: HookPushInput): Promise<Map<string, st
   }
 
   const cache = new ObjectCache(input.reader, { maxDiffEntries: limits.maxChangedFiles });
-  const treeOf = async (oid: ObjectId): Promise<ObjectId | null> => {
+  const commitOf = async (oid: ObjectId): Promise<ObjectId | null> => {
     const peeled = await peelTags(input.reader, oid).catch(() => null);
-    if (peeled?.type !== "commit") return null;
-    return (await cache.node(peeled.oid)).tree;
+    return peeled?.type === "commit" ? peeled.oid : null;
+  };
+  const treeOf = async (oid: ObjectId): Promise<ObjectId | null> => {
+    const commit = await commitOf(oid);
+    return commit ? (await cache.node(commit)).tree : null;
   };
 
   // The base a new branch is compared with: the default branch's tip, or the first that reads.
@@ -165,13 +170,28 @@ export async function runPushHooks(input: HookPushInput): Promise<Map<string, st
     }
     return base;
   };
+  // Where a new branch left the default branch (or the first ref it shares history with).
+  const forkTree = async (tip: ObjectId): Promise<ObjectId | null> => {
+    const commit = await commitOf(tip);
+    if (commit) {
+      for (const oid of input.existing) {
+        const other = await commitOf(oid);
+        if (!other) continue;
+        const fork = await mergeBase(input.reader, other, commit).catch(() => null);
+        if (fork) return treeOf(fork);
+      }
+    }
+    return baseTree();
+  };
 
   const tips: Tip[] = [];
   for (const update of branches) {
     const tree = await treeOf(update.newOid);
     if (!tree) continue;
     const old =
-      update.oldOid !== ZERO_OID ? await treeOf(update.oldOid).catch(() => null) : await baseTree();
+      update.oldOid !== ZERO_OID
+        ? await treeOf(update.oldOid).catch(() => null)
+        : await forkTree(update.newOid);
     const diff = await diffTreeEntries(cache, old, tree, limits.maxChangedFiles);
     if (diff.truncated) {
       input.say(

@@ -126,7 +126,7 @@
     "@infrawrench/client-core": "workspace:*",
     "@raycast/api": "^2.7.3",
     "@raycast/utils": "^2.3.2",
-    "kill-emudhra": "^0.1.1"
+    "kill-emudhra": "^0.1.2"
   },
   "devDependencies": {
     "@types/node": "22.19.17",

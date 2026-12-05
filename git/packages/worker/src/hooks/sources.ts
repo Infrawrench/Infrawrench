@@ -186,7 +186,8 @@ export async function prettierFiles(
   const kept = await bucket.get(prettierKey);
   if (kept) return (await kept.json()) as PrettierFiles;
 
-  const response = await fetcher(PRETTIER.tarball, { redirect: "error" });
+  // Workers refuse `redirect: "error"` without a compatibility flag; a redirect is a non-2xx here.
+  const response = await fetcher(PRETTIER.tarball, { redirect: "manual" });
   if (!response.ok || !response.body) throw new Error(`npm answered ${response.status}`);
   const tarball = await response.arrayBuffer();
   if (tarball.byteLength > MAX_TARBALL_BYTES) throw new Error("the Prettier tarball is too large");
