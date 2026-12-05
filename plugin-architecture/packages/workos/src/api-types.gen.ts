@@ -1285,7 +1285,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: data_a55a1b4b;
+            data: data_f4a38374;
             /** @constant */
             event: "agent.blueprint.created";
             id: string;
@@ -1312,7 +1312,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: data_a55a1b4b;
+            data: data_f4a38374;
             /** @constant */
             event: "agent.blueprint.updated";
             id: string;
@@ -1356,18 +1356,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: {
-                agent_blueprint_id: string;
-                created_at: string;
-                id: string;
-                /** @constant */
-                object: "agent_instance";
-                organization_id: string;
-                organization_membership_id: string | null;
-                /** @enum {string} */
-                type: "delegated" | "autonomous";
-                updated_at: string;
-            };
+            data: data_3983f240;
             /** @constant */
             event: "agent.instance.created";
             id: string;
@@ -1377,18 +1366,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: {
-                agent_blueprint_id: string;
-                created_at: string;
-                id: string;
-                /** @constant */
-                object: "agent_instance";
-                organization_id: string;
-                organization_membership_id: string | null;
-                /** @enum {string} */
-                type: "delegated" | "autonomous";
-                updated_at: string;
-            };
+            data: data_3983f240;
             /** @constant */
             event: "agent.instance.deleted";
             id: string;
@@ -1688,6 +1666,7 @@ export interface components {
                     user_id: string | null;
                 };
                 application_authorization: {
+                    agent_registration_id?: string | null;
                     application_credential_id: string | null;
                     authkit_authorization_code_id: string | null;
                     connection_id: string | null;
@@ -1695,7 +1674,7 @@ export interface components {
                     id: string;
                     issuer_trust_id: string | null;
                     /** @enum {string} */
-                    kind: "authorization_code" | "device_code" | "legacy_refresh_token" | "idp_connection" | "issuer_trust" | "client_credential" | "token_exchange" | "session" | "workos_api_key";
+                    kind: "authorization_code" | "device_code" | "legacy_refresh_token" | "idp_connection" | "issuer_trust" | "client_credential" | "token_exchange" | "session" | "workos_api_key" | "agent_registration";
                     parent_application_grant_id: string | null;
                     session_id: string | null;
                     session_refresh_token_id: string | null;
@@ -1712,7 +1691,7 @@ export interface components {
                 created_at: string;
                 id: string;
                 /** @enum {string} */
-                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user";
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous";
                 /** @constant */
                 object: "application_grant";
                 organization_id: string | null;
@@ -1737,7 +1716,7 @@ export interface components {
                 authkit_oauth_resource_id: string;
                 id: string;
                 /** @enum {string} */
-                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user";
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous";
                 /** @constant */
                 object: "application_grant";
                 organization_id: string | null;
@@ -1760,7 +1739,7 @@ export interface components {
                 authkit_oauth_resource_id: string;
                 id: string;
                 /** @enum {string} */
-                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user";
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous";
                 /** @constant */
                 object: "application_grant";
                 organization_id: string | null;
@@ -6175,6 +6154,18 @@ type data_2d90d736 = {
     user_agent: string | null;
     user_id: string;
 };
+type data_3983f240 = {
+    agent_blueprint_id: string;
+    created_at: string;
+    id: string;
+    /** @constant */
+    object: "agent_instance";
+    organization_id: string;
+    organization_membership_id: string | null;
+    /** @enum {string} */
+    type: "delegated" | "autonomous" | "anonymous";
+    updated_at: string;
+};
 type data_588a432c = {
     created_at: string;
     /** Format: date-time */
@@ -6237,35 +6228,6 @@ type data_665a571e = {
     /** Format: date-time */
     updated_at: string;
     user_id: string;
-};
-type data_a55a1b4b = {
-    created_at: string;
-    description: string | null;
-    id: string;
-    invocable_as: {
-        instance_types: ("delegated" | "autonomous")[];
-    };
-    invocable_by: {
-        organization_ids: string[];
-        role_slugs: string[];
-    };
-    name: string;
-    /** @constant */
-    object: "agent_blueprint";
-    /** @deprecated */
-    permissions: string[];
-    /** @enum {string} */
-    permissions_enforcement?: "rbac" | "static";
-    scoped_permissions?: {
-        instance_types: ("delegated" | "autonomous")[];
-        slug: string;
-    }[];
-    session_settings: {
-        access_token_ttl_seconds: number;
-        max_age_seconds: number;
-        refresh_token_ttl_seconds: number;
-    };
-    updated_at: string;
 };
 type data_babd301c = {
     /** Format: date-time */
@@ -6333,6 +6295,36 @@ type data_eaa897a8 = {
     provider_error_description: string | null;
     provider_slug: string;
     user_id: string | null;
+};
+type data_f4a38374 = {
+    allowed_auth_methods?: ("api_key" | "mcp" | "ema" | "agent_registration")[];
+    created_at: string;
+    description: string | null;
+    id: string;
+    invocable_as: {
+        instance_types: ("delegated" | "autonomous" | "anonymous")[];
+    };
+    invocable_by: {
+        organization_ids: string[];
+        role_slugs: string[];
+    };
+    name: string;
+    /** @constant */
+    object: "agent_blueprint";
+    /** @deprecated */
+    permissions: string[];
+    /** @enum {string} */
+    permissions_enforcement?: "rbac" | "static";
+    scoped_permissions?: {
+        instance_types: ("delegated" | "autonomous" | "anonymous")[];
+        slug: string;
+    }[];
+    session_settings: {
+        access_token_ttl_seconds: number;
+        max_age_seconds: number;
+        refresh_token_ttl_seconds: number;
+    };
+    updated_at: string;
 };
 type data_fcad1e46 = {
     /** @enum {string} */
