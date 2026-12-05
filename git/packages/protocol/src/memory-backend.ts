@@ -20,6 +20,7 @@ import {
   streamOf,
   writePackIndex,
 } from "@infrawrench/git-core";
+import { type CommitRecords, MemoryCommitRecords } from "./adds";
 import type { IngestedPack, RefUpdateResult, RepositoryBackend } from "./backend";
 import { ConnectivityCheck } from "./connectivity";
 
@@ -42,6 +43,8 @@ export class MemoryBackend implements RepositoryBackend {
   headRef: string | null = "refs/heads/main";
   /** Whether `packEverything` may answer with the stored pack. Tests turn it off to force a walk. */
   serveStoredPack = true;
+  /** What each commit adds (`adds.ts`). Tests set it to undefined to walk every tree instead. */
+  commitRecords: CommitRecords | undefined = new MemoryCommitRecords();
   /**
    * Cleared once a ref is deleted, moved or made outside branches and tags:
    * from then on the stored pack may hold what no branch or tag reaches, so

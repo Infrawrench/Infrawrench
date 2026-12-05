@@ -6,6 +6,7 @@
  * The worker's implementation changes with this file in the same commit.
  */
 import type { ObjectId, ObjectReader, Ref, RefUpdate } from "@infrawrench/git-core";
+import type { CommitRecords } from "./adds";
 import type { OidSet } from "./oid-set";
 
 export interface RefUpdateResult {
@@ -118,6 +119,14 @@ export interface RepositoryBackend extends ObjectReader {
     readonly tips: ReadonlySet<ObjectId>;
     readonly objectCount: number;
   }): void | Promise<void>;
+  /**
+   * Optional: where what each commit adds is kept (`adds.ts`). With it, a
+   * fetch with no haves and no shallow boundary (a clone that cannot be
+   * sent the stored packs, or one of a single branch) reads a record per
+   * commit instead of every tree in the history, and diffs only the commits
+   * it has no record of. Without it every such clone walks every tree.
+   */
+  readonly commitRecords?: CommitRecords | undefined;
 }
 
 /** One ref change of a push, with what the protocol worked out about it. */

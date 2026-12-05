@@ -109,8 +109,10 @@ describeGit.each(transports)("clone and fetch over $name", ({ url, version }) =>
   it("says something while it chooses what to send, before the pack starts", async () => {
     const { backend, source } = current;
     backend.serveStoredPack = false;
-    // Every object read takes a while, as from a bucket: choosing them all takes many keepalive periods.
+    // Every object read takes a while, as from a bucket: choosing them all takes many keepalive
+    // periods. A walk of every tree, as with no record of what each commit adds.
     const slow = Object.create(backend) as RepositoryBackend;
+    Object.defineProperty(slow, "commitRecords", { value: undefined });
     slow.read = async (oid) => {
       await new Promise((resolve) => setTimeout(resolve, 5));
       return backend.read(oid);

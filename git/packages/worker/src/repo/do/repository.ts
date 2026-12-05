@@ -10,6 +10,7 @@
  * wins and the other is told its information is stale.
  */
 import {
+  GitError,
   type GitObject,
   type ObjectId,
   type ObjectReader,
@@ -19,6 +20,7 @@ import {
   ZERO_OID,
   buildPack,
   buildTree,
+  concatBytes,
   hashObjectSync,
   isObjectId,
   isValidRefName,
@@ -27,6 +29,9 @@ import {
 } from "@infrawrench/git-core";
 import {
   CommitGraph,
+  OidSet,
+  type CommitRecord,
+  type CommitRecords,
   type IngestPackOptions,
   type IngestedPack,
   type PackRequest,
@@ -37,12 +42,14 @@ import {
   isAncestor,
   peelWant,
   reachableAmong,
+  reachableObjects,
+  recordHistory,
   selectCommits,
   selectObjects,
 } from "@infrawrench/git-protocol";
 import type { GitEvent, GitEventActor } from "../../env";
 import { type MirrorPlan, type MirrorPlanOptions, planMirror } from "../../mirror/plan";
-import { type Ingested, ingestPack } from "./ingest";
+import { type Ingested, ingestPack, storeWrittenPack } from "./ingest";
 import type { ArchiveReader } from "./archive";
 import { EntryPrefetch, type PackHandle, type PackRow, PackStore, repoPrefix } from "./pack-store";
 import { selectByOid, selectEverything, streamPack, streamWhole } from "./pack-stream";
@@ -121,6 +128,13 @@ export interface RepositoryObjects extends ObjectReader {
   size(oid: ObjectId): Promise<number | null>;
 }
 
+/** Commits without a record diffed on the spot; past it history is walked (`reachableObjects`). */
+const MAX_UNKNOWN_COMMITS = 256;
+/** Commits asked for in one query: Durable Object SQLite takes at most 100 bound values. */
+const RECORDS_A_QUERY = 100;
+/** Bytes of one record's ids in a row: a row holds at most 2 MB. */
+const RECORD_PART_BYTES = 1024 * 1024;
+
 /** Most ref tips offered as "already have" when objects are copied from another repository. */
 const MAX_IMPORT_HAVES = 2000;
 /** Branches of one push whose trees are read ahead of the fetch that follows it. */
@@ -138,6 +152,26 @@ const isBranchOrTag = (name: string): boolean =>
  */
 const UNREACHABLE = "unreachable";
 const GENERATION = "generation";
+/**
+ * `meta` key: when the alarm is to record what every commit adds
+ * (`recordPending`). Absent while nothing has asked.
+ */
+const RECORD_HISTORY = "record_history";
+/** How long after it is asked the history is recorded: the clone that asked has finished by then. */
+const RECORD_DELAY_MS = 60_000;
+/**
+ * `meta` key: when the alarm is to put the objects no branch or tag reaches
+ * in a pack of their own (`separateLeftovers`). Absent while nothing has
+ * asked.
+ */
+const SEPARATE = "separate_leftovers";
+/** How long after leftovers may have been made they are separated: a run of forced pushes is one rewrite. */
+const SEPARATE_DELAY_MS = 10 * 60_000;
+/** How long the alarm waits before trying work that failed again. */
+const RETRY_MS = 10 * 60_000;
+/** Objects read back out of a pack the server wrote itself, spread across it (`checkWritten`). */
+const WRITTEN_CHECKS = 256;
+const WRITTEN_CHECKS_AT_ONCE = 16;
 
 /**
  * What a full clone's walk is checked against (`walkedEverything`): the
@@ -275,6 +309,8 @@ export class Repository {
 
   /** The reading of trees a push started, while it runs (`warm`). */
   private warming: Promise<void> | null = null;
+  /** `recordPending` while it runs. */
+  private recordingRun: Promise<void> | null = null;
 
   private get packs(): PackStore {
     if (!this.store) throw new Error("repository is not open");
@@ -458,7 +494,11 @@ export class Repository {
   private changed(reachable: boolean): void {
     const generation = Number(getMeta(this.sql, GENERATION) ?? "0") + 1;
     setMeta(this.sql, GENERATION, String(generation));
-    if (!reachable) setMeta(this.sql, UNREACHABLE, "1");
+    if (reachable) return;
+    setMeta(this.sql, UNREACHABLE, "1");
+    if (getMeta(this.sql, SEPARATE) === null) {
+      setMeta(this.sql, SEPARATE, String(this.now() + SEPARATE_DELAY_MS));
+    }
   }
 
   /**
@@ -792,8 +832,56 @@ export class Repository {
         declined = null;
         if (at) await this.learnReachable(at, walk.tips, walk.objectCount);
       },
+      commitRecords: this.commitRecords,
     };
   }
+
+  /** What each commit adds, kept in `commit_adds` (`@infrawrench/git-protocol` `adds.ts`). */
+  private readonly commitRecords: CommitRecords = {
+    get: async (oids) => {
+      const found = new Map<ObjectId, CommitRecord>();
+      const ids = oids.filter(isObjectId);
+      for (let i = 0; i < ids.length; i += RECORDS_A_QUERY) {
+        const chunk = ids.slice(i, i + RECORDS_A_QUERY);
+        const rows = this.sql
+          .exec<{ oid: string; part: number; parents: string; adds: ArrayBuffer | Uint8Array }>(
+            `SELECT oid, part, parents, adds FROM commit_adds WHERE oid IN (${chunk.map(() => "?").join(", ")}) ORDER BY oid, part`,
+            ...chunk,
+          )
+          .toArray();
+        let parts: Uint8Array[] = [];
+        rows.forEach((row, index) => {
+          parts.push(row.adds instanceof Uint8Array ? row.adds : new Uint8Array(row.adds));
+          if (rows[index + 1]?.oid === row.oid) return;
+          const adds = parts.length === 1 ? parts[0]! : concatBytes(parts);
+          found.set(row.oid, { parents: row.parents === "" ? [] : row.parents.split(" "), adds });
+          parts = [];
+        });
+      }
+      return found;
+    },
+    incomplete: () => this.background(this.recordLater().catch(() => undefined)),
+    put: async (records) => {
+      this.deps.storage.transactionSync(() => {
+        for (const [oid, record] of records) {
+          const parents = record.parents.join(" ");
+          const { adds } = record;
+          for (let part = 0, at = 0; part === 0 || at < adds.length; part++) {
+            const end = Math.min(adds.length, at + RECORD_PART_BYTES);
+            const bytes = adds.slice(at, end);
+            this.sql.exec(
+              "INSERT OR IGNORE INTO commit_adds (oid, part, parents, adds) VALUES (?, ?, ?, ?)",
+              oid,
+              part,
+              parents,
+              bytes.buffer,
+            );
+            at = end;
+          }
+        }
+      });
+    },
+  };
 
   /** The generation and the branch and tag tips, read together. */
   private declinedClone(): DeclinedClone {
@@ -840,6 +928,11 @@ export class Repository {
 
   /** How many objects of `packs` the branches and tags reach, tag objects included. */
   private async countReachable(packs: readonly PackHandle[]): Promise<number> {
+    return (await this.reachableSet(packs)).size;
+  }
+
+  /** The objects of `packs` the branches and tags reach, tag objects included. */
+  private async reachableSet(packs: readonly PackHandle[]): Promise<OidSet> {
     const reader = this.reader(packs);
     const graph = new CommitGraph(reader);
     const commits: ObjectId[] = [];
@@ -855,16 +948,19 @@ export class Repository {
       else if (peeled.type === "tree") trees.push(peeled.oid);
       else blobs.push(peeled.oid);
     }
+    const input = { commits, tags, trees, blobs };
+    const recorded = await reachableObjects(graph, this.commitRecords, input, {
+      maxUnknown: MAX_UNKNOWN_COMMITS,
+    });
+    if (recorded) return recorded;
     const none = new Set<ObjectId>();
     const selection = await selectCommits(graph, commits, [], none, none);
     const { objects } = await selectObjects(graph, {
+      ...input,
       commits: selection.commits,
       edges: [],
-      tags,
-      trees,
-      blobs,
     });
-    return objects.size;
+    return objects;
   }
 
   /**
@@ -962,10 +1058,69 @@ export class Repository {
       const commits: ObjectId[] = [];
       for (const tip of tips) if (await graph.get(tip)) commits.push(tip);
       await selectObjects(graph, { commits, edges: [], tags: [], trees: [], blobs: [] });
+      // What the push brought, recorded while its trees are in memory, so a clone diffs nothing.
+      // A history with no records yet (the first push since they were kept) is the alarm's.
+      const recorded = await recordHistory(graph, this.commitRecords, commits, {
+        newOnly: true,
+        maxUnknown: MAX_UNKNOWN_COMMITS,
+      });
+      if (recorded === null) await this.recordLater();
     })().catch(() => undefined);
-    const warming = (this.warming = Promise.all([this.warming, walk]).then(() => {
+    this.background(walk);
+  }
+
+  /** Work nothing waits for; `warmed` settles once it is all done. */
+  private background(work: Promise<unknown>): void {
+    const warming = (this.warming = Promise.all([this.warming, work]).then(() => {
       if (this.warming === warming) this.warming = null;
     }));
+  }
+
+  /**
+   * Asks the alarm to record the history of every branch and tag
+   * (`recordPending`), a minute from now: what a clone or a push asks for
+   * when it found history with no records. A repository's first full record
+   * is a diff of every commit, a minute or more of reads for a large
+   * history, so no clone waits for it, and it starts once the clone that
+   * asked has had time to finish rather than beside it.
+   */
+  private async recordLater(): Promise<void> {
+    if (getMeta(this.sql, RECORD_HISTORY) !== null) return;
+    setMeta(this.sql, RECORD_HISTORY, String(this.now() + RECORD_DELAY_MS));
+    await this.scheduleMaintenance();
+  }
+
+  /**
+   * Records what every commit the branches and tags reach adds, when the
+   * alarm has been asked to (`recordLater`). Returns whether it ran.
+   */
+  async recordPending(options: { readonly force?: boolean } = {}): Promise<boolean> {
+    const due = getMeta(this.sql, RECORD_HISTORY);
+    if (due === null || (!options.force && Number(due) > this.now())) return false;
+    this.recordingRun ??= (async () => {
+      const packs = await this.packs.live();
+      const reader = this.reader(packs);
+      const commits: ObjectId[] = [];
+      for (const ref of this.listRefs()) {
+        if (!isBranchOrTag(ref.name)) continue;
+        const peeled = await peelWant(reader, ref.peeled ?? ref.oid);
+        if (peeled?.type === "commit") commits.push(peeled.oid);
+      }
+      await recordHistory(new CommitGraph(reader), this.commitRecords, [...new Set(commits)]);
+      this.deps.storage.transactionSync(() => {
+        if (getMeta(this.sql, RECORD_HISTORY) === due) {
+          this.sql.exec("DELETE FROM meta WHERE key = ?", RECORD_HISTORY);
+        }
+        // What the branches and tags reach is now cheap to know: the leftovers can be put aside.
+        if (getMeta(this.sql, UNREACHABLE) !== "0" && getMeta(this.sql, SEPARATE) === null) {
+          setMeta(this.sql, SEPARATE, String(this.now()));
+        }
+      });
+    })().finally(() => {
+      this.recordingRun = null;
+    });
+    await this.recordingRun;
+    return true;
   }
 
   /** Settles when the trees a push asked to have read have been. For tests: nothing waits on it. */
@@ -1361,6 +1516,10 @@ export class Repository {
       sooner(row.created_at + this.limits.incomingStaleMs);
     const secretExpiry = this.secrets.nextExpiry();
     if (secretExpiry !== null) sooner(secretExpiry);
+    for (const key of [RECORD_HISTORY, SEPARATE]) {
+      const at = getMeta(this.sql, key);
+      if (at !== null) sooner(Number(at));
+    }
     if (due === null) return;
     const current = await this.deps.storage.getAlarm();
     if (current === null || current > due)
@@ -1394,10 +1553,200 @@ export class Repository {
     }
     // Secret uploads nothing committed: a week after they were stored.
     deleted += await this.secrets.collect();
+    // A failure stays asked for, a while later rather than at once.
+    await this.recordPending().catch(() => this.retryLater(RECORD_HISTORY));
+    const separated = await this.separateLeftovers().catch(() => {
+      this.retryLater(SEPARATE);
+      return false;
+    });
     const repacked =
-      store.rows("live").length > this.limits.repackAbovePacks ? await this.repack() : false;
+      !separated && store.rows("live").length > this.limits.repackAbovePacks
+        ? await this.repack()
+        : separated;
     await this.scheduleMaintenance();
     return { deleted, repacked };
+  }
+
+  /** Asks for the work under `key` again in a while: what failed now would fail at once again. */
+  private retryLater(key: string): void {
+    setMeta(this.sql, key, String(this.now() + RETRY_MS));
+  }
+
+  /**
+   * Rewrites the stored packs as two, when the alarm has been asked to
+   * (`changed`, `recordPending`): one of exactly what the branches and tags
+   * reach, standing on its own, and one of everything else. Returns whether
+   * it did.
+   *
+   * A full clone is sent what the branches and tags reach and nothing else
+   * (`everythingReachable`). While a pack mixes that with leftovers (what a
+   * forced push or a deleted branch left behind, what only `refs/pull/*` or
+   * a version reaches), the clone is read out of it piece by piece around
+   * them, and every delta resting on a leftover is rebuilt and compressed
+   * again on the way out: three times as long as sending a pack that holds
+   * only the clone. Afterwards the clone is one pack read from end to end.
+   *
+   * Nothing is deleted: the two packs hold every object the old ones did,
+   * and are checked to before the catalogue switches. Like `repack`, it is
+   * written beside the old packs, switched in one transaction, and the old
+   * files stay for the grace period. Pushes published meanwhile are left as
+   * they are; a change that may have made leftovers asks again.
+   */
+  separateLeftovers(options: { readonly force?: boolean } = {}): Promise<boolean> {
+    const due = getMeta(this.sql, SEPARATE);
+    if (due === null || (!options.force && Number(due) > this.now())) return Promise.resolve(false);
+    if (this.repacking) return this.repacking.then(() => false);
+    const generation = getMeta(this.sql, GENERATION) ?? "0";
+    this.repacking = this.separateOnce()
+      .then((separated) => {
+        this.deps.storage.transactionSync(() => {
+          if (getMeta(this.sql, SEPARATE) !== due) return;
+          // Something changed while this ran: look again later, which costs nothing if it made no leftovers.
+          if ((getMeta(this.sql, GENERATION) ?? "0") !== generation) {
+            setMeta(this.sql, SEPARATE, String(this.now() + SEPARATE_DELAY_MS));
+          } else this.sql.exec("DELETE FROM meta WHERE key = ?", SEPARATE);
+        });
+        return separated;
+      })
+      .finally(() => {
+        this.repacking = null;
+      });
+    return this.repacking;
+  }
+
+  private async separateOnce(): Promise<boolean> {
+    const store = this.packs;
+    const rows = store.rows("live");
+    if (rows.length === 0) return false;
+    if (rows.reduce((bytes, row) => bytes + row.size, 0) > this.limits.repackMaxTotalBytes) {
+      return false;
+    }
+    const live = await store.live();
+    const byId = new Map(live.map((handle) => [handle.id, handle]));
+    const handles = rows.map((row) => byId.get(row.id)).filter((handle) => handle !== undefined);
+    if (handles.length !== rows.length) return false;
+    const generation = getMeta(this.sql, GENERATION) ?? "0";
+    let reachable: OidSet;
+    try {
+      reachable = await this.reachableSet(handles);
+    } catch {
+      // A push landed while this looked: its refs name a pack this list does not have.
+      return false;
+    }
+    const everything = selectEverything(handles);
+    const leftovers = new OidSet(Math.max(64, everything.count - reachable.size));
+    // Per pack: 1 when it holds something reachable, 2 a leftover, 3 both.
+    const holds = new Uint8Array(handles.length);
+    for (let i = 0; i < everything.count; i++) {
+      const oid = everything.oid(i);
+      const pack = everything.pack(i);
+      const kind = reachable.has(oid) ? 1 : 2;
+      holds[pack] = holds[pack]! | kind;
+      if (kind === 2) leftovers.add(oid);
+    }
+    if (leftovers.size === 0) {
+      this.deps.storage.transactionSync(() => {
+        if ((getMeta(this.sql, GENERATION) ?? "0") === generation)
+          setMeta(this.sql, UNREACHABLE, "0");
+      });
+      return false;
+    }
+    if (!holds.includes(3)) return false;
+
+    const written: string[] = [];
+    const write = async (objects: OidSet): Promise<Ingested> => {
+      const selection = selectByOid(store, handles, objects);
+      const ingested = await storeWrittenPack(
+        store,
+        (onEntry) =>
+          streamPack(store, handles, selection, { thinBases: null, ofsDelta: true, onEntry }),
+        objects.size,
+      );
+      if (!ingested.handle) return ingested;
+      written.push(ingested.handle.id);
+      await this.checkWritten(ingested.handle);
+      return ingested;
+    };
+    const drop = async (): Promise<void> => {
+      for (const id of written) {
+        this.sql.exec("DELETE FROM packs WHERE id = ?", id);
+        store.forget(id);
+        await store.deleteFiles(id).catch(() => undefined);
+      }
+    };
+    let switched = false;
+    try {
+      const reached = await write(reachable);
+      const left = await write(leftovers);
+      if (
+        !reached.handle ||
+        !left.handle ||
+        reached.objectCount !== reachable.size ||
+        left.objectCount !== leftovers.size ||
+        reached.objectCount + left.objectCount !== everything.count
+      ) {
+        return false;
+      }
+      const ids = rows.map((row) => row.id);
+      switched = this.deps.storage.transactionSync(() => {
+        const still = new Set(
+          this.sql
+            .exec<{ id: string }>("SELECT id FROM packs WHERE state = 'live'")
+            .toArray()
+            .map((row) => row.id),
+        );
+        // A pack it read is gone (a repack, a delete): what it wrote describes a past that no longer is.
+        if (!ids.every((id) => still.has(id))) return false;
+        const now = this.now();
+        for (const id of ids) {
+          this.sql.exec("UPDATE packs SET state = 'garbage', state_at = ? WHERE id = ?", now, id);
+        }
+        // Both take the place of the oldest: they share no object, and neither rests on the other.
+        for (const id of written) {
+          this.sql.exec(
+            "UPDATE packs SET state = 'live', seq = ?, state_at = ? WHERE id = ?",
+            rows[0]!.seq,
+            now,
+            id,
+          );
+        }
+        // The same objects in other packs: the answer about leftovers stands, and the generation with it.
+        return true;
+      });
+    } finally {
+      if (!switched) await drop();
+    }
+    store.invalidate();
+    return true;
+  }
+
+  /**
+   * Reads a spread of objects back out of a pack `separateLeftovers` wrote
+   * and checks each is the object its index says, before the pack takes the
+   * place of the ones it was written from: an index that pointed one entry
+   * off would make every object after it unreadable.
+   */
+  private async checkWritten(pack: PackHandle): Promise<void> {
+    const { count } = pack.index;
+    const step = Math.max(1, Math.floor(count / WRITTEN_CHECKS));
+    const positions: number[] = [];
+    for (let position = 0; position < count; position += step) positions.push(position);
+    if (positions.at(-1) !== count - 1) positions.push(count - 1);
+    const reader = this.reader([pack]);
+    for (let i = 0; i < positions.length; i += WRITTEN_CHECKS_AT_ONCE) {
+      await Promise.all(
+        positions.slice(i, i + WRITTEN_CHECKS_AT_ONCE).map(async (position) => {
+          const oid = pack.index.oidAt(position);
+          const object = await reader.read(oid);
+          if (!object || hashObjectSync(object.type, object.data) !== oid) {
+            throw new GitError(
+              "bad-pack",
+              `pack ${pack.id} does not hold ${oid} where its index says`,
+            );
+          }
+        }),
+      );
+    }
   }
 
   /**

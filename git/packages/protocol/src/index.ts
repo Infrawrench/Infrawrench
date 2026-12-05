@@ -2,6 +2,7 @@ export * from "./backend";
 export * from "./oid-set";
 export * from "./connectivity";
 export * from "./walk";
+export * from "./adds";
 export {
   DEFAULT_AGENT,
   DEFAULT_LIMITS,

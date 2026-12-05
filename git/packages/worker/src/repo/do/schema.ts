@@ -90,6 +90,20 @@ const MIGRATIONS: readonly string[] = [
      reached_at INTEGER,
      purged_at INTEGER
    ) WITHOUT ROWID;`,
+  // What each commit adds to its parents (`@infrawrench/git-protocol`
+  // `adds.ts`): its parents, space separated, and the 20-byte ids of the
+  // trees and blobs its tree has that no parent's has at the same place. A
+  // full clone reads these rows instead of every tree in the history. Never
+  // wrong once written, since a commit's id names its content, so nothing
+  // updates or prunes them. A record longer than a row may be is split
+  // into parts, written together.
+  `CREATE TABLE commit_adds (
+     oid TEXT NOT NULL,
+     part INTEGER NOT NULL,
+     parents TEXT NOT NULL,
+     adds BLOB NOT NULL,
+     PRIMARY KEY (oid, part)
+   ) WITHOUT ROWID;`,
 ];
 
 /** Brings the schema up to date. Synchronous, so it runs in the constructor. */
