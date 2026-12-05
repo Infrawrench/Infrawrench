@@ -343,7 +343,11 @@ export const finishLinkRun = async (
           }
         : record.status === "error"
           ? { lastStatus: "error" as const, lastError: record.error }
-          : {}),
+          : record.status === "partial"
+            ? // It got as far as its budget with nothing failing: an earlier
+              // failure no longer stands, and the next run carries on at once.
+              { lastStatus: null, lastError: null }
+            : {}),
       ...(record.result !== null ? { lastResult: record.result } : {}),
     })
     .where(and(eq(gitGithubLinks.id, claimed.id), eq(gitGithubLinks.leaseToken, token)))

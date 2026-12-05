@@ -203,14 +203,24 @@ describe.skipIf(!configured)("GitHub links, sign-ins and webhooks, against a rea
       expect(row.syncedGeneration).toBe(2);
       expect(await claimLink(link.id, "run-d")).toBeNull();
 
-      // Partial: owed at once, nothing marked synced.
+      // Partial: owed at once, nothing marked synced, an earlier failure cleared.
+      await db
+        .update(gitGithubLinks)
+        .set({ lastStatus: "error", lastError: "The target refused one ref" })
+        .where(eq(gitGithubLinks.id, link.id));
       await requestLinkSync(repositoryId);
       run = (await claimLink(link.id, "run-e"))!;
       expect(
         await finishLinkRun(run, "run-e", { status: "partial", error: null, result: null }),
       ).toEqual({ owed: true });
       row = (await getLinkById(link.id))!;
-      expect(row).toMatchObject({ pendingGeneration: 3, syncedGeneration: 2, attempts: 0 });
+      expect(row).toMatchObject({
+        pendingGeneration: 3,
+        syncedGeneration: 2,
+        attempts: 0,
+        lastStatus: null,
+        lastError: null,
+      });
       near(row.nextAttemptAt, Date.now());
 
       // Errors back off: a minute, then two.
