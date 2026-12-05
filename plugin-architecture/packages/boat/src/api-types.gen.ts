@@ -1301,6 +1301,8 @@ export interface components {
             secretFiles?: components["schemas"]["SecretFile"][];
         };
         UpdateSandboxRequest: {
+            /** @default false */
+            extendOnly?: boolean;
             labels?: {
                 [key: string]: string;
             } | null;
