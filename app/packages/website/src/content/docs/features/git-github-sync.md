@@ -102,7 +102,7 @@ When the repository here runs [Infrawrench CI](./ci.md) and the GitHub repositor
 - When you click **Sync now**.
 - Once an hour, as a check, which also catches anything GitHub did not report.
 
-The link shows its state and what its last sync did, with any conflicts.
+The link shows its state and what its last sync did, with any conflicts. While a sync runs, the page follows it: which part it is on (branches and tags, then issues, pull requests, comments and statuses) and what it has written so far. Once it is past branches and tags, the conflicts shown are its own, so a branch that has just gone through drops off the list before the sync ends.
 
 <insert [A repository's Settings > GitHub page with a link: the GitHub repository name linking to GitHub, an In sync badge, "Keeps branches and tags, issues, pull requests, statuses in step", "In sync 2 minutes ago · 1 ref from GitHub, 3 threads written", a Conflicts list with one branch and its reason, and Sync now, Edit, Turn off and Unlink buttons] here>
 
@@ -110,7 +110,7 @@ The link shows its state and what its last sync did, with any conflicts.
 | ----------- | ---------------------------------------------------------------------------------------------- |
 | **In sync** | The last sync finished.                                                                        |
 | **Waiting** | Something changed on either side and a sync is about to start.                                 |
-| **Syncing** | A sync is under way.                                                                           |
+| **Syncing** | A sync is under way. The link shows what it is on and what it has done so far, live.           |
 | **Failed**  | The last sync did not finish. The message says why, and when the next try is.                  |
 | **Off**     | The link is turned off, or the app lost access to the GitHub repository. Turn it on to resume. |
 

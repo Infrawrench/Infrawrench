@@ -71,6 +71,22 @@ export interface GitGithubSyncResult {
 }
 
 /**
+ * Where a run is: `code` is the branches and tags; the others are the
+ * listings of `GitGithubCursors`, GitHub's issues and pull requests, then
+ * GitHub's comments, then this repository's threads, comments and statuses.
+ */
+export type GitGithubSyncStep = "code" | keyof GitGithubCursors;
+
+/** What a run under way has done so far, as Settings > GitHub shows it while it runs. */
+export interface GitGithubSyncProgress {
+  readonly step: GitGithubSyncStep;
+  /** When the run started (ISO 8601). */
+  readonly startedAt: string;
+  /** What it has done so far, counted as `lastResult` counts. */
+  readonly result: GitGithubSyncResult;
+}
+
+/**
  * A person's GitHub account, connected through the forge's GitHub App
  * (its user authorization, OAuth). It is what lists the repositories a link
  * may be made to, what writes their issues and comments on GitHub as them,
@@ -163,6 +179,8 @@ export const gitGithubLinks = pgTable(
     lastResult: jsonb("last_result").$type<GitGithubSyncResult>(),
     lastAttemptAt: timestamp("last_attempt_at"),
     lastSyncedAt: timestamp("last_synced_at"),
+    /** The run under way, written as it goes and cleared when it ends. Null when none is. */
+    progress: jsonb("progress").$type<GitGithubSyncProgress>(),
     createdByUserId: text("created_by_user_id").references(() => users.id, {
       onDelete: "set null",
     }),

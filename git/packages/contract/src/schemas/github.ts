@@ -91,6 +91,27 @@ export const GithubSyncResult = Schema.Struct({
 }).annotate({ identifier: "GithubSyncResult" });
 export type GithubSyncResult = typeof GithubSyncResult.Type;
 
+export const GithubSyncStep = Schema.Literals([
+  "code",
+  "githubThreads",
+  "githubComments",
+  "localThreads",
+  "localComments",
+  "localStatuses",
+]).annotate({
+  identifier: "GithubSyncStep",
+  description:
+    "What a run is doing: `code` is branches and tags; then GitHub's issues and pull requests, GitHub's comments, and this repository's threads, comments and statuses.",
+});
+export type GithubSyncStep = typeof GithubSyncStep.Type;
+
+export const GithubSyncProgress = Schema.Struct({
+  step: GithubSyncStep,
+  startedAt: IsoDateTime,
+  result: GithubSyncResult.annotate({ description: "What the run has done so far." }),
+}).annotate({ identifier: "GithubSyncProgress" });
+export type GithubSyncProgress = typeof GithubSyncProgress.Type;
+
 const LinkOptions = {
   syncCode: Schema.Boolean.annotate({ description: "Branches and tags, both ways." }),
   syncIssues: Schema.Boolean.annotate({ description: "Issues and their comments, both ways." }),
@@ -120,6 +141,9 @@ export const GithubLink = Schema.Struct({
     description: "A run is owed: something changed on either side since the last one finished.",
   }),
   running: Schema.Boolean,
+  progress: Schema.NullOr(GithubSyncProgress).annotate({
+    description: "The run under way and what it has done so far. Null when none is running.",
+  }),
   lastStatus: Schema.NullOr(GithubSyncStatus),
   lastError: Schema.NullOr(Schema.String),
   lastResult: Schema.NullOr(GithubSyncResult),

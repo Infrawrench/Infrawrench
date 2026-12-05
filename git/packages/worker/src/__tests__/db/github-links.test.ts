@@ -33,6 +33,7 @@ import {
   createLink,
   disableLinks,
   finishLinkRun,
+  recordLinkProgress,
   getLinkById,
   linksDue,
   markLinkPending,
@@ -147,6 +148,16 @@ describe.skipIf(!configured)("GitHub links, sign-ins and webhooks, against a rea
       expect(await linksDue()).not.toContain(link.id);
       expect(await renewLinkLease(claimed, "run-a")).toBe(true);
       expect(await renewLinkLease(claimed, "run-b")).toBe(false);
+      // Progress is the lease holder's to write, and the run's end clears it.
+      const progress = {
+        step: "githubComments" as const,
+        startedAt: "2026-01-03T00:00:00.000Z",
+        result: { pulled: 1, pushed: 0, conflicts: [], issues: 4, comments: 2, statuses: 0 },
+      };
+      await recordLinkProgress(link.id, "run-b", progress);
+      expect((await getLinkById(link.id))!.progress).toBeNull();
+      await recordLinkProgress(link.id, "run-a", progress);
+      expect((await getLinkById(link.id))!.progress).toEqual(progress);
       // A finish by a run that does not hold it records nothing.
       expect(
         await finishLinkRun(claimed, "run-b", { status: "ok", error: null, result: null }),
@@ -174,6 +185,7 @@ describe.skipIf(!configured)("GitHub links, sign-ins and webhooks, against a rea
         attempts: 0,
         leaseToken: null,
         leaseUntil: null,
+        progress: null,
         lastResult: { issues: 1 },
         cursors: {
           githubThreads: "2026-01-01T00:00:00.000Z",
