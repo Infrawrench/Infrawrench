@@ -37,6 +37,7 @@ import { LIVE_MS, useBranchState } from "./BranchNeeds";
 import { FindingsPanel } from "./Findings";
 import { InstructionsPanel, InstructionsProvider } from "./Instructions";
 import { isUnavailable } from "./optional";
+import { PreviewCarousel } from "./Previews";
 import {
   deployStepsQuery,
   findingsQuery,
@@ -58,6 +59,7 @@ const signature = (state: BranchPageState): string =>
     state.openInstructions,
     state.deploySteps.total,
     state.deploySteps.done,
+    state.previews,
     state.reviewRun,
     state.findings.open,
     state.findings.fixed,
@@ -236,6 +238,21 @@ export function BranchPage({
             onSelect={(next) => pick({ v: next })}
           />
         )}
+
+        {/* What the change looks like, before how it was made. */}
+        <PreviewCarousel
+          headRef={page.headRef}
+          selected={selected?.number ?? null}
+          latest={list.latest}
+          live={live}
+          canAsk={
+            list.versions.length > 0 &&
+            canSend &&
+            state.data !== undefined &&
+            state.data.agent !== null &&
+            state.data.previews === 0
+          }
+        />
 
         {pending.length > 0 ? (
           <div className="diff-note max-w-3xl">

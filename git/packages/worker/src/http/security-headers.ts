@@ -6,8 +6,10 @@
  * One function, applied once at the entry (`./router.ts`), so a new route
  * cannot forget them. A response that already set one of these keeps its own:
  * the raw file route answers `Content-Security-Policy: sandbox`, which must
- * not be loosened to the page's policy.
+ * not be loosened to the page's policy. `X-Frame-Options` is the exception:
+ * it is `DENY` whatever a response set, unless it set `SAMEORIGIN`.
  */
+import { HTML_PREVIEW_PATH } from "@infrawrench/git-contract";
 import type { Env } from "../env";
 
 /** The origin sign-out's form posts on to, after `/auth/sign-out` redirects there. */
@@ -20,9 +22,16 @@ const workosOrigin = (env: Pick<Env, "WORKOS_API_HOSTNAME">): string =>
  * because the component library sets `style` attributes. Images load from
  * this origin only: one from another site comes through the image proxy
  * (`images/proxy.ts`), so its host never sees the reader, and one the UI
- * forgot to route there does not load. Nothing may frame the site.
+ * forgot to route there does not load. Nothing may frame the site, and the
+ * site frames one thing: an HTML preview on a branch page, from its own
+ * route and nowhere else (`previews/store.ts`), so a preview cannot send its
+ * frame to another address, on this site or off it. `origin` is the origin
+ * the page is served on.
  */
-export const pageContentSecurityPolicy = (env: Pick<Env, "WORKOS_API_HOSTNAME">): string =>
+export const pageContentSecurityPolicy = (
+  env: Pick<Env, "WORKOS_API_HOSTNAME">,
+  origin: string,
+): string =>
   [
     "default-src 'self'",
     "script-src 'self'",
@@ -31,6 +40,7 @@ export const pageContentSecurityPolicy = (env: Pick<Env, "WORKOS_API_HOSTNAME">)
     "font-src 'self' data:",
     "connect-src 'self'",
     "worker-src 'self' blob:",
+    `frame-src ${origin}${HTML_PREVIEW_PATH}/`,
     "object-src 'none'",
     "base-uri 'none'",
     `form-action 'self' ${workosOrigin(env)}`,
@@ -58,10 +68,17 @@ export const withSecurityHeaders = (
   };
   setDefault(
     "content-security-policy",
-    isPage(response) ? pageContentSecurityPolicy(env) : DATA_CONTENT_SECURITY_POLICY,
+    isPage(response)
+      ? pageContentSecurityPolicy(env, new URL(request.url).origin)
+      : DATA_CONTENT_SECURITY_POLICY,
   );
   headers.set("x-content-type-options", "nosniff");
-  headers.set("x-frame-options", "DENY");
+  // Nothing is framed, except an answer that says this site's own pages may:
+  // an HTML preview (`previews/store.ts`). No answer lets another site.
+  headers.set(
+    "x-frame-options",
+    headers.get("x-frame-options")?.toUpperCase() === "SAMEORIGIN" ? "SAMEORIGIN" : "DENY",
+  );
   setDefault("referrer-policy", "strict-origin-when-cross-origin");
   setDefault("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=()");
   // A window this site opens, or that opens it, gets no handle on the other.

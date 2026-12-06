@@ -51,6 +51,8 @@ describe("warming a branch's page", () => {
       [
         "branches.get",
         "versions.branchState",
+        // The trace, and the previews among it for the carousel.
+        "traces.list",
         "traces.list",
         "findings.list",
         "instructions.list",
@@ -64,10 +66,10 @@ describe("warming a branch's page", () => {
       calls.find((call) => call.group === "versions" && call.endpoint === "list")?.request,
     ).toEqual({ params });
     // A trace is filed under the branch's own name, the fork's prefix left off.
-    expect(calls.find((call) => call.group === "traces")?.request).toEqual({
-      params: repo,
-      query: { branch: "feature/a", limit: 100 },
-    });
+    expect(calls.filter((call) => call.group === "traces").map((call) => call.request)).toEqual([
+      { params: repo, query: { branch: "feature/a", limit: 100 } },
+      { params: repo, query: { branch: "feature/a", kind: "preview", limit: 100 } },
+    ]);
   });
 
   it("asks for the newest version's whole change once the versions land", async () => {

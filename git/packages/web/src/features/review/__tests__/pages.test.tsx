@@ -4,12 +4,14 @@
  * dismissing a finding, the old numbered addresses, proposing a fork's
  * branch, starting work (from an ask and from an issue), the inbox, a server that does not serve traces,
  * findings and instructions yet, findings in a repository whose review
- * agents are off, and a merged branch whose versions are pruned.
+ * agents are off, a merged branch whose versions are pruned, and a version's
+ * preview: the carousel, its sandboxed frame, and asking the agent for one.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory, createRouter } from "@tanstack/react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { PREVIEW_REQUEST, type TraceEntry } from "@infrawrench/git-contract";
 import {
   ApiError,
   api,
@@ -1310,5 +1312,298 @@ describe("a version's notes and its files", () => {
       false,
       false,
     ]);
+  });
+});
+
+describe("a version's preview", () => {
+  const WHOLE = `${PEERING}?v=3&diff=whole`;
+  const BACKUPS = "/acme/infra/branches/fix/database-backups";
+  const DOCUMENT = /^\/-\/previews\/[A-Za-z0-9_-]+\/[0-9a-f]{32}\.html$/;
+  const preview = () => screen.findByRole("region", { name: "Preview" }, wait);
+  const slide = (region: HTMLElement) =>
+    region.querySelector<HTMLElement>('[aria-roledescription="slide"]')!;
+  /** Everything a sandbox could be given that would let a document out. */
+  const NEVER = [
+    "allow-same-origin",
+    "allow-top-navigation",
+    "allow-top-navigation-by-user-activation",
+    "allow-popups",
+    "allow-popups-to-escape-sandbox",
+    "allow-forms",
+    "allow-modals",
+    "allow-downloads",
+  ];
+  const expectSandboxed = (frame: HTMLIFrameElement, tokens: string[]) => {
+    // Present even when empty: a frame without the attribute is not sandboxed at all.
+    expect(frame.hasAttribute("sandbox")).toBe(true);
+    const given = frame.getAttribute("sandbox")!.split(/\s+/).filter(Boolean);
+    expect(given).toEqual(tokens);
+    for (const token of NEVER) expect(given).not.toContain(token);
+    expect(frame.hasAttribute("srcdoc")).toBe(false);
+    expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+  };
+
+  it("is a carousel under the versions: each slide with its alt text, moved by its buttons, its thumbnails and the arrow keys", async () => {
+    serve();
+    open(WHOLE);
+    const region = await preview();
+    expect(region.getAttribute("aria-roledescription")).toBe("carousel");
+    // Read after the versions and before the change.
+    const rail = screen.getByRole("navigation", { name: "Versions" });
+    expect(rail.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const changes = await screen.findByText("v3 against its base", { exact: false }, wait);
+    expect(region.compareDocumentPosition(changes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Whose it is, and where the reader is in it.
+    expect(within(region).getByRole("heading", { name: "Preview" })).toBeTruthy();
+    expect(within(region).getByText("v3")).toBeTruthy();
+    expect(within(region).getByText("1 / 4")).toBeTruthy();
+
+    // An image, with the alt text and the caption its writer gave, and what the entry says.
+    expect(slide(region).getAttribute("aria-label")).toBe("1 of 4");
+    expect(slide(region).getAttribute("role")).toBe("group");
+    const before = within(slide(region)).getByRole("img");
+    expect(before.getAttribute("alt")).toMatch(/^The network diagram as it was/);
+    expect(before.getAttribute("loading")).toBe("lazy");
+    expect(within(region).getByText("Before")).toBeTruthy();
+    expect(within(region).getByText(/^The network diagram as it was/)).toBeTruthy();
+    expect(region.textContent).toContain("The diagram before and after");
+    expect(region.textContent).toContain("Infrawrench agent");
+
+    fireEvent.click(within(region).getByRole("button", { name: "Next" }));
+    expect(slide(region).getAttribute("aria-label")).toBe("2 of 4");
+    expect(within(slide(region)).getByRole("img").getAttribute("alt")).toMatch(/redrawn/);
+    expect(within(region).getByText("After")).toBeTruthy();
+    expect(within(region).getByText("2 / 4")).toBeTruthy();
+
+    // The thumbnails: a picture for an image, a glyph for a video and a document, the current one marked.
+    const thumbnails = within(within(region).getByRole("group", { name: "Slides" })).getAllByRole(
+      "button",
+    );
+    expect(thumbnails.map((button) => button.getAttribute("aria-label"))).toEqual([
+      expect.stringMatching(/^1 of 4: The network diagram as it was/),
+      expect.stringMatching(/^2 of 4: The network diagram redrawn/),
+      expect.stringMatching(/^3 of 4: The network diagram fading/),
+      expect.stringMatching(/^4 of 4: The peering page as it renders/),
+    ]);
+    expect(thumbnails.map((button) => button.getAttribute("aria-current"))).toEqual([
+      null,
+      "true",
+      null,
+      null,
+    ]);
+    expect(thumbnails.map((button) => button.querySelector("img") !== null)).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+
+    // A video plays in place, named by its alt text; with no caption the alt text stands alone.
+    fireEvent.click(thumbnails[2]!);
+    const video = slide(region).querySelector("video")!;
+    expect(video.getAttribute("aria-label")).toMatch(/^The network diagram fading/);
+    expect(video.hasAttribute("controls")).toBe(true);
+    expect(video.getAttribute("preload")).toBe("metadata");
+    expect(within(region).queryByText("After")).toBeNull();
+    // Its own keys stay its own; anywhere else in the carousel the arrows move.
+    fireEvent.keyDown(video, { key: "ArrowRight" });
+    expect(slide(region).getAttribute("aria-label")).toBe("3 of 4");
+    fireEvent.keyDown(thumbnails[2]!, { key: "ArrowLeft" });
+    expect(slide(region).getAttribute("aria-label")).toBe("2 of 4");
+    fireEvent.keyDown(thumbnails[2]!, { key: "ArrowRight" });
+    fireEvent.keyDown(thumbnails[2]!, { key: "ArrowRight" });
+    expect(slide(region).getAttribute("aria-label")).toBe("4 of 4");
+    // Round to the first, and back.
+    fireEvent.click(within(region).getByRole("button", { name: "Next" }));
+    expect(slide(region).getAttribute("aria-label")).toBe("1 of 4");
+    fireEvent.click(within(region).getByRole("button", { name: "Previous" }));
+    expect(slide(region).getAttribute("aria-label")).toBe("4 of 4");
+  });
+
+  it("frames an HTML document sandboxed, and runs its scripts only when asked", async () => {
+    serve();
+    open(WHOLE);
+    const region = await preview();
+    fireEvent.click(within(region).getByRole("button", { name: /^4 of 4/ }));
+    const still = within(slide(region)).getByTitle(/^The peering page as it renders/);
+    expect(still.tagName).toBe("IFRAME");
+    expectSandboxed(still as HTMLIFrameElement, []);
+    expect(still.getAttribute("src")).toMatch(DOCUMENT);
+    expect(still.getAttribute("loading")).toBe("lazy");
+
+    const run = within(region).getByRole("button", { name: "Run scripts" });
+    expect(run.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(run);
+    expect(run.getAttribute("aria-pressed")).toBe("true");
+    const running = within(slide(region)).getByTitle(/^The peering page as it renders/);
+    // Another frame, not the still one given more: what ran is gone when it is switched back.
+    expect(running).not.toBe(still);
+    expectSandboxed(running as HTMLIFrameElement, ["allow-scripts"]);
+    expect(running.getAttribute("src")).toBe(`${still.getAttribute("src")}?run=1`);
+
+    fireEvent.click(run);
+    const again = within(slide(region)).getByTitle(/^The peering page as it renders/);
+    expectSandboxed(again as HTMLIFrameElement, []);
+    expect(again.getAttribute("src")).toBe(still.getAttribute("src"));
+    expect(region.querySelectorAll("iframe")).toHaveLength(1);
+
+    // Leaving the slide and coming back starts it still again.
+    fireEvent.click(run);
+    fireEvent.click(within(region).getByRole("button", { name: "Previous" }));
+    fireEvent.click(within(region).getByRole("button", { name: "Next" }));
+    expectSandboxed(region.querySelector("iframe")!, []);
+  });
+
+  it("opens the slide larger, one of it at a time, and closes", async () => {
+    serve();
+    open(WHOLE);
+    const region = await preview();
+    fireEvent.click(within(region).getByRole("button", { name: "Larger view" }));
+    const dialog = within(region).getByRole("dialog", { name: "Preview, larger" });
+    expect(dialog.hasAttribute("open")).toBe(true);
+    // The same slide, in the dialog and no longer under it.
+    expect(within(region).getAllByRole("img", { name: /^The network diagram as it was/ })).toEqual([
+      within(dialog).getByRole("img", { name: /^The network diagram as it was/ }),
+    ]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Next" }));
+    expect(within(dialog).getByRole("img", { name: /redrawn/ })).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(dialog.hasAttribute("open")).toBe(false), wait);
+    expect(within(slide(region)).getByRole("img", { name: /redrawn/ })).toBeTruthy();
+  });
+
+  it("shows an earlier version nothing of a later one's, and never a file a preview may not name", async () => {
+    serve();
+    open(`${PEERING}?v=2&diff=whole`);
+    await screen.findByText("v2 against its base", { exact: false }, wait);
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0), wait);
+    // v3's preview is not v2's, and somebody has shown the change: nothing to ask for.
+    expect(screen.queryByRole("region", { name: "Preview" })).toBeNull();
+    expect(screen.queryByText("No preview")).toBeNull();
+    cleanup();
+    queryClient.clear();
+
+    // What a server should never send, sent: only the stored document and the upload are drawn.
+    const hostile = (url: string) => ({
+      kind: "html" as const,
+      url,
+      alt: `Hostile ${url}`,
+      caption: null,
+    });
+    const upload = `/-/uploads/repo_1/${"ab".repeat(16)}.png`;
+    setTransport(async (call: ApiCall) => {
+      const answer = await mock(call);
+      if (call.group !== "traces" || call.endpoint !== "list") return answer;
+      if ((call.request.query as { kind?: string } | undefined)?.kind !== "preview") return answer;
+      const page = answer as { items: TraceEntry[] };
+      const [first] = page.items;
+      return {
+        ...page,
+        items: [
+          {
+            ...first!,
+            version: 2,
+            media: [
+              hostile("https://example.com/page.html"),
+              hostile("/acme/infra/raw/main/index.html"),
+              hostile("javascript:alert(1)"),
+              // Called a document: it is an uploaded picture, so it is drawn as one.
+              {
+                kind: "html" as const,
+                url: upload,
+                alt: "A picture called a document",
+                caption: null,
+              },
+            ],
+          },
+        ],
+      };
+    });
+    open(`${PEERING}?v=3&diff=whole`);
+    const region = await preview();
+    expect(within(region).getByText("from v2")).toBeTruthy();
+    expect(within(region).getByText("1 / 1")).toBeTruthy();
+    expect(region.querySelector("iframe")).toBeNull();
+    expect(within(slide(region)).getByRole("img").getAttribute("alt")).toBe(
+      "A picture called a document",
+    );
+    expect(region.textContent).not.toContain("Hostile");
+    // One slide: nothing to move between.
+    expect(within(region).queryByRole("button", { name: "Next" })).toBeNull();
+    expect(within(region).queryByRole("group", { name: "Slides" })).toBeNull();
+  });
+
+  it("names what a preview entry shows where the trace lists it", async () => {
+    serve();
+    open(WHOLE);
+    const notes = await screen.findByRole("region", { name: "Review notes" }, wait);
+    const group = within(notes).getByRole("region", { name: "Steps" });
+    fireEvent.click(within(group).getByRole("button", { name: /Steps/ }));
+    const card = within(group)
+      .getAllByRole("listitem")
+      .find((item) => item.getAttribute("data-kind") === "preview")!;
+    expect(card.textContent).toContain("Preview");
+    const shown = within(card).getByRole("group", { name: "Shown" });
+    expect(
+      within(shown)
+        .getAllByRole("img")
+        .map((each) => each.getAttribute("alt") ?? each.getAttribute("aria-label")),
+    ).toEqual([
+      expect.stringMatching(/^The network diagram as it was/),
+      expect.stringMatching(/^The network diagram redrawn/),
+      expect.stringMatching(/^Video: The network diagram fading/),
+      expect.stringMatching(/^HTML: The peering page as it renders/),
+    ]);
+    expect(shown.querySelector("iframe, video")).toBeNull();
+  });
+
+  it("offers to ask the agent where there is an agent and no preview, once", async () => {
+    const sent: unknown[] = [];
+    setTransport((call: ApiCall) => {
+      if (call.group === "instructions" && call.endpoint === "send") sent.push(call.request);
+      return mock(call);
+    });
+    open(BACKUPS);
+    await screen.findByRole("navigation", { name: "Versions" }, wait);
+    const row = await preview();
+    expect(row.getAttribute("aria-roledescription")).toBeNull();
+    expect(row.textContent).toContain("No preview");
+    fireEvent.click(within(row).getByRole("button", { name: "Ask for a preview" }));
+    await waitFor(() => expect(within(row).getByText("Asked")).toBeTruthy(), wait);
+    expect(within(row).queryByRole("button", { name: "Ask for a preview" })).toBeNull();
+    expect(sent).toEqual([
+      {
+        params: { owner: "acme", repo: "infra", branch: "fix/database-backups" },
+        payload: { source: "text", body: PREVIEW_REQUEST },
+      },
+    ]);
+    cleanup();
+    queryClient.clear();
+
+    // Asked already, by anyone: the instruction is with the agent, so there is nothing to press.
+    open(BACKUPS);
+    const again = await preview();
+    await waitFor(() => expect(within(again).getByText("Asked")).toBeTruthy(), wait);
+    expect(within(again).queryByRole("button", { name: "Ask for a preview" })).toBeNull();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("offers nothing where there is no agent to ask, or the branch is no longer open", async () => {
+    serve();
+    // An open page nobody connected an agent to.
+    open("/acme/infra/branches/feature/budgets/staging-alarm");
+    await screen.findByRole("navigation", { name: "Versions" }, wait);
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0), wait);
+    expect(screen.queryByRole("region", { name: "Preview" })).toBeNull();
+    expect(screen.queryByText("No preview")).toBeNull();
+    cleanup();
+    queryClient.clear();
+
+    // Merged: its agent is done.
+    open("/acme/infra/branches/feature/flow-logs");
+    await screen.findByRole("navigation", { name: "Versions" }, wait);
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0), wait);
+    expect(screen.queryByRole("region", { name: "Preview" })).toBeNull();
+    expect(screen.queryByText("No preview")).toBeNull();
   });
 });

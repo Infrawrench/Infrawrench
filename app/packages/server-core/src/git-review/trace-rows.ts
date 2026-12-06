@@ -47,6 +47,7 @@ export const insertTraceEntries = async (input: {
         anchors: entry.anchors,
         needsCode: entry.needsCode,
         evidence: entry.evidence,
+        media: entry.media,
         authorUserId: input.authorUserId,
         agent: input.agent,
         // A millisecond apart: cursors compare to the millisecond (`cursor.ts`).

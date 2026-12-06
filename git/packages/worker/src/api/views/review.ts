@@ -26,6 +26,7 @@ import {
   versionCounts,
   versionsForPull,
 } from "../../db/review";
+import { previewMediaCount } from "../../db/traces";
 import type { RepoCx } from "../context";
 import { PAGE_TRIAL_WAIT_MS, mergeabilityDetail } from "./branch-pages";
 import { iso, isoOrNull, peopleById } from "./repositories";
@@ -129,6 +130,13 @@ export const branchPageState = async (
     thread.state === "open" ? openBlockerCount(pull.issueId) : 0,
   ]);
   const latest = versions.at(-1) ?? null;
+  const previews = pull.headRepositoryId
+    ? await previewMediaCount(
+        pull.headRepositoryId,
+        pull.headRef,
+        versions.map((version) => version.id),
+      )
+    : 0;
   // A mark from a lineage before this one is of a branch that was made again.
   const reviewed = mark && latest && mark.lineage === latest.lineage ? mark.versionNumber : null;
   const unreviewed = versions.filter((version) => version.number > (reviewed ?? 0)).length;
@@ -156,6 +164,7 @@ export const branchPageState = async (
     openInstructions,
     pendingTraceEntries,
     deploySteps,
+    previews,
     findings,
     checks,
     reviewRun: latest ? await latestRunStatus(pull.issueId, latest.number) : null,

@@ -202,6 +202,7 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "report_finding",
       "start_work",
       "upload_media",
+      "add_preview",
       "list_branch_pages",
       "propose_branch",
       "update_branch_page",
@@ -349,6 +350,162 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
     expect(await attempt("get_branch", { repository: "acme/infra", surprise: 1 })).toBe(true);
     expect(await attempt("no_such_tool", {})).toBe(true);
     expect(site.apiCalls).toEqual([]);
+  });
+});
+
+describe("add_preview", () => {
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+  const DOCUMENT = "<!doctype html><h1>Billing</h1>";
+
+  const site = async (uploads?: SiteOptions["uploads"]) => {
+    const bodies: unknown[] = [];
+    const made = await siteWithToken({
+      ...(uploads ? { uploads } : {}),
+      api: async (request) => {
+        const body = (await request.json()) as {
+          entries: Array<{ media: Array<Record<string, unknown>> }>;
+        };
+        bodies.push(body);
+        // The API answers each piece resolved: a document gets its address.
+        const media = body.entries[0]!.media.map((piece) => ({
+          kind: piece["html"] ? "html" : "image",
+          url: piece["html"] ? "/-/previews/r/d.html" : piece["url"],
+          alt: piece["alt"],
+          caption: piece["caption"] ?? null,
+        }));
+        return Response.json({ entries: [{ id: "entry-1", kind: "preview", media }] });
+      },
+    });
+    const client = await connect(made.site, `Bearer ${made.token}`, "modern");
+    return { ...made, client, bodies };
+  };
+
+  it("uploads each file, then records one preview entry with every piece in order", async () => {
+    const uploaded: Request[] = [];
+    const {
+      site: made,
+      client,
+      bodies,
+      token,
+    } = await site(async (request) => {
+      uploaded.push(request.clone());
+      const name = new URL(request.url).searchParams.get("name");
+      return Response.json({ url: `/-/uploads/r/${name}`, kind: "image" }, { status: 201 });
+    });
+    const result = await client.callTool({
+      name: "add_preview",
+      arguments: {
+        repository: "acme/infra",
+        branch: "refs/heads/feature",
+        body: "The Billing tab, before and after.",
+        agent_name: "Claude Code",
+        items: [
+          { content_base64: base64(PNG), name: "after.png", alt: "The new tab", caption: "After" },
+          { url: "/-/uploads/r/before.png", alt: "The page without it" },
+          { html: DOCUMENT, alt: "The tab in its three states" },
+        ],
+      },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(uploaded).toHaveLength(1);
+    expect(uploaded[0]!.url).toBe(`${ORIGIN}/acme/infra/uploads?name=after.png`);
+    expect(uploaded[0]!.headers.get("authorization")).toBe(`Bearer ${token}`);
+    expect(new Uint8Array(await uploaded[0]!.arrayBuffer())).toEqual(PNG);
+    expect(
+      made.apiCalls.map((request) => `${request.method} ${new URL(request.url).pathname}`),
+    ).toEqual(["POST /api/repos/acme/infra/traces"]);
+    expect(bodies).toEqual([
+      {
+        branch: "feature",
+        agent: { kind: "mcp", name: "Claude Code" },
+        entries: [
+          {
+            kind: "preview",
+            body: "The Billing tab, before and after.",
+            media: [
+              { url: "/-/uploads/r/after.png", alt: "The new tab", caption: "After" },
+              { url: "/-/uploads/r/before.png", alt: "The page without it" },
+              { html: DOCUMENT, alt: "The tab in its three states" },
+            ],
+          },
+        ],
+      },
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      recorded: 3,
+      branch: "feature",
+      media: [
+        { kind: "image", url: "/-/uploads/r/after.png", alt: "The new tab", caption: "After" },
+        { kind: "image", url: "/-/uploads/r/before.png" },
+        { kind: "html", url: "/-/previews/r/d.html" },
+      ],
+    });
+    expect((result.structuredContent as { next: string }).next).toContain("next push");
+  });
+
+  it("refuses a bad item before anything is uploaded or recorded", async () => {
+    let uploads = 0;
+    const { site: made, client } = await site(async () => {
+      uploads += 1;
+      return Response.json({ url: "/-/uploads/r/x.png" }, { status: 201 });
+    });
+    const good = { content_base64: base64(PNG), name: "a.png", alt: "The page" };
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ alt: "Nothing to show" }, "Item 2: give exactly one of"],
+      [{ url: "/-/uploads/r/a.png", html: DOCUMENT, alt: "Both" }, "Item 2: give exactly one of"],
+      [{ content_base64: "not base64!", alt: "Broken" }, "Item 2: `content_base64` is not valid"],
+    ];
+    for (const [bad, sentence] of cases) {
+      const result = await client.callTool({
+        name: "add_preview",
+        arguments: { repository: "acme/infra", branch: "feature", items: [good, bad] },
+      });
+      expect(result.isError, sentence).toBe(true);
+      expect(textOf(result)).toContain(sentence);
+    }
+    expect(uploads).toBe(0);
+    expect(made.apiCalls).toEqual([]);
+  });
+
+  it("says why the forge refused a file, and which", async () => {
+    const { client } = await site(async () =>
+      Response.json({ error: "Attach a PNG ... image" }, { status: 415 }),
+    );
+    const result = await client.callTool({
+      name: "add_preview",
+      arguments: {
+        repository: "acme/infra",
+        branch: "feature",
+        items: [{ content_base64: base64(PNG), alt: "The page" }],
+      },
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toBe("Item 1: Attach a PNG ... image.");
+  });
+
+  it("takes documents and files already uploaded on a server with no upload route", async () => {
+    const { client, bodies } = await site();
+    const shown = await client.callTool({
+      name: "add_preview",
+      arguments: {
+        repository: "acme/infra",
+        branch: "feature",
+        items: [{ html: DOCUMENT, alt: "The tab" }],
+      },
+    });
+    expect(shown.isError).toBeFalsy();
+    expect(bodies).toHaveLength(1);
+    const refused = await client.callTool({
+      name: "add_preview",
+      arguments: {
+        repository: "acme/infra",
+        branch: "feature",
+        items: [{ content_base64: base64(PNG), alt: "The page" }],
+      },
+    });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain("not available on this server");
   });
 });
 
@@ -879,12 +1036,57 @@ describe("the tools", () => {
       page: { key: "feature", draft: true, readyWhenChecksPass: true },
     });
     expect((result.structuredContent as any).url).toContain("/branches/feature");
+    // The trace could not be read here, so there is nothing to say about previews.
+    expect(result.structuredContent).not.toHaveProperty("preview");
     await call("mark_ready_when_checks_pass", { ...base, enabled: false });
     expect(sent().filter((line) => line !== `GET ${PAGE_PATH}`)).toEqual([
+      `GET ${REPO}/traces?branch=feature&kind=preview&limit=1`,
       `PUT ${PAGE_PATH}/ready-when-checks-pass`,
       `PUT ${PAGE_PATH}/ready-when-checks-pass`,
     ]);
     expect(bodies).toEqual([{ enabled: true }, { enabled: false }]);
+  });
+
+  it("mark_ready_when_checks_pass asks for a preview when the change shows on screen and has none", async () => {
+    const ready = { key: "feature", title: "Feature", draft: true, readyWhenChecksPass: true };
+    const diffPath = `${PAGE_PATH}/versions/latest/diff?from=base&context=0&limit=100`;
+    const files = (...paths: string[]) => ({ files: paths.map((path) => ({ path })) });
+    const answer = async (previews: number, diff: unknown) => {
+      const { call, sent } = await setup({
+        [`GET ${PAGE_PATH}`]: PAGE,
+        [`GET ${REPO}/traces`]: {
+          items: Array.from({ length: previews }, () => ({ kind: "preview" })),
+          nextCursor: null,
+        },
+        [`GET ${PAGE_PATH}/versions/latest/diff`]: diff,
+        [`PUT ${PAGE_PATH}/ready-when-checks-pass`]: ready,
+      });
+      const result = await call("mark_ready_when_checks_pass", {
+        repository: "acme/infra",
+        branch: "feature",
+      });
+      expect(result.isError).toBeFalsy();
+      return { content: result.structuredContent as Record<string, unknown>, sent: sent() };
+    };
+
+    const shown = await answer(0, files("web/src/Settings.tsx", "web/src/app.css", "src/db.ts"));
+    expect(shown.content["preview"]).toContain("2 files");
+    expect(shown.content["preview"]).toContain("web/src/Settings.tsx, web/src/app.css");
+    expect(shown.content["preview"]).toContain("add_preview");
+    expect(shown.sent).toContain(`GET ${diffPath}`);
+
+    // Nothing a person sees changed, or it is already shown: nothing is said.
+    expect((await answer(0, files("src/db.ts", "README.md"))).content).not.toHaveProperty(
+      "preview",
+    );
+    const already = await answer(1, files("web/src/Settings.tsx"));
+    expect(already.content).not.toHaveProperty("preview");
+    expect(already.sent).not.toContain(`GET ${diffPath}`);
+
+    // An agent's branch token is not shown its diff: it is reminded all the same, in words that fit either case.
+    const refused = await answer(0, () => Response.json({ error: "Forbidden" }, { status: 403 }));
+    expect(refused.content["preview"]).toContain("If the change can be seen");
+    expect(refused.content["preview"]).toContain("add_preview");
   });
 
   it("add_blocker, list_blockers and remove_blocker name threads in either repository", async () => {

@@ -6,7 +6,12 @@
  * change.
  */
 import type { ReactNode } from "react";
-import type { TraceAnchor, TraceEntry, TraceKind } from "@infrawrench/git-contract";
+import type {
+  PreviewMediaKind,
+  TraceAnchor,
+  TraceEntry,
+  TraceKind,
+} from "@infrawrench/git-contract";
 import { AppLink } from "../../components/AppLink";
 import { Badge } from "../../components/Badge";
 import { diffFileId } from "../../components/DiffView";
@@ -15,7 +20,8 @@ import { Markdown } from "../../components/Markdown";
 import { useRepoRef } from "../../layout/RepoLayout";
 import { showBidi } from "../../lib/bidi";
 import { paths } from "../../lib/paths";
-import { type CiSource, describeLines, traceCiSource } from "./branch";
+import { imageSrc } from "../../lib/safe-url";
+import { type CiSource, describeLines, previewSlidesOf, traceCiSource } from "./branch";
 
 const KIND: Record<TraceKind, { icon: IconName; label: string; tone: string }> = {
   ask: { icon: "messageSquare", label: "Ask", tone: "text-on-surface-secondary" },
@@ -24,6 +30,14 @@ const KIND: Record<TraceKind, { icon: IconName; label: string; tone: string }> =
   evidence: { icon: "terminal", label: "Evidence", tone: "text-success" },
   doubt: { icon: "alertCircle", label: "Doubt", tone: "text-warning" },
   note: { icon: "pencil", label: "Note", tone: "text-on-surface-secondary" },
+  preview: { icon: "image", label: "Preview", tone: "text-on-surface-secondary" },
+};
+
+/** What a piece of a preview is called, and the glyph that stands for one no picture is drawn of. */
+export const PREVIEW_KIND: Record<PreviewMediaKind, { icon: IconName; label: string }> = {
+  image: { icon: "image", label: "Image" },
+  video: { icon: "video", label: "Video" },
+  html: { icon: "code", label: "HTML" },
 };
 
 /**
@@ -105,6 +119,48 @@ function Evidence({ evidence }: { evidence: NonNullable<TraceEntry["evidence"]> 
   );
 }
 
+/**
+ * What a `preview` entry shows, small: an image as itself, a video and an
+ * HTML document as a labelled chip, each named by its alt text. The carousel
+ * at the top of the page (`Previews.tsx`) is where they are looked at.
+ */
+function PreviewMedia({ entry }: { entry: TraceEntry }) {
+  const slides = previewSlidesOf(entry);
+  if (slides.length === 0) return null;
+  return (
+    // Not a list: an entry is already an item of one wherever it is drawn.
+    <div role="group" aria-label="Shown" className="flex flex-wrap items-center gap-1.5">
+      {slides.map(({ media }) => {
+        const own = media.kind === "image" ? imageSrc(media.url) : null;
+        const look = PREVIEW_KIND[media.kind];
+        return own !== null ? (
+          <img
+            key={media.url}
+            src={own}
+            alt={media.alt}
+            title={media.alt}
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            className="h-10 w-16 rounded border border-border bg-surface-inset object-cover"
+          />
+        ) : (
+          <span
+            key={media.url}
+            role="img"
+            aria-label={`${look.label}: ${media.alt}`}
+            title={media.alt}
+            className="inline-flex h-10 items-center gap-1 rounded border border-border bg-surface-inset px-2 text-[11px] text-on-surface-secondary"
+          >
+            <Icon name={look.icon} size={12} />
+            {look.label}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export function TraceEntryView({
   entry,
   where = false,
@@ -153,6 +209,7 @@ export function TraceEntryView({
             : null}
         </p>
         <Markdown source={entry.body} references={repo} />
+        {entry.kind === "preview" ? <PreviewMedia entry={entry} /> : null}
         {/* A CI entry's evidence is its run and line, which its label already links to. */}
         {entry.evidence !== null && ci === null ? <Evidence evidence={entry.evidence} /> : null}
         {children}

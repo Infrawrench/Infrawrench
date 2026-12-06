@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { MASK } from "../masking";
-import { TRACE_LIMITS, byteLength, excerpt, prepareAgent, prepareTraceEntries } from "../trace";
+import {
+  TRACE_LIMITS,
+  byteLength,
+  excerpt,
+  prepareAgent,
+  prepareTraceEntries,
+  traceRefusalMessage,
+} from "../trace";
 
 /** Assembled here so no line of this file is a token's shape. */
 const token = `ghp_${"aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0z".repeat(2).slice(0, 36)}`;
@@ -68,6 +75,7 @@ describe("prepareTraceEntries", () => {
           ciRunId: "run-1",
           url: `https://${MASK}@example.test/x`,
         },
+        media: [],
       },
     ]);
   });
@@ -106,7 +114,7 @@ describe("prepareTraceEntries", () => {
 
   it("defaults what an entry left out", () => {
     expect(prepareTraceEntries([{ kind: "step", body: "did it", evidence: null }])).toEqual([
-      { kind: "step", body: "did it", anchors: [], needsCode: false, evidence: null },
+      { kind: "step", body: "did it", anchors: [], needsCode: false, evidence: null, media: [] },
     ]);
     expect(prepareTraceEntries([{ kind: "evidence", body: "ran", evidence: {} }])).toEqual([
       {
@@ -115,8 +123,71 @@ describe("prepareTraceEntries", () => {
         anchors: [],
         needsCode: false,
         evidence: { command: null, exitCode: null, output: null, ciRunId: null, url: null },
+        media: [],
       },
     ]);
+  });
+
+  it("keeps what a preview shows, with its words masked and cut", () => {
+    const shot = { kind: "image" as const, url: "/-/uploads/r/a.png" };
+    const prepared = prepareTraceEntries([
+      {
+        kind: "preview",
+        body: "The settings page.",
+        media: [
+          { ...shot, alt: `  The page, signed in with ${token}  `, caption: `Before ${token}` },
+          { kind: "html", url: "/-/previews/r/b.html", alt: "é".repeat(2000), caption: "  " },
+          { kind: "video", url: "/-/uploads/r/c.mp4", alt: "Saving", caption: null },
+        ],
+      },
+    ]);
+    if (!Array.isArray(prepared)) throw new Error("refused");
+    const [first, second, third] = prepared[0]!.media;
+    expect(JSON.stringify(prepared)).not.toContain(token);
+    expect(first).toEqual({
+      ...shot,
+      alt: `The page, signed in with ${MASK}`,
+      caption: `Before ${MASK}`,
+    });
+    // Cut on a character, and a caption of nothing is no caption.
+    expect(byteLength(second!.alt)).toBeLessThanOrEqual(TRACE_LIMITS.altBytes);
+    expect(second!.alt).toMatch(/^é+$/);
+    expect(second).toMatchObject({ kind: "html", url: "/-/previews/r/b.html", caption: null });
+    expect(third).toEqual({
+      kind: "video",
+      url: "/-/uploads/r/c.mp4",
+      alt: "Saving",
+      caption: null,
+    });
+  });
+
+  it("refuses a preview with nothing to show, media anywhere else, and too many", () => {
+    const piece = { kind: "image" as const, url: "/-/uploads/r/a.png", alt: "The page" };
+    expect(prepareTraceEntries([{ kind: "preview", body: "b" }])).toEqual({
+      reason: "preview_without_media",
+      index: 0,
+    });
+    expect(
+      prepareTraceEntries([
+        { kind: "note", body: "ok" },
+        { kind: "step", body: "b", media: [piece] },
+      ]),
+    ).toEqual({ reason: "media_misplaced", index: 1 });
+    const many = Array.from({ length: TRACE_LIMITS.mediaPerEntry + 1 }, () => piece);
+    expect(prepareTraceEntries([{ kind: "preview", body: "b", media: many }])).toMatchObject({
+      reason: "too_many_media",
+    });
+    expect(
+      Array.isArray(prepareTraceEntries([{ kind: "preview", body: "b", media: many.slice(1) }])),
+    ).toBe(true);
+    for (const reason of [
+      "body_too_large",
+      "preview_without_media",
+      "media_misplaced",
+      "too_many_media",
+    ] as const) {
+      expect(traceRefusalMessage({ reason, index: 2 })).toMatch(/^Entry 3 /);
+    }
   });
 
   it("says whether the reader needs the code: from the anchors, unless the writer said", () => {

@@ -12,7 +12,7 @@ import { TOOLS, type ToolContext } from "./tools";
 export const MCP_SERVER_NAME = "infrawrench-git";
 export const MCP_SERVER_TITLE = "git.infrawrench.com";
 /** Bumped when a tool is added, removed or changes what it takes. */
-export const MCP_SERVER_VERSION = "1.4.0";
+export const MCP_SERVER_VERSION = "1.5.1";
 
 /**
  * The agent skill for the forge and Infrawrench CI together, as one file an
@@ -38,7 +38,9 @@ export const MCP_INSTRUCTIONS = [
   "",
   "To have a T3 Code thread on one of the person's own machines do the work: list_t3_environments and list_t3_models, then start_work with `t3_environment_id`, or set_branch_agent for a branch that exists.",
   "",
-  "To show a screenshot or a recording in anything you write here (a trace entry, a finding, an ask): upload_media answers the Markdown to put in it.",
+  "When your change can be seen (a page, a component, a chart, a terminal's output), show it: add_preview puts screenshots, recordings and HTML previews, each with alt text, in a carousel at the top of the branch's page, which reviewers look at before the diff. Take them with whatever your client has for it (a browser or preview tool, a screen capture, a test that saves screenshots). An HTML preview is drawn with the forge's theme, under the variable names T3 Code's html_render gives a page (add_preview's `html` lists them).",
+  "",
+  "To show a screenshot or a recording inside something you write here (a trace entry, a finding, an ask): upload_media answers the Markdown to put in it.",
   "",
   `A check that runs in Infrawrench CI needs none of these tools to report: a job prints note commands (\`::must-fix file=src/a.ts,line=3::message\`, \`::doubt ...::...\`) and they appear on the branch's page under the job's name.`,
   "",

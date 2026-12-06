@@ -39,7 +39,15 @@ import {
   gitReviewComments,
 } from "./git-schema.js";
 
-export type GitTraceKind = "ask" | "step" | "decision" | "evidence" | "doubt" | "note";
+export type GitTraceKind =
+  | "ask"
+  | "step"
+  | "decision"
+  | "evidence"
+  | "doubt"
+  | "note"
+  /** What the change looks like: screenshots, recordings and HTML previews ({@link GitTraceMedia}). */
+  | "preview";
 /** The reviewers the forge runs itself. A row may name another: the column is text. */
 export type GitReviewerKind = "general" | "security" | "tests" | "terraform" | "intent";
 export type GitFindingSeverity = "must_fix" | "should_fix" | "note";
@@ -64,6 +72,27 @@ export interface GitTraceAnchor {
   readonly path: string;
   readonly startLine?: number | null;
   readonly endLine?: number | null;
+}
+
+/** What a piece of a `preview` entry is shown as. */
+export type GitTraceMediaKind = "image" | "video" | "html";
+
+/**
+ * One thing a trace entry of kind `preview` shows on the branch page: an
+ * uploaded image or video, or an HTML document the forge keeps and draws in
+ * a sandboxed frame. The row holds where it is, never its bytes.
+ */
+export interface GitTraceMedia {
+  readonly kind: GitTraceMediaKind;
+  /**
+   * Its path on the forge: `/-/uploads/<repository id>/<name>` for an image
+   * or a video, `/-/previews/<repository id>/<name>.html` for a document.
+   */
+  readonly url: string;
+  /** What it shows, for someone who cannot see it. Masked before it is stored. */
+  readonly alt: string;
+  /** A line shown under it. Masked before it is stored. */
+  readonly caption?: string | null;
 }
 
 /** What a trace entry of kind `evidence` ran and saw. Masked before it is stored. */
@@ -210,6 +239,8 @@ export const gitTraceEntries = pgTable(
      */
     needsCode: boolean("needs_code").notNull().default(false),
     evidence: jsonb("evidence").$type<GitTraceEvidence>(),
+    /** What a `preview` entry shows, in the order it is shown. Empty for every other kind. */
+    media: jsonb("media").$type<GitTraceMedia[]>().notNull().default([]),
     /** The person whose credential wrote it. Null for a CI job. */
     authorUserId: text("author_user_id").references(() => users.id, { onDelete: "set null" }),
     agent: jsonb("agent").$type<GitAgentIdentity>(),
