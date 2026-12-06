@@ -654,6 +654,12 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           if (pull.baseRef === repository.defaultBranch) {
             await closeIssuesClosedBy(thread, { userId: cx.userId, commitOid: outcome.commitOid });
           }
+          // The work is done: its T3 Code thread is settled, never holding up the answer.
+          cx.background(
+            import("../../t3/settle-job").then(({ settleMergedThread }) =>
+              settleMergedThread(cx.env, pull.issueId),
+            ),
+          );
         }
 
         let branchDeleted = false;

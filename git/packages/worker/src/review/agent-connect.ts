@@ -28,7 +28,7 @@ import { unprocessable } from "@infrawrench/git-contract";
 import type { RepoCx } from "../api/context";
 import { pageKey } from "../db/branch-pages";
 import type { PullRequestWithThread } from "../db/pulls";
-import { type AgentLinkRow, LAUNCH_ONLY_REFS, getAgentLink, setAgentLink } from "../db/review";
+import { type AgentLinkRow, JOB_ONLY_REFS, getAgentLink, setAgentLink } from "../db/review";
 import { appOrigin } from "../env";
 import { enqueueJob } from "../jobs/consumer";
 import { type EnvironmentRow, getEnvironment, t3Deps } from "../t3/environments";
@@ -116,7 +116,7 @@ export const connectAgent = async (
   const ready = prepared ?? (await prepareAgent(cx, agent));
   const refs: Record<string, string> = { ...(agent.externalRefs ?? {}) };
   // Never what a client sent: these are the forge's to say.
-  for (const key of [...FORGE_REFS, ...LAUNCH_ONLY_REFS]) delete refs[key];
+  for (const key of [...FORGE_REFS, ...JOB_ONLY_REFS]) delete refs[key];
 
   if (agent.kind === "infrawrench") {
     const organizationId = cx.repo.owner.organizationId;

@@ -85,7 +85,8 @@ export type GitJobMessage =
   | { readonly type: "mirror"; readonly mirrorId: string }
   | { readonly type: "github-sync"; readonly linkId: string }
   | { readonly type: "issue-import"; readonly importId: string }
-  | { readonly type: "t3-launch"; readonly pullRequestId: string };
+  | { readonly type: "t3-launch"; readonly pullRequestId: string }
+  | { readonly type: "t3-settle"; readonly pullRequestId: string };
 
 /**
  * What waits on `infrawrench-git-static` (`static-checks/queue.ts`): a

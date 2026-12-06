@@ -92,6 +92,13 @@ const recordMerged = async (
   if (pull.baseRef === cx.repo.repository.defaultBranch) {
     await closeIssuesClosedBy(thread, { userId: cx.userId, commitOid });
   }
+  // And its T3 Code thread is settled, as after the merge button.
+  try {
+    await (await import("../t3/settle-job")).settleMergedThread(cx.env, pull.issueId);
+  } catch (error) {
+    // Best effort: the merge is recorded whatever comes of it.
+    console.error(`[git] a merged page's thread not settled: ${describeError(error)}`);
+  }
   return true;
 };
 

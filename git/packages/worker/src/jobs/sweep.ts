@@ -1,6 +1,6 @@
 /**
  * The sweep behind the jobs queue: every two minutes it sends the push
- * mirrors, GitHub links, issue imports and T3 Code launches that are owed a run and that no message is
+ * mirrors, GitHub links, issue imports, T3 Code launches and settles that are owed a run and that no message is
  * carrying (a failed run whose next try is due, a message that was lost, a
  * consumer that died holding the lease). Hourly (`reconcile`) every mirror
  * is marked as owed a run, so a push whose event never reached the queue is
@@ -27,11 +27,13 @@ export const sweepJobs = async (
     { linksDue, markEveryLinkPending },
     { issueImportsDue },
     { t3LaunchesDue },
+    { t3SettlesDue },
   ] = await Promise.all([
     import("../mirror/store"),
     import("../github/links"),
     import("../import/store"),
     import("../t3/launch-job"),
+    import("../t3/settle-job"),
   ]);
   if (options.reconcile) {
     await markEveryMirrorPending();
@@ -43,6 +45,10 @@ export const sweepJobs = async (
     ...(await issueImportsDue()).map((importId) => ({ type: "issue-import" as const, importId })),
     ...(await t3LaunchesDue()).map((pullRequestId) => ({
       type: "t3-launch" as const,
+      pullRequestId,
+    })),
+    ...(await t3SettlesDue()).map((pullRequestId) => ({
+      type: "t3-settle" as const,
       pullRequestId,
     })),
   ];

@@ -15,6 +15,8 @@
  * - `t3_thread_send` (`mode: "auto"`): an instruction, to a thread that is
  *   idle (it starts), running (it is steered) or busy (it is queued).
  * - `t3_thread_read`: what the thread is doing, kept for a few seconds.
+ * - `t3_thread_organize` (`action: "settle"`): the thread is resolved once
+ *   its branch's page is merged (`settle-job.ts`).
  *
  * What a tool answers is read leniently: a field that is not there is
  * absent, never a failure, since the environment is whatever version the
@@ -642,7 +644,7 @@ export const FORGE_REFS: readonly string[] = [
   "threadStatus",
 ];
 
-const environmentOfLink = async (link: {
+export const environmentOfLink = async (link: {
   readonly t3EnvironmentId: string | null;
   readonly connectedByUserId: string | null;
 }): Promise<EnvironmentRow> => {
@@ -757,6 +759,20 @@ const sendToThread = async (
     }),
   );
 };
+
+/**
+ * Settle (resolve) a thread in T3 Code: its branch's page was merged, so the
+ * work is done. T3 Code keeps a settled thread and takes it out of the
+ * active list; `unsettle` there brings it back.
+ */
+export const settleThread = (
+  deps: T3Deps,
+  row: EnvironmentRow,
+  threadId: string,
+): Promise<unknown> =>
+  withEnvironment(deps, row, (client) =>
+    client.callTool("t3_thread_organize", { threadId, action: "settle" }),
+  );
 
 /** How long a thread's state is kept. A cache per isolate: nothing depends on it being shared. */
 const STATE_TTL_MS = 15_000;

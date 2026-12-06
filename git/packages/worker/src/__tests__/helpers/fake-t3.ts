@@ -108,6 +108,8 @@ export interface FakeT3Thread {
   updatedAt: string;
   messages: string[];
   launch: Record<string, unknown>;
+  /** Settled (resolved) by `t3_thread_organize`. */
+  settled?: boolean;
 }
 
 export interface SeenRequest {
@@ -183,6 +185,7 @@ const TOOL_ARGUMENTS: Record<string, readonly string[]> = {
     "runLimit",
     "maxCharsPerItem",
   ],
+  t3_thread_organize: ["environmentId", "threadId", "action", "snoozedUntil"],
 };
 
 /** Tools a read-only client is refused. */
@@ -191,6 +194,7 @@ const WRITES = new Set([
   "t3_project_create",
   "t3_thread_launch",
   "t3_thread_send",
+  "t3_thread_organize",
 ]);
 /** Tools that need full access. */
 const FULL = new Set(["t3_project_clone", "t3_project_create"]);
@@ -532,6 +536,14 @@ export const fakeT3 = (options: FakeT3Options = {}) => {
       };
       sends.set(key, answer);
       return answer;
+    },
+    t3_thread_organize: (args) => {
+      const thread = state.threads.find((each) => each.threadId === args["threadId"]);
+      if (!thread) throw new Failure("thread_not_found", "No such thread.");
+      if (args["action"] === "settle" || args["action"] === "unsettle") {
+        thread.settled = args["action"] === "settle";
+      }
+      return { threadId: thread.threadId, action: args["action"] };
     },
     t3_thread_read: (args) => {
       const thread = state.threads.find((each) => each.threadId === args["threadId"]);
