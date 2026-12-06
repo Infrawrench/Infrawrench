@@ -13,13 +13,19 @@
  * was the only path there.
  *
  * So the check here is the bundle itself: `wrangler deploy --dry-run` builds
- * what a deploy would upload, and its metafile lists every module in it. A
- * new import that brings the loader, a plugin or a gateway-only library back
- * fails here, with the chain of imports that did it, instead of shipping a
- * Worker that dies when it loads (or one three times the size).
+ * what a deploy would upload (`scripts/build.mjs`, its `build.command`), and
+ * the build's metafile lists every module in it. A new import that brings
+ * the loader, a plugin or a gateway-only library back fails here, with the
+ * chain of imports that did it, instead of shipping a Worker that dies when
+ * it loads (or one three times the size).
+ *
+ * The build writes the Worker as many modules, and an isolate compiles only
+ * the ones it imports. What the entry imports before its first request is
+ * held here too: a static import that pulls the API, the Git storage or a
+ * Durable Object's code back into start-up fails with the chain that did it.
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,14 +74,29 @@ const GATEWAY_ONLY = fileURLToPath(
  * literals here), and the bound moved to 8 350 000.
  * Two-way GitHub sync (`github/`, the fetch client in git-protocol and their
  * contract) added about 173 kB of the forge's own code on top, measured at
- * 8 444 737, and the bound moved to 8 550 000. Infrawrench Hosting took it
- * to 8 504 838: the push hook that plans a deploy
- * (`server-core/src/hosting/push.ts`) and the tables it reads
- * (`db/hosting-schema.ts`, 21 kB), the branch page's Deployment endpoint and
- * the hosting half of client-core's barrel, about 54 kB together, and the
- * bound moved to 8 600 000.
+ * 8 444 737, and the bound moved to 8 550 000.
+ * Since the build splits the Worker (`scripts/build.mjs`) the bound is on
+ * every module's JavaScript together, the WebAssembly and fonts aside as
+ * before. Split, the same code measured 7 638 692: a module scope of its own
+ * per module leaves out the namespace objects the single bundle kept for
+ * barrels nothing reads (most of `effect`'s index, for one), and the bound
+ * moved to 7 750 000. Infrawrench Hosting took it to 7 694 367: the push hook
+ * that plans a deploy (`server-core/src/hosting/push.ts`) and the tables it
+ * reads (`db/hosting-schema.ts`), the branch page's Deployment endpoint and
+ * the hosting half of client-core's barrel, about 56 kB, none of it compiled
+ * at start-up, and the bound moved to 7 800 000.
  */
-const MAX_BUNDLE_BYTES = 8_600_000;
+const MAX_BUNDLE_BYTES = 7_800_000;
+
+/**
+ * What an isolate compiles before its first request: the entry and the
+ * modules it imports statically (the router, the admission check, the
+ * Durable Object stand-ins). Everything else arrives through an `import()`.
+ * 52 506 bytes when the build was split (December 2026), against the
+ * 8 444 737 of the single bundle every isolate compiled before. A request
+ * pays for the code it uses on first use, once per isolate.
+ */
+const MAX_STARTUP_BYTES = 64_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [
@@ -89,24 +110,44 @@ const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]>
   ["/plugin-architecture/packages/", "a plugin, a driver or plugin-base"],
 ];
 
-interface Metafile {
-  readonly inputs: Record<string, { readonly imports: ReadonlyArray<{ readonly path: string }> }>;
-  readonly outputs: Record<string, { readonly inputs?: Record<string, unknown> }>;
+interface Import {
+  readonly path: string;
+  readonly kind: string;
+  readonly external?: boolean;
 }
+
+interface Metafile {
+  readonly inputs: Record<string, { readonly imports: ReadonlyArray<Import> }>;
+  readonly outputs: Record<
+    string,
+    {
+      readonly bytes: number;
+      readonly imports: ReadonlyArray<Import>;
+      readonly inputs?: Record<string, { readonly bytesInOutput: number }>;
+    }
+  >;
+}
+
+/** The namespace `scripts/build.mjs` gives an `import()` of a module with no live code: nothing of it ships. */
+const DEAD_IMPORT = "dead-dynamic-import:";
 
 let dir = "";
 let meta: Metafile;
 let bundled: string[] = [];
 let output = "";
 
-/** The imports that lead from the entry to `target`, for a failure that says what to undo. */
-function chainTo(target: string): string {
+/**
+ * The imports that lead from the entry to `target`, for a failure that says
+ * what to undo; with `staticOnly`, through static imports alone.
+ */
+function chainTo(target: string, staticOnly = false): string {
   const entry = "src/index.ts";
   if (meta.inputs[entry] === undefined) return target;
   const from = new Map<string, string | null>([[entry, null]]);
   const queue: string[] = [entry];
   for (let at = queue.shift(); at !== undefined; at = queue.shift()) {
-    for (const { path } of meta.inputs[at]?.imports ?? []) {
+    for (const { path, kind } of meta.inputs[at]?.imports ?? []) {
+      if (staticOnly && kind !== "import-statement") continue;
       if (from.has(path) || meta.inputs[path] === undefined) continue;
       from.set(path, at);
       queue.push(path);
@@ -134,19 +175,25 @@ beforeAll(() => {
       join(dir, "assets"),
       "--outdir",
       join(dir, "out"),
-      "--metafile",
-      join(dir, "meta.json"),
     ],
     {
       cwd: WORKER_ROOT,
       encoding: "utf8",
-      env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false", FORCE_COLOR: "0" },
+      env: {
+        ...process.env,
+        CI: "1",
+        WRANGLER_SEND_METRICS: "false",
+        FORCE_COLOR: "0",
+        GIT_WORKER_BUILD_METAFILE: join(dir, "meta.json"),
+      },
     },
   );
   output = `${run.stdout}${run.stderr}`;
   if (run.status !== 0) throw new Error(`wrangler deploy --dry-run failed:\n${output}`);
   meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as Metafile;
-  bundled = Object.values(meta.outputs).flatMap((out) => Object.keys(out.inputs ?? {}));
+  bundled = Object.values(meta.outputs)
+    .flatMap((out) => Object.keys(out.inputs ?? {}))
+    .filter((path) => !path.startsWith(DEAD_IMPORT));
 });
 
 afterAll(() => {
@@ -184,7 +231,31 @@ describe("the deployed bundle", () => {
   });
 
   it("stays the size it was measured at", () => {
-    const size = statSync(join(dir, "out/index.js")).size;
+    const modules = readdirSync(join(dir, "out")).filter((name) => name.endsWith(".js"));
+    expect(modules).toContain("index.js");
+    const size = modules.reduce((sum, name) => sum + statSync(join(dir, "out", name)).size, 0);
     expect(size).toBeLessThan(MAX_BUNDLE_BYTES);
+  });
+
+  it("compiles only the entry's own few modules at start-up", () => {
+    const entry = Object.keys(meta.outputs).find((path) => path.endsWith("/index.js"));
+    expect(entry).toBeDefined();
+    const startup = new Set<string>([entry!]);
+    const queue = [entry!];
+    for (let at = queue.shift(); at !== undefined; at = queue.shift()) {
+      for (const { path, kind, external } of meta.outputs[at]?.imports ?? []) {
+        if (external || kind !== "import-statement" || startup.has(path)) continue;
+        startup.add(path);
+        queue.push(path);
+      }
+    }
+    const bytes = [...startup].reduce((sum, path) => sum + (meta.outputs[path]?.bytes ?? 0), 0);
+    // On failure: the largest sources compiled at start-up, and how the entry reaches each.
+    const largest = [...startup]
+      .flatMap((path) => Object.entries(meta.outputs[path]?.inputs ?? {}))
+      .sort(([, a], [, b]) => b.bytesInOutput - a.bytesInOutput)
+      .slice(0, 5)
+      .map(([path, { bytesInOutput }]) => `${bytesInOutput} bytes:\n  ${chainTo(path, true)}`);
+    expect(bytes, largest.join("\n")).toBeLessThan(MAX_STARTUP_BYTES);
   });
 });

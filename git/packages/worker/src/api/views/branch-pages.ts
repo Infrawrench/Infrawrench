@@ -28,6 +28,7 @@ import {
   combinedStatesFor,
   listProtectedBranches,
   protectionFor,
+  statusPasses,
   statusesForCommit,
 } from "../../db/policy";
 import {
@@ -304,7 +305,7 @@ export const mergeabilityDetail = async (
     if (state === "checking" || state === "unknown") codes.push("checking");
     if (required.some((check) => check.state === "failure" || check.state === "error")) {
       codes.push("checks_failed");
-    } else if (required.some((check) => check.state !== "success")) codes.push("checks_pending");
+    } else if (required.some((check) => !statusPasses(check.state))) codes.push("checks_pending");
     if (approvals < requiredApprovals) codes.push("approvals_required");
     if (requiredApprovals > 0 && changesRequested > 0) codes.push("changes_requested");
     if (!mayPush(protection, cx.access, cx.userId)) codes.push("push_restricted");

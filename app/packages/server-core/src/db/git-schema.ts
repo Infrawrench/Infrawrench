@@ -45,7 +45,12 @@ export type GitMergeableState = "unknown" | "checking" | "clean" | "conflicting"
 export type GitReviewState =
   "pending" | "commented" | "approved" | "changes_requested" | "dismissed";
 export type GitDiffSide = "LEFT" | "RIGHT";
-export type GitStatusState = "pending" | "success" | "failure" | "error";
+/**
+ * A commit status's state. `skipped` is a check that was not needed (a CI
+ * job whose `paths:` left it out, a GitHub check run concluded `skipped`):
+ * it satisfies a required check like `success` (`statusPasses`).
+ */
+export type GitStatusState = "pending" | "success" | "failure" | "error" | "skipped";
 export type GitMilestoneState = "open" | "closed";
 /** How a person reads a branch: the versioned branch page (`agent`) or the pull request as it was (`classic`). */
 export type GitReviewMode = "agent" | "classic";

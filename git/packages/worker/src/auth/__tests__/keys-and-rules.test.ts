@@ -243,5 +243,9 @@ describe("combined status", () => {
     expect(combinedState(["success", "pending"])).toBe("pending");
     expect(combinedState(["pending", "failure", "success"])).toBe("failure");
     expect(combinedState(["error"])).toBe("failure");
+    // A skipped check counts as passed, alone or beside others.
+    expect(combinedState(["skipped"])).toBe("success");
+    expect(combinedState(["success", "skipped"])).toBe("success");
+    expect(combinedState(["skipped", "pending"])).toBe("pending");
   });
 });

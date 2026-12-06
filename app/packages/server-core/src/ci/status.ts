@@ -40,7 +40,7 @@ import {
 } from "./job-checks.js";
 
 /** `git_commit_statuses.state`. */
-export type GitCommitStatusState = "pending" | "success" | "failure" | "error";
+export type GitCommitStatusState = "pending" | "success" | "failure" | "error" | "skipped";
 
 /** One row of `git_commit_statuses`: unique per repository, commit and context. */
 export interface GitCommitStatus {
@@ -133,12 +133,12 @@ function describe(text: string): string {
 }
 
 /**
- * What a check's state is as a commit status. A status has four states, so:
- * anything not finished is `pending` (a fork waiting for a maintainer
- * too: it has not run); `skipped` is `success`, as a skipped check
- * satisfies a required check, so a pull request whose `paths:` leave out
- * every pipeline can merge; a cancelled or not-run check is `error`, which
- * is "did not finish", not "the code is wrong".
+ * What a check's state is as a commit status: anything not finished is
+ * `pending` (a fork waiting for a maintainer too: it has not run);
+ * `skipped` stays `skipped`, which satisfies a required check like
+ * `success`, so a pull request whose `paths:` leave out every pipeline can
+ * merge; a cancelled or not-run check is `error`, which is "did not
+ * finish", not "the code is wrong".
  */
 export function commitStatusState(
   status: CheckUpdate["status"] | JobCheckState["status"],
@@ -147,8 +147,9 @@ export function commitStatusState(
   if (status !== "completed") return "pending";
   switch (conclusion) {
     case "success":
-    case "skipped":
       return "success";
+    case "skipped":
+      return "skipped";
     case "failure":
       return "failure";
     case "action_required":

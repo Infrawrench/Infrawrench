@@ -4,7 +4,11 @@
  * own module's comment; what the settings page says about it is the
  * contract's `HOOK_CHECK_INFO`.
  */
-import { HOOK_TOOL_PREFIX, type HookCheck, type HookTool } from "@infrawrench/git-contract";
+import {
+  HOOK_TOOL_PREFIX,
+  type HookCheck,
+  type HookTool,
+} from "@infrawrench/git-contract/schemas/hooks";
 import { gofmt } from "./gofmt";
 import { conflictMarkers, json } from "./native";
 import { prettier } from "./prettier";

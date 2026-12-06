@@ -61,7 +61,12 @@ import {
   workspaceAccounts,
 } from "../../db/automation";
 import { pageKeysByNumber, pageNumberOf, resolveBranchKey } from "../../db/branch-pages";
-import { combinedState, statusesForCommit, upsertCommitStatus } from "../../db/policy";
+import {
+  combinedState,
+  statusPasses,
+  statusesForCommit,
+  upsertCommitStatus,
+} from "../../db/policy";
 import { markReadyWhereChecksPassQuietly } from "@infrawrench/server-core/git/ready-when-checks-pass";
 import { watchFailedChecks } from "../../review/ci-failures";
 import { runsInOrganization } from "../../db/repositories";
@@ -125,8 +130,8 @@ export const StatusesHandlers = HttpApiBuilder.group(GitApi, "statuses", (handle
           targetUrl: payload.targetUrl ?? null,
           creatorUserId: cx.userId,
         });
-        // A success can be the last check a draft that asked to be marked ready waited on.
-        if (row.state === "success") {
+        // A success (or a skip) can be the last check a draft that asked to be marked ready waited on.
+        if (statusPasses(row.state)) {
           await markReadyWhereChecksPassQuietly(cx.repo.repository.id, sha);
         }
         // A finished check can be the last of a head that failed: its page's agent is told.

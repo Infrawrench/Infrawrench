@@ -71,6 +71,7 @@ describe("CommitChecks", () => {
       failure: "Checks failed. Show checks",
       error: "Checks errored. Show checks",
       pending: "Checks running. Show checks",
+      skipped: "Checks skipped. Show checks",
     };
     for (const [state, name] of Object.entries(names) as Array<[StatusState, string]>) {
       page(<CommitChecks repo={repo} oid={oid} state={state} />);

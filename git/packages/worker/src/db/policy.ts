@@ -15,6 +15,7 @@ export {
   combinedState,
   matchesBranchPattern,
   protectionFor,
+  statusPasses,
 } from "./policy-rules";
 
 export type ProtectedBranchRow = typeof gitProtectedBranches.$inferSelect;

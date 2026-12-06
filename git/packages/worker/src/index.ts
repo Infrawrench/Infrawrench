@@ -254,11 +254,9 @@ export default {
   },
 };
 
-// One Durable Object per repository: refs, the pack catalogue, and the git protocol itself.
-export { RepoDO } from "./repo/do/repo-do";
-
-// One Durable Object per Terraform workspace: the state's lock, its current version and its catalogue.
-export { TerraformStateDO } from "./terraform/state-do";
-
-// One Durable Object per chat, owning the container the chat runs commands in.
-export { ChatSandboxDO } from "./chat/sandbox-do";
+// One Durable Object per repository (refs, the pack catalogue, and the git
+// protocol itself), one per Terraform workspace (the state's lock, its
+// current version and its catalogue), and one per chat (the container the
+// chat runs commands in). The first two load their code on first use
+// (`durable-objects.ts`).
+export { ChatSandboxDO, RepoDO, TerraformStateDO } from "./durable-objects";

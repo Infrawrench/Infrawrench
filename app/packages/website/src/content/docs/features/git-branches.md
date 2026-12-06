@@ -354,7 +354,7 @@ A rule under **Settings > Branches** protects every branch its pattern matches (
 | **Changes arrive through a branch page only**         | A direct push to the branch is refused.                                                          |
 | **Required approvals**                                | 0 to 10 approving reviews before a merge. Requiring any also requires a branch page.             |
 | **A push dismisses approvals of the older commits**   | New commits need a fresh approval.                                                               |
-| **Required checks**                                   | Commit statuses that must pass, such as `Infrawrench Terraform / prod`.                          |
+| **Required checks**                                   | Commit statuses that must pass or be skipped, such as `Infrawrench Terraform / prod`.            |
 | **Allow force pushes**, **Allow deleting the branch** | Both are refused on a protected branch unless ticked.                                            |
 | **Only chosen people may push or merge**              | Limits the branch to the people you pick.                                                        |
 | **Administrators are bound by this rule too**         | Without it, an administrator of the repository can push to the branch and merge without waiting. |

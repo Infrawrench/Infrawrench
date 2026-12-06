@@ -159,7 +159,7 @@ jobs:
   # The Worker: its unit suites, the storage code against the real `git` on
   # Node stand-ins for R2 and SQLite, the bundle check (`wrangler deploy
   # --dry-run`: no plugin code, no library that cannot run in a Worker, the
-  # size it was measured at), and the whole Worker in workerd under `wrangler
+  # size it was measured at, what an isolate compiles at start-up), and the whole Worker in workerd under `wrangler
   # dev` with the real `git` over HTTPS and SSH (GIT_WORKER_E2E). Then the
   # database suites against PostgreSQL 18, migrated with the app's own
   # migrations: a real server, since what they prove (numbering under

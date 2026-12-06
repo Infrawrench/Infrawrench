@@ -90,7 +90,7 @@ Draft state is not kept in step, because GitHub only changes it through another 
 
 ## Commit statuses
 
-Statuses reported here are sent to GitHub on the same commit, under the same name, once the commit is on GitHub. GitHub's statuses and check runs (GitHub Actions jobs among them) are shown here on the commit and its branch page, and are never sent back. When both sides report a status under the same name, the one reported here is kept here.
+Statuses reported here are sent to GitHub on the same commit, under the same name, once the commit is on GitHub. GitHub's statuses and check runs (GitHub Actions jobs among them) are shown here on the commit and its branch page, and are never sent back. A check run GitHub skipped, such as a job whose `if:` was false, shows as skipped, and counts as passed for a required check. A skipped check here is sent to GitHub as a success, since GitHub's statuses have no skipped state. When both sides report a status under the same name, the one reported here is kept here.
 
 ## Infrawrench CI and a linked GitHub repository
 
