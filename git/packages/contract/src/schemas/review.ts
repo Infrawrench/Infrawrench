@@ -16,6 +16,7 @@ import { Diff, DiffStats, StatusState } from "./git";
 import { UserRef } from "./people";
 import { MergeMethod, RepositoryRef } from "./repository";
 import { isCiReviewer } from "../names";
+import { PREVIEW_LIMITS } from "../previews";
 
 const BODY_LIMIT = 262_144;
 const Markdown = Schema.String.check(Schema.isMaxLength(BODY_LIMIT)).annotate({
@@ -444,7 +445,15 @@ export type VersionReviewMark = typeof VersionReviewMark.Type;
 // Traces
 // ---------------------------------------------------------------------------
 
-export const TRACE_KINDS = ["ask", "step", "decision", "evidence", "doubt", "note"] as const;
+export const TRACE_KINDS = [
+  "ask",
+  "step",
+  "decision",
+  "evidence",
+  "doubt",
+  "note",
+  "preview",
+] as const;
 export const TraceKind = Schema.Literals(TRACE_KINDS).annotate({ identifier: "TraceKind" });
 export type TraceKind = typeof TraceKind.Type;
 
@@ -473,6 +482,57 @@ export const TraceEvidence = Schema.Struct({
 }).annotate({ identifier: "TraceEvidence" });
 export type TraceEvidence = typeof TraceEvidence.Type;
 
+export const TRACE_MEDIA_KINDS = ["image", "video", "html"] as const;
+
+/** One thing a `preview` entry shows on the branch page. */
+export const TraceMedia = Schema.Struct({
+  kind: Schema.Literals(TRACE_MEDIA_KINDS).annotate({
+    description:
+      "`image` and `video` are uploaded files. `html` is a document the forge keeps and draws in a sandboxed frame.",
+  }),
+  url: Schema.String.annotate({
+    description:
+      "Its path on this site: `/-/uploads/...` for an image or a video, `/-/previews/...` for a document. For the repository's readers only.",
+  }),
+  alt: Schema.String.annotate({
+    description: "What it shows, for someone who cannot see it.",
+  }),
+  caption: Schema.NullOr(Schema.String).annotate({ description: "A line shown under it." }),
+}).annotate({ identifier: "TraceMedia" });
+export type TraceMedia = typeof TraceMedia.Type;
+
+/** One thing a `preview` entry is to show: a file already uploaded (`url`), or an HTML document (`html`). */
+export const TraceMediaCreate = Schema.Struct({
+  url: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048)).annotate({
+      description:
+        "An image or a video uploaded to this repository: the `url` or `absoluteUrl` its upload answered. Exactly one of `url` and `html`.",
+    }),
+  ),
+  html: Schema.optionalKey(
+    Schema.String.check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(PREVIEW_LIMITS.htmlBytes),
+    ).annotate({
+      description:
+        "A whole HTML document that stands on its own: styles, scripts and images inline (`data:` addresses), since it is shown with no network and an origin of its own. Its scripts run only once a reader asks, so it should look right without them. 1 MB at most.",
+    }),
+  ),
+  alt: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PREVIEW_LIMITS.altLength),
+  ).annotate({
+    description:
+      "What it shows, for someone who cannot see it: the screen, its state and what changed (`The settings page with the new Billing tab selected`), not the file's name.",
+  }),
+  caption: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PREVIEW_LIMITS.captionLength))).annotate({
+      description: "A line shown under it: `Before`, `After`, the viewport, what to look at.",
+    }),
+  ),
+}).annotate({ identifier: "TraceMediaCreate" });
+export type TraceMediaCreate = typeof TraceMediaCreate.Type;
+
 export const TraceEntry = Schema.Struct({
   id: Schema.String,
   kind: TraceKind,
@@ -483,6 +543,10 @@ export const TraceEntry = Schema.Struct({
       "The reader has to see the anchored lines to understand the entry: they are shown beside it. False for an entry that stands on its own.",
   }),
   evidence: Schema.NullOr(TraceEvidence),
+  media: Schema.Array(TraceMedia).annotate({
+    description:
+      "What a `preview` entry shows, in the order it is shown. Empty for every other kind.",
+  }),
   author: Schema.NullOr(UserRef),
   agent: Schema.NullOr(AgentIdentity),
   branch: Schema.String,
@@ -504,6 +568,14 @@ export const TraceEntryCreate = Schema.Struct({
     }),
   ),
   evidence: Schema.optionalKey(Schema.NullOr(TraceEvidence)),
+  media: Schema.optionalKey(
+    Schema.Array(TraceMediaCreate)
+      .check(Schema.isMaxLength(PREVIEW_LIMITS.mediaPerEntry))
+      .annotate({
+        description:
+          "For a `preview` entry, and required there: what the change looks like, shown in a carousel at the top of the branch page. Refused on any other kind.",
+      }),
+  ),
 }).annotate({ identifier: "TraceEntryCreate" });
 export type TraceEntryCreate = typeof TraceEntryCreate.Type;
 
@@ -917,6 +989,10 @@ export const BranchPageState = Schema.Struct({
     done: Schema.Int,
   }).annotate({
     description: "The deployment steps: how many there are and how many are ticked off.",
+  }),
+  previews: Schema.Int.annotate({
+    description:
+      "The images, videos and HTML documents the branch's `preview` trace entries show, those not pushed yet included. 0 when nobody has shown what the change looks like.",
   }),
   findings: FindingsTally,
   checks: Schema.NullOr(StatusState).annotate({ description: "The head's combined status." }),

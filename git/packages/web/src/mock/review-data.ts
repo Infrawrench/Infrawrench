@@ -6,8 +6,8 @@
  * from here (so this file never imports that one).
  *
  * `acme/infra` #12 has three versions (the second a forced push), a trace
- * for each, findings of every severity and state, and instructions that were
- * answered. #14 is written by a T3 Code thread that is still working. #7 was
+ * for each, a preview of the third (`previews-data.ts`), findings of every
+ * severity and state, and instructions that were answered. #14 is written by a T3 Code thread that is still working. #7 was
  * merged six weeks ago: its versions are pruned, and what a reviewer outside
  * the forge found on it is what the merged commit and the files it touched
  * show. `acme/edge-router` #4 has findings from such a reviewer in a
@@ -31,6 +31,7 @@ import { LINT_NOTES, runsOf } from "./ci-data";
 import type { Mutable } from "./define";
 import { accessTo, currentUser, gitOf, type RepositoryRecord } from "./db";
 import type { GitFixture } from "./git";
+import { peeringPreview } from "./previews-data";
 import { hoursAgo, newId, person } from "./settings-data";
 
 export interface StoredVersion {
@@ -114,7 +115,7 @@ function entry(
   version: number | null,
   hours: number,
   body: string,
-  rest: Partial<Pick<TraceEntry, "anchors" | "evidence" | "needsCode">> & {
+  rest: Partial<Pick<TraceEntry, "anchors" | "evidence" | "needsCode" | "media">> & {
     branch: string;
     agent: AgentIdentity;
   },
@@ -131,6 +132,7 @@ function entry(
         (anchor) => anchor.startLine !== undefined && anchor.startLine !== null,
       ),
     evidence: rest.evidence ?? null,
+    media: [...(rest.media ?? [])],
     author: person("jonas"),
     agent: rest.agent,
     branch: rest.branch,
@@ -323,6 +325,10 @@ function seedPeering(fx: GitFixture, repo: RepositoryRecord): ReviewState {
     entry("step", 3, 38.3, "A page on how the routes are laid out, and the diagram redrawn.", {
       ...by,
       anchors: [{ path: "docs/peering.md", startLine: 1, endLine: 9 }],
+    }),
+    entry("preview", 3, 38.25, "The diagram before and after, and the new page as it renders.", {
+      ...by,
+      media: peeringPreview(fx, repo, v1, v3),
     }),
     entry("evidence", 3, 38.2, "The pipeline's format and validate jobs pass on this commit.", {
       ...by,

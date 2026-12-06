@@ -6,6 +6,8 @@
  * The mock has an agent of its own: an instruction sent to a branch that has
  * an agent is delivered a few seconds later and answered by a new version a
  * few seconds after that, so a page that asks again shows the whole loop.
+ * Asked for a preview (the contract's `PREVIEW_REQUEST`), it records one
+ * with that version.
  */
 import type {
   AgentIdentity,
@@ -19,6 +21,7 @@ import type {
   ReviewRun,
   TraceEntry,
 } from "@infrawrench/git-contract";
+import { PREVIEW_REQUEST } from "@infrawrench/git-contract";
 import {
   badRequest,
   conflict,
@@ -54,6 +57,7 @@ import {
   type StoredFinding,
   type StoredVersion,
 } from "../review-data";
+import { previewCount, recordedMedia, requestedPreview } from "../previews-data";
 import { newId } from "../settings-data";
 import { openBlockerCount } from "../blocks-data";
 import {
@@ -171,6 +175,7 @@ function pushVersion(
       exitCode: 0,
       output: "Success! The configuration is valid.",
     },
+    media: [],
     author: who,
     agent,
     branch: page.headRef,
@@ -253,6 +258,7 @@ function advance(repo: RepositoryRecord, thread: ThreadRecord, state: ReviewStat
         anchors: [],
         needsCode: false,
         evidence: null,
+        media: [],
         author: state.agent.connectedBy,
         agent: identityOf(state.agent),
         branch: page.headRef,
@@ -262,6 +268,28 @@ function advance(repo: RepositoryRecord, thread: ThreadRecord, state: ReviewStat
     }
     if (age >= PUSH_MS) {
       drop();
+      // Asked what the change looks like: it shows it, and the push below makes it the new version's.
+      const head = gitOf(repo).branches[page.headRef];
+      const media =
+        instruction?.body === PREVIEW_REQUEST && head !== undefined
+          ? requestedPreview(gitOf(repo), repo, head)
+          : [];
+      if (media.length > 0) {
+        state.traces.push({
+          id: newId("trace"),
+          kind: "preview",
+          body: "What the branch looks like now.",
+          anchors: [],
+          needsCode: false,
+          evidence: null,
+          media,
+          author: state.agent.connectedBy,
+          agent: identityOf(state.agent),
+          branch: page.headRef,
+          version: null,
+          createdAt: now(),
+        });
+      }
       pushVersion(repo, thread, state, instruction, work.note);
     }
   }
@@ -410,6 +438,7 @@ function branchState(
       total: state.deploySteps.length,
       done: state.deploySteps.filter((step) => step.done).length,
     },
+    previews: previewCount(state.traces),
     findings,
     checks,
     reviewRun: state.runs.find((item) => item.version === latest)?.status ?? null,
@@ -601,6 +630,8 @@ export default defineMockHandlers({
               )
             : item.needsCode && (item.anchors ?? []).length > 0,
         evidence: item.evidence ?? null,
+        // Loosely: the server refuses media on any other kind, and a preview without any.
+        media: item.kind === "preview" ? recordedMedia(repo, item.media ?? []) : [],
         author: user,
         agent:
           payload.agent === undefined
@@ -631,12 +662,12 @@ export default defineMockHandlers({
           ? (looseTraces.get(`${repo.id}:${query.branch}`) ?? [])
           : open(params.owner, params.repo, pageKeyOf(repo, thread)).state.traces;
       const wanted = query.version;
-      const shown =
-        wanted === undefined
-          ? all
-          : all.filter((item) =>
-              wanted === "pending" ? item.version === null : item.version === Number(wanted),
-            );
+      const shown = all.filter(
+        (item) =>
+          (query.kind === undefined || item.kind === query.kind) &&
+          (wanted === undefined ||
+            (wanted === "pending" ? item.version === null : item.version === Number(wanted))),
+      );
       return paginate(
         [...shown].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
         { limit: 100, ...query },
@@ -1111,6 +1142,7 @@ export default defineMockHandlers({
             anchors: [],
             needsCode: false,
             evidence: null,
+            media: [],
             author: user,
             agent: identityOf(state.agent),
             branch,

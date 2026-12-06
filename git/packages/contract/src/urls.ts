@@ -18,6 +18,7 @@
  * | `/-/avatar/:namespaceId/:name`                | An organisation's uploaded picture.              |
  * | `POST /:owner/:repo/uploads`                  | Upload an image or a video to attach to text.    |
  * | `/-/uploads/:repositoryId/:name`             | An uploaded image or video, for its repository's readers. |
+ * | `/-/previews/:repositoryId/:name`            | An HTML preview, into a sandboxed frame on a branch page. |
  * | `/-/og/:version[/page path]`                 | A page's link preview image (Open Graph), 1200x630 PNG. |
  * | `/mcp`                                       | The MCP server (Streamable HTTP): what an agent's client is given. |
  * | `/oauth/authorize`, `/token`, `/register`, `/revoke` | The authorization server an MCP client signs in through. |
@@ -247,6 +248,31 @@ export const parseUploadFilePath = (
 } | null => {
   const match = UPLOAD_FILE_ROUTE.exec(pathname);
   return match ? { repositoryId: match[1]!, name: match[2]!, extension: match[3]! } : null;
+};
+
+/**
+ * An HTML document a `preview` trace entry shows (`previews.ts`):
+ * `/-/previews/<repository id>/<name>`, where `name` is 32 random hex digits
+ * and `.html`. By the repository's id, like an upload, and for the
+ * repository's readers only. It is a document somebody else wrote, so it is
+ * never served as a page of this site: only into a frame of one, sandboxed,
+ * with no network (the worker's `previews/store.ts` has the policy), and as
+ * plain text to anything else that asks. `?run=1` is the same document with
+ * its scripts allowed to run.
+ */
+export const HTML_PREVIEW_PATH = "/-/previews";
+
+const HTML_PREVIEW_ROUTE = /^\/-\/previews\/([A-Za-z0-9_-]{1,64})\/([0-9a-f]{32}\.html)$/;
+
+export const htmlPreviewPath = (repositoryId: string, name: string): string =>
+  `${HTML_PREVIEW_PATH}/${segment(repositoryId)}/${segment(name)}`;
+
+/** The repository and the document a preview's path names, or null for any other path. */
+export const parseHtmlPreviewPath = (
+  pathname: string,
+): { readonly repositoryId: string; readonly name: string } | null => {
+  const match = HTML_PREVIEW_ROUTE.exec(pathname);
+  return match ? { repositoryId: match[1]!, name: match[2]! } : null;
 };
 
 /**

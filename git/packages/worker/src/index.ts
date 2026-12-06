@@ -152,6 +152,9 @@ const routes: Routes = {
     (await import("./uploads/mount")).uploadFetch(request, env, ctx, route),
   uploadFile: async (request, env, ctx) =>
     (await import("./uploads/mount")).uploadFileFetch(request, env, ctx),
+  // An HTML preview, into a sandboxed frame on a branch page (`previews/route.ts`).
+  previewFile: async (request, env, ctx) =>
+    (await import("./previews/mount")).previewFileFetch(request, env, ctx),
 
   // Link previews, as a signed-out visitor sees the page: the tags in a page's
   // shell, and the image they name (`og/mount.ts`).

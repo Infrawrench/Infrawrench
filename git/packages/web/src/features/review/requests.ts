@@ -29,6 +29,12 @@ export const versionListQuery = (repo: RepoRef, key: string) =>
 export const tracesQuery = (repo: RepoRef, headRef: string) =>
   optional(queries.traces.list({ params: repo, query: { branch: headRef, limit: 100 } }));
 
+/** The branch's `preview` entries alone, every version's: what the page's carousel shows. */
+export const previewsQuery = (repo: RepoRef, headRef: string) =>
+  optional(
+    queries.traces.list({ params: repo, query: { branch: headRef, kind: "preview", limit: 100 } }),
+  );
+
 export const findingsQuery = (repo: RepoRef, key: string) =>
   optional(queries.findings.list({ params: branchParams(repo, key) }));
 

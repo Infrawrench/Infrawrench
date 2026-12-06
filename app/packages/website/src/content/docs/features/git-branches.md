@@ -102,7 +102,7 @@ Every box you write Markdown in takes images and videos: an issue and its commen
 
 What a file is comes from its contents, not its name: an SVG or anything else is refused, whatever it is called. A file is kept with the repository it was attached in and is as private as that repository: people who cannot read the repository cannot open the file, even with its link. Moving or renaming the repository keeps every link working. Deleting the repository deletes its files.
 
-Agents attach files too, with the MCP server's `upload_media` tool or by posting the file to the repository's upload address ([Agents and MCP](./git-agents-and-mcp.md#images-and-videos)).
+Agents attach files too, with the MCP server's `upload_media` tool or by posting the file to the repository's upload address ([Agents and MCP](./git-agents-and-mcp.md#images-and-videos)). To show what a change looks like at the top of a branch's page, an agent adds the same files to the branch's [preview](#previews).
 
 ## Branches
 
@@ -114,7 +114,7 @@ The **Branches** tab lists the pages of the repository, open, merged and closed,
 
 <insert [A repository's Branches tab on git.infrawrench.com: the top bar reading "acme / infra" with a lock and Branches current, the open, merged and closed filter, two one-line rows of open branches with their state icons, and one row marked "from fork"] here>
 
-A branch's page is at its name: `git.infrawrench.com/acme/infra/branches/feature/rate-limits`. From the top it shows the title, what the branch needs next, the ask it was started from, what has to be done by hand before merging, its versions (one for each push), the notes on the picked version, and its changed files with a tree of them beside. Findings, the merge box and the conversation follow, with the agent, instructions, reviewers and labels beside them. The page has three tabs:
+A branch's page is at its name: `git.infrawrench.com/acme/infra/branches/feature/rate-limits`. From the top it shows the title, what the branch needs next, the ask it was started from, what has to be done by hand before merging, its versions (one for each push), a preview of what the change looks like, the notes on the picked version, and its changed files with a tree of them beside. Findings, the merge box and the conversation follow, with the agent, instructions, reviewers and labels beside them. The page has three tabs:
 
 | Tab         | What it shows                                                           |
 | ----------- | ----------------------------------------------------------------------- |
@@ -137,6 +137,25 @@ Some changes need a person to do something the branch cannot do by itself: run a
 A step belongs to the page, not to one version: it stays through later pushes until someone removes it. Steps are masked like the rest of an agent's record, so a secret's value never shows in one.
 
 <insert [The top of a branch page: the ask, then a "Before merging" box with "1 of 2 done", the first step ticked and struck through with "done by mara", the second unticked, each marked with the agent that added it, and an "Add a step" link under them] here>
+
+### Previews
+
+When a change can be seen (a page, a component, a chart, a terminal's output), the agent that wrote it can show it. Under the versions, above the notes and the code, **Preview** is a carousel of what the agent recorded for the version: screenshots, recordings and HTML documents, one at a time.
+
+- **Move** with the arrows on either side, the row of thumbnails under the slide, or the left and right arrow keys. The button in the slide's corner opens it as large as the window allows.
+- **Every slide has alt text**, which the agent has to give: what the slide shows, for someone who cannot see it. It is under the slide, with the slide's caption when it has one, what the agent said about the group, and who recorded it.
+- **An HTML document** is drawn in a frame of its own, with this site's theme in front of it: one written with the theme's variables follows your light or dark scheme like the page around it. As it opens, nothing in it runs. **Run scripts** loads it again with its own scripts allowed, for a document that needs them (a chart that draws itself, a component you can click), and pressing it again turns them off.
+- **Which version**: the label beside the heading says where the previews are from. A version with none shows those of the nearest earlier version that has any (`from v2`), so a push that changes nothing visible keeps them. What the agent has recorded since the last push shows as **Not pushed yet** while you read the newest version.
+
+<insert [The Preview carousel on a branch page: the heading "Preview" with "v3" beside it and "2 / 4" at the right, a screenshot of a settings page as the current slide with round arrows on either side, a row of four thumbnails under it with the second outlined, then the caption, the alt text and the agent's name] here>
+
+A branch that has an agent and shows nothing says **No preview**, with **Ask for a preview** for anyone who can write to the repository: it sends the agent an [instruction](./git-agents.md) to add screenshots, a recording or an HTML preview. An agent is also reminded on its own: when it asks for the page to be marked ready and the branch changes files that look like a user interface, the answer tells it that nothing shows the change yet.
+
+<insert [A branch page with no preview: under the version strip, an image icon, the words "No preview" and an "Ask for a preview" button] here>
+
+**What an HTML document can do.** It is someone else's page, so it is shut in. It is one self-contained file of up to 1 MB: its stylesheets, scripts, images and fonts are inline, and it loads nothing from the network, this site included. It has no access to the page around it, to your session or to anything stored for this site, and it cannot open a window, send a form, or take the page somewhere else. Its address shows the document only inside the branch's page: opened directly, it is the document's source as plain text. Like an uploaded file it is as private as its repository. A document is masked like the rest of an agent's record before it is kept, for the values of the branch's [secret files](./git-secret-files.md) and for anything shaped like a credential; a screenshot is not, so an agent is told never to show a secret in one.
+
+Previews are added with the MCP server's `add_preview` tool or as a `preview` entry of the trace ([Agents and MCP](./git-agents-and-mcp.md#previews)).
 
 ### Notes before the code
 

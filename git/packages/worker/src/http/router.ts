@@ -18,6 +18,7 @@
  * | `/-/image`                                   | `image-proxy`     |
  * | `/-/avatar/:namespaceId/:name`               | `avatar`          |
  * | `/-/uploads/:repositoryId/:name`             | `upload-file`     |
+ * | `/-/previews/:repositoryId/:name`            | `preview-file`    |
  * | `/-/og/:version[/...]`                       | `og-image`        |
  * | `/-/ci/secret-files[/list]`                  | `ci-secret-files` |
  * | `/-/github/webhook`                          | `github-webhook`  |
@@ -44,6 +45,7 @@ import {
   OG_IMAGE_PATH,
   UPLOADS_SEGMENT,
   UPLOAD_FILE_PATH,
+  HTML_PREVIEW_PATH,
 } from "@infrawrench/git-contract/urls";
 import type { Env } from "../env";
 import { requestIdOf, withSecurityHeaders } from "./security-headers";
@@ -83,6 +85,7 @@ export type Route =
   | { readonly kind: "avatar" }
   | ({ readonly kind: "upload" } & RepoPath)
   | { readonly kind: "upload-file" }
+  | { readonly kind: "preview-file" }
   | { readonly kind: "og-image" }
   | { readonly kind: "ci-secret-files"; readonly action: "read" | "list" }
   | { readonly kind: "github-webhook" }
@@ -126,6 +129,7 @@ export const routeOf = (pathname: string): Route => {
     if (pathname === IMAGE_PROXY_PATH) return { kind: "image-proxy" };
     if (pathname.startsWith(`${AVATAR_PATH}/`)) return { kind: "avatar" };
     if (pathname.startsWith(`${UPLOAD_FILE_PATH}/`)) return { kind: "upload-file" };
+    if (pathname.startsWith(`${HTML_PREVIEW_PATH}/`)) return { kind: "preview-file" };
     if (pathname.startsWith(`${OG_IMAGE_PATH}/`)) return { kind: "og-image" };
     if (pathname === CI_SECRET_FILES_PATH) return { kind: "ci-secret-files", action: "read" };
     if (pathname === `${CI_SECRET_FILES_PATH}/list`) {
@@ -242,6 +246,8 @@ export interface Routes {
   readonly upload?: Handler<Extract<Route, { kind: "upload" }>>;
   /** `/-/uploads/<repository id>/<name>`: an uploaded file, for its repository's readers (`uploads/route.ts`). */
   readonly uploadFile?: Handler<Extract<Route, { kind: "upload-file" }>>;
+  /** `/-/previews/<repository id>/<name>`: an HTML preview, into a sandboxed frame on a branch page (`previews/route.ts`). */
+  readonly previewFile?: Handler<Extract<Route, { kind: "preview-file" }>>;
   /** `/-/og/<version>/...`: a page's link preview image (`og/mount.ts`). */
   readonly ogImage?: Handler<Extract<Route, { kind: "og-image" }>>;
   /** `/-/ci/secret-files[/list]`: a CI run's secret files, for the app (`ci/mount.ts`). */
@@ -344,6 +350,10 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
     case "upload-file":
       return routes.uploadFile
         ? routes.uploadFile(request, env, ctx, route)
+        : Promise.resolve(text("Not Found\n", 404));
+    case "preview-file":
+      return routes.previewFile
+        ? routes.previewFile(request, env, ctx, route)
         : Promise.resolve(text("Not Found\n", 404));
     case "og-image":
       return routes.ogImage

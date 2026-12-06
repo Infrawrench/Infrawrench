@@ -61,6 +61,7 @@ import {
   T3Models,
   T3Thread,
   TraceEntry,
+  TraceKind,
   TraceRecord,
   VersionDiff,
   VersionNumber,
@@ -160,7 +161,7 @@ export class TracesGroup extends HttpApiGroup.make("traces")
       .annotate(OpenApi.Summary, "Record what an agent did")
       .annotate(
         OpenApi.Description,
-        "Entries wait on the branch and belong to the version its next push makes. Secrets in bodies and evidence are masked before anything is stored. Takes a person with `write` access (a session, or a personal token with `repo:write`) or a CI job's token for this repository; anyone else gets a 403. 503 `secret_files_pending` when the branch's secret files, which entries are also masked with, could not be listed in time: nothing was stored, so send the same entries again shortly.",
+        "Entries wait on the branch and belong to the version its next push makes. A `preview` entry carries `media`: images and videos already uploaded to the repository, and HTML documents, which are kept and shown in a sandboxed frame. Secrets in bodies, evidence, alt text and documents are masked before anything is stored. Takes a person with `write` access (a session, or a personal token with `repo:write`) or a CI job's token for this repository; anyone else gets a 403. 503 `secret_files_pending` when the branch's secret files, which entries are also masked with, could not be listed in time: nothing was stored, so send the same entries again shortly.",
       )
       .annotate(SuccessDescription, "The entries as stored"),
     HttpApiEndpoint.get("list", "/", {
@@ -174,6 +175,11 @@ export class TracesGroup extends HttpApiGroup.make("traces")
           Schema.String.check(Schema.isPattern(/^(pending|[1-9][0-9]{0,8})$/)).annotate({
             description:
               "A version's number, or `pending` for what has been recorded since the last push. Every version when omitted.",
+          }),
+        ),
+        kind: Schema.optionalKey(
+          TraceKind.annotate({
+            description: "Only entries of this kind: `preview` is what the page's carousel reads.",
           }),
         ),
       },

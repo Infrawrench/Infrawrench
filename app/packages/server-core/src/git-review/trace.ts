@@ -13,6 +13,9 @@
  *   printed and should not have to measure it. The head and the tail are
  *   kept (a test run's summary is at the end) with a line in between saying
  *   how much is gone. A command is cut at its end the same way.
+ * - **A preview's pieces** are few ({@link TRACE_LIMITS.mediaPerEntry}), and
+ *   only a `preview` entry carries any: a screenshot beside a step goes in
+ *   the step's Markdown. Their alt text and caption are cut, not refused.
  * - **Entries waiting on a branch** are bounded, and so are the branches a
  *   repository has entries waiting on: a branch need not exist to be written
  *   to, so without the second bound the first bounds nothing.
@@ -26,6 +29,7 @@ import type {
   GitTraceAnchor,
   GitTraceEvidence,
   GitTraceKind,
+  GitTraceMedia,
 } from "../db/schema.js";
 import { maskSecrets } from "./masking.js";
 import { resolveNeedsCode, traceCodeAnchor } from "./needs-code.js";
@@ -38,6 +42,12 @@ export const TRACE_LIMITS = {
   /** Of {@link outputBytes}, how much is the excerpt's start. The rest is its end. */
   outputHeadBytes: 4 * 1024,
   commandBytes: 4 * 1024,
+  /** The images, videos and documents one `preview` entry shows. */
+  mediaPerEntry: 12,
+  /** One piece's alt text, after cutting. */
+  altBytes: 1024,
+  /** One piece's caption, after cutting. */
+  captionBytes: 2 * 1024,
   /** Entries waiting for the next push to one branch. */
   pendingPerBranch: 1000,
   /** Entries waiting on all of a repository's branches together. */
@@ -93,6 +103,11 @@ export interface TraceEntryInput {
   /** Left out, it is resolved from the anchors (`./needs-code.ts`). */
   readonly needsCode?: boolean | undefined;
   readonly evidence?: GitTraceEvidence | null | undefined;
+  /**
+   * What a `preview` entry shows, each piece already resolved to a file the
+   * forge keeps for this repository: whoever writes decides that.
+   */
+  readonly media?: readonly GitTraceMedia[] | undefined;
 }
 
 /** An entry as it is stored. */
@@ -102,9 +117,47 @@ export interface PreparedTraceEntry {
   readonly anchors: GitTraceAnchor[];
   readonly needsCode: boolean;
   readonly evidence: GitTraceEvidence | null;
+  readonly media: GitTraceMedia[];
 }
 
-export type TraceRefusal = { readonly reason: "body_too_large"; readonly index: number };
+export type TraceRefusal = {
+  readonly reason:
+    | "body_too_large"
+    /** A `preview` entry that shows nothing. */
+    | "preview_without_media"
+    /** Media on an entry that is not a `preview`. */
+    | "media_misplaced"
+    | "too_many_media";
+  readonly index: number;
+};
+
+/** The sentence a refusal is answered with. `index` counts from 0. */
+export const traceRefusalMessage = (refusal: TraceRefusal): string => {
+  const entry = `Entry ${refusal.index + 1}`;
+  switch (refusal.reason) {
+    case "body_too_large":
+      return `${entry} is too long: a body is at most ${TRACE_LIMITS.bodyBytes} bytes`;
+    case "preview_without_media":
+      return `${entry} is a \`preview\` with nothing to show: give it \`media\` (an uploaded image or video, or an HTML document)`;
+    case "media_misplaced":
+      return `${entry} carries \`media\` but is not a \`preview\`: only a preview entry shows media in the carousel. Put the upload's Markdown in the body instead`;
+    case "too_many_media":
+      return `${entry} shows more than ${TRACE_LIMITS.mediaPerEntry} pieces: split it into several preview entries`;
+  }
+};
+
+const prepareMedia = (media: GitTraceMedia): GitTraceMedia => {
+  const caption =
+    media.caption == null
+      ? ""
+      : headBytes(maskSecrets(media.caption).trim(), TRACE_LIMITS.captionBytes);
+  return {
+    kind: media.kind,
+    url: media.url,
+    alt: headBytes(maskSecrets(media.alt).trim(), TRACE_LIMITS.altBytes),
+    caption: caption === "" ? null : caption,
+  };
+};
 
 const prepareEvidence = (evidence: GitTraceEvidence): GitTraceEvidence => ({
   // Masked first and cut after: a secret cut in half no longer has its shape.
@@ -132,7 +185,8 @@ const prepareEvidence = (evidence: GitTraceEvidence): GitTraceEvidence => ({
 /**
  * Mask every entry and hold it to its limits. Nothing an entry carries
  * reaches the table without passing {@link maskSecrets}: its body, its
- * command, its output, its link and the paths it points at.
+ * command, its output, its link, the paths it points at, and the alt text
+ * and caption of what a preview shows.
  */
 export const prepareTraceEntries = (
   entries: readonly TraceEntryInput[],
@@ -141,6 +195,12 @@ export const prepareTraceEntries = (
   for (const [index, entry] of entries.entries()) {
     const body = maskSecrets(entry.body);
     if (byteLength(body) > TRACE_LIMITS.bodyBytes) return { reason: "body_too_large", index };
+    const media = entry.media ?? [];
+    if (entry.kind === "preview" && media.length === 0) {
+      return { reason: "preview_without_media", index };
+    }
+    if (entry.kind !== "preview" && media.length > 0) return { reason: "media_misplaced", index };
+    if (media.length > TRACE_LIMITS.mediaPerEntry) return { reason: "too_many_media", index };
     const anchors = (entry.anchors ?? []).map((anchor) => ({
       path: maskSecrets(anchor.path),
       startLine: anchor.startLine ?? null,
@@ -156,6 +216,7 @@ export const prepareTraceEntries = (
       anchors,
       needsCode: resolveNeedsCode(entry.needsCode, traceCodeAnchor(anchors)),
       evidence: entry.evidence == null ? null : prepareEvidence(entry.evidence),
+      media: media.map(prepareMedia),
     });
   }
   return prepared;

@@ -94,6 +94,7 @@ A connection never does more than its user can, and never administers a reposito
 | `report_finding`              | Report a reviewer's findings on a version.                                                                |
 | `start_work`                  | Create a branch and its page, as a draft, from an ask or an open issue (`issue`), before any code exists. |
 | `upload_media`                | Upload an image or a video and get the Markdown that shows it.                                            |
+| `add_preview`                 | Put screenshots, recordings and HTML documents, with alt text, in the carousel on the branch's page.      |
 
 What a person does on a branch's page, each as the user and within what they may do there:
 
