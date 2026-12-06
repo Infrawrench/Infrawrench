@@ -4,8 +4,9 @@
  * through the functions here.
  *
  * Who is signed in is a scenario kept in `sessionStorage`, switched with
- * `?mock=signed-in | signed-out | new-user | solo | new-solo` on any URL
- * (`solo`: in no organisation; `new-solo`: that, and no username yet).
+ * `?mock=signed-in | signed-out | new-user | solo | new-solo | admin` on any URL
+ * (`solo`: in no organisation; `new-solo`: that, and no username yet; `admin`:
+ * signed in as one of the site's operators, who sees Settings > Usernames).
  */
 import {
   httpCloneUrl,
@@ -26,7 +27,7 @@ import { FIXTURE_PEOPLE, fixtureInstance, type FixtureName, type GitFixture } fr
 import { commitTexts, textAt } from "./git-write";
 import { seedSecretFiles } from "./secrets-seed";
 
-export type MockScenario = "signed-in" | "signed-out" | "new-user" | "solo" | "new-solo";
+export type MockScenario = "signed-in" | "signed-out" | "new-user" | "solo" | "new-solo" | "admin";
 
 const SCENARIO_KEY = "git-mock-scenario";
 const SCENARIOS: ReadonlyArray<MockScenario> = [
@@ -35,6 +36,7 @@ const SCENARIOS: ReadonlyArray<MockScenario> = [
   "new-user",
   "solo",
   "new-solo",
+  "admin",
 ];
 
 /** Someone who has not chosen a username yet. */
@@ -155,6 +157,7 @@ export function session(): Session {
       appUrl: APP_URL,
       sshEnabled: true,
       reservedNamesAllowed: false,
+      canReserveUsernames: false,
     };
   }
   const own = namespaces.find((n) => n.userId === user.id && user.username !== null);
@@ -198,7 +201,8 @@ export function session(): Session {
     signInUrl: "/auth/sign-in",
     appUrl: APP_URL,
     sshEnabled: true,
-    reservedNamesAllowed: false,
+    reservedNamesAllowed: scenario === "admin",
+    canReserveUsernames: scenario === "admin",
   };
 }
 

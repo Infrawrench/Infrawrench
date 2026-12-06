@@ -25,6 +25,7 @@ import { Route as SettingsKeysRouteImport } from './routes/settings.keys'
 import { Route as SettingsOrganisationsRouteImport } from './routes/settings.organisations'
 import { Route as SettingsT3RouteImport } from './routes/settings.t3'
 import { Route as SettingsTokensRouteImport } from './routes/settings.tokens'
+import { Route as SettingsUsernamesRouteImport } from './routes/settings.usernames'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
 import { Route as OwnerRepoCryptographyRouteImport } from './routes/$owner/$repo/cryptography'
 import { Route as OwnerRepoSettingsRouteImport } from './routes/$owner/$repo/settings'
@@ -154,6 +155,11 @@ const SettingsT3Route = SettingsT3RouteImport.update({
 const SettingsTokensRoute = SettingsTokensRouteImport.update({
   id: '/tokens',
   path: '/tokens',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsUsernamesRoute = SettingsUsernamesRouteImport.update({
+  id: '/usernames',
+  path: '/usernames',
   getParentRoute: () => SettingsRoute,
 } as any)
 const OwnerRepoIndexRoute = OwnerRepoIndexRouteImport.update({
@@ -437,6 +443,7 @@ export interface FileRoutesByFullPath {
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
   '/settings/tokens': typeof SettingsTokensRoute
+  '/settings/usernames': typeof SettingsUsernamesRoute
   '/$owner/': typeof OwnerIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
@@ -503,6 +510,7 @@ export interface FileRoutesByTo {
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
   '/settings/tokens': typeof SettingsTokensRoute
+  '/settings/usernames': typeof SettingsUsernamesRoute
   '/$owner': typeof OwnerIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
@@ -570,6 +578,7 @@ export interface FileRoutesById {
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
   '/settings/tokens': typeof SettingsTokensRoute
+  '/settings/usernames': typeof SettingsUsernamesRoute
   '/$owner/': typeof OwnerIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
@@ -640,6 +649,7 @@ export interface FileRouteTypes {
     | '/settings/organisations'
     | '/settings/t3'
     | '/settings/tokens'
+    | '/settings/usernames'
     | '/$owner/'
     | '/settings/'
     | '/$owner/$repo/cryptography'
@@ -706,6 +716,7 @@ export interface FileRouteTypes {
     | '/settings/organisations'
     | '/settings/t3'
     | '/settings/tokens'
+    | '/settings/usernames'
     | '/$owner'
     | '/settings'
     | '/$owner/$repo/cryptography'
@@ -772,6 +783,7 @@ export interface FileRouteTypes {
     | '/settings/organisations'
     | '/settings/t3'
     | '/settings/tokens'
+    | '/settings/usernames'
     | '/$owner/'
     | '/settings/'
     | '/$owner/$repo/cryptography'
@@ -951,6 +963,13 @@ declare module '@tanstack/react-router' {
       path: '/tokens'
       fullPath: '/settings/tokens'
       preLoaderRoute: typeof SettingsTokensRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/usernames': {
+      id: '/settings/usernames'
+      path: '/usernames'
+      fullPath: '/settings/usernames'
+      preLoaderRoute: typeof SettingsUsernamesRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/$owner/$repo/': {
@@ -1312,6 +1331,7 @@ interface SettingsRouteChildren {
   SettingsOrganisationsRoute: typeof SettingsOrganisationsRoute
   SettingsT3Route: typeof SettingsT3Route
   SettingsTokensRoute: typeof SettingsTokensRoute
+  SettingsUsernamesRoute: typeof SettingsUsernamesRoute
   SettingsIndexRoute: typeof SettingsIndexRoute
 }
 
@@ -1321,6 +1341,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsOrganisationsRoute: SettingsOrganisationsRoute,
   SettingsT3Route: SettingsT3Route,
   SettingsTokensRoute: SettingsTokensRoute,
+  SettingsUsernamesRoute: SettingsUsernamesRoute,
   SettingsIndexRoute: SettingsIndexRoute,
 }
 

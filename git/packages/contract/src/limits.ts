@@ -25,6 +25,9 @@ export {
   gitUsernamePriceCents as usernamePriceCents,
 } from "@infrawrench/client-core";
 
+/** A username a platform admin keeps back and gives to a person (`groups/usernames.ts`). */
+export { GIT_USERNAME_RESERVATION_NOTE_MAX_LENGTH as USERNAME_RESERVATION_NOTE_MAX_LENGTH } from "@infrawrench/client-core";
+
 /**
  * A workspace set up from here: an Infrawrench organisation on the Pro plan,
  * offered to someone who belongs to none (client-core `git-forge.ts`).

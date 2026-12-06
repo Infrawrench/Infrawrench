@@ -30,6 +30,7 @@ import {
   VersionsGroup,
 } from "./groups/review";
 import { SessionGroup } from "./groups/session";
+import { UsernamesGroup } from "./groups/usernames";
 import { WorkspaceGroup } from "./groups/workspace";
 import {
   AccountGroup,
@@ -76,6 +77,7 @@ export const GIT_API_GROUPS = [
   CiGroup,
   TerraformGroup,
   HostingGroup,
+  UsernamesGroup,
 ] as const;
 
 /** `git.infrawrench.com/api`: every group. */
@@ -116,7 +118,8 @@ export class GitApi extends withApiDefaults(
     .add(StatusesGroup)
     .add(CiGroup)
     .add(TerraformGroup)
-    .add(HostingGroup),
+    .add(HostingGroup)
+    .add(UsernamesGroup),
 ) {}
 
 export class SessionApi extends withApiDefaults(HttpApi.make("git-session").add(SessionGroup)) {}
@@ -169,3 +172,7 @@ export class TerraformApi extends withApiDefaults(
   HttpApi.make("git-terraform").add(TerraformGroup),
 ) {}
 export class HostingApi extends withApiDefaults(HttpApi.make("git-hosting").add(HostingGroup)) {}
+/** For the site's operators: usernames kept back and given to people. */
+export class UsernamesApi extends withApiDefaults(
+  HttpApi.make("git-usernames").add(UsernamesGroup),
+) {}

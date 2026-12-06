@@ -320,6 +320,47 @@ export const gitUsernamePurchases = pgTable(
   }),
 );
 
+/**
+ * A username a platform admin keeps back, and then gives to a person
+ * (`git/username-reservations.ts`). While `appliedAt` is null the name reads
+ * as taken to everyone: nobody claims it, changes to it or pays for it. Giving
+ * it to a person makes it their username at no charge and fills the `applied*`
+ * columns; the row then holds nothing and stays as the record of who was
+ * given which name, by whom. A reservation that is given up is deleted.
+ */
+export const gitUsernameReservations = pgTable(
+  "git_username_reservations",
+  {
+    id: text("id").primaryKey(),
+    /** As the admin spelled it, which is how the person gets it. */
+    slug: text("slug").notNull(),
+    slugLower: text("slug_lower").notNull(),
+    /** Who it is kept for, in the admin's words. Never shown outside the admin page. */
+    note: text("note"),
+    reservedByUserId: text("reserved_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    /** The person it was given to. Null with `appliedAt` set: their account is gone. */
+    appliedToUserId: text("applied_to_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    appliedByUserId: text("applied_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    /** A first username, or a change from the one they had. */
+    appliedKind: text("applied_kind").$type<"claim" | "rename">(),
+    appliedAt: timestamp("applied_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    /** One live reservation per name; a name given out can be reserved again once it is free. */
+    liveIdx: uniqueIndex("git_username_reservations_live_idx")
+      .on(t.slugLower)
+      .where(sql`${t.appliedAt} IS NULL`),
+    appliedIdx: index("git_username_reservations_applied_idx").on(t.appliedAt),
+  }),
+);
+
 export const gitRepositories = pgTable(
   "git_repositories",
   {

@@ -44,6 +44,7 @@ export * from "./schemas/hosting";
 export * from "./schemas/crypto";
 export * from "./groups/session";
 export * from "./groups/namespaces";
+export * from "./groups/usernames";
 export * from "./groups/repositories";
 export * from "./groups/contents";
 export * from "./groups/issues";

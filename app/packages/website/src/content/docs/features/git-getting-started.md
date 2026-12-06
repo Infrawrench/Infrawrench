@@ -25,6 +25,22 @@ You can change your username later under **Settings > Profile**. Addresses of yo
 
 <insert [The Choose a username page on git.infrawrench.com after the first sign-in: the Username field filled in with "Available" under it, the "Run CI and review agents in" menu set to an organisation, and the Continue button] here>
 
+### Usernames given by an operator
+
+The site's operators can keep a username back and give it to someone at no charge, whatever its length. A username that is kept back reads as taken to everyone else, on the **Choose a username** page and everywhere a name is claimed.
+
+When an operator gives you a username it is yours at once: as your first username if you had none, or in place of the one you have. A change of username moves the addresses of your repositories like any other, so update your remotes afterwards.
+
+**Self-hosting:** the operators are the platform admins, the addresses in `INFRAWRENCH_PLATFORM_ADMIN_EMAILS`. Signed in to the forge in a browser, they see **Settings > Usernames**:
+
+1. Type a username and, if you like, who it is kept for, then click **Reserve**. Names that are part of the site's own addresses, such as `settings`, cannot be reserved.
+2. Click **Give to a person** beside the username, find the person by email address, name or current username, and click **Give username**. The dialog says whether it becomes their first username or replaces one, and nothing is charged either way. Nobody is notified, so tell a person who already has a username before you replace it: their old addresses stop working.
+3. Click **Release** to let a username go: anyone can claim it again, at the usual price if it is short.
+
+Usernames that were given stay listed under **Given**, with who received each and who gave it. Reserving and giving work only from a signed-in browser, never with an access token.
+
+<insert [Settings > Usernames on the forge as a platform admin: the Username and "Kept for" fields with the Reserve button, the Reserved usernames table with "Give to a person" and "Release" on each row, and the Given table below it] here>
+
 ### Set up a workspace
 
 CI and review agents run in an Infrawrench organization. If you do not belong to one, the username page offers to create one for you, without leaving git.infrawrench.com:

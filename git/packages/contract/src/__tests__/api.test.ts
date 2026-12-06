@@ -12,6 +12,7 @@ import {
   RepositoryAccess,
   RequiredAccess,
   RequiredOrgPermission,
+  RequiresPlatformAdmin,
   RequiresUser,
   Session,
   T3Models,
@@ -170,6 +171,25 @@ describe("GitApi", () => {
     expect(OPEN.size).toBe(6);
   });
 
+  it("keeps everything under /api/admin for a platform admin", () => {
+    const admin = endpoints.filter((e) => e.path.startsWith("/api/admin/"));
+    expect(admin.map((e) => `${e.group}.${e.name}`).sort()).toEqual([
+      "usernames.give",
+      "usernames.list",
+      "usernames.release",
+      "usernames.reserve",
+      "usernames.searchPeople",
+    ]);
+    for (const e of admin) {
+      expect(Context.get(e.annotations, RequiresPlatformAdmin), `${e.group}.${e.name}`).toBe(true);
+    }
+    // And nothing else claims the gate without sitting there.
+    for (const e of endpoints) {
+      if (!Context.get(e.annotations, RequiresPlatformAdmin)) continue;
+      expect(e.path.startsWith("/api/admin/"), `${e.group}.${e.name}`).toBe(true);
+    }
+  });
+
   it("only documents a handler gate beside an enforced one", () => {
     for (const e of endpoints) {
       if (Context.get(e.annotations, HandlerGate) === undefined) continue;
@@ -279,6 +299,7 @@ describe("plan limits", () => {
       appUrl: "https://app.example.test",
       sshEnabled: true,
       reservedNamesAllowed: false,
+      canReserveUsernames: false,
     });
     expect(session.organizations[0]?.defaultVisibility).toBe("public");
     expect(session.personal?.privateRepositories).toBe(false);

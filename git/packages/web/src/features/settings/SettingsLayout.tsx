@@ -69,6 +69,16 @@ export function SettingsLayout({ children }: { children: ReactNode }) {
                 href: paths.settings("t3"),
                 icon: <Icon name="code" size={13} />,
               },
+              // The site's operators only: usernames kept back and given to people.
+              ...(session.data.canReserveUsernames
+                ? [
+                    {
+                      label: "Usernames",
+                      href: paths.settings("usernames"),
+                      icon: <Icon name="atSign" size={13} />,
+                    },
+                  ]
+                : []),
             ]}
           />
           <a

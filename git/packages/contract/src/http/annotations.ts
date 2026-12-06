@@ -14,6 +14,9 @@
  *   on endpoints with no repository in the path.
  * - {@link RequiredOrgPermission}: an Infrawrench permission in the
  *   organisation named by `:orgId`.
+ * - {@link RequiresPlatformAdmin}: one of the site's own operators
+ *   (`INFRAWRENCH_PLATFORM_ADMIN_EMAILS`), in a signed-in browser. Never a
+ *   token, whatever its scopes.
  * - {@link HandlerGate}: the handler owns the rule because it depends on the
  *   object (a comment's author may edit it; so may `triage`). Documents, does
  *   not enforce.
@@ -47,6 +50,11 @@ export type GitPermission = (typeof GIT_PERMISSIONS)[number];
 export const RequiredOrgPermission = Context.Reference<GitPermission | undefined>(
   "infrawrench/git/RequiredOrgPermission",
   { defaultValue: () => undefined },
+);
+
+export const RequiresPlatformAdmin = Context.Reference<boolean>(
+  "infrawrench/git/RequiresPlatformAdmin",
+  { defaultValue: () => false },
 );
 
 export const HandlerGate = Context.Reference<string | undefined>("infrawrench/git/HandlerGate", {

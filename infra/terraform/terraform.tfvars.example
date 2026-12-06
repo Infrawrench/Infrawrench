@@ -93,6 +93,9 @@ app_env = {
 
   # Optional: comma-separated emails allowed on /api/admin + the /admin page
   # (grant/revoke complimentary orgs). Omit to disable the admin surface.
+  # The forge's Worker reads the same list (git-deploy uploads it): these
+  # people may give an organisation a reserved name, and reserve usernames
+  # and give them to people at no charge (Settings > Usernames there).
   INFRAWRENCH_PLATFORM_ADMIN_EMAILS = "you@example.com"
 
   # Optional: Slack alerts (Settings → Notifications → Add to Slack). From the

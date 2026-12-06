@@ -316,4 +316,11 @@ export const API_ROUTES = {
   hosting: {
     branchDeployments: ["GET", "/api/repos/:owner/:repo/branches/:branch/hosting"],
   },
+  usernames: {
+    list: ["GET", "/api/admin/usernames"],
+    reserve: ["POST", "/api/admin/usernames"],
+    release: ["DELETE", "/api/admin/usernames/:id"],
+    give: ["POST", "/api/admin/usernames/:id/give"],
+    searchPeople: ["GET", "/api/admin/usernames/people"],
+  },
 } as const;

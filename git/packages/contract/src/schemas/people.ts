@@ -211,6 +211,10 @@ export const Session = Schema.Struct({
   reservedNamesAllowed: Schema.Boolean.annotate({
     description: "A platform admin: may give an organisation a reserved name.",
   }),
+  canReserveUsernames: Schema.Boolean.annotate({
+    description:
+      "A platform admin in a signed-in browser: may keep usernames back and give them to people (`usernames`).",
+  }),
   sshEnabled: Schema.Boolean.annotate({
     description: "Whether Git over SSH is offered: SSH clone URLs, SSH keys and deploy keys.",
   }),
@@ -230,6 +234,48 @@ export const UsernameAvailability = Schema.Struct({
   }),
 }).annotate({ identifier: "UsernameAvailability" });
 export type UsernameAvailability = typeof UsernameAvailability.Type;
+
+/**
+ * A person as the usernames admin page names them: by email, since the
+ * person a name is for may have no username yet. Sent to platform admins only.
+ */
+export const UsernamePerson = Schema.Struct({
+  id: Schema.String.annotate({ description: "The Infrawrench user id." }),
+  email: Schema.String,
+  displayName: Schema.NullOr(Schema.String),
+  username: Schema.NullOr(Schema.String).annotate({
+    description: "Their username now. Null while they have none.",
+  }),
+  avatarUrl: Schema.NullOr(Schema.String),
+}).annotate({ identifier: "UsernamePerson" });
+export type UsernamePerson = typeof UsernamePerson.Type;
+
+/** A username a platform admin is keeping back: nobody can claim it, change to it or pay for it. */
+export const UsernameReservation = Schema.Struct({
+  id: Schema.String,
+  username: Schema.String.annotate({ description: "As it will be given: case is kept." }),
+  note: Schema.NullOr(Schema.String).annotate({ description: "Who it is kept for." }),
+  reservedBy: Schema.NullOr(UsernamePerson).annotate({
+    description: "The admin who reserved it. Null when their account is gone.",
+  }),
+  createdAt: Schema.String,
+}).annotate({ identifier: "UsernameReservation" });
+export type UsernameReservation = typeof UsernameReservation.Type;
+
+/** A reserved username that was given to a person: the record of it, which holds nothing. */
+export const GivenUsername = Schema.Struct({
+  ...UsernameReservation.fields,
+  givenTo: Schema.NullOr(UsernamePerson).annotate({
+    description:
+      "The person, as they are now: their username may have changed since. Null when their account is gone.",
+  }),
+  givenBy: Schema.NullOr(UsernamePerson),
+  kind: Schema.Literals(["claim", "rename"]).annotate({
+    description: "`claim`: it was their first username. `rename`: it replaced the one they had.",
+  }),
+  givenAt: Schema.String,
+}).annotate({ identifier: "GivenUsername" });
+export type GivenUsername = typeof GivenUsername.Type;
 
 export const UsernameCheckoutStart = Schema.Struct({
   username: Schema.String,
