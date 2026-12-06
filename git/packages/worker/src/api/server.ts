@@ -53,6 +53,7 @@ import {
 } from "./handlers/settings";
 import { T3Handlers } from "./handlers/t3";
 import { TracesHandlers } from "./handlers/traces";
+import { UsernamesHandlers } from "./handlers/usernames";
 import { ReviewHandlers, VersionsHandlers } from "./handlers/versions";
 import { WorkspaceHandlers } from "./handlers/workspace";
 import { MiddlewareLive } from "./middleware";
@@ -94,6 +95,7 @@ export const HandlersLive = Layer.mergeAll(
   StatusesHandlers,
   CiHandlers,
   TerraformHandlers,
+  UsernamesHandlers,
 );
 
 /** An `/api` path no endpoint routes: the API's own 404, never the SPA's shell. */

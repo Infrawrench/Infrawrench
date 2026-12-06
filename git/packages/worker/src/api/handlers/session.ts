@@ -315,6 +315,7 @@ export const SessionHandlers = HttpApiBuilder.group(GitApi, "session", (handlers
           appUrl: appOrigin(cx.env),
           sshEnabled: sshEnabled(cx.env),
           reservedNamesAllowed: false,
+          canReserveUsernames: false,
         };
         const userId = cx.principal.kind === "user" ? cx.principal.userId : null;
         const user = userId ? await getUser(userId) : null;
@@ -395,6 +396,8 @@ export const SessionHandlers = HttpApiBuilder.group(GitApi, "session", (handlers
           organizations,
           ...base,
           reservedNamesAllowed: isPlatformAdmin(cx.env, user.email),
+          // Never with a token (`RequiresPlatformAdmin`).
+          canReserveUsernames: inBrowser && isPlatformAdmin(cx.env, user.email),
         };
       }),
     )

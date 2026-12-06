@@ -22,8 +22,11 @@ import {
   setScenario,
   setUpMyWorkspace,
 } from "../db";
+import { usernameIsReserved } from "./usernames";
 
+// A name a platform admin keeps back reads as taken, to them too.
 const taken = (username: string): boolean =>
+  usernameIsReserved(username) ||
   namespaces.some(
     (n) => n.slug.toLowerCase() === username.toLowerCase() && n.userId !== currentUser()?.id,
   );

@@ -313,4 +313,11 @@ export const API_ROUTES = {
     restoreStateVersion: ["POST", "/api/repos/:owner/:repo/terraform/workspaces/:workspace/state-versions/:versionId/restore"],
     listResources: ["GET", "/api/repos/:owner/:repo/terraform/workspaces/:workspace/resources"],
   },
+  usernames: {
+    list: ["GET", "/api/admin/usernames"],
+    reserve: ["POST", "/api/admin/usernames"],
+    release: ["DELETE", "/api/admin/usernames/:id"],
+    give: ["POST", "/api/admin/usernames/:id/give"],
+    searchPeople: ["GET", "/api/admin/usernames/people"],
+  },
 } as const;

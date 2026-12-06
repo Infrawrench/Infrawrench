@@ -2,8 +2,9 @@
  * The contract's two gates, enforced before a payload is decoded.
  *
  * - `Authentication`: who is calling. Refuses a credential we do not accept
- *   (401), enforces `RequiresUser` and `RequiredOrgPermission`, holds writes
- *   until a signed-in person has a username, and provides `Caller`.
+ *   (401), enforces `RequiresUser`, `RequiresPlatformAdmin` and
+ *   `RequiredOrgPermission`, holds writes until a signed-in person has a
+ *   username, and provides `Caller`.
  * - `RepositoryAccess`: resolves `:owner/:repo`, answers 404 to anyone who
  *   cannot read it, enforces `RequiredAccess` (against the un-archived level
  *   where the endpoint is `AllowedWhenArchived`), and provides
@@ -22,6 +23,7 @@ import {
   RepositoryAccess,
   RequiredAccess,
   RequiredOrgPermission,
+  RequiresPlatformAdmin,
   RequiresUser,
   accessAtLeast,
   forbidden,
@@ -29,6 +31,7 @@ import {
   unauthorized,
 } from "@infrawrench/git-contract";
 import { hasPermission } from "@infrawrench/server-core/permissions/catalog";
+import { platformAdminInBrowser } from "../auth/platform-admin";
 import { type Principal, toCaller } from "../auth/principal";
 import { repoAccess } from "../auth/repo-access";
 import { getNamespaceForUser } from "../db/namespaces";
@@ -68,8 +71,11 @@ const resolveRepository = async (principal: Principal, owner: string, name: stri
   return { found, decision: await repoAccess.detail(principal, toRepoForAccess(found)) };
 };
 
-/** Groups a signed-in person may call before they have a username. */
-const BEFORE_USERNAME = new Set(["session"]);
+/**
+ * Groups a signed-in person may call before they have a username. `usernames`:
+ * a platform admin's first username may be one they give themselves.
+ */
+const BEFORE_USERNAME = new Set(["session", "usernames"]);
 /** Groups only a session reaches: a token cannot mint or revoke credentials, or read a person's GitHub. */
 const SESSION_ONLY = new Set(["account", "t3", "githubAccount", "githubLink"]);
 /**
@@ -153,6 +159,13 @@ export const AuthenticationLive = Layer.succeed(Authentication)((httpEffect, { e
       return yield* principal.kind === "anonymous"
         ? unauthorized()
         : forbidden("This needs a signed-in person");
+    }
+    // The site's operators, in person: asked of the `users` row, and never of a token.
+    if (
+      Context.get(endpoint.annotations, RequiresPlatformAdmin) &&
+      !(yield* inScope((inv) => platformAdminInBrowser(inv.env, principal)))
+    ) {
+      return yield* forbidden("This is for the site's operators, from a signed-in browser");
     }
     if (SESSION_ONLY.has(group.identifier) && !(isPerson && principal.via === "session")) {
       return yield* principal.kind === "anonymous"

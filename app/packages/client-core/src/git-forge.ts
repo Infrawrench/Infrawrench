@@ -191,6 +191,12 @@ export const GIT_USERNAME_CHECKOUT_PARAM = "checkout";
 export const GIT_SHORT_USERNAME_PAYMENT_REQUIRED = `Usernames of ${GIT_SHORT_USERNAME_MAX_LENGTH} characters or fewer cost ${GIT_SHORT_USERNAME_PRICE_LABEL}, paid once`;
 
 /**
+ * How long the note on a reserved username may be: who a platform admin is
+ * keeping the name for (server-core `git/username-reservations.ts`).
+ */
+export const GIT_USERNAME_RESERVATION_NOTE_MAX_LENGTH = 200;
+
+/**
  * What a person pays to take `username`, in cents, or null when it is free.
  * `current` is the username they hold: keeping it, or changing only its
  * case, is never paid for again.

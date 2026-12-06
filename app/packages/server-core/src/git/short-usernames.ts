@@ -29,10 +29,15 @@
  * Organisations never pay: nothing here is called for their names, except
  * {@link gitUsernameHeld}, which keeps one from taking a name mid-payment.
  *
+ * A name a platform admin has reserved (`username-reservations.ts`) is not
+ * for sale either: {@link gitUsernameReserved} is asked wherever a name is
+ * held, claimed or paid for here, and a payment that settles for one is
+ * `refund_due` like any other name that was gone.
+ *
  * Postgres only, and imported by the forge's Worker: nothing here may reach
  * plugin code, a socket driver or Stripe.
  */
-import { and, desc, eq, gt, lte, ne, or } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, lte, ne, or } from "drizzle-orm";
 import { GIT_USERNAME_HOLD_MINUTES } from "@infrawrench/client-core";
 
 import { db } from "../db/client.js";
@@ -41,6 +46,7 @@ import {
   gitNamespaces,
   gitUsernameHolds,
   gitUsernamePurchases,
+  gitUsernameReservations,
   gitUsers,
   type GitUsernamePurchaseStatus,
 } from "../db/schema.js";
@@ -61,9 +67,30 @@ function isUniqueViolation(error: unknown): boolean {
 }
 
 /**
+ * Whether a platform admin is keeping `slug` back (`username-reservations.ts`):
+ * a reservation that has not been given to anyone yet. Such a name is nobody's
+ * to claim, change to or pay for, an organisation's included.
+ */
+export async function gitUsernameReserved(slug: string, executor: Tx | typeof db = db) {
+  const [row] = await executor
+    .select({ id: gitUsernameReservations.id })
+    .from(gitUsernameReservations)
+    .where(
+      and(
+        eq(gitUsernameReservations.slugLower, slug.toLowerCase()),
+        isNull(gitUsernameReservations.appliedAt),
+      ),
+    )
+    .limit(1);
+  return row !== undefined;
+}
+
+/**
  * A person's first username: the namespace row, and `onboardedAt` on their
- * `git_users` row. Null when the slug is taken or the person already has a
- * namespace: the unique indexes decide, and nothing is written.
+ * `git_users` row. Null when the slug is taken, reserved, or the person
+ * already has a namespace: the unique indexes decide those, and nothing is
+ * written. Giving a reserved name to its person marks the reservation given
+ * first, in the same transaction, so it is no longer reserved by here.
  */
 export async function insertGitUserNamespace(
   tx: Tx,
@@ -73,6 +100,7 @@ export async function insertGitUserNamespace(
     readonly displayName?: string | null;
   },
 ): Promise<NamespaceRow | null> {
+  if (await gitUsernameReserved(input.slug, tx)) return null;
   const [row] = await tx
     .insert(gitNamespaces)
     .values({
@@ -99,9 +127,9 @@ export async function insertGitUserNamespace(
 }
 
 /**
- * Whether someone is paying for `slug` right now: a live hold, other than
- * `exceptUserId`'s own. A held name reads as taken to everyone else,
- * organisations included.
+ * Whether `slug` is kept from the caller: someone is paying for it right now
+ * (a live hold, other than `exceptUserId`'s own), or a platform admin has
+ * reserved it. Such a name reads as taken, to organisations too.
  */
 export async function gitUsernameHeld(
   slug: string,
@@ -119,7 +147,7 @@ export async function gitUsernameHeld(
       ),
     )
     .limit(1);
-  return row !== undefined;
+  return row !== undefined || (await gitUsernameReserved(slug));
 }
 
 /** The person's hold, while it lasts. */
@@ -157,7 +185,7 @@ export async function gitUsernameHoldFor(
 
 export type HoldGitUsernameResult =
   | { readonly ok: true; readonly hold: GitUsernameHoldRow }
-  /** Someone has the name, or is paying for it. */
+  /** Someone has the name or is paying for it, or it is reserved. */
   | { readonly ok: false; readonly reason: "taken" };
 
 /**
@@ -191,6 +219,7 @@ export async function holdGitUsername(input: {
         .where(eq(gitNamespaces.slugLower, slugLower))
         .limit(1);
       if (taken) return { ok: false, reason: "taken" };
+      if (await gitUsernameReserved(input.slug, tx)) return { ok: false, reason: "taken" };
       const [hold] = await tx
         .insert(gitUsernameHolds)
         .values({
@@ -267,9 +296,9 @@ export interface GitUsernamePurchaseOutcome {
  * Idempotent by Checkout session: the purchase row is inserted first, inside
  * the transaction that claims, and a second call for the same session finds
  * it and reports what the first one did. When the name cannot be given (it
- * was claimed meanwhile, someone else is paying for it, the person already
- * has it, or their account is gone) the row says `refund_due` and nothing
- * else is written.
+ * was claimed or reserved meanwhile, someone else is paying for it, the
+ * person already has it, or their account is gone) the row says `refund_due`
+ * and nothing else is written.
  */
 export async function completeGitUsernamePurchase(
   payment: GitUsernamePayment,
@@ -338,6 +367,8 @@ export async function completeGitUsernamePurchase(
       )
       .limit(1);
     if (heldByAnother) return refundDue;
+    // Reserved since they went to pay: not theirs, and not a rename's either.
+    if (await gitUsernameReserved(payment.slug, tx)) return refundDue;
 
     let namespace: NamespaceRow | null = null;
     if (current) {

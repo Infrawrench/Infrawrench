@@ -74,6 +74,7 @@ const session: Session = {
   appUrl: "https://app.example.test",
   sshEnabled: true,
   reservedNamesAllowed: false,
+  canReserveUsernames: false,
 };
 
 describe("ownersOf", () => {

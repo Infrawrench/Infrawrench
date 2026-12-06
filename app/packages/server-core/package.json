@@ -424,6 +424,7 @@
     "./git/quota": "./src/git/quota.ts",
     "./git/ready-when-checks-pass": "./src/git/ready-when-checks-pass.ts",
     "./git/short-usernames": "./src/git/short-usernames.ts",
+    "./git/username-reservations": "./src/git/username-reservations.ts",
     "./git/workspace": "./src/git/workspace.ts",
     "./git/workspace-checkout": "./src/git/workspace-checkout.ts",
     "./billing/ai-pricing": "./src/billing/ai-pricing.ts",
