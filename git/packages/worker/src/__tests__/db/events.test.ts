@@ -7,7 +7,8 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitPullRequests, gitTerraformRuns } from "@infrawrench/server-core/db/schema";
 import { db } from "../../db/client";
-import type { GitPushEvent } from "../../env";
+import { getAgentLink, setAgentLink } from "../../db/review";
+import type { GitJobMessage, GitPushEvent } from "../../env";
 import { announcePullRequest, announcePush } from "../../events/ci";
 import { handlePush } from "../../events/consumer";
 import { type Person, type World, configured, makeWorld, pagePath } from "./world";
@@ -212,6 +213,49 @@ describe.skipIf(!configured)("the push consumer, against a real Postgres", () =>
     await push("main", { by: alice });
     expect((await pageOf(moving.key)).state).toBe("merged");
     expect(world.storage.repository(id).branches.get("moving")).toBe(ahead);
+  });
+
+  it("owes a landed page's T3 Code thread a settle, once, and nothing for a page without one", async () => {
+    const withAgent = await page("agent-landed");
+    const without = await page("no-agent-landed");
+    const pullIdOf = async (branch: string) =>
+      (
+        await db
+          .select({ issueId: gitPullRequests.issueId })
+          .from(gitPullRequests)
+          .where(and(eq(gitPullRequests.repositoryId, id), eq(gitPullRequests.headRef, branch)))
+      )[0]!.issueId;
+    const pullRequestId = await pullIdOf("agent-landed");
+    await setAgentLink({
+      pullRequestId,
+      repositoryId: id,
+      kind: "t3",
+      displayName: "T3 Code",
+      externalRefs: { threadId: "t-landed" },
+      t3EnvironmentId: null,
+      connectedByUserId: null,
+    });
+    const sent: GitJobMessage[] = [];
+    (world.env as { JOBS?: unknown }).JOBS = {
+      send: async (message: GitJobMessage) => void sent.push(message),
+    };
+    try {
+      world.storage.landings.set(withAgent.newOid, "applied");
+      world.storage.landings.set(without.newOid, "applied");
+      await push("main", { by: alice });
+    } finally {
+      delete (world.env as { JOBS?: unknown }).JOBS;
+    }
+    expect((await pageOf(withAgent.key)).state).toBe("merged");
+    expect((await pageOf(without.key)).state).toBe("merged");
+    // Delivered twice, owed once: the second delivery finds the page merged already.
+    expect(sent.filter((message) => message.type === "t3-settle")).toEqual([
+      { type: "t3-settle", pullRequestId },
+    ]);
+    expect((await getAgentLink(pullRequestId))!.externalRefs).toMatchObject({
+      threadId: "t-landed",
+      settlePending: expect.any(String),
+    });
   });
 
   it("merges a page left open after its branch went, at the next push to main", async () => {

@@ -1443,6 +1443,8 @@ export interface components {
             total_count: number;
         };
         User: {
+            /** @default false */
+            app_review_account?: boolean;
             backup_code_enabled: boolean;
             banned: boolean;
             /** @default false */
@@ -3471,6 +3473,7 @@ export interface operations {
                 email_address_query?: string;
                 ending_before?: string;
                 external_id?: string[];
+                include_directory_data?: boolean;
                 last_active_at_after?: number;
                 last_active_at_before?: number;
                 /** @deprecated */
@@ -3515,6 +3518,7 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    app_review_account?: boolean | null;
                     backup_codes?: string[];
                     banned?: boolean | null;
                     bypass_client_trust?: boolean | null;
@@ -3562,7 +3566,9 @@ export interface operations {
     };
     GetUser: {
         parameters: {
-            query?: never;
+            query?: {
+                include_directory_data?: boolean;
+            };
             header?: never;
             path: {
                 user_id: string;
@@ -3600,6 +3606,7 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    app_review_account?: boolean | null;
                     backup_codes?: string[];
                     bypass_client_trust?: boolean | null;
                     create_organization_enabled?: boolean | null;

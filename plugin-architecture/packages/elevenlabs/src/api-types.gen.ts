@@ -1738,6 +1738,8 @@ export interface components {
             events?: components["schemas"]["WebhookEventType"][];
             /** @default false */
             exclude_transcript?: boolean;
+            /** @default true */
+            include_envelope?: boolean;
             post_call_webhook_id?: string | null;
             /** @deprecated */
             send_audio?: boolean | null;
@@ -5595,8 +5597,8 @@ export interface components {
          * @enum {string}
          */
         WhatsAppAccountType: "cloud_api" | "coexistence";
-        "WidgetConfig-Input": Shared_5ec3a305;
-        "WidgetConfig-Output": Shared_5ec3a305;
+        "WidgetConfig-Input": Shared_706792d1;
+        "WidgetConfig-Output": Shared_706792d1;
         WidgetEndFeedbackConfig: {
             /** @default rating */
             type?: components["schemas"]["WidgetEndFeedbackType"];
@@ -5634,6 +5636,11 @@ export interface components {
          * @enum {string}
          */
         WidgetPlacement: "top-left" | "top" | "top-right" | "bottom-left" | "bottom" | "bottom-right";
+        /**
+         * @default never
+         * @enum {string}
+         */
+        WidgetStartCollapsed: "never" | "mobile" | "always";
         WidgetStyles: {
             accent?: string | null;
             accent_active?: string | null;
@@ -6968,7 +6975,22 @@ type Shared_5cd54ba1 = {
     update_state?: components["schemas"]["SystemToolConfig-Input"] | null;
     voicemail_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
 };
-type Shared_5ec3a305 = {
+type Shared_6276b3c9 = {
+    /** @default e5_mistral_7b_instruct */
+    embedding_model?: components["schemas"]["EmbeddingModelEnum"];
+    /** @default false */
+    enabled?: boolean;
+    knowledge_base_tool_info?: components["schemas"]["KnowledgeBaseToolInfo"] | null;
+    /** @default 50000 */
+    max_documents_length?: number;
+    /** @default 20 */
+    max_retrieved_rag_chunks_count?: number;
+    /** @default 0.6 */
+    max_vector_distance?: number;
+    num_candidates?: number | null;
+    query_rewrite_prompt_override?: string | null;
+};
+type Shared_706792d1 = {
     action_text?: string | null;
     /** @default false */
     always_expanded?: boolean;
@@ -7036,6 +7058,8 @@ type Shared_5ec3a305 = {
     show_resize_button?: boolean;
     speaking_text?: string | null;
     start_call_text?: string | null;
+    /** @default never */
+    start_collapsed?: components["schemas"]["WidgetStartCollapsed"];
     /** @default true */
     strip_audio_tags?: boolean;
     styles?: components["schemas"]["WidgetStyles"];
@@ -7056,21 +7080,6 @@ type Shared_5ec3a305 = {
     transcript_speech_sync_enabled?: boolean;
     /** @default full */
     variant?: components["schemas"]["EmbedVariant"];
-};
-type Shared_6276b3c9 = {
-    /** @default e5_mistral_7b_instruct */
-    embedding_model?: components["schemas"]["EmbeddingModelEnum"];
-    /** @default false */
-    enabled?: boolean;
-    knowledge_base_tool_info?: components["schemas"]["KnowledgeBaseToolInfo"] | null;
-    /** @default 50000 */
-    max_documents_length?: number;
-    /** @default 20 */
-    max_retrieved_rag_chunks_count?: number;
-    /** @default 0.6 */
-    max_vector_distance?: number;
-    num_candidates?: number | null;
-    query_rewrite_prompt_override?: string | null;
 };
 type Shared_80e4f007 = {
     background_sound?: components["schemas"]["BackgroundSoundConfig"];

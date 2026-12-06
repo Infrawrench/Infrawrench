@@ -4959,7 +4959,7 @@ export interface components {
             database_name: string;
         };
         database_cluster: {
-            autoscale?: components["schemas"]["database_autoscale_params"];
+            readonly autoscale?: components["schemas"]["database_autoscale_params"];
             connection?: components["schemas"]["database_connection"] & unknown;
             /** Format: date-time */
             readonly created_at?: string;
@@ -4985,6 +4985,7 @@ export interface components {
             standby_private_connection?: components["schemas"]["database_connection"] & unknown;
             /** @enum {string} */
             readonly status?: "creating" | "online" | "resizing" | "migrating" | "forking";
+            storage_autoscale?: components["schemas"]["database_storage_autoscale_params"];
             storage_size_mib?: number;
             tags?: string[] | null;
             ui_connection?: components["schemas"]["opensearch_connection"] & unknown;

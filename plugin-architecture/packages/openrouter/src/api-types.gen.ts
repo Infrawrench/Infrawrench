@@ -484,16 +484,16 @@ export interface components {
         };
         DefaultParameters: {
             /** Format: double */
-            frequency_penalty?: ((number | null) | null) | null;
+            frequency_penalty?: number | null;
             /** Format: double */
-            presence_penalty?: ((number | null) | null) | null;
+            presence_penalty?: number | null;
             /** Format: double */
-            repetition_penalty?: ((number | null) | null) | null;
+            repetition_penalty?: number | null;
             /** Format: double */
-            temperature?: ((number | null) | null) | null;
+            temperature?: number | null;
             top_k?: number | null;
             /** Format: double */
-            top_p?: ((number | null) | null) | null;
+            top_p?: number | null;
         } | null;
         DeleteBYOKKeyResponse: {
             /** @constant */
@@ -805,7 +805,6 @@ export interface components {
             p99: number;
         } | null;
         PerfLast30mByWorkload: {
-            "3d_generation"?: components["schemas"]["ThreeDGeneration"];
             decisions?: components["schemas"]["Decisions"];
             embeddings?: components["schemas"]["Embeddings"];
             extractions?: components["schemas"]["Extractions"];
@@ -1483,14 +1482,14 @@ export interface components {
             /** @enum {string} */
             output_delivery?: "stream" | "url";
             provider?: provider_7faeb1ba;
-            /**
-             * @default pcm
-             * @enum {string}
-             */
+            /** @enum {string} */
             response_format?: "mp3" | "pcm" | "wav";
+            separate_tracks?: boolean;
             session_id?: string;
             /** Format: double */
             speed?: number;
+            /** @enum {string} */
+            stream_format?: "audio" | "sse";
             timestamp_granularities?: ("word" | "character")[];
             trace?: components["schemas"]["TraceConfig"];
             user?: string;
@@ -1605,11 +1604,6 @@ export interface components {
             request_count: number | null;
             throughput: components["schemas"]["PercentileStats"] & unknown;
         };
-        ThreeDGeneration: {
-            latency: components["schemas"]["PercentileStats"] & unknown;
-            request_count: number | null;
-            throughput: components["schemas"]["PercentileStats"] & unknown;
-        };
         ToolChoiceSupport: {
             auto: boolean;
             function: boolean;
@@ -1631,9 +1625,9 @@ export interface components {
             } | null;
         };
         TopProviderInfo: {
-            context_length?: ((number | null) | null) | null;
+            context_length?: number | null;
             is_moderated: boolean;
-            max_completion_tokens?: ((number | null) | null) | null;
+            max_completion_tokens?: number | null;
         };
         TraceConfig: {
             generation_name?: string;
@@ -1845,6 +1839,7 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    api_key_tag_key?: string;
                     classifier_dimensions?: {
                         /** Format: uuid */
                         classifier_id: string;
@@ -2200,6 +2195,7 @@ export interface operations {
                 include_disabled?: boolean;
                 include_expired?: boolean;
                 offset?: number | null;
+                tag?: string;
                 workspace_id?: string;
             };
             header?: {
@@ -2218,7 +2214,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        data: Shared_4c6c657c[];
+                        data: Shared_6546139b[];
                     };
                 };
             };
@@ -2233,7 +2229,6 @@ export interface operations {
                     /** Format: date-time */
                     expires_at?: string | null;
                     external?: {
-                        api_key?: string;
                         user: string;
                     };
                     include_byok_in_limit?: boolean;
@@ -2241,6 +2236,10 @@ export interface operations {
                     limit?: number | null;
                     limit_reset?: string | null;
                     name: string;
+                    tags?: {
+                        key: string;
+                        value?: string | null;
+                    }[];
                     /** Format: uuid */
                     workspace_id?: string;
                 };
@@ -2253,7 +2252,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        data: Shared_4c6c657c;
+                        data: Shared_6546139b;
                         key: string;
                     };
                 };
@@ -2263,7 +2262,7 @@ export interface operations {
     getKey: {
         parameters: parameters_6fad7972;
         requestBody?: never;
-        responses: responses_476b8fc6;
+        responses: responses_cfdd2157;
     };
     deleteKeys: {
         parameters: parameters_6fad7972;
@@ -2293,12 +2292,16 @@ export interface operations {
                     limit?: number | null;
                     limit_reset?: string | null;
                     name?: string;
+                    tags?: {
+                        key: string;
+                        value?: string | null;
+                    }[];
                     /** Format: uuid */
                     workspace_id?: string;
                 };
             };
         };
-        responses: responses_476b8fc6;
+        responses: responses_cfdd2157;
     };
     getModels: {
         parameters: {
@@ -2699,19 +2702,19 @@ type provider_7faeb1ba = {
     order?: (components["schemas"]["ProviderName"] | string)[] | null;
     zdr?: boolean | null;
 };
-type responses_476b8fc6 = {
+type responses_cfdd2157 = {
     200: {
         headers: {
             [name: string]: unknown;
         };
         content: {
             "application/json": {
-                data: Shared_4c6c657c;
+                data: Shared_6546139b;
             };
         };
     };
 };
-type Shared_4c6c657c = {
+type Shared_6546139b = {
     /** Format: double */
     byok_usage: number;
     /** Format: double */
@@ -2737,6 +2740,10 @@ type Shared_4c6c657c = {
     limit_remaining: number | null;
     limit_reset: string | null;
     name: string;
+    tags: {
+        key: string;
+        value: string | null;
+    }[];
     updated_at: string | null;
     /** Format: double */
     usage: number;

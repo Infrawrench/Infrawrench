@@ -2,8 +2,8 @@
  * The jobs queue (`infrawrench-git-jobs`): work that talks to another host
  * and can take minutes. A push mirror's run (`mirror/job.ts`), a linked
  * GitHub repository's run (`github/job.ts`), a step of an issue import
- * (`import/job.ts`) and a T3 Code thread's launch
- * (`t3/launch-job.ts`).
+ * (`import/job.ts`), a T3 Code thread's launch (`t3/launch-job.ts`) and the
+ * settling of a merged page's thread (`t3/settle-job.ts`).
  *
  * **A queue of its own** for the reason the review queue is one: a mirror's
  * first run pushes a whole history, and in the push queue's consumer it
@@ -38,6 +38,9 @@ export const runJob = async (env: Env, message: GitJobMessage): Promise<JobOutco
   if (message.type === "t3-launch") {
     return (await import("../t3/launch-job")).runT3LaunchJob(env, message.pullRequestId);
   }
+  if (message.type === "t3-settle") {
+    return (await import("../t3/settle-job")).runT3SettleJob(env, message.pullRequestId);
+  }
   return (await import("../import/job")).runIssueImportJob(env, message.importId);
 };
 
@@ -49,7 +52,9 @@ const nameOf = (message: GitJobMessage): string =>
       ? `GitHub link ${message.linkId}`
       : message.type === "t3-launch"
         ? `T3 Code launch for ${message.pullRequestId}`
-        : `issue import ${message.importId}`;
+        : message.type === "t3-settle"
+          ? `T3 Code settle for ${message.pullRequestId}`
+          : `issue import ${message.importId}`;
 
 /**
  * Send a job. False where the queue is not bound (tests, a Worker deployed
