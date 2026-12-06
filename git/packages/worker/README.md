@@ -8,7 +8,7 @@ pnpm --filter @infrawrench/git-worker typecheck
 pnpm --filter @infrawrench/git-worker test              # needs git; GIT_WORKER_E2E=1 adds the workerd suites (needs ssh)
 DATABASE_URL=postgres://... pnpm --filter @infrawrench/git-worker test:db   # a migrated scratch Postgres
 pnpm --filter @infrawrench/git-worker bundle            # what a deploy would upload, uploading nothing
-pnpm --filter @infrawrench/git-worker check:startup     # the bundle's start-up profile
+pnpm --filter @infrawrench/git-worker check:startup     # what an isolate does before its first request
 ```
 
 Deploys are `.github/workflows/git-deploy.yml`, on pushes to `main` that touch the forge or what it bundles. Infrawrench CI runs the tests (`.infrawrench/ci/git.yml`). Provisioning is `infra/README.md` ("git.infrawrench.com") and `infra/git/setup.mjs`.
@@ -49,7 +49,7 @@ Two settings there are about what the site exposes, and a test holds both: `prev
 | `WORKOS_API_HOSTNAME` | `auth-api.infrawrench.com`    | WorkOS's API host (the app's custom Authentication API domain). With a port it is reached over plain HTTP, which is how local development points at the emulator.  | `api.workos.com`, which a custom domain stops serving. |
 | `GIT_BASE_URL`        | unset                         | Read by server-core's CI: where runners clone a repository here from, and what a run's commit links open. Set it only for a forge on another host.                 | `https://git.infrawrench.com`.                         |
 
-`define` in `wrangler.jsonc` is not configuration but part of the build: `globalThis.__INFRAWRENCH_EDGE_PLUGINS__` says the bundle has no plugin code, which is what lets server-core drop the code that would need it (below).
+The build's `define` (`scripts/build.mjs`) is not configuration but part of the build: `globalThis.__INFRAWRENCH_EDGE_PLUGINS__` says the bundle has no plugin code, which is what lets server-core drop the code that would need it (below).
 
 ## Secrets
 
@@ -88,4 +88,4 @@ The six required ones are the whole of a working forge; of the optional ones thr
 
 What keeps it out is one line of server-core (`ci/runs.ts` `lendingCode`): with `__INFRAWRENCH_EDGE_PLUGINS__` defined, a run that lends something (a connection, an SSH key, an `env-file:`) is left for the app's gateway to send, as it is on the app's own edge Worker, and the code that lends is not bundled. Every other run is sent from here.
 
-`pnpm --filter @infrawrench/git-worker check:startup` profiles start-up (80 to 160 ms locally, on a busy machine). The server code is imported on first use (`src/index.ts`), so keep new imports there dynamic.
+Since December 2026 the upload is not one file. `scripts/build.mjs` (wrangler.jsonc's `build.command`, run by every deploy, `wrangler dev` and `check:startup`) writes the Worker as about 180 ES modules into `dist/`, which wrangler uploads as they are; 7.6 MB of JavaScript, 3.9 MB gzipped with the WebAssembly and fonts. workerd compiles a module when it is first imported, so an isolate compiles the entry and the few modules it imports (52 kB) before its first request, and each request's code (the API, the Git transports, a Durable Object's storage) the first time a request needs it. `pnpm --filter @infrawrench/git-worker check:startup` profiles that start-up: about 7 ms locally, from 145 ms when every isolate compiled the whole 8.4 MB bundle and evaluated the Durable Objects' code and the API's contract. `import-graph.test.ts` holds it under 64 kB. Keep new imports in `src/index.ts` dynamic, and a new Durable Object a stand-in (`src/durable-objects.ts`); `NOTES.md` ("Start-up") has the rest.

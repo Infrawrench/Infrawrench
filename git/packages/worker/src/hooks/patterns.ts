@@ -10,7 +10,7 @@
  * have it (`src/*.{ts,tsx}`); braces do not nest.
  */
 import { wildmatchRegExp } from "@infrawrench/git-ops";
-import { HOOK_LIMITS } from "@infrawrench/git-contract";
+import { HOOK_LIMITS } from "@infrawrench/git-contract/schemas/hooks";
 
 /** Most alternatives one pattern's braces may expand to. */
 const MAX_ALTERNATIVES = 64;

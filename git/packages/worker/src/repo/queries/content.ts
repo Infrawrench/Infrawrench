@@ -8,7 +8,7 @@ import type {
   TreeLastCommits,
   TreeListing,
 } from "@infrawrench/git-contract";
-import { countedLanguageOf, isCountedDirectory } from "@infrawrench/git-contract";
+import { countedLanguageOf, isCountedDirectory } from "@infrawrench/git-contract/languages";
 import {
   GitError,
   type ObjectId,

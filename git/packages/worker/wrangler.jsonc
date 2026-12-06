@@ -2,7 +2,27 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "infrawrench-git",
-  "main": "src/index.ts",
+  // What is uploaded is `dist/`, as `scripts/build.mjs` writes it: the Worker
+  // as many ES modules, so an isolate compiles only the ones it runs (the
+  // script's header has why). wrangler runs the build before every deploy,
+  // `wrangler dev` and `check startup`, and uploads its output as it is.
+  "main": "dist/index.js",
+  "no_bundle": true,
+  "find_additional_modules": true,
+  "base_dir": "dist",
+  "build": {
+    "command": "node scripts/build.mjs",
+    "watch_dir": [
+      "src",
+      "../contract/src",
+      "../core/src",
+      "../ops/src",
+      "../protocol/src",
+      "../ssh/src",
+      "../terraform/src",
+      "../../../app/packages/server-core/src",
+    ],
+  },
   "compatibility_date": "2026-11-20",
   // `nodejs_compat` also fills `process.env` from the bindings below, which
   // is how server-core reads `ENCRYPTION_MASTER_KEY`.
@@ -28,20 +48,6 @@
   // never reach the Worker (`assets` below).
   "placement": { "region": "aws:us-east-2" },
 
-  // Bundle-time constants. `__INFRAWRENCH_EDGE_PLUGINS__` says this bundle
-  // carries no plugin code: server-core's CI dispatcher, which the queue
-  // consumer calls, then leaves a run that lends something to the app's
-  // gateway and drops the code that lends (`server-core/src/ci/runs.ts`
-  // `lendingCode`). With it nothing here reaches the plugin loader or a
-  // library that cannot run in a Worker, so there is no `alias` map to keep
-  // in step with server-core/edge/gateway-only-modules.json;
-  // `src/__tests__/import-graph.test.ts` bundles the Worker and fails when
-  // that stops being true.
-  "define": {
-    "process.env.NODE_ENV": "\"production\"",
-    "globalThis.__INFRAWRENCH_EDGE_PLUGINS__": "true",
-  },
-
   // The built UI. The Worker runs first for every request but the UI's own
   // files, so `/api`, the sign-in routes and the Git paths never fall
   // through to a file, and every page gets the security headers
@@ -51,10 +57,13 @@
   // each script went there and back. Their headers come from the `_headers`
   // file the UI's build copies in (`git/packages/web/public/_headers`). A
   // path with no file is the SPA's: `index.html`.
-  // The link preview renderer's fonts (`src/og/assets.ts`): bytes, as
-  // modules of the upload. A `.wasm` file is already a compiled module by
-  // wrangler's own rule.
-  "rules": [{ "type": "Data", "globs": ["**/*.woff"] }],
+  // The build's modules, and the link preview renderer's fonts
+  // (`src/og/assets.ts`) as bytes, all modules of the upload. A `.wasm` file
+  // is already a compiled module by wrangler's own rule.
+  "rules": [
+    { "type": "ESModule", "globs": ["**/*.js"] },
+    { "type": "Data", "globs": ["**/*.woff"] },
+  ],
 
   "assets": {
     "directory": "../web/dist",

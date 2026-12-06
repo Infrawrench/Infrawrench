@@ -27,7 +27,7 @@
  * else in the isolate. Each is best effort in its own way; none fails a
  * request when it cannot count.
  */
-import { AVATAR_PATH, IMAGE_PROXY_PATH, OG_IMAGE_PATH } from "@infrawrench/git-contract";
+import { AVATAR_PATH, IMAGE_PROXY_PATH, OG_IMAGE_PATH } from "@infrawrench/git-contract/urls";
 import type { Principal } from "../auth/principal";
 import type { Env } from "../env";
 import {

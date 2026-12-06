@@ -16,7 +16,7 @@
  * sending it again stores it once), never stored unmasked. The walk carries
  * on in the object, which keeps its answer, so the next try finds it.
  */
-import { ServiceUnavailable } from "@infrawrench/git-contract";
+import { ServiceUnavailable } from "@infrawrench/git-contract/http/errors";
 import { MASK } from "./masking";
 import type { RepoReader } from "../repo/reader";
 

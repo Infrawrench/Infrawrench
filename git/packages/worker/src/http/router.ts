@@ -44,7 +44,7 @@ import {
   OG_IMAGE_PATH,
   UPLOADS_SEGMENT,
   UPLOAD_FILE_PATH,
-} from "@infrawrench/git-contract";
+} from "@infrawrench/git-contract/urls";
 import type { Env } from "../env";
 import { requestIdOf, withSecurityHeaders } from "./security-headers";
 import { admissionFor } from "./admission";

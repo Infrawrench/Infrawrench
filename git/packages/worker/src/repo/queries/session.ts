@@ -16,7 +16,7 @@ import type {
   ResolvedRef,
   Signature,
 } from "@infrawrench/git-contract";
-import { coAuthorsOf } from "@infrawrench/git-contract";
+import { coAuthorsOf } from "@infrawrench/git-contract/trailers";
 import {
   type Commit as GitCommit,
   GitError,
