@@ -20,6 +20,11 @@ const files = new Map<string, string>();
 /** The object URL a mock upload's path stands for, or null. */
 export const mockUpload = (path: string): string | null => files.get(path) ?? null;
 
+/** A file the mock starts with (a preview's, `previews-data.ts`): `url` is what its path stands for. */
+export const seedMockUpload = (path: string, url: string): void => {
+  files.set(path, url);
+};
+
 export async function storeMockUpload(repo: RepoRef, file: File): Promise<UploadAnswer> {
   const repository = findRepository(repo.owner, repo.repo);
   const head = new Uint8Array(await file.slice(0, UPLOAD_LIMITS.headBytes).arrayBuffer());

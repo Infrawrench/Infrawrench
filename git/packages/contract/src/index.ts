@@ -15,6 +15,7 @@ export * from "./limits";
 export * from "./urls";
 export * from "./profile";
 export * from "./uploads";
+export * from "./previews";
 export * from "./t3-connect";
 export * from "./trailers";
 export * from "./references";

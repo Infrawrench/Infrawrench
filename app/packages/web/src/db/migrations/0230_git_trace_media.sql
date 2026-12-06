@@ -1,0 +1,1 @@
+ALTER TABLE "git_trace_entries" ADD COLUMN "media" jsonb DEFAULT '[]'::jsonb NOT NULL;

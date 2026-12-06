@@ -25,6 +25,7 @@ import {
   branchStateQuery,
   findingsQuery,
   instructionsQuery,
+  previewsQuery,
   reviewsQuery,
   threadsQuery,
   tracesQuery,
@@ -55,6 +56,7 @@ export function warmBranchPage(
 
   // The review: what it reads under the title, none of which needs the page first.
   ensure(tracesQuery(repo, parsed.branch));
+  ensure(previewsQuery(repo, parsed.branch));
   ensure(findingsQuery(repo, key));
   ensure(instructionsQuery(repo, key));
   ensure(reviewsQuery(repo, key));

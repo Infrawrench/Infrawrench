@@ -397,6 +397,173 @@ describe.skipIf(!configured)("traces, against a real Postgres", () => {
     expect((await world.call("GET", `${repo}/traces?branch=feature`, {})).status).toBe(404);
   });
 
+  describe("previews", () => {
+    /** The forge's bucket, as much of it as a preview touches. */
+    const objects = new Map<string, string>();
+    const bucket = {
+      async head(key: string) {
+        return objects.has(key) ? { key } : null;
+      },
+      async put(key: string, value: string) {
+        objects.set(key, value);
+        return null;
+      },
+    };
+    const upload = (repositoryId: string, name = `${"ab".repeat(16)}.png`): string => {
+      objects.set(`repos/${repositoryId}/uploads/${name}`, "png");
+      return `/-/uploads/${repositoryId}/${name}`;
+    };
+    const preview = (media: unknown[], body = "The settings page") => ({
+      kind: "preview",
+      body,
+      media,
+    });
+
+    beforeEach(() => {
+      objects.clear();
+      (world.env as { OBJECTS: unknown }).OBJECTS = bucket;
+    });
+
+    it("keeps an uploaded picture with its alt text, by its path on this forge", async () => {
+      const path = upload(id);
+      const answer = await record({
+        branch: "feature",
+        entries: [
+          preview([
+            {
+              url: `https://git.example.test${path}`,
+              alt: "The settings page with the new toggle on",
+              caption: "Dark theme",
+            },
+          ]),
+        ],
+      });
+      expect(answer.status).toBe(200);
+      expect(answer.body.entries[0].media).toEqual([
+        {
+          kind: "image",
+          url: path,
+          alt: "The settings page with the new toggle on",
+          caption: "Dark theme",
+        },
+      ]);
+      expect((await stored())[0]!.media).toEqual(answer.body.entries[0].media);
+    });
+
+    it("refuses a file that is missing, another repository's or another site's", async () => {
+      const other = await world.repository(alice, organization.slug, `other-${count}`, "private");
+      const theirs = upload(other.id);
+      const cases: Array<[string, RegExp]> = [
+        [`/-/uploads/${id}/${"cd".repeat(16)}.png`, /no such file/],
+        [theirs, /another repository/],
+        [`https://elsewhere.example${upload(id)}`, /not a file on this forge/],
+        ["https://git.example.test/acme/site/blob/main/shot.png", /not a file on this forge/],
+      ];
+      for (const [url, message] of cases) {
+        const answer = await record({
+          branch: "feature",
+          entries: [preview([{ url, alt: "A picture" }])],
+        });
+        expect(answer.status, url).toBe(422);
+        expect(answer.body.error, url).toMatch(message);
+      }
+      expect(await stored()).toHaveLength(0);
+    });
+
+    it("keeps an HTML document, masked, and hands back where it is served", async () => {
+      const html = `<style>.a{--token-space:4px}</style><p>Hello</p><code>${fakeToken}</code>`;
+      const answer = await record({
+        branch: "feature",
+        entries: [preview([{ html, alt: "The empty state of the list" }])],
+      });
+      expect(answer.status).toBe(200);
+      const [piece] = answer.body.entries[0].media;
+      expect(piece).toMatchObject({ kind: "html", alt: "The empty state of the list" });
+      expect(piece.url).toMatch(new RegExp(`^/-/previews/${id}/[0-9a-f]{32}\\.html$`));
+      const kept = objects.get(`repos/${id}/previews/${piece.url.split("/").pop()}`);
+      // A credential's shape is masked; a stylesheet that says "token" is left alone.
+      expect(kept).toContain("--token-space:4px");
+      expect(kept).not.toContain(fakeToken);
+      expect((await stored())[0]!.media).toEqual([piece]);
+
+      // And the document it stored can be shown again by its address.
+      const again = await record({
+        branch: "feature",
+        entries: [preview([{ url: piece.url, alt: "The same document" }], "Again")],
+      });
+      expect(again.status).toBe(200);
+      expect(again.body.entries[0].media[0]).toMatchObject({ kind: "html", url: piece.url });
+    });
+
+    it("stores no document when the call is refused", async () => {
+      const answer = await record({
+        branch: "feature",
+        entries: [
+          preview([{ html: "<p>One</p>", alt: "One" }]),
+          preview([{ url: `/-/uploads/${id}/${"ef".repeat(16)}.png`, alt: "Missing" }]),
+        ],
+      });
+      expect(answer.status).toBe(422);
+      expect(objects.size).toBe(0);
+      expect(await stored()).toHaveLength(0);
+    });
+
+    it("wants exactly one of a file and a document, on a preview only", async () => {
+      const path = upload(id);
+      const both = await record({
+        branch: "feature",
+        entries: [preview([{ url: path, html: "<p>x</p>", alt: "Both" }])],
+      });
+      expect(both.status).toBe(422);
+      const neither = await record({
+        branch: "feature",
+        entries: [preview([{ alt: "Neither" }])],
+      });
+      expect(neither.status).toBe(422);
+      const empty = await record({ branch: "feature", entries: [preview([])] });
+      expect(empty.status).toBe(422);
+      const misplaced = await record({
+        branch: "feature",
+        entries: [{ kind: "step", body: "A step", media: [{ url: path, alt: "A picture" }] }],
+      });
+      expect(misplaced.status).toBe(422);
+      expect(await stored()).toHaveLength(0);
+    });
+
+    it("lists previews alone, and counts what the newest version shows", async () => {
+      await push("feature");
+      await world.call("POST", `${repo}/pulls`, {
+        as: bob,
+        body: { head: "feature", base: "main", title: "A change" },
+      });
+      const state = async () =>
+        (await world.call("GET", `${pagePath(repo, "feature")}/branch-state`, { as: carol })).body;
+      expect((await state()).previews).toBe(0);
+
+      const path = upload(id);
+      await record({
+        branch: "feature",
+        entries: [
+          entry("Built the page"),
+          preview([
+            { url: path, alt: "Light" },
+            { html: "<p>Empty</p>", alt: "The empty state" },
+          ]),
+        ],
+      });
+      // Waiting for a push, it already counts: the agent is asked once, not on every call.
+      expect((await state()).previews).toBe(2);
+      await push("feature");
+      expect((await state()).previews).toBe(2);
+
+      const listed = await world.call("GET", `${repo}/traces?branch=feature&kind=preview`, {
+        as: carol,
+      });
+      expect(listed.body.items.map((e: any) => e.kind)).toEqual(["preview"]);
+      expect(listed.body.items[0].media.map((m: any) => m.kind)).toEqual(["image", "html"]);
+    });
+  });
+
   it("drops what waited thirty days for a push", async () => {
     await record({ branch: "abandoned", entries: [entry("old"), entry("older")] });
     await record({ branch: "feature", entries: [entry("claimed")] });

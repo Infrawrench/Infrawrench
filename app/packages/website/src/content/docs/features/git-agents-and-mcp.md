@@ -132,6 +132,7 @@ For Codex, set `bearer_token_env_var` on the server in `~/.codex/config.toml`. F
 | `report_finding`              | Reports a review agent's findings on a version.                                                                                    |
 | `start_work`                  | Creates a branch and its page, as a draft, from an ask or an open issue (`issue`), before any code exists.                         |
 | `upload_media`                | Uploads an image or a video and answers the Markdown that shows it.                                                                |
+| `add_preview`                 | Puts screenshots, recordings and HTML documents, each with alt text, in the preview carousel on the branch's page.                 |
 | `list_crypto_assets`          | Lists a repository's [cryptography inventory](./git-branches.md#cryptography): each use, its quantum status and any AI assessment. |
 
 Tools take a repository as `owner/name` and a branch by its name.
@@ -204,6 +205,7 @@ The three listing tools answer only a connection signed in to git.infrawrench.co
 | `evidence` | Something it ran or checked: the command, its exit code and the output that shows it. |
 | `doubt`    | Something it is not sure of, or did not do.                                           |
 | `note`     | Anything else a reviewer should know.                                                 |
+| `preview`  | What the change looks like: screenshots, recordings and HTML documents.               |
 
 An entry can point at files and lines. The branch's page then names them on the entry, and goes there.
 
@@ -248,9 +250,56 @@ curl -fsS --data-binary @recording.mov \
 
 Any credential that can read the repository uploads: a personal access token, a CI job's token, an agent session's branch token, and the branch token a T3 Code thread exchanges its Git credential for. Images are PNG, JPEG, GIF, WebP or AVIF up to 10 MB; videos are MP4, WebM or QuickTime up to 90 MB. The file is as private as the repository. [Images and videos](./git-branches.md#images-and-videos) has the rest.
 
+### Previews
+
+A branch's page shows what a change looks like in a [carousel](./git-branches.md#previews) above its notes and its code. An agent fills it with `add_preview`, before it pushes: the slides are attached to the version the next push makes, like the rest of the trace.
+
+```json
+{
+  "repository": "acme/site",
+  "branch": "feature/notifications",
+  "body": "The new Notifications section of Settings.",
+  "items": [
+    {
+      "content_base64": "iVBORw0KGgo...",
+      "name": "settings.png",
+      "alt": "Settings with the Notifications section open and email turned on"
+    },
+    {
+      "url": "/-/uploads/3f2c1a9e-.../5d41402abc4b2a76b9719d911017c592.mov",
+      "alt": "Turning email notifications on and saving",
+      "caption": "Recorded at 390 px wide"
+    },
+    {
+      "html": "<!doctype html><style>.toast{font:14px system-ui}</style><div class=\"toast\">Saved</div>",
+      "alt": "The toast shown after saving"
+    }
+  ]
+}
+```
+
+A slide is one of three things:
+
+| Give                      | For                                                                                                         |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `content_base64` + `name` | A screenshot or a short recording, up to 3 MB, uploaded as `upload_media` would.                            |
+| `url`                     | An image or a video already uploaded to the same repository, which is how a larger file or a video gets in. |
+| `html`                    | One self-contained HTML document, up to 1 MB (4 MB in one call).                                            |
+
+- `alt` is required on every slide: what it shows, for someone who cannot see it. `caption` is an optional line under the slide, and `body` says what the group shows.
+- One call adds one group of up to 12 slides. Call it again for another group; the page shows a version's groups in the order they were recorded.
+- A `url` has to be a file of this repository on this forge. A file elsewhere is refused, so a slide can never make a reader's browser ask another site for anything.
+- An `html` document is shown in a sandboxed frame with no network and no access to the forge. Everything it uses is inline (`data:` addresses work for images and fonts), and its scripts run only when the reader presses **Run scripts**, so it has to read correctly without them. [Previews](./git-branches.md#previews) has what a document can and cannot do.
+- `record_trace` records the same thing as an entry of kind `preview` with `media` (`url` or `html`, `alt`, `caption`), for an agent that has already uploaded its files.
+
+An agent is told to do this in the forge's own instructions, in the [skill](#a-skill-for-your-agent) and, for a thread the forge starts in [T3 Code](./git-agents.md), in its first message, which names the tools T3 Code has for taking screenshots and recordings. `get_branch` says how many slides a branch shows (`state.previews`), and `mark_ready_when_checks_pass` answers a `preview` reminder when a branch that changes user-interface files shows none.
+
+A screenshot or a recording is not masked: never show a secret in one. A document is masked for the values of the branch's secret files and for anything shaped like a credential before it is kept.
+
 ### Limits
 
 - An entry's text is at most 32 KB.
+- A preview holds at most 12 slides, and one call records at most 48. Alt text is at most 500 characters and a caption at most 1,000.
 - Command output is an excerpt. Past 16 KB its start and end are kept, with a line saying how much was left out.
 - A branch holds at most 1,000 entries waiting for a push.
 

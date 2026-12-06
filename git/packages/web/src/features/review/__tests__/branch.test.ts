@@ -17,7 +17,10 @@ import {
   lineKey,
   needsNow,
   openBySeverity,
+  pickPreviews,
   placeOnDiff,
+  previewSlidesOf,
+  previewSource,
   prunedNotice,
   seenOn,
   showsFindings,
@@ -326,5 +329,102 @@ describe("a pruned version's diff", () => {
     expect(prunedNotice({ version: 3, mode: "step", merged: false })).toBe(
       "What v3 changed since an earlier version cannot be shown: its commits were removed 30 days after the branch was deleted. What was recorded and found on it is kept.",
     );
+  });
+});
+
+describe("which previews a version shows", () => {
+  const REPO = "repo_1";
+  const image = (n: number) => `/-/uploads/${REPO}/${String(n).padStart(32, "0")}.png`;
+  const video = (n: number) => `/-/uploads/${REPO}/${String(n).padStart(32, "0")}.webm`;
+  const page = (n: number) => `/-/previews/${REPO}/${String(n).padStart(32, "0")}.html`;
+  const media = (url: string, kind: "image" | "video" | "html" = "image") => ({
+    kind,
+    url,
+    alt: `alt of ${url}`,
+    caption: null,
+  });
+  const preview = (
+    id: string,
+    version: number | null,
+    at: string,
+    shown: ReadonlyArray<ReturnType<typeof media>>,
+  ): TraceEntry =>
+    ({
+      id,
+      kind: "preview",
+      body: id,
+      anchors: [],
+      evidence: null,
+      media: shown,
+      version,
+      createdAt: `2026-12-0${at}T00:00:00.000Z`,
+    }) as unknown as TraceEntry;
+  const urls = (pick: ReturnType<typeof pickPreviews>) =>
+    pick.slides.map((slide) => slide.media.url);
+
+  const v1 = preview("v1", 1, "1", [media(image(1))]);
+  const v3a = preview("v3a", 3, "3", [media(image(31)), media(video(32), "video")]);
+  const v3b = preview("v3b", 3, "4", [media(page(33), "html")]);
+  const pending = preview("pending", null, "5", [media(image(9))]);
+
+  it("is what is not pushed yet on the newest version, and before any version", () => {
+    const pick = pickPreviews([v1, v3a, pending], 4, 4);
+    expect(urls(pick)).toEqual([image(9)]);
+    expect(pick).toMatchObject({ version: null, older: false });
+    expect(previewSource(pick)).toBe("Not pushed yet");
+    expect(urls(pickPreviews([pending], null, null))).toEqual([image(9)]);
+    // No version picked reads as the newest.
+    expect(urls(pickPreviews([v3a, pending], null, 3))).toEqual([image(9)]);
+  });
+
+  it("is the picked version's own, oldest entry first, when nothing waits", () => {
+    // Listed newest first: the order is the entries' own, not the list's.
+    const pick = pickPreviews([v3b, v1, v3a], 3, 3);
+    expect(urls(pick)).toEqual([image(31), video(32), page(33)]);
+    expect(pick.slides.map((slide) => slide.entry.id)).toEqual(["v3a", "v3a", "v3b"]);
+    expect(pick).toMatchObject({ version: 3, older: false });
+    expect(previewSource(pick)).toBe("v3");
+  });
+
+  it("is the newest earlier version's when the picked one has none, and says so", () => {
+    const pick = pickPreviews([v1, v3a, pending], 2, 4);
+    expect(urls(pick)).toEqual([image(1)]);
+    expect(pick).toMatchObject({ version: 1, older: true });
+    expect(previewSource(pick)).toBe("from v1");
+    // What waits belongs to the next version, never to an older one.
+    expect(urls(pickPreviews([v3a, pending], 3, 4))).toEqual([image(31), video(32)]);
+  });
+
+  it("is nothing when no version at or before the picked one has any", () => {
+    const none = { slides: [], version: null, older: false };
+    expect(pickPreviews([v3a], 2, 3)).toEqual(none);
+    expect(pickPreviews([], 3, 3)).toEqual(none);
+    expect(pickPreviews([v3a], null, null)).toEqual(none);
+    // An entry of another kind shows nothing, whatever it carries.
+    expect(pickPreviews([{ ...v3a, kind: "note" } as TraceEntry], 3, 3)).toEqual(none);
+  });
+
+  it("draws only files a preview may name, as the kind the path says", () => {
+    const entry = preview("mixed", 1, "1", [
+      // Called an image, and a stored document: it is framed as one, sandboxed.
+      media(page(1), "image"),
+      // Called a document, and an uploaded picture: never a frame's address.
+      media(image(2), "html"),
+      media("https://example.com/page.html", "html"),
+      media("//example.com/page.html", "html"),
+      media("/acme/infra/raw/main/index.html", "html"),
+      media(`${page(3)}?run=1`, "html"),
+      media(`/-/previews/${REPO}/../../api/session`, "html"),
+      media("javascript:alert(1)", "html"),
+      media("data:text/html,<script>alert(1)</script>", "html"),
+      media(`/-/uploads/${REPO}/${"0".repeat(32)}.svg`),
+    ]);
+    expect(previewSlidesOf(entry).map((slide) => [slide.media.kind, slide.media.url])).toEqual([
+      ["html", page(1)],
+      ["image", image(2)],
+    ]);
+    // A version whose entries show nothing drawable has no preview: an older one's is shown.
+    const hostile = preview("hostile", 2, "2", [media("https://example.com/page.html", "html")]);
+    expect(pickPreviews([v1, hostile], 2, 2)).toMatchObject({ version: 1, older: true });
   });
 });

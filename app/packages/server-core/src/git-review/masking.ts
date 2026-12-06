@@ -159,6 +159,23 @@ const maskValue = (whole: string, name: string, value: string): string => {
   return `${name}${quote}${MASK}${quote}`;
 };
 
+/**
+ * `text` with every credential that says what it is replaced by
+ * {@link MASK}: the token shapes, passwords in addresses, and credential
+ * headers. Not the guesses by name ({@link maskSecrets} adds those), which
+ * are right for a log line and wrong for a document: in a page's own source
+ * `--token-space: 4px` and `key = event.key` are a style and a script, and
+ * masking them leaves a preview that draws nothing.
+ */
+export const maskSecretShapes = (text: string): string => {
+  let masked = text;
+  for (const shape of SHAPES) masked = masked.replace(shape, MASK);
+  masked = masked.replace(URL_PASSWORD, `$1:${MASK}@`);
+  masked = masked.replace(URL_TOKEN, `$1${MASK}@`);
+  masked = masked.replace(AUTHORIZATION, `$1 ${MASK}`);
+  return masked;
+};
+
 /** `text` with everything that looks like a credential replaced by {@link MASK}. */
 export const maskSecrets = (text: string): string => {
   let masked = text;

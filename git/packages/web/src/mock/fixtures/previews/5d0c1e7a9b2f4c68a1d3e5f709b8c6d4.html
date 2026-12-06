@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Peering</title>
+    <style>
+      :root {
+        color-scheme: light;
+      }
+      body {
+        margin: 0;
+        padding: 2rem 2.5rem;
+        font:
+          15px/1.55 system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+        color: #18181b;
+        background: #ffffff;
+      }
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.6rem;
+        border-bottom: 1px solid #e4e4e7;
+        padding-bottom: 0.4rem;
+      }
+      pre {
+        margin: 1rem 0;
+        padding: 0.8rem 1rem;
+        font:
+          13px/1.5 ui-monospace,
+          "SF Mono",
+          Menlo,
+          monospace;
+        background: #f4f4f5;
+        border: 1px solid #e4e4e7;
+        border-radius: 6px;
+        overflow-x: auto;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        max-width: 40rem;
+        font-size: 13px;
+      }
+      caption {
+        text-align: left;
+        font-weight: 600;
+        padding-bottom: 0.4rem;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 0.35rem 0.6rem;
+        border-bottom: 1px solid #e4e4e7;
+      }
+      th {
+        color: #52525b;
+        font-weight: 500;
+      }
+      td code {
+        font:
+          12px ui-monospace,
+          "SF Mono",
+          Menlo,
+          monospace;
+      }
+      tr.dim td {
+        color: #a1a1aa;
+      }
+      #zones {
+        display: flex;
+        gap: 0.4rem;
+        margin: 1rem 0 0.6rem;
+      }
+      #zones button {
+        font: inherit;
+        font-size: 12px;
+        padding: 0.2rem 0.6rem;
+        border: 1px solid #d4d4d8;
+        border-radius: 4px;
+        background: #ffffff;
+        cursor: pointer;
+      }
+      #zones button[aria-pressed="true"] {
+        background: #18181b;
+        border-color: #18181b;
+        color: #ffffff;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Peering</h1>
+    <p>Each private route table gets one route per peered VPC.</p>
+    <pre><code>peer_vpcs = {
+  shared = { vpc_id = "vpc-...", region = "eu-central-1", cidr_block = "10.0.0.0/16" }
+}</code></pre>
+    <div id="zones"></div>
+    <table>
+      <caption>
+        Routes staging gets for the peer
+        <code>shared</code>
+      </caption>
+      <thead>
+        <tr>
+          <th scope="col">Key</th>
+          <th scope="col">Route table</th>
+          <th scope="col">Destination</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr data-zone="eu-central-1a">
+          <td><code>shared-0</code></td>
+          <td>private, eu-central-1a</td>
+          <td><code>10.0.0.0/16</code></td>
+        </tr>
+        <tr data-zone="eu-central-1b">
+          <td><code>shared-1</code></td>
+          <td>private, eu-central-1b</td>
+          <td><code>10.0.0.0/16</code></td>
+        </tr>
+        <tr data-zone="eu-central-1c">
+          <td><code>shared-2</code></td>
+          <td>private, eu-central-1c</td>
+          <td><code>10.0.0.0/16</code></td>
+        </tr>
+      </tbody>
+    </table>
+    <script>
+      // The page reads the same without this: it only lets a reader pick one zone's route.
+      const rows = [...document.querySelectorAll("tbody tr")];
+      const zones = document.getElementById("zones");
+      let picked = null;
+      const draw = () => {
+        for (const row of rows) {
+          row.classList.toggle("dim", picked !== null && row.dataset.zone !== picked);
+        }
+        for (const button of zones.children) {
+          button.setAttribute("aria-pressed", String(button.textContent === picked));
+        }
+      };
+      for (const row of rows) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = row.dataset.zone;
+        button.addEventListener("click", () => {
+          picked = picked === row.dataset.zone ? null : row.dataset.zone;
+          draw();
+        });
+        zones.append(button);
+      }
+      draw();
+    </script>
+  </body>
+</html>

@@ -12,6 +12,7 @@
 | `evidence` | You ran tests, a build, a linter or any check: the command, its exit code, the output. Failures too. |
 | `doubt`    | You are unsure, skipped something, or could not verify something. Reviewers read these first.        |
 | `note`     | Anything else a reviewer should know.                                                                |
+| `preview`  | What the change looks like: screenshots, recordings and HTML documents. `add_preview` records one.   |
 
 ## An entry
 
@@ -22,6 +23,7 @@
 | `anchors`    | The files and lines the entry is about: `[{ "path": "src/db.ts", "start_line": 40, "end_line": 48 }]`. Lines are optional.    |
 | `needs_code` | `true` only when a reader has to see the code at the anchor to understand the entry. Defaults to `true` when a line is given. |
 | `evidence`   | For `evidence`: `command`, `exit_code`, `output` (an excerpt; past 16 KB its start and end are kept), `ci_run_id` or `url`.   |
+| `media`      | For `preview` only, and required there: up to 12 of `{ "url" or "html", "alt", "caption" }`. See "Previews" below.            |
 
 ```json
 {
@@ -58,6 +60,19 @@
 - A branch holds at most 1,000 entries waiting for a push, and entries nobody pushes after are dropped after 30 days.
 - A note shows the lines it is about under its text when `needs_code` is true. Most decisions and doubts stand on their own: leave it `false` for those, even when they have an anchor. Every entry with an anchor hangs on its lines in the file's diff either way.
 - Recording needs write access to the repository.
+
+## Previews
+
+A `preview` entry is what `add_preview` records, and you can write one yourself with `record_trace` when the files are already uploaded. Its `media` is a list of slides for the carousel at the top of the branch's page:
+
+| Field     | Value                                                                                                                                    |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`     | An image or a video uploaded to **this** repository (`upload_media` or the upload address answers it). A file elsewhere is refused.      |
+| `html`    | Or one self-contained HTML document, at most 1 MB (4 MB in one call). Shown in a sandboxed frame; scripts run only when the reader asks. |
+| `alt`     | Required: what the slide shows, for someone who cannot see it. At most 500 characters.                                                   |
+| `caption` | Optional: a line shown under the slide. At most 1,000 characters.                                                                        |
+
+Give exactly one of `url` and `html` in a slide. An entry of any other kind takes no `media`, and a `preview` with none is refused. The page shows the previews of the version being read, or the nearest earlier version that has any, so a later push that changes nothing visible keeps them.
 
 ## Secrets
 

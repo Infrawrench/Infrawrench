@@ -14,6 +14,7 @@ import type {
   Instruction,
   ReviewFinding,
   TraceEntry,
+  TraceMedia,
   VersionDiff,
 } from "@infrawrench/git-contract";
 import {
@@ -26,6 +27,7 @@ import {
   ciReviewerJob,
   findingSourceOf,
   isStaticReviewer,
+  previewFileOfPath,
   staticCheckOf,
 } from "@infrawrench/git-contract";
 import { plural } from "../../lib/format";
@@ -485,6 +487,78 @@ export const traceCiSource = (entry: Pick<TraceEntry, "agent" | "evidence">): Ci
   if (entry.agent === null || entry.agent.kind !== CI_AGENT_KIND) return null;
   return { job: entry.agent.name, href: entry.evidence?.url ?? null };
 };
+
+/** One thing a preview shows, and the entry that recorded it. */
+export interface PreviewSlide {
+  /** As recorded, its `kind` the one its path names: a path decides what is drawn. */
+  readonly media: TraceMedia;
+  readonly entry: TraceEntry;
+}
+
+export interface PreviewPick {
+  readonly slides: ReadonlyArray<PreviewSlide>;
+  /** The version they were recorded for. Null for what is not pushed yet, and when there is nothing. */
+  readonly version: number | null;
+  /** They are of an earlier version than the one picked. */
+  readonly older: boolean;
+}
+
+const NO_PREVIEW: PreviewPick = { slides: [], version: null, older: false };
+
+/**
+ * What a `preview` entry shows that the page can draw: a file on this site a
+ * preview may name (contract `previewFileOfPath`), as the kind its path says.
+ * Anything else is left out, whatever the entry calls it.
+ */
+export function previewSlidesOf(entry: TraceEntry): PreviewSlide[] {
+  if (entry.kind !== "preview") return [];
+  return entry.media.flatMap((media) => {
+    const file = previewFileOfPath(media.url);
+    return file === null ? [] : [{ media: { ...media, kind: file.kind }, entry }];
+  });
+}
+
+/**
+ * The previews a picked version shows, as one group, oldest entry first:
+ * what has been recorded since the last push while the newest version is
+ * picked (or nothing is pushed yet), otherwise those of the newest version
+ * at or before the picked one that has any.
+ */
+export function pickPreviews(
+  entries: ReadonlyArray<TraceEntry>,
+  selected: number | null,
+  latest: number | null,
+): PreviewPick {
+  const shown = entries
+    .map((entry) => ({ entry, slides: previewSlidesOf(entry) }))
+    .filter((item) => item.slides.length > 0)
+    .sort((a, b) => a.entry.createdAt.localeCompare(b.entry.createdAt));
+  const at = selected ?? latest;
+  const group = (version: number | null) =>
+    shown.filter((item) => item.entry.version === version).flatMap((item) => item.slides);
+
+  if (at === latest) {
+    const pending = group(null);
+    if (pending.length > 0) return { slides: pending, version: null, older: false };
+  }
+  if (at === null) return NO_PREVIEW;
+  const version = shown
+    .map((item) => item.entry.version)
+    .filter((number): number is number => number !== null && number <= at)
+    .reduce<number | null>(
+      (newest, number) => (newest === null || number > newest ? number : newest),
+      null,
+    );
+  return version === null ? NO_PREVIEW : { slides: group(version), version, older: version < at };
+}
+
+/** Where a preview is from, beside its name: `v3`, `from v2`, `Not pushed yet`. */
+export const previewSource = (pick: Pick<PreviewPick, "version" | "older">): string =>
+  pick.version === null
+    ? "Not pushed yet"
+    : pick.older
+      ? `from v${pick.version}`
+      : `v${pick.version}`;
 
 /**
  * A T3 Code thread the forge is still starting (`launchPending`): the worker

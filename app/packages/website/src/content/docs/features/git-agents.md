@@ -112,13 +112,13 @@ A branch page with no agent has **Connect T3 Code** in its **Agent** panel for a
 
 ### How the thread records its work
 
-The thread's first message tells the agent to record its trace as it works: the ask as it understood it, each step, each decision with its reason and what it ruled out, evidence (the command, its exit code and the output that shows the result), doubts and notes, each pointing at the code it is about. It also tells the agent to mark a reviewer's instruction delivered when it takes it on and answered before the push that answers it, how to report findings if it is asked to review, and the [note commands](./git-branches.md#notes-from-ci) for a CI job it writes. An instruction sent to the thread repeats the part about marking it.
+The thread's first message tells the agent to record its trace as it works: the ask as it understood it, each step, each decision with its reason and what it ruled out, evidence (the command, its exit code and the output that shows the result), doubts and notes, each pointing at the code it is about. When the change can be seen, it tells the agent to show it: to take screenshots and recordings with T3 Code's own preview tools, or write an HTML preview, and put them in the branch's [preview carousel](./git-branches.md#previews) with alt text for each. It also tells the agent to mark a reviewer's instruction delivered when it takes it on and answered before the push that answers it, how to report findings if it is asked to review, and the [note commands](./git-branches.md#notes-from-ci) for a CI job it writes. An instruction sent to the thread repeats the part about marking it.
 
 The agent does this through the forge's MCP server, with a token it asks for itself. The thread runs a command that hands the access token in the machine's Git credential helper to git.infrawrench.com and gets back a token for that one branch:
 
 | The branch token can                                               | It cannot                                             |
 | ------------------------------------------------------------------ | ----------------------------------------------------- |
-| Record the branch's trace                                          | Clone, fetch or push                                  |
+| Record the branch's trace and its previews, and attach files       | Clone, fetch or push                                  |
 | List the branch's instructions and mark them delivered or answered | Send or withdraw an instruction, or dismiss a finding |
 | List and report findings on the branch                             | Reach another branch or another repository            |
 |                                                                    | Read or change anything else, settings included       |

@@ -23,7 +23,14 @@
  * API, and its description is all a model is told about it.
  */
 import { GIT_SECRET_AGENT_RULES, GIT_SECRET_AGENT_SETUP } from "@infrawrench/client-core";
-import { UPLOAD_LIMITS, branchPagePath, decodeBase64, uploadPath } from "@infrawrench/git-contract";
+import {
+  PREVIEW_LIMITS,
+  UPLOAD_LIMITS,
+  branchPagePath,
+  decodeBase64,
+  isVisualPath,
+  uploadPath,
+} from "@infrawrench/git-contract";
 import type { Principal } from "../auth/principal";
 import { type ApiAnswer, type ApiCall, ToolFailure, type UploadCall, expectOk } from "./api";
 
@@ -341,7 +348,7 @@ const getBranch: ToolDefinition = {
   name: "get_branch",
   title: "A branch's state",
   description:
-    "Reads where a branch stands: its page (title, the branch it merges into, draft or not), its state (`agent_working`, `checks_failing`, `must_fix_open`, `needs_your_review`, `ready_to_merge`, `waiting`, `merged`, `closed`), its versions (one per push, oldest first), how many instructions are waiting for the agent (`openInstructions`), the findings tally, trace entries recorded since the last push, how many deployment steps there are and how many are done (`deploySteps`), and the agent linked to it. Call it before you start on a branch someone else opened, and after a push to see what the reviewers and review agents made of it. When the branch has secret files, `secretFiles` lists them (path, mode, whether you can read them) and `secretRules` says what you must never do with their values.",
+    "Reads where a branch stands: its page (title, the branch it merges into, draft or not), its state (`agent_working`, `checks_failing`, `must_fix_open`, `needs_your_review`, `ready_to_merge`, `waiting`, `merged`, `closed`), its versions (one per push, oldest first), how many instructions are waiting for the agent (`openInstructions`), the findings tally, trace entries recorded since the last push, how many deployment steps there are and how many are done (`deploySteps`), how many screenshots, recordings and HTML previews show what the change looks like (`previews`: 0 means nobody has shown it, and add_preview does), and the agent linked to it. Call it before you start on a branch someone else opened, and after a push to see what the reviewers and review agents made of it. When the branch has secret files, `secretFiles` lists them (path, mode, whether you can read them) and `secretRules` says what you must never do with their values.",
   inputSchema: object({ repository: REPOSITORY, branch: BRANCH }, ["repository", "branch"]),
   outputSchema: output(
     {
@@ -461,13 +468,62 @@ const getVersionDiff: ToolDefinition = {
   },
 };
 
+const ALT = {
+  type: "string",
+  minLength: 1,
+  maxLength: PREVIEW_LIMITS.altLength,
+  description:
+    "What it shows, for someone who cannot see it: the screen, its state and what changed (`The settings page with the new Billing tab selected, in dark mode`). Not the file's name.",
+} as const;
+
+const CAPTION = {
+  type: "string",
+  maxLength: PREVIEW_LIMITS.captionLength,
+  description: "A line shown under it: `Before`, `After`, the viewport, what to look at.",
+} as const;
+
+const PREVIEW_HTML = {
+  type: "string",
+  minLength: 1,
+  maxLength: PREVIEW_LIMITS.htmlBytes,
+  description: `A whole HTML document, ${Math.round(PREVIEW_LIMITS.htmlBytes / (1024 * 1024))} MB at most, that stands on its own: its styles, scripts and images inline (\`data:\` addresses for images and fonts). It is drawn in a sandboxed frame with no network and no access to the forge, so a link to a stylesheet, a script, a font or an image anywhere else does not load. Its scripts run only after a reader presses "Run scripts", so make it look right without them.`,
+} as const;
+
+/** One piece of a `preview` entry as record_trace takes it: a file already uploaded, or a document. */
+const PREVIEW_MEDIA = object(
+  {
+    url: {
+      type: "string",
+      maxLength: 2048,
+      description:
+        "An image or a video already uploaded to this repository: the `url` upload_media answered. Exactly one of `url` and `html`.",
+    },
+    html: PREVIEW_HTML,
+    alt: ALT,
+    caption: CAPTION,
+  },
+  ["alt"],
+);
+
+/** A `media` array as the API takes it, from what a tool was given. */
+const mediaOf = (raw: unknown): Array<Record<string, unknown>> =>
+  (Array.isArray(raw) ? raw : []).map((item) => {
+    const { url, html, alt, caption } = record(item);
+    return {
+      ...(typeof url === "string" && url !== "" ? { url } : {}),
+      ...(typeof html === "string" && html !== "" ? { html } : {}),
+      alt,
+      ...(typeof caption === "string" && caption !== "" ? { caption } : {}),
+    };
+  });
+
 const TRACE_ENTRY = object(
   {
     kind: {
       type: "string",
-      enum: ["ask", "step", "decision", "evidence", "doubt", "note"],
+      enum: ["ask", "step", "decision", "evidence", "doubt", "note", "preview"],
       description:
-        "`ask`: what you were asked to do, in the person's words. `step`: something you did. `decision`: a choice between alternatives, and why. `evidence`: something you ran or checked, with what it showed. `doubt`: something you are not sure of, or did not do. `note`: anything else a reviewer should know.",
+        "`ask`: what you were asked to do, in the person's words. `step`: something you did. `decision`: a choice between alternatives, and why. `evidence`: something you ran or checked, with what it showed. `doubt`: something you are not sure of, or did not do. `note`: anything else a reviewer should know. `preview`: what the change looks like, with `media` (add_preview uploads and records one in a single call).",
     },
     body: {
       type: "string",
@@ -506,6 +562,14 @@ const TRACE_ENTRY = object(
       ci_run_id: { type: "string", description: "An Infrawrench CI run that is the evidence." },
       url: { type: "string", maxLength: 2048, description: "A link that is the evidence." },
     }),
+    media: {
+      type: "array",
+      minItems: 1,
+      maxItems: PREVIEW_LIMITS.mediaPerEntry,
+      description:
+        "For a `preview` entry only, and required there: what to show in the carousel at the top of the branch page, in order.",
+      items: PREVIEW_MEDIA,
+    },
   },
   ["kind", "body"],
 );
@@ -522,6 +586,7 @@ const recordTrace: ToolDefinition = {
     "- When you choose between alternatives, a `decision` entry naming what you chose, what you rejected and why.",
     "- Whenever you run tests, a build, a linter or any check, an `evidence` entry with the command, its exit code and the lines of output that show the result. Record failures too.",
     "- When you are unsure, skipped something, or could not verify something, a `doubt` entry. Reviewers read these first: an honest doubt is worth more than a confident summary.",
+    "- When the change can be seen (a page, a component, a chart, a terminal's output), a `preview` entry with screenshots, a recording or an HTML document in `media`: it is the first thing a reviewer looks at. add_preview does the upload and the entry in one call.",
     "- Always just before `git push`, so nothing is left unrecorded.",
     "",
     "How it works: entries wait on the branch and are attached to the version the branch's next push makes, so record first and push after. Entries recorded after a push belong to the next one. The branch does not have to exist yet. Send several entries in one call, in the order they happened.",
@@ -597,6 +662,7 @@ const recordTrace: ToolDefinition = {
                 ...(evidence["url"] === undefined ? {} : { url: evidence["url"] }),
               },
             }),
+        ...(entry["media"] === undefined ? {} : { media: mediaOf(entry["media"]) }),
       };
     });
     const name =
@@ -919,12 +985,24 @@ const markReadyWhenChecksPass: ToolDefinition = {
     },
     ["repository", "branch"],
   ),
-  outputSchema: output({ url: { type: "string" }, page: ANY_OBJECT }, ["url", "page"]),
+  outputSchema: output(
+    {
+      url: { type: "string" },
+      page: ANY_OBJECT,
+      preview: {
+        type: "string",
+        description:
+          "Present when the branch changes files people see the result of and shows no preview: what to do about it before a reviewer opens the page.",
+      },
+    },
+    ["url", "page"],
+  ),
   readOnly: false,
   idempotent: true,
   async run(input, cx) {
     const repo = repositoryPath(input["repository"], cx.origin);
     const found = await pageOf(input, repo, cx);
+    const nudge = input["enabled"] === false ? null : await previewNudge(cx, found);
     const page = record(
       expectOk(
         await cx.api("PUT", `${found.path}/ready-when-checks-pass`, {
@@ -944,6 +1022,7 @@ const markReadyWhenChecksPass: ToolDefinition = {
         "headOid",
         "status",
       ]),
+      ...(nudge === null ? {} : { preview: nudge }),
     };
   },
 };
@@ -1260,7 +1339,7 @@ export const MCP_UPLOAD_MAX_BYTES = 3 * 1024 * 1024;
 const uploadMedia: ToolDefinition = {
   name: "upload_media",
   title: "Upload an image or a video",
-  description: `Uploads a screenshot, an image or a short video to a repository and answers the Markdown that shows it (\`markdown\`). Put that Markdown in what you write next: a trace entry's body (record_trace), a finding (report_finding), the ask (start_work). It shows inline on the branch page; a video plays there. Use it when a picture says what text cannot: the page before and after a UI change, a failing test's screenshot, a recording of a bug. PNG, JPEG, GIF, WebP and AVIF images and MP4, WebM and QuickTime videos are taken, judged by their bytes. Send the file as base64, ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB at most here; for a larger file (a video up to ${Math.round(UPLOAD_LIMITS.videoBytes / (1024 * 1024))} MB, an image up to ${Math.round(UPLOAD_LIMITS.imageBytes / (1024 * 1024))} MB) post the bytes yourself with the same credential: \`curl -fsS --data-binary @file.mp4 -H "Authorization: Bearer <token>" "https://git.infrawrench.com/<owner>/<name>/uploads?name=file.mp4"\`, which answers the same JSON. The file is as private as the repository: only those who can read it can see it.`,
+  description: `Uploads a screenshot, an image or a short video to a repository and answers the Markdown that shows it (\`markdown\`). Put that Markdown in what you write next: a trace entry's body (record_trace), a finding (report_finding), the ask (start_work). It shows inline on the branch page; a video plays there. To put pictures in the carousel at the top of the page instead, which is where a change's own screenshots belong, call add_preview (it uploads too). Use this one when a picture says what text cannot: the page before and after a UI change, a failing test's screenshot, a recording of a bug. PNG, JPEG, GIF, WebP and AVIF images and MP4, WebM and QuickTime videos are taken, judged by their bytes. Send the file as base64, ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB at most here; for a larger file (a video up to ${Math.round(UPLOAD_LIMITS.videoBytes / (1024 * 1024))} MB, an image up to ${Math.round(UPLOAD_LIMITS.imageBytes / (1024 * 1024))} MB) post the bytes yourself with the same credential: \`curl -fsS --data-binary @file.mp4 -H "Authorization: Bearer <token>" "https://git.infrawrench.com/<owner>/<name>/uploads?name=file.mp4"\`, which answers the same JSON. The file is as private as the repository: only those who can read it can see it.`,
   inputSchema: object(
     {
       repository: REPOSITORY,
@@ -1333,6 +1412,229 @@ const uploadMedia: ToolDefinition = {
       "size",
     ]);
   },
+};
+
+/** What add_preview takes at once: each file is base64 inside one MCP message. */
+const ADD_PREVIEW_MAX_ITEMS = PREVIEW_LIMITS.mediaPerEntry;
+
+const addPreview: ToolDefinition = {
+  name: "add_preview",
+  title: "Show what the change looks like",
+  description: [
+    "Puts screenshots, short recordings and HTML previews of your change at the top of the branch's page, in a carousel reviewers look at before they read the diff. Call it whenever the change can be seen: a page or a component (the screen after, and before when the difference is the point), something that moves (a recording), a chart or a report, a terminal's output. A reviewer who sees the result reads the code knowing what it is for; one who has to imagine it asks you for this anyway.",
+    "",
+    "Each item is one of:",
+    `- \`content_base64\` with \`name\`: an image (PNG, JPEG, GIF, WebP, AVIF) or a video (MP4, WebM, QuickTime), uploaded for you. ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB at most each here, and one MCP message holds only a few, so send large sets in several calls.`,
+    "- `url`: a file already on the forge, from upload_media or the upload route. Use this for a video or anything large: post the bytes with curl as upload_media's description shows, then give the `url` it answers.",
+    '- `html`: a whole HTML document that stands on its own (styles, scripts and images inline). The forge keeps it and draws it in a sandboxed frame with no network and no access to anything, so it is safe to show and cannot load anything from elsewhere. Its scripts run only after a reader presses "Run scripts": make it look right without them. Use it for what a screenshot cannot hold: a component in its states, a rendered report, something to click through.',
+    "",
+    "Every item needs `alt`: what it shows, in words, for someone who cannot see it. `caption` is a line under it (`Before`, `After`, `Mobile, 390 px`).",
+    "",
+    "It records one `preview` trace entry, so it works like record_trace: the items wait on the branch and belong to the version your next push makes. Call it before you push. Previews of an older version stay on the page, marked with their version, until newer ones replace them.",
+    "",
+    "Never show a secret: nothing in a picture is masked. Needs write access to the repository.",
+  ].join("\n"),
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      branch: {
+        ...BRANCH,
+        description:
+          "The branch you are working on, short (`feature/rate-limits`). Not the default branch.",
+      },
+      body: {
+        type: "string",
+        minLength: 1,
+        maxLength: 30000,
+        description:
+          "Markdown, a sentence or two under the carousel: what these show and what to look at. Never put a secret here.",
+      },
+      items: {
+        type: "array",
+        minItems: 1,
+        maxItems: ADD_PREVIEW_MAX_ITEMS,
+        description: "What to show, in the order to show it.",
+        items: object(
+          {
+            content_base64: {
+              type: "string",
+              minLength: 4,
+              description: "An image's or a video's bytes, base64 (standard alphabet, padded).",
+            },
+            name: {
+              type: "string",
+              maxLength: 255,
+              description: "The file's name (`settings-after.png`), with `content_base64`.",
+            },
+            url: {
+              type: "string",
+              maxLength: 2048,
+              description:
+                "A file already uploaded to this repository: the `url` its upload answered.",
+            },
+            html: PREVIEW_HTML,
+            alt: ALT,
+            caption: CAPTION,
+          },
+          ["alt"],
+        ),
+      },
+      agent_name: {
+        type: "string",
+        maxLength: 200,
+        description:
+          "What you are called (`Claude Code`, `Codex`). Your client's name when omitted.",
+      },
+      session: {
+        type: "string",
+        maxLength: 500,
+        description: "Your own name or id for this session or thread, as in record_trace.",
+      },
+    },
+    ["repository", "branch", "items"],
+  ),
+  outputSchema: output(
+    {
+      recorded: { type: "integer", description: "How many items the entry shows." },
+      branch: { type: "string" },
+      entry: ANY_OBJECT,
+      media: { ...LIST, description: "Each item as kept: `{ kind, url, alt, caption }`." },
+      next: { type: "string" },
+    },
+    ["recorded", "media"],
+  ),
+  readOnly: false,
+  idempotent: false,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const branch = shortBranch(String(input["branch"] ?? ""));
+    const items = (Array.isArray(input["items"]) ? input["items"] : []).map(record);
+    if (items.length === 0) throw new ToolFailure("Give `items`: at least one thing to show.");
+    if (items.length > ADD_PREVIEW_MAX_ITEMS) {
+      throw new ToolFailure(
+        `One call shows at most ${ADD_PREVIEW_MAX_ITEMS} items: send the rest in another.`,
+      );
+    }
+    const has = (item: Record<string, unknown>, key: string): boolean =>
+      typeof item[key] === "string" && item[key] !== "";
+    // Everything is checked before anything is uploaded, so a mistake in the last item keeps nothing.
+    const files = items.map((item, index) => {
+      const where = `Item ${index + 1}`;
+      const given = ["content_base64", "url", "html"].filter((key) => has(item, key));
+      if (given.length !== 1) {
+        throw new ToolFailure(
+          `${where}: give exactly one of \`content_base64\` (a file to upload), \`url\` (a file already uploaded) and \`html\` (a document).`,
+        );
+      }
+      if (!has(item, "alt")) {
+        throw new ToolFailure(`${where}: give \`alt\`, what it shows in words.`);
+      }
+      if (given[0] !== "content_base64") return null;
+      const bytes = decodeBase64(String(item["content_base64"]).replace(/\s+/g, ""));
+      if (bytes === null || bytes.byteLength === 0) {
+        throw new ToolFailure(`${where}: \`content_base64\` is not valid base64.`);
+      }
+      if (bytes.byteLength > MCP_UPLOAD_MAX_BYTES) {
+        throw new ToolFailure(
+          `${where}: the file is over ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB, the most this tool takes. Post it to the upload route with curl, as upload_media's description shows, and give its \`url\` here.`,
+        );
+      }
+      return bytes;
+    });
+    if (files.some((bytes) => bytes !== null) && cx.upload === null) {
+      throw new ToolFailure(
+        "Uploading: this part of the forge is not available on this server yet. Nothing was changed. Carry on without it.",
+      );
+    }
+    const [owner = "", name = ""] = repo
+      .replace(/^\/api\/repos\//, "")
+      .split("/")
+      .map((segment) => decodeURIComponent(segment));
+    const media: Array<Record<string, unknown>> = [];
+    for (const [index, item] of items.entries()) {
+      const bytes = files[index] ?? null;
+      let url = has(item, "url") ? String(item["url"]) : undefined;
+      if (bytes !== null && cx.upload !== null) {
+        const answer = await cx.upload(
+          uploadPath(owner, name),
+          bytes,
+          has(item, "name") ? String(item["name"]) : null,
+        );
+        if (answer.status === 413 || answer.status === 415) {
+          const error = record(answer.body)["error"];
+          throw new ToolFailure(
+            `Item ${index + 1}: ${typeof error === "string" ? error : "the upload was refused"}.`,
+          );
+        }
+        url = String(record(expectOk(answer, `Uploading item ${index + 1}`))["url"] ?? "");
+      }
+      media.push(mediaOf([{ ...item, url }])[0]!);
+    }
+    const agentName =
+      typeof input["agent_name"] === "string" && input["agent_name"] !== ""
+        ? input["agent_name"]
+        : (cx.clientName ?? "MCP client");
+    const stored = record(
+      expectOk(
+        await cx.api("POST", `${repo}/traces`, {
+          body: {
+            branch,
+            agent: {
+              kind: "mcp",
+              name: agentName.slice(0, 200),
+              ...(typeof input["session"] === "string" ? { sessionRef: input["session"] } : {}),
+            },
+            entries: [
+              {
+                kind: "preview",
+                body:
+                  typeof input["body"] === "string" && input["body"].trim() !== ""
+                    ? input["body"]
+                    : "What the change looks like.",
+                media,
+              },
+            ],
+          },
+        }),
+        "Recording the preview",
+      ),
+    );
+    const entry = record((Array.isArray(stored["entries"]) ? stored["entries"] : [])[0]);
+    const kept = Array.isArray(entry["media"]) ? entry["media"] : [];
+    return {
+      recorded: kept.length,
+      branch,
+      entry,
+      media: kept,
+      next: "These show at the top of the branch's page now, marked as not pushed yet. Your next push to the branch attaches them to the version it makes.",
+    };
+  },
+};
+
+/**
+ * What to tell an agent that is handing over a change people can see and
+ * has shown none of it: how many of the changed files draw something, and
+ * what to do. Null when the branch has previews, changes nothing of the
+ * kind, or could not be read (a hint is never worth a failure).
+ */
+const previewNudge = async (cx: ToolContext, found: FoundPage): Promise<string | null> => {
+  try {
+    const state = await cx.api("GET", `${found.path}/branch-state`);
+    if (state.status !== 200 || record(state.body)["previews"] !== 0) return null;
+    const diff = await cx.api("GET", `${found.path}/versions/latest/diff`, {
+      query: { from: "base", context: 0, limit: 100 },
+    });
+    if (diff.status !== 200) return null;
+    const files = record(diff.body)["files"];
+    const seen = (Array.isArray(files) ? files : [])
+      .map((file) => record(file)["path"])
+      .filter((path): path is string => typeof path === "string" && isVisualPath(path));
+    if (seen.length === 0) return null;
+    const named = seen.slice(0, 3).join(", ");
+    return `This branch changes ${seen.length === 1 ? "a file" : `${seen.length} files`} that people see the result of (${named}${seen.length > 3 ? ", ..." : ""}) and shows no preview. Before it is reviewed, call add_preview with screenshots of what changed (or a recording, or an HTML preview) and alt text for each: they show at the top of the page, and a reviewer looks at them first. If the change cannot be seen after all, record a \`note\` saying so.`;
+  } catch {
+    return null;
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -3000,6 +3302,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   reportFinding,
   startWork,
   uploadMedia,
+  addPreview,
   // The branch page, as a person uses it.
   listBranchPages,
   proposeBranch,

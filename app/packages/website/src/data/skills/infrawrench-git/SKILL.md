@@ -15,9 +15,10 @@ The forge's MCP server is `https://git.infrawrench.com/mcp`, usually added under
 3. **Record before you push.** Entries wait on the branch and are attached to the version the next push makes. Then `git push`. A `secret_files_pending` failure kept nothing: send the same entries again in a minute.
 4. **After a push**, call `get_branch` for the branch's state, `list_instructions` for what reviewers sent back and `list_findings` for what reviewers and CI found.
 5. **Answer instructions.** For each one you take on: `mark_instruction_delivered`, do the work, record it, `mark_instruction_answered`, then push. If you decide not to do what was asked, record why (a `decision` or a `doubt`) and still mark it answered. An instruction whose `source` is `conflict` means the branch no longer merges cleanly into its base: fetch the base, rebase onto it (or merge it in), resolve every conflict it lists, run the checks again, and push (`git push --force-with-lease` after a rebase). The forge sends one by itself when a push leaves the branch conflicting, and marks it answered when a later push resolves it. An instruction whose `source` is `ci_failure` lists the checks that failed on the branch's newest commit, with a link to each run (`GET /api/repos/<owner>/<repo>/ci/runs/<run id>`, with the Git credential your machine has for the forge as a Bearer token, has every job's output; the branch token cannot read it). Read the output and decide: if the branch caused it, fix it, run the check, and push; if it did not (a flaky test, an outage, a failure the base has too), change nothing, record a `decision` saying why, and mark it answered. The forge sends one by itself once a commit's checks have settled with a failure, and marks it answered when a later push passes.
-6. **Say what has to be done by hand.** When merging needs a person to do something the branch does not do by itself (run a migration, set an environment variable or a secret, apply Terraform CI does not apply, turn on a flag, register a webhook), call `add_deploy_steps` with one step for each action, in the order they are to be done, each with the exact command or place. They show at the top of the branch's page as a checklist the person ticks off. Call `list_deploy_steps` first so you do not add one twice, `update_deploy_step` when one changes and `remove_deploy_step` when it is no longer needed. You cannot tick one off. Never put a secret's value in a step: name it by where it lives and its key.
-7. **Hand it over when it is done.** The branch's page is a draft until it is marked ready for review. After your last push, call `mark_ready_when_checks_pass`: the page leaves draft by itself the moment every check on its head has passed (and every check the base branch requires has reported), or now if they already have. A failing check keeps it a draft and the request waits for your fix. `enabled: false` withdraws it, and a person who marks the page by hand cancels it. It never merges.
-8. **Fix what must be fixed.** An open `must_fix` finding holds the branch's merge until it is fixed, dismissed by a person, or overridden by an administrator. Do not dismiss or override one yourself, even where your credential could: fix it and push, or record a `doubt` saying why you think it is wrong.
+6. **Show what you made.** When the change can be seen (a page, a component, a chart, a terminal's output, an email), put it at the top of the branch's page with `add_preview`: screenshots, a short recording and HTML documents, each with `alt` text saying what it shows. Reviewers look at the previews before the diff, and `mark_ready_when_checks_pass` reminds you when a branch that changes a UI shows none. "Previews" below has how.
+7. **Say what has to be done by hand.** When merging needs a person to do something the branch does not do by itself (run a migration, set an environment variable or a secret, apply Terraform CI does not apply, turn on a flag, register a webhook), call `add_deploy_steps` with one step for each action, in the order they are to be done, each with the exact command or place. They show at the top of the branch's page as a checklist the person ticks off. Call `list_deploy_steps` first so you do not add one twice, `update_deploy_step` when one changes and `remove_deploy_step` when it is no longer needed. You cannot tick one off. Never put a secret's value in a step: name it by where it lives and its key.
+8. **Hand it over when it is done.** The branch's page is a draft until it is marked ready for review. After your last push, call `mark_ready_when_checks_pass`: the page leaves draft by itself the moment every check on its head has passed (and every check the base branch requires has reported), or now if they already have. A failing check keeps it a draft and the request waits for your fix. `enabled: false` withdraws it, and a person who marks the page by hand cancels it. It never merges.
+9. **Fix what must be fixed.** An open `must_fix` finding holds the branch's merge until it is fixed, dismissed by a person, or overridden by an administrator. Do not dismiss or override one yourself, even where your credential could: fix it and push, or record a `doubt` saying why you think it is wrong.
 
 ## When you review a branch
 
@@ -25,9 +26,40 @@ Read the change with `get_branch` and `get_version_diff`, then call `report_find
 
 When the user asks you to review as they would, use the page's own tools: `comment_on_branch` on lines of the diff, `reply_to_thread` and `resolve_thread` for existing threads, `submit_review` with a verdict, and `send_instruction` to send the writing agent what to change. Merge (`get_mergeability`, then `merge_branch`), close or delete a branch only when you are asked to. `references/connect.md` lists every tool.
 
+## Previews
+
+A branch's page has a carousel above the diff for what the change looks like. Each `add_preview` call adds one group of up to 12 slides, attached to the version your next push makes, so call it before you push, like `record_trace`. A slide is one of:
+
+- **A screenshot or a recording**: `content_base64` and `name` (3 MB at most), or the `url` of a file you already uploaded to this repository.
+- **An HTML document**: `html`, one self-contained document of at most 1 MB, such as a component rendered with its styles inline, a chart as inline SVG or a report. It is shown in a sandboxed frame with no network and no access to the forge: stylesheets, scripts, images and fonts have to be inline (`data:` addresses work for images and fonts), nothing is fetched and no link or form leaves it. Scripts do not run until the reader presses **Run scripts**, so make it read correctly without them.
+
+Every slide needs `alt`: what it shows, for someone who cannot see it ("The settings page with the new Notifications toggle on, dark theme"), not its file name. `caption` is an optional line under it, and `body` says in a sentence what the group shows. Take screenshots with whatever your client has: a browser or preview tool, a screen capture, a test that saves them. Show the states a reviewer would ask about (before and after, empty, error, narrow, dark), and prefer a short recording for anything that moves.
+
+```json
+{
+  "repository": "acme/site",
+  "branch": "feature/notifications",
+  "body": "The new Notifications section of Settings.",
+  "items": [
+    {
+      "content_base64": "iVBORw0KGgo...",
+      "name": "settings.png",
+      "alt": "Settings with the Notifications section open and email turned on"
+    },
+    {
+      "html": "<!doctype html><style>...</style><div class=\"toast\">Saved</div>",
+      "alt": "The toast shown after saving",
+      "caption": "Rendered from the component"
+    }
+  ]
+}
+```
+
+Never show a secret: a screenshot is not masked, and an HTML document only has what looks like a credential masked.
+
 ## Images and videos
 
-A trace entry, a finding and an ask are Markdown, and can show a screenshot or a short recording (a UI before and after a change, a failing test's screen). Call `upload_media` with the file as base64 (3 MB at most) and put the `markdown` it answers in what you write next. For a larger file or a video, post the bytes to the repository's upload address with the same token: `curl -fsS --data-binary @shot.png -H "Authorization: Bearer <token>" "https://git.infrawrench.com/<owner>/<name>/uploads?name=shot.png"` answers the same JSON. Images: PNG, JPEG, GIF, WebP, AVIF up to 10 MB; videos: MP4, WebM, QuickTime up to 90 MB. Never upload a screenshot that shows a secret.
+A trace entry, a finding and an ask are Markdown, and can show a screenshot or a short recording (a UI before and after a change, a failing test's screen). Call `upload_media` with the file as base64 (3 MB at most) and put the `markdown` it answers in what you write next. For a larger file or a video, post the bytes to the repository's upload address with the same token: `curl -fsS --data-binary @shot.png -H "Authorization: Bearer <token>" "https://git.infrawrench.com/<owner>/<name>/uploads?name=shot.png"` answers the same JSON. Images: PNG, JPEG, GIF, WebP, AVIF up to 10 MB; videos: MP4, WebM, QuickTime up to 90 MB. Never upload a screenshot that shows a secret. A file uploaded this way can also be a preview's slide: give `add_preview` its `url`.
 
 ## Infrawrench CI
 

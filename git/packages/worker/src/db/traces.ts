@@ -7,7 +7,11 @@
  * writes a job's notes straight onto a version.
  */
 import { and, asc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
-import { gitBranchVersions, gitTraceEntries } from "@infrawrench/server-core/db/schema";
+import {
+  type GitTraceKind,
+  gitBranchVersions,
+  gitTraceEntries,
+} from "@infrawrench/server-core/db/schema";
 import { db } from "./client";
 import { type PageOf, type TimeCursor, afterCursor, cursorTime, toPage } from "./cursor";
 
@@ -28,6 +32,33 @@ export const pendingTraceCounts = async (
   return { branch: row?.branch ?? 0, repository: row?.repository ?? 0 };
 };
 
+/**
+ * How many images, videos and documents a branch's `preview` entries show:
+ * those of its versions and those still waiting for a push.
+ */
+export const previewMediaCount = async (
+  repositoryId: string,
+  branch: string,
+  versionIds: readonly string[],
+): Promise<number> => {
+  const waiting = and(eq(gitTraceEntries.branch, branch), isNull(gitTraceEntries.versionId));
+  const [row] = await db
+    .select({
+      media: sql<number>`coalesce(sum(jsonb_array_length(${gitTraceEntries.media})), 0)::int`,
+    })
+    .from(gitTraceEntries)
+    .where(
+      and(
+        eq(gitTraceEntries.repositoryId, repositoryId),
+        eq(gitTraceEntries.kind, "preview"),
+        versionIds.length > 0
+          ? or(inArray(gitTraceEntries.versionId, [...versionIds]), waiting)
+          : waiting,
+      ),
+    );
+  return row?.media ?? 0;
+};
+
 export { insertTraceEntries } from "@infrawrench/server-core/git-review/trace-rows";
 
 export interface TraceScope {
@@ -40,7 +71,12 @@ export interface TraceScope {
 /** A page of a branch's trace, oldest first. */
 export const listTraceEntries = async (
   scope: TraceScope,
-  options: { readonly cursor: TimeCursor | null; readonly limit: number },
+  options: {
+    readonly cursor: TimeCursor | null;
+    readonly limit: number;
+    /** Only entries of this kind. */
+    readonly kind?: GitTraceKind | undefined;
+  },
 ): Promise<PageOf<TraceEntryRow>> => {
   const claimed =
     scope.versionIds.length > 0
@@ -60,6 +96,7 @@ export const listTraceEntries = async (
     .where(
       and(
         or(claimed, waiting),
+        options.kind === undefined ? undefined : eq(gitTraceEntries.kind, options.kind),
         afterCursor(gitTraceEntries.createdAt, gitTraceEntries.id, options.cursor, "asc"),
       ),
     )

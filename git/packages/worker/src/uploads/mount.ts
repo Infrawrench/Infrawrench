@@ -61,6 +61,10 @@ const fresh =
   (fn) =>
     withDb(env, ctx, fn);
 
+/** Who is asking and what they may read, each lookup in a database client of its own: HTML previews use it too (`previews/mount.ts`). */
+export const uploadsDirectory = (env: Env, ctx: Ctx): UploadsDeps["directory"] =>
+  deps(env, fresh(env, ctx)).directory;
+
 export const uploadFetch = (
   request: Request,
   env: Env,

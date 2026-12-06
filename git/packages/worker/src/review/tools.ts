@@ -420,6 +420,10 @@ const readTrace = async (cx: ReviewerContext): Promise<string> => {
       for (const anchor of entry.anchors) {
         parts.push(`  about ${anchor.path}${anchor.startLine ? `:${anchor.startLine}` : ""}`);
       }
+      // What a preview shows, in its writer's words: the pictures themselves are not read here.
+      for (const piece of entry.media) {
+        parts.push(`  shows (${piece.kind}): ${bounded(piece.alt, 500)}`);
+      }
       const evidence = entry.evidence;
       if (evidence) {
         if (evidence.command) parts.push(`  says it ran: ${evidence.command}`);

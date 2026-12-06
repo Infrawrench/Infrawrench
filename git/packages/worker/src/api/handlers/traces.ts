@@ -14,6 +14,15 @@
  *   `maskSecrets` (`review/trace.ts` `prepareTraceEntries`) on its way into
  *   the row, never on the way out: nothing unmasked is ever at rest, and the
  *   answer to `record` is the masked rows, so an agent sees what was kept.
+ * - **Previews show only this repository's files.** A `preview` entry's
+ *   media are images and videos already uploaded to this repository
+ *   (`uploads/route.ts`), checked to be there, and HTML documents sent in the
+ *   entry itself. A document is masked like every other string (the secret
+ *   files' values, then the shapes that say what they are; not the guesses
+ *   by name, which would rewrite a page's own styles and scripts) and only
+ *   then kept (`previews/store.ts`), once everything else about the call has
+ *   passed. An address anywhere else is refused: a preview never loads from
+ *   another site.
  * - **Bounded.** `review/trace.ts` has the limits and why. The API's own
  *   admission counts the call against its caller as a write.
  * - **Claimed by the next push.** `record` only inserts rows with no
@@ -27,12 +36,17 @@ import { HttpApiBuilder } from "effect/http-api";
 import { CI_AGENT_KIND } from "@infrawrench/client-core";
 import {
   GitApi,
+  PREVIEW_LIMITS,
   type TraceEntry,
+  type TraceEntryCreate,
   accessAtLeast,
   forbidden,
   notFound,
+  previewFileOfPath,
+  previewPathOf,
   unprocessable,
 } from "@infrawrench/git-contract";
+import type { GitTraceMedia } from "@infrawrench/server-core/db/schema";
 import { getCiRun } from "../../db/automation";
 import { decodeCursor, pageSize } from "../../db/cursor";
 import {
@@ -44,7 +58,19 @@ import {
   versionNumbersById,
   versionsOfBranch,
 } from "../../db/traces";
-import { TRACE_LIMITS, prepareAgent, prepareTraceEntries } from "../../review/trace";
+import { siteOrigin } from "../../env";
+import { type PreviewBucket, previewKey, storeHtmlPreview } from "../../previews/store";
+import { maskSecretShapes } from "../../review/masking";
+import {
+  TRACE_LIMITS,
+  type TraceEntryInput,
+  byteLength,
+  prepareAgent,
+  prepareTraceEntries,
+  traceRefusalMessage,
+} from "../../review/trace";
+import { uploaderOf } from "../../uploads/route";
+import { uploadKey } from "../../uploads/store";
 import { maskPayload, valuesToMaskWith } from "../../review/secret-values";
 import { ownBranchOnly } from "../agent-token";
 import { type RepoCx, repoOp } from "../context";
@@ -123,6 +149,102 @@ const authorOf = async (cx: RepoCx, branch: string): Promise<string | null> => {
   return cx.userId;
 };
 
+/** An HTML document waiting to be kept: which piece of which entry it is. */
+interface DocumentToKeep {
+  readonly entry: number;
+  readonly piece: number;
+  readonly html: string;
+}
+
+/**
+ * What the entries' `media` name, resolved: each `url` to a file this
+ * repository has, each `html` to a document to keep once the call has
+ * passed (its `url` is filled in then). Throws the 422 for anything else.
+ * `entries` have been masked with the secret files' values already.
+ */
+const resolveMedia = async (
+  cx: RepoCx,
+  entries: readonly TraceEntryCreate[],
+): Promise<{ readonly inputs: TraceEntryInput[]; readonly documents: DocumentToKeep[] }> => {
+  const repositoryId = cx.repo.repository.id;
+  const origins = [siteOrigin(cx.env), new URL(cx.request.url).origin];
+  const documents: DocumentToKeep[] = [];
+  const files: Array<{ readonly where: string; readonly key: string }> = [];
+  let pieces = 0;
+  let documentBytes = 0;
+  const inputs = entries.map((entry, index): TraceEntryInput => {
+    const media = (entry.media ?? []).map((piece, at): GitTraceMedia => {
+      const where = `Entry ${index + 1}, media ${at + 1}`;
+      const shown = { alt: piece.alt, caption: piece.caption ?? null };
+      pieces += 1;
+      if ((piece.url === undefined) === (piece.html === undefined)) {
+        throw unprocessable(
+          `${where}: give exactly one of \`url\` (an uploaded image or video) and \`html\` (a document)`,
+        );
+      }
+      if (piece.html !== undefined) {
+        const html = maskSecretShapes(piece.html);
+        const size = byteLength(html);
+        if (size > PREVIEW_LIMITS.htmlBytes) {
+          throw unprocessable(
+            `${where}: the document is ${size} bytes and at most ${PREVIEW_LIMITS.htmlBytes} are kept`,
+            "too_large",
+          );
+        }
+        documentBytes += size;
+        documents.push({ entry: index, piece: at, html });
+        return { kind: "html", url: "", ...shown };
+      }
+      const path = previewPathOf(piece.url ?? "", origins);
+      const file = path === null ? null : previewFileOfPath(path);
+      if (path === null || file === null) {
+        throw unprocessable(
+          `${where}: \`url\` is not a file on this forge. Upload the image or the video to this repository first and give the \`url\` the upload answers`,
+        );
+      }
+      if (file.repositoryId !== repositoryId) {
+        throw unprocessable(
+          `${where}: that file belongs to another repository. Upload it to this one`,
+        );
+      }
+      files.push({
+        where,
+        key:
+          file.kind === "html"
+            ? previewKey(repositoryId, file.name)
+            : uploadKey(repositoryId, file.name),
+      });
+      return { kind: file.kind, url: path, ...shown };
+    });
+    return {
+      kind: entry.kind,
+      body: entry.body,
+      anchors: entry.anchors,
+      needsCode: entry.needsCode,
+      evidence: entry.evidence,
+      media,
+    };
+  });
+  if (pieces > PREVIEW_LIMITS.mediaPerCall) {
+    throw unprocessable(
+      `One call shows at most ${PREVIEW_LIMITS.mediaPerCall} images, videos and documents: send the rest in another`,
+    );
+  }
+  if (documentBytes > PREVIEW_LIMITS.htmlBytesPerCall) {
+    throw unprocessable(
+      `One call carries at most ${PREVIEW_LIMITS.htmlBytesPerCall} bytes of HTML: send the rest in another`,
+      "too_large",
+    );
+  }
+  // A file that is not there would be a broken slide: say so now, while the agent can still upload it.
+  const found = await Promise.all(files.map((file) => cx.env.OBJECTS.head(file.key)));
+  const missing = files.find((_, at) => found[at] === null);
+  if (missing !== undefined) {
+    throw unprocessable(`${missing.where}: there is no such file in this repository`);
+  }
+  return { inputs, documents };
+};
+
 const traceViews = async (rows: readonly TraceEntryRow[]): Promise<TraceEntry[]> => {
   const [person, numbers] = await Promise.all([
     peopleById(rows.map((row) => row.authorUserId)),
@@ -149,6 +271,12 @@ const traceViews = async (rows: readonly TraceEntryRow[]): Promise<TraceEntry[]>
           url: row.evidence.url ?? null,
         }
       : null,
+    media: row.media.map((piece) => ({
+      kind: piece.kind,
+      url: piece.url,
+      alt: piece.alt,
+      caption: piece.caption ?? null,
+    })),
     author: person(row.authorUserId),
     agent: row.agent
       ? { kind: row.agent.kind, name: row.agent.name, sessionRef: row.agent.sessionRef ?? null }
@@ -198,11 +326,15 @@ export const TracesHandlers = HttpApiBuilder.group(GitApi, "traces", (handlers) 
         }
         // A value from a secret file at the branch's head never reaches a row, even if the agent slips.
         const secretValues = await valuesToMaskWith(cx.git, `refs/heads/${branch}`);
-        const prepared = prepareTraceEntries(maskPayload(payload.entries, secretValues).value);
+        const { inputs, documents } = await resolveMedia(
+          cx,
+          maskPayload(payload.entries, secretValues).value,
+        );
+        const prepared = prepareTraceEntries(inputs);
         if (!Array.isArray(prepared)) {
           throw unprocessable(
-            `Entry ${prepared.index + 1} is too long: a body is at most ${TRACE_LIMITS.bodyBytes} bytes`,
-            "too_large",
+            traceRefusalMessage(prepared),
+            prepared.reason === "body_too_large" ? "too_large" : undefined,
           );
         }
         const waiting = await pendingTraceCounts(cx.repo.repository.id, branch);
@@ -214,6 +346,22 @@ export const TracesHandlers = HttpApiBuilder.group(GitApi, "traces", (handlers) 
         if (waiting.repository + prepared.length > TRACE_LIMITS.pendingPerRepository) {
           throw unprocessable("This repository has too many trace entries waiting for a push");
         }
+        // Kept last, once nothing can refuse the call, so a refusal leaves no document behind.
+        const storedBy = uploaderOf(cx.principal);
+        await Promise.all(
+          documents.map(async (document) => {
+            const media = prepared[document.entry]!.media;
+            media[document.piece] = {
+              ...media[document.piece]!,
+              url: await storeHtmlPreview(
+                cx.env.OBJECTS as unknown as PreviewBucket,
+                cx.repo.repository.id,
+                document.html,
+                storedBy,
+              ),
+            };
+          }),
+        );
         const rows = await insertTraceEntries({
           repositoryId: cx.repo.repository.id,
           branch,
@@ -231,6 +379,7 @@ export const TracesHandlers = HttpApiBuilder.group(GitApi, "traces", (handlers) 
         const page = await listTraceEntries(scope, {
           cursor: decodeCursor(query.cursor),
           limit: pageSize(query.limit),
+          kind: query.kind,
         });
         return { items: await traceViews(page.items), nextCursor: page.nextCursor };
       }),
