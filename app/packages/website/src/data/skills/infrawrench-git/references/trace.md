@@ -65,12 +65,12 @@
 
 A `preview` entry is what `add_preview` records, and you can write one yourself with `record_trace` when the files are already uploaded. Its `media` is a list of slides for the carousel at the top of the branch's page:
 
-| Field     | Value                                                                                                                                    |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `url`     | An image or a video uploaded to **this** repository (`upload_media` or the upload address answers it). A file elsewhere is refused.      |
-| `html`    | Or one self-contained HTML document, at most 1 MB (4 MB in one call). Shown in a sandboxed frame; scripts run only when the reader asks. |
-| `alt`     | Required: what the slide shows, for someone who cannot see it. At most 500 characters.                                                   |
-| `caption` | Optional: a line shown under the slide. At most 1,000 characters.                                                                        |
+| Field     | Value                                                                                                                                                                                                         |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`     | An image or a video uploaded to **this** repository (`upload_media` or the upload address answers it). A file elsewhere is refused.                                                                           |
+| `html`    | Or one self-contained HTML document, at most 1 MB (4 MB in one call). Shown in a sandboxed frame with the forge's theme in front of it (SKILL.md lists its variables); scripts run only when the reader asks. |
+| `alt`     | Required: what the slide shows, for someone who cannot see it. At most 500 characters.                                                                                                                        |
+| `caption` | Optional: a line shown under the slide. At most 1,000 characters.                                                                                                                                             |
 
 Give exactly one of `url` and `html` in a slide. An entry of any other kind takes no `media`, and a `preview` with none is refused. The page shows the previews of the version being read, or the nearest earlier version that has any, so a later push that changes nothing visible keeps them.
 

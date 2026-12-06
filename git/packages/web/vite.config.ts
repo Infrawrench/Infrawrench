@@ -5,6 +5,8 @@ import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { TanStackRouterVite } from "@tanstack/router-plugin/vite";
+// By its file, not the package: the contract ships as source, which a config cannot load, and this module imports nothing.
+import { withPreviewTheme } from "../contract/src/preview-theme";
 
 // The worker serves the built `dist/` as static assets and owns `/api` and
 // the git transports; in development Vite proxies those to `wrangler dev`
@@ -79,7 +81,10 @@ function mockPreviews(): Plugin {
             response.setHeader("content-security-policy", policy);
             response.setHeader("cross-origin-resource-policy", "same-origin");
             response.setHeader("referrer-policy", "no-referrer");
-            response.end(request.method === "HEAD" ? undefined : html);
+            // A frame gets the site's theme in front of the document, as the Worker gives it.
+            response.end(
+              request.method === "HEAD" ? undefined : framed ? withPreviewTheme(html) : html,
+            );
           },
           () => plain(404, "Not Found"),
         );

@@ -1,0 +1,9 @@
+{
+  "reads": [
+    {
+      "files": ["app/packages/ui/src/theme.css"],
+      "from": ["src/features/review/__tests__/preview-theme.test.ts"],
+      "why": "Holds the colours an HTML preview is drawn with (the contract's restated copy) to the shared theme's tokens."
+    }
+  ]
+}

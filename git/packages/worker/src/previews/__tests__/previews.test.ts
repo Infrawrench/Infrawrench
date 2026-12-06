@@ -1,4 +1,10 @@
-import { htmlPreviewPath, parseHtmlPreviewPath } from "@infrawrench/git-contract";
+import {
+  HTML_PREVIEW_THEME_ID,
+  HTML_PREVIEW_THEME_SHEET,
+  htmlPreviewPath,
+  parseHtmlPreviewPath,
+  withPreviewTheme,
+} from "@infrawrench/git-contract";
 import { describe, expect, it } from "vitest";
 import type { RepoAccess } from "../../auth/access";
 import { ANONYMOUS, type Principal } from "../../auth/principal";
@@ -106,7 +112,8 @@ describe("serving an HTML preview", () => {
     const response = await servePreview(get(path, FRAME), deps({}, store));
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
-    expect(await response.text()).toBe(DOCUMENT);
+    // The document as it was written, with the theme's sheet first in its head.
+    expect(await response.text()).toBe(withPreviewTheme(DOCUMENT));
     const policy = response.headers.get("content-security-policy")!;
     expect(policy).toBe(HTML_PREVIEW_STILL_POLICY);
     const directives = policy.split("; ");
@@ -268,9 +275,38 @@ describe("serving an HTML preview", () => {
     const { store, path } = await kept();
     const response = await servePreview(get(path, FRAME, "HEAD"), deps({}, store));
     expect(response.status).toBe(200);
-    expect(response.headers.get("content-length")).toBe(String(DOCUMENT.length));
+    // A frame's answer has the sheet added, so it does not claim the stored length.
+    expect(response.headers.get("content-length")).toBeNull();
     expect(response.headers.get("content-security-policy")).toBe(HTML_PREVIEW_STILL_POLICY);
     expect(await response.text()).toBe("");
+    const source = await servePreview(get(path, {}, "HEAD"), deps({}, store));
+    expect(source.headers.get("content-length")).toBe(String(DOCUMENT.length));
+  });
+
+  it("puts the theme in front of a framed document, still or running, and never in what is stored", async () => {
+    const { store, path } = await kept();
+    for (const asked of [path, `${path}?run=1`]) {
+      const html = await (await servePreview(get(asked, FRAME), deps({}, store))).text();
+      const sheet = `<style id="${HTML_PREVIEW_THEME_ID}">${HTML_PREVIEW_THEME_SHEET}</style>`;
+      // After the doctype, so the document keeps the standard rules, and before everything of its own.
+      expect(html, asked).toBe(
+        `<!doctype html>${sheet}${DOCUMENT.slice("<!doctype html>".length)}`,
+      );
+    }
+    // What is kept, and what anything but a frame reads, is what was written.
+    expect([...store.objects.values()].map((object) => object.text)).toEqual([DOCUMENT]);
+    expect(await (await servePreview(get(path), deps({}, store))).text()).toBe(DOCUMENT);
+  });
+
+  it("adds a sheet that is only a sheet: no script, nothing fetched, nothing of the request", async () => {
+    expect(HTML_PREVIEW_THEME_SHEET).not.toMatch(/<|url\(|@import|expression|javascript:|https?:/i);
+    const { store, path } = await kept();
+    const one = await servePreview(get(path, FRAME), deps({}, store));
+    const other = await servePreview(
+      get(path, { ...FRAME, cookie: "session=abc", "user-agent": "Other/1.0" }),
+      deps({ principal: ANONYMOUS, access: "read" }, store),
+    );
+    expect(await other.text()).toBe(await one.text());
   });
 });
 

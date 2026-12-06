@@ -271,7 +271,7 @@ A branch's page shows what a change looks like in a [carousel](./git-branches.md
       "caption": "Recorded at 390 px wide"
     },
     {
-      "html": "<!doctype html><style>.toast{font:14px system-ui}</style><div class=\"toast\">Saved</div>",
+      "html": "<!doctype html><style>.toast{padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--card)}</style><div class=\"toast\">Saved</div>",
       "alt": "The toast shown after saving"
     }
   ]
@@ -292,7 +292,26 @@ A slide is one of three things:
 - An `html` document is shown in a sandboxed frame with no network and no access to the forge. Everything it uses is inline (`data:` addresses work for images and fonts), and its scripts run only when the reader presses **Run scripts**, so it has to read correctly without them. [Previews](./git-branches.md#previews) has what a document can and cannot do.
 - `record_trace` records the same thing as an entry of kind `preview` with `media` (`url` or `html`, `alt`, `caption`), for an agent that has already uploaded its files.
 
-An agent is told to do this in the forge's own instructions, in the [skill](#a-skill-for-your-agent) and, for a thread the forge starts in [T3 Code](./git-agents.md), in its first message, which names the tools T3 Code has for taking screenshots and recordings. `get_branch` says how many slides a branch shows (`state.previews`), and `mark_ready_when_checks_pass` answers a `preview` reminder when a branch that changes user-interface files shows none.
+#### The theme an HTML document is drawn with
+
+The forge puts a base style sheet in front of every document it frames, so a document that sets no colours of its own reads as part of the branch's page, in the reader's light or dark scheme. The sheet sets the page's background, text colour and font, gives `html` an 8px gutter (`html { padding: 0 }` takes it away), and defines these variables:
+
+| Variables                                             | What they are                                                                      |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `--background`, `--foreground`                        | The page's surface and its text.                                                   |
+| `--muted`, `--card`, `--popover`, `--secondary`       | Surfaces a step away from the page, each with a matching `-foreground`.            |
+| `--border`, `--input`, `--ring`                       | A hairline, a control's border and a focus outline.                                |
+| `--primary`, `--primary-foreground`                   | A filled button and the text on it.                                                |
+| `--accent`, `--accent-foreground`, `--accent-surface` | The accent, text on it, and a quiet surface in it (`--accent-surface-foreground`). |
+| `--destructive`, `--warning`, `--success`, `--info`   | A status colour, each with a `-foreground` for text in it.                         |
+| `--destructive-surface`, `--warning-surface`          | A tinted surface for a status.                                                     |
+| `--code-background`, `--code-foreground`              | Where code is shown.                                                               |
+| `--chart-1` to `--chart-6`                            | Series colours for a chart, readable on the page in both schemes.                  |
+| `--radius`, `--font-sans`, `--font-mono`              | The corner radius and the two font stacks.                                         |
+
+These are the names T3 Code gives a page shown with its `html_render` tool, so a page an agent made and checked there (`html_preview`) can be sent here as it is, with three differences to mind: nothing loads from the network and no local path is read, so every image is a `data:` address; scripts run only when the reader asks; and the page is drawn at the size of the carousel, where it scrolls, not at its own height. A document that sets a colour of its own sets its background and its text together, or it is unreadable in one scheme. The document's own rules come after the sheet's and win.
+
+An agent is told to do this in the forge's own instructions, in the [skill](#a-skill-for-your-agent) and, for a thread the forge starts in [T3 Code](./git-agents.md), in its first message, which names the tools T3 Code has for taking screenshots and recordings and says that a page shown in the thread with `html_render` is not on the branch's page until `add_preview` records it. `get_branch` says how many slides a branch shows (`state.previews`), and `mark_ready_when_checks_pass` answers a `preview` reminder when a branch that changes user-interface files shows none.
 
 A screenshot or a recording is not masked: never show a secret in one. A document is masked for the values of the branch's secret files and for anything shaped like a credential before it is kept.
 

@@ -11,7 +11,9 @@
  * origin of its own and no network, so its styles, scripts and images are
  * inline (`data:` addresses for images and fonts). Scripts do not run until
  * the reader asks for them ({@link htmlPreviewSrc}), so a document should
- * look right without any.
+ * look right without any. It is drawn with the site's theme in front of it
+ * (`preview-theme.ts`), under the variable names T3 Code gives a page, so
+ * one written for T3 Code's own HTML tools can be recorded as it is.
  */
 import { UPLOAD_TYPES, uploadTypeOfExtension } from "./uploads";
 import { parseHtmlPreviewPath, parseUploadFilePath } from "./urls";

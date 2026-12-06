@@ -52,8 +52,12 @@ function Unshown({ alt }: { alt: string }) {
  * An HTML document in its frame. As it is, nothing in it runs; "Run scripts"
  * loads it again with its inline scripts allowed, still with an origin of its
  * own, and pressing it again goes back.
+ *
+ * `beside` leaves room at the frame's sides for the carousel's arrows: a
+ * document is written to its own edges (T3 Code's rule for a page is no side
+ * padding), so an arrow over the frame would sit on its text.
  */
-function HtmlPreview({ path, alt }: { path: string; alt: string }) {
+function HtmlPreview({ path, alt, beside }: { path: string; alt: string; beside: boolean }) {
   const [running, setRunning] = useState(false);
   // Asked again here, beside the frame: only a stored preview's path is ever its address.
   if (previewFileOfPath(path)?.kind !== "html") return <Unshown alt={alt} />;
@@ -79,24 +83,26 @@ function HtmlPreview({ path, alt }: { path: string; alt: string }) {
         </button>
       </div>
       {/* A new frame for each state: a document that ran is never left running under the still one. */}
-      <iframe
-        key={running ? "running" : "still"}
-        title={alt}
-        src={htmlPreviewSrc(path, running)}
-        sandbox={running ? HTML_PREVIEW_SANDBOX.running : HTML_PREVIEW_SANDBOX.still}
-        loading="lazy"
-        referrerPolicy="no-referrer"
-        // The canvas a browser gives a page, in either colour scheme: a document is written for it.
-        className="min-h-0 w-full flex-1 border-0 bg-white"
-      />
+      <div className={`min-h-0 flex-1 bg-surface-raised ${beside ? "px-11" : ""}`}>
+        <iframe
+          key={running ? "running" : "still"}
+          title={alt}
+          src={htmlPreviewSrc(path, running)}
+          sandbox={running ? HTML_PREVIEW_SANDBOX.running : HTML_PREVIEW_SANDBOX.still}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          // The surface the document's own theme gives it (contract `preview-theme.ts`), so loading is not a flash.
+          className="size-full border-0 bg-surface-raised"
+        />
+      </div>
     </div>
   );
 }
 
-/** One slide's content, filling whatever holds it. */
-function SlideContent({ slide }: { slide: PreviewSlide }) {
+/** One slide's content, filling whatever holds it. `arrows` says the carousel's arrows lie over its sides. */
+function SlideContent({ slide, arrows }: { slide: PreviewSlide; arrows: boolean }) {
   const { kind, url, alt } = slide.media;
-  if (kind === "html") return <HtmlPreview path={url} alt={alt} />;
+  if (kind === "html") return <HtmlPreview path={url} alt={alt} beside={arrows} />;
   // An uploaded file is on this site; the dev mock holds it in the browser (`imageSrc`).
   const own = imageSrc(url);
   if (own === null) return <Unshown alt={alt} />;
@@ -263,7 +269,7 @@ function Carousel({ pick }: { pick: PreviewPick }) {
           className="size-full"
         >
           {/* One of it at a time: a video or a document open larger is not also playing here. */}
-          {large ? null : <SlideContent key={slide.media.url} slide={slide} />}
+          {large ? null : <SlideContent key={slide.media.url} slide={slide} arrows={total > 1} />}
         </div>
         {total > 1 ? (
           <>
@@ -363,7 +369,7 @@ function Carousel({ pick }: { pick: PreviewPick }) {
         }
       >
         <div role="group" aria-roledescription="slide" aria-label={place} className="size-full">
-          <SlideContent key={slide.media.url} slide={slide} />
+          <SlideContent key={slide.media.url} slide={slide} arrows={false} />
         </div>
       </LargeView>
     </section>

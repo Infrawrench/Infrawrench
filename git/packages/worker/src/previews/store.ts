@@ -30,11 +30,27 @@
  *   nothing. `?run=1` is the same document with inline scripts allowed, still
  *   with no network and no origin; the page asks for it when the reader
  *   presses its button, so a script that spins costs nobody who did not ask.
+ * - **The site's theme in front of it.** A frame gets the document with one
+ *   `<style>` added to its head (contract `preview-theme.ts`): the theme's
+ *   variables for both colour schemes and the page's background, text and
+ *   font. It is added as the document is served and never stored, so what is
+ *   kept, and what anything but a frame reads, is the document as it was
+ *   written, and a change to the theme reaches every document already
+ *   recorded. It is a constant: nothing of the reader or the request is in
+ *   it, and it changes nothing the policy allows.
+ *
+ * T3 Code shows an agent's page in the same kind of frame (an opaque origin,
+ * never `allow-same-origin`), and `NOTES.md` ("Previews of a change") says
+ * what this takes from it and where this is stricter, and why.
  *
  * Nothing in this file decides who may read: `route.ts` does, before it
  * calls in here.
  */
-import { HTML_PREVIEW_RUN_QUERY, htmlPreviewPath } from "@infrawrench/git-contract";
+import {
+  HTML_PREVIEW_RUN_QUERY,
+  htmlPreviewPath,
+  withPreviewTheme,
+} from "@infrawrench/git-contract";
 
 /** What this module needs of the bucket. `mount.ts` hands it `OBJECTS`. */
 export interface PreviewBucket {
@@ -147,10 +163,11 @@ const plain = (status: number, body: string, extra: Record<string, string> = {})
 
 /**
  * A stored document as the answer to `GET` or `HEAD`: into a frame of this
- * site as HTML under the sandboxing policy, to anything else as its source.
- * Kept by the browser but by no shared cache, and apart for each way of
- * asking (`Vary`), since who may read it depends on who asks and what it is
- * served as depends on what asks.
+ * site as HTML under the sandboxing policy, with the theme's sheet in its
+ * head, and to anything else as its source, byte for byte. Kept by the
+ * browser but by no shared cache, and apart for each way of asking (`Vary`),
+ * since who may read it depends on who asks and what it is served as depends
+ * on what asks.
  */
 export const serveHtmlPreview = async (
   request: Request,
@@ -159,12 +176,14 @@ export const serveHtmlPreview = async (
   name: string,
 ): Promise<Response> => {
   const key = previewKey(repositoryId, name);
-  const object = request.method === "HEAD" ? await bucket.head(key) : await bucket.get(key);
+  const stored = request.method === "HEAD" ? null : await bucket.get(key);
+  const object = stored ?? (request.method === "HEAD" ? await bucket.head(key) : null);
   if (object === null) return plain(404, "Not Found");
   const framed = isOwnFrame(request);
   const headers: Record<string, string> = {
     "content-type": framed ? "text/html; charset=utf-8" : "text/plain; charset=utf-8",
-    "content-length": String(object.size),
+    // A frame's answer is longer than what is stored by the theme's sheet; its length is the body's own.
+    ...(framed ? {} : { "content-length": String(object.size) }),
     "cache-control": "private, max-age=3600",
     vary: "Sec-Fetch-Dest, Sec-Fetch-Site, Cookie, Authorization",
     "x-content-type-options": "nosniff",
@@ -179,5 +198,8 @@ export const serveHtmlPreview = async (
     // The one answer of this Worker a frame may hold, and only this site's own (`http/security-headers.ts`).
     ...(framed ? { "x-frame-options": "SAMEORIGIN" } : {}),
   };
-  return new Response("body" in object ? (object.body as never) : null, { status: 200, headers });
+  if (stored === null) return new Response(null, { status: 200, headers });
+  // A document is at most `PREVIEW_LIMITS.htmlBytes`, so holding one whole to add the sheet is bounded.
+  const body = framed ? withPreviewTheme(await new Response(stored.body).text()) : stored.body;
+  return new Response(body, { status: 200, headers });
 };

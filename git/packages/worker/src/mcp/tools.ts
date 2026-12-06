@@ -24,6 +24,7 @@
  */
 import { GIT_SECRET_AGENT_RULES, GIT_SECRET_AGENT_SETUP } from "@infrawrench/client-core";
 import {
+  HTML_PREVIEW_THEME_GUIDE,
   PREVIEW_LIMITS,
   UPLOAD_LIMITS,
   branchPagePath,
@@ -486,7 +487,7 @@ const PREVIEW_HTML = {
   type: "string",
   minLength: 1,
   maxLength: PREVIEW_LIMITS.htmlBytes,
-  description: `A whole HTML document, ${Math.round(PREVIEW_LIMITS.htmlBytes / (1024 * 1024))} MB at most, that stands on its own: its styles, scripts and images inline (\`data:\` addresses for images and fonts). It is drawn in a sandboxed frame with no network and no access to the forge, so a link to a stylesheet, a script, a font or an image anywhere else does not load. Its scripts run only after a reader presses "Run scripts", so make it look right without them.`,
+  description: `A whole HTML document, ${Math.round(PREVIEW_LIMITS.htmlBytes / (1024 * 1024))} MB at most, that stands on its own: its styles, scripts and images inline (\`data:\` addresses for images and fonts). It is drawn in a sandboxed frame with no network and no access to the forge, so a link to a stylesheet, a script, a font or an image anywhere else does not load. Its scripts run only after a reader presses "Run scripts", so make it look right without them. ${HTML_PREVIEW_THEME_GUIDE}`,
 } as const;
 
 /** One piece of a `preview` entry as record_trace takes it: a file already uploaded, or a document. */
@@ -1426,7 +1427,7 @@ const addPreview: ToolDefinition = {
     "Each item is one of:",
     `- \`content_base64\` with \`name\`: an image (PNG, JPEG, GIF, WebP, AVIF) or a video (MP4, WebM, QuickTime), uploaded for you. ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB at most each here, and one MCP message holds only a few, so send large sets in several calls.`,
     "- `url`: a file already on the forge, from upload_media or the upload route. Use this for a video or anything large: post the bytes with curl as upload_media's description shows, then give the `url` it answers.",
-    '- `html`: a whole HTML document that stands on its own (styles, scripts and images inline). The forge keeps it and draws it in a sandboxed frame with no network and no access to anything, so it is safe to show and cannot load anything from elsewhere. Its scripts run only after a reader presses "Run scripts": make it look right without them. Use it for what a screenshot cannot hold: a component in its states, a rendered report, something to click through.',
+    "- `html`: a whole HTML document that stands on its own (styles, scripts and images inline). The forge keeps it and draws it in a sandboxed frame with no network and no access to anything, so it is safe to show and cannot load anything from elsewhere. Its scripts run only after a reader presses \"Run scripts\": make it look right without them. It is drawn with the forge's theme in the reader's light or dark scheme, under the variable names T3 Code's html_render gives a page (`html` below lists them), so a self-contained page made for that tool can be sent as it is. Use it for what a screenshot cannot hold: a component in its states, a rendered report, something to click through.",
     "",
     "Every item needs `alt`: what it shows, in words, for someone who cannot see it. `caption` is a line under it (`Before`, `After`, `Mobile, 390 px`).",
     "",

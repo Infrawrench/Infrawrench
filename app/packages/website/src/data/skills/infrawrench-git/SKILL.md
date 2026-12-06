@@ -31,7 +31,7 @@ When the user asks you to review as they would, use the page's own tools: `comme
 A branch's page has a carousel above the diff for what the change looks like. Each `add_preview` call adds one group of up to 12 slides, attached to the version your next push makes, so call it before you push, like `record_trace`. A slide is one of:
 
 - **A screenshot or a recording**: `content_base64` and `name` (3 MB at most), or the `url` of a file you already uploaded to this repository.
-- **An HTML document**: `html`, one self-contained document of at most 1 MB, such as a component rendered with its styles inline, a chart as inline SVG or a report. It is shown in a sandboxed frame with no network and no access to the forge: stylesheets, scripts, images and fonts have to be inline (`data:` addresses work for images and fonts), nothing is fetched and no link or form leaves it. Scripts do not run until the reader presses **Run scripts**, so make it read correctly without them.
+- **An HTML document**: `html`, one self-contained document of at most 1 MB, such as a component rendered with its styles inline, a chart as inline SVG or a report. It is shown in a sandboxed frame with no network and no access to the forge: stylesheets, scripts, images and fonts have to be inline (`data:` addresses work for images and fonts), nothing is fetched and no link or form leaves it. Scripts do not run until the reader presses **Run scripts**, so make it read correctly without them. The forge puts a base style sheet in front of it that sets the page's background, text and font in the reader's light or dark scheme, so write it with the theme's variables and no fixed colours: `--background`, `--foreground`, `--muted`, `--card`, `--popover`, `--secondary`, `--border`, `--ring`, `--primary`, `--accent`, `--destructive`, `--warning`, `--success`, `--info`, `--code-background` (most with a matching `-foreground`), `--chart-1` to `--chart-6`, `--radius`, `--font-sans`, `--font-mono`. These are the names T3 Code's `html_render` gives a page, so a page you made for it can be sent as it is once its images are `data:` addresses. If you set a colour of your own, set the background and the text together.
 
 Every slide needs `alt`: what it shows, for someone who cannot see it ("The settings page with the new Notifications toggle on, dark theme"), not its file name. `caption` is an optional line under it, and `body` says in a sentence what the group shows. Take screenshots with whatever your client has: a browser or preview tool, a screen capture, a test that saves them. Show the states a reviewer would ask about (before and after, empty, error, narrow, dark), and prefer a short recording for anything that moves.
 
@@ -47,7 +47,7 @@ Every slide needs `alt`: what it shows, for someone who cannot see it ("The sett
       "alt": "Settings with the Notifications section open and email turned on"
     },
     {
-      "html": "<!doctype html><style>...</style><div class=\"toast\">Saved</div>",
+      "html": "<!doctype html><style>.toast{border:1px solid var(--border);background:var(--card)}</style><div class=\"toast\">Saved</div>",
       "alt": "The toast shown after saving",
       "caption": "Rendered from the component"
     }
