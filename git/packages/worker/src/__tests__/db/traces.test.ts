@@ -6,6 +6,7 @@
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ciRuns, gitTraceEntries } from "@infrawrench/server-core/db/schema";
+import { verifyJobToken } from "../../auth/job-token";
 import type { Principal } from "../../auth/principal";
 import { db, newId } from "../../db/client";
 import type { GitPushEvent } from "../../env";
@@ -20,6 +21,7 @@ vi.mock("../../events/ci", () => ({
 }));
 
 const ZERO = "0".repeat(40);
+const JOB_KEY = "a-job-token-key-of-at-least-thirty-two-characters";
 /** Assembled here so no line of this file is a token's shape. */
 const fakeToken = `iwg_${"aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0z".repeat(2).slice(0, 43)}`;
 
@@ -528,6 +530,55 @@ describe.skipIf(!configured)("traces, against a real Postgres", () => {
       });
       expect(misplaced.status).toBe(422);
       expect(await stored()).toHaveLength(0);
+    });
+
+    it("takes a preview from an agent's branch token, on its own branch only", async () => {
+      Object.assign(world.env, { GIT_JOB_TOKEN_KEY: JOB_KEY });
+      await push("feature");
+      const given = await world.call("POST", `${pagePath(repo, "feature")}/agent/token`, {
+        as: bob,
+      });
+      const claims = await verifyJobToken(JOB_KEY, given.body.token, undefined, { agent: true });
+      if (!claims) throw new Error("The token did not verify");
+      const agent = {
+        principal: {
+          kind: "job",
+          repositoryId: claims.repositoryId,
+          write: claims.write,
+          runId: claims.runId,
+          workspaceId: claims.workspaceId,
+          ref: claims.ref,
+          agentRef: claims.agentRef,
+        } as Principal,
+      };
+      const shown = await record(
+        {
+          branch: "feature",
+          entries: [
+            preview([
+              { url: upload(id), alt: "The page" },
+              { html: "<p>Report</p>", alt: "The report" },
+            ]),
+          ],
+        },
+        agent,
+      );
+      expect(shown.status).toBe(200);
+      expect(shown.body.entries[0].media.map((m: any) => m.kind)).toEqual(["image", "html"]);
+      // What `mark_ready_when_checks_pass` asks before it reminds an agent: is anything shown?
+      const listed = await world.call(
+        "GET",
+        `${repo}/traces?branch=feature&kind=preview&limit=1`,
+        agent,
+      );
+      expect(listed.status).toBe(200);
+      expect(listed.body.items).toHaveLength(1);
+      // Its token is for one branch.
+      const elsewhere = await record(
+        { branch: "other", entries: [preview([{ html: "<p>x</p>", alt: "Elsewhere" }])] },
+        agent,
+      );
+      expect(elsewhere.status).toBe(403);
     });
 
     it("lists previews alone, and counts what the newest version shows", async () => {

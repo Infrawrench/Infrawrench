@@ -1002,7 +1002,7 @@ const markReadyWhenChecksPass: ToolDefinition = {
   async run(input, cx) {
     const repo = repositoryPath(input["repository"], cx.origin);
     const found = await pageOf(input, repo, cx);
-    const nudge = input["enabled"] === false ? null : await previewNudge(cx, found);
+    const nudge = input["enabled"] === false ? null : await previewNudge(cx, repo, found);
     const page = record(
       expectOk(
         await cx.api("PUT", `${found.path}/ready-when-checks-pass`, {
@@ -1611,19 +1611,41 @@ const addPreview: ToolDefinition = {
   },
 };
 
+/** What an agent whose own diff the forge will not show it is told: it knows what it changed. */
+const PREVIEW_REMINDER =
+  "This branch shows no preview. If the change can be seen (a page, a component, a chart, a terminal's output), call add_preview before it is reviewed, with screenshots of what changed (or a recording, or an HTML preview) and alt text for each: they show at the top of the page, and a reviewer looks at them first. If nothing can be seen, there is nothing to add.";
+
 /**
  * What to tell an agent that is handing over a change people can see and
- * has shown none of it: how many of the changed files draw something, and
- * what to do. Null when the branch has previews, changes nothing of the
- * kind, or could not be read (a hint is never worth a failure).
+ * has shown none of it. Null when the branch has previews, changes nothing
+ * of the kind, or could not be read (a hint is never worth a failure).
+ *
+ * Whether anything is shown is asked of the trace, which every credential
+ * that records one reads. The diff is not every credential's to read (an
+ * agent's branch token gets no repository content): where it is refused the
+ * reminder is worded for a change that may or may not be seen.
  */
-const previewNudge = async (cx: ToolContext, found: FoundPage): Promise<string | null> => {
+const previewNudge = async (
+  cx: ToolContext,
+  repo: string,
+  found: FoundPage,
+): Promise<string | null> => {
   try {
-    const state = await cx.api("GET", `${found.path}/branch-state`);
-    if (state.status !== 200 || record(state.body)["previews"] !== 0) return null;
+    const headRef = found.page["headRef"];
+    const shown = await cx.api("GET", `${repo}/traces`, {
+      query: {
+        branch: typeof headRef === "string" ? headRef : found.key,
+        kind: "preview",
+        limit: 1,
+      },
+    });
+    if (shown.status !== 200) return null;
+    const items = record(shown.body)["items"];
+    if (!Array.isArray(items) || items.length > 0) return null;
     const diff = await cx.api("GET", `${found.path}/versions/latest/diff`, {
       query: { from: "base", context: 0, limit: 100 },
     });
+    if (diff.status === 401 || diff.status === 403) return PREVIEW_REMINDER;
     if (diff.status !== 200) return null;
     const files = record(diff.body)["files"];
     const seen = (Array.isArray(files) ? files : [])

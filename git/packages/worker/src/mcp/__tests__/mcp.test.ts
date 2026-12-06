@@ -1036,11 +1036,11 @@ describe("the tools", () => {
       page: { key: "feature", draft: true, readyWhenChecksPass: true },
     });
     expect((result.structuredContent as any).url).toContain("/branches/feature");
-    // The state could not be read here, so there is nothing to say about previews.
+    // The trace could not be read here, so there is nothing to say about previews.
     expect(result.structuredContent).not.toHaveProperty("preview");
     await call("mark_ready_when_checks_pass", { ...base, enabled: false });
     expect(sent().filter((line) => line !== `GET ${PAGE_PATH}`)).toEqual([
-      `GET ${PAGE_PATH}/branch-state`,
+      `GET ${REPO}/traces?branch=feature&kind=preview&limit=1`,
       `PUT ${PAGE_PATH}/ready-when-checks-pass`,
       `PUT ${PAGE_PATH}/ready-when-checks-pass`,
     ]);
@@ -1054,7 +1054,10 @@ describe("the tools", () => {
     const answer = async (previews: number, diff: unknown) => {
       const { call, sent } = await setup({
         [`GET ${PAGE_PATH}`]: PAGE,
-        [`GET ${PAGE_PATH}/branch-state`]: { previews },
+        [`GET ${REPO}/traces`]: {
+          items: Array.from({ length: previews }, () => ({ kind: "preview" })),
+          nextCursor: null,
+        },
         [`GET ${PAGE_PATH}/versions/latest/diff`]: diff,
         [`PUT ${PAGE_PATH}/ready-when-checks-pass`]: ready,
       });
@@ -1076,9 +1079,14 @@ describe("the tools", () => {
     expect((await answer(0, files("src/db.ts", "README.md"))).content).not.toHaveProperty(
       "preview",
     );
-    const already = await answer(3, files("web/src/Settings.tsx"));
+    const already = await answer(1, files("web/src/Settings.tsx"));
     expect(already.content).not.toHaveProperty("preview");
     expect(already.sent).not.toContain(`GET ${diffPath}`);
+
+    // An agent's branch token is not shown its diff: it is reminded all the same, in words that fit either case.
+    const refused = await answer(0, () => Response.json({ error: "Forbidden" }, { status: 403 }));
+    expect(refused.content["preview"]).toContain("If the change can be seen");
+    expect(refused.content["preview"]).toContain("add_preview");
   });
 
   it("add_blocker, list_blockers and remove_blocker name threads in either repository", async () => {
