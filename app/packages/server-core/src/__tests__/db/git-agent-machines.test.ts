@@ -11,6 +11,8 @@ import { randomUUID } from "node:crypto";
 import type { AgentHostStartSpec, AgentHostStatus } from "@infrawrench/plugin-base";
 import { afterAll, describe, expect, it } from "vitest";
 
+import type { AgentMachineSettingsInput } from "../../git/agent-machines/settings";
+
 const configured = !!process.env["DATABASE_URL"];
 
 const orgId = `test-org-${randomUUID()}`;
@@ -372,7 +374,7 @@ describe.skipIf(!configured)("agent machines on git.infrawrench.com", () => {
     ]);
     expect(before.hosts[0]!.models.length).toBeGreaterThan(0);
 
-    const input: import("../../git/agent-machines/settings").AgentMachineSettingsInput = {
+    const input: AgentMachineSettingsInput = {
       enabled: true,
       accountId: anthropicAccount,
       model: null,
