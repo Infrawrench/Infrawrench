@@ -1274,6 +1274,8 @@ export interface components {
         /** @enum {string} */
         CountPerActorMathType: "avg_count_per_actor" | "min_count_per_actor" | "max_count_per_actor" | "median_count_per_actor" | "p75_count_per_actor" | "p90_count_per_actor" | "p95_count_per_actor" | "p99_count_per_actor";
         /** @enum {string} */
+        CreationContextEnum: "feature_flags" | "experiments" | "surveys" | "early_access_features" | "web_experiments" | "product_tours";
+        /** @enum {string} */
         CurrencyCode: BaseCurrencyEnum_6f395811;
         CustomBotCondition: {
             id: string;
@@ -2105,7 +2107,7 @@ export interface components {
             test_account_filter_count: number;
         };
         /** @enum {string} */
-        ExperimentHealthCheckKeyEnum: "flag_state" | "flag_shared" | "flag_history" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "flag_variants_mismatch" | "forced_variant_release_condition" | "new_flag_no_traffic" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filters" | "early_significance" | "metrics_not_matured" | "result_ready" | "stale_experiment" | "zero_exposures" | "test_account_filter_removes_exposures" | "srm" | "unserved_variant_exposures" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "events_billing_limit" | "feature_flags_billing_limit" | "exposure_rows_left_out";
+        ExperimentHealthCheckKeyEnum: "flag_state" | "flag_shared" | "flag_history" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "flag_variants_mismatch" | "forced_variant_release_condition" | "new_flag_no_traffic" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filters" | "early_significance" | "metrics_not_matured" | "result_ready" | "secondary_significance" | "stale_experiment" | "zero_exposures" | "test_account_filter_removes_exposures" | "srm" | "unserved_variant_exposures" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "events_billing_limit" | "feature_flags_billing_limit" | "exposure_rows_left_out" | "pre_exposure_difference";
         ExperimentHealthCheckResult: {
             /** Format: date-time */
             as_of: string;
@@ -2159,7 +2161,7 @@ export interface components {
         /** @enum {string} */
         ExperimentHealthFindingActionKindEnum: "open_feature_flag" | "open_feature_flag_history" | "adjust_distribution" | "use_first_seen_variant" | "add_primary_metric" | "add_secondary_metric" | "edit_exposure_criteria" | "edit_release_conditions" | "end_experiment" | "freeze_exposure" | "move_start_date" | "show_setup_code";
         /** @enum {string} */
-        ExperimentHealthFindingCodeEnum: "flag_off_while_running" | "variant_shipped_while_running" | "flag_live_after_end" | "flag_live_before_launch" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filter_on_dynamic_cohort" | "srm" | "zero_exposures" | "test_account_filter_removes_exposures" | "unserved_variant_exposures" | "events_billing_limit" | "feature_flags_billing_limit" | "forced_variant_release_condition" | "flag_variants_mismatch" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "new_flag_no_traffic" | "early_significance" | "metrics_not_matured" | "result_ready" | "flag_shared" | "stale_experiment" | "exposure_rows_left_out";
+        ExperimentHealthFindingCodeEnum: "flag_off_while_running" | "variant_shipped_while_running" | "flag_live_after_end" | "flag_live_before_launch" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filter_on_dynamic_cohort" | "srm" | "zero_exposures" | "test_account_filter_removes_exposures" | "unserved_variant_exposures" | "events_billing_limit" | "feature_flags_billing_limit" | "forced_variant_release_condition" | "flag_variants_mismatch" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "new_flag_no_traffic" | "early_significance" | "metrics_not_matured" | "result_ready" | "secondary_significance" | "flag_shared" | "stale_experiment" | "exposure_rows_left_out" | "pre_exposure_difference";
         /** @enum {string} */
         ExperimentHealthFindingSeverityEnum: "critical" | "warning" | "info";
         /** @enum {string} */
@@ -2180,7 +2182,7 @@ export interface components {
         /** @enum {string} */
         ExperimentHealthRuleSideEnum: "above" | "below";
         /** @enum {string} */
-        ExperimentHealthRuleTestEnum: "chi_squared";
+        ExperimentHealthRuleTestEnum: "chi_squared" | "welch";
         ExperimentHealthSetup: {
             aggregation_group_type_index: number | null;
             analysis: components["schemas"]["ExperimentHealthAnalysisSetup"];
@@ -2193,7 +2195,7 @@ export interface components {
             release_conditions: components["schemas"]["ExperimentHealthReleaseCondition"][];
         };
         /** @enum {string} */
-        ExperimentHealthValueKeyEnum: "exposed_count" | "compared_count" | "multiple_variant_count" | "multiple_variant_percentage" | "multiple_variant_handling" | "p_value" | "since_launch_hours" | "exposed_without_test_account_filter_count" | "kept_by_test_account_filter_percentage" | "unserved_exposed_count" | "unserved_exposed_percentage" | "only_count_matured_users" | "primary_metric_count" | "secondary_metric_count" | "waiting_metric_count" | "metric_count" | "completed_metric_count" | "failed_metric_count" | "calculated_at" | "flag_active" | "flag_deleted" | "flag_rolled_out" | "shipped_variant" | "flag_last_called_at" | "flag_called" | "since_start_hours" | "daily_calculation_ends_at" | "events_billing_limit_reached" | "events_billing_limit_ends_at" | "feature_flags_billing_limit_reached" | "feature_flags_billing_limit_ends_at" | "metric_name" | "metric_role" | "ratio_side" | "sample_count" | "planned_sample_count" | "data_hours" | "variant" | "difference_percentage" | "detectable_difference_percentage" | "significant" | "significant_since_at" | "forced_condition_count" | "matched_count" | "variant_matched_count" | "forced_count" | "forced_percentage" | "traffic_since_at" | "history_since_at" | "change_count" | "changed_at" | "before_exposure" | "changed_setting" | "before" | "after" | "before_filters" | "after_filters" | "flag_service_call_percentage" | "cohort_count" | "dynamic_cohort_count" | "event" | "event_received" | "invalid_metric_count" | "unchecked_metric_count" | "flag_split" | "baseline_variant" | "other_running_experiment_count" | "assigned_outside_count" | "other_draft_experiment_count" | "filters_test_accounts" | "left_out_row_count" | "unknown_variant_row_count" | "empty_id_row_count";
+        ExperimentHealthValueKeyEnum: "exposed_count" | "compared_count" | "multiple_variant_count" | "multiple_variant_percentage" | "multiple_variant_handling" | "p_value" | "since_launch_hours" | "exposed_without_test_account_filter_count" | "kept_by_test_account_filter_percentage" | "unserved_exposed_count" | "unserved_exposed_percentage" | "only_count_matured_users" | "primary_metric_count" | "secondary_metric_count" | "significant_secondary_metric_count" | "stats_method" | "confidence_level_percentage" | "waiting_metric_count" | "metric_count" | "completed_metric_count" | "failed_metric_count" | "calculated_at" | "flag_active" | "flag_deleted" | "flag_rolled_out" | "shipped_variant" | "flag_last_called_at" | "flag_called" | "since_start_hours" | "daily_calculation_ends_at" | "events_billing_limit_reached" | "events_billing_limit_ends_at" | "feature_flags_billing_limit_reached" | "feature_flags_billing_limit_ends_at" | "metric_name" | "metric_role" | "ratio_side" | "sample_count" | "planned_sample_count" | "data_hours" | "variant" | "difference_percentage" | "detectable_difference_percentage" | "significant" | "significant_since_at" | "forced_condition_count" | "matched_count" | "variant_matched_count" | "forced_count" | "forced_percentage" | "traffic_since_at" | "history_since_at" | "change_count" | "changed_at" | "before_exposure" | "changed_setting" | "before" | "after" | "before_filters" | "after_filters" | "flag_service_call_percentage" | "cohort_count" | "dynamic_cohort_count" | "event" | "event_received" | "invalid_metric_count" | "unchecked_metric_count" | "flag_split" | "baseline_variant" | "other_running_experiment_count" | "assigned_outside_count" | "other_draft_experiment_count" | "filters_test_accounts" | "left_out_row_count" | "unknown_variant_row_count" | "empty_id_row_count" | "pre_exposure_days" | "pre_exposure_difference_percentage" | "pre_exposure_p_value" | "cuped_shift_percentage";
         ExperimentHoldout: {
             /** Format: date-time */
             readonly created_at: string;
@@ -2497,7 +2499,7 @@ export interface components {
             /** Format: date-time */
             readonly created_at: string;
             readonly created_by: components["schemas"]["UserBasic"];
-            creation_context?: components["schemas"]["FeatureFlagCreationContextEnum"];
+            creation_context?: components["schemas"]["CreationContextEnum"];
             deleted?: boolean;
             ensure_experience_continuity?: boolean | null;
             evaluation_contexts?: unknown[];
@@ -2553,8 +2555,6 @@ export interface components {
             name?: string;
             tags?: string[];
         };
-        /** @enum {string} */
-        FeatureFlagCreationContextEnum: "feature_flags" | "experiments" | "surveys" | "early_access_features" | "web_experiments" | "product_tours";
         FeatureFlagExperimentSetMetadata: {
             /** Format: uuid */
             feature_flag_rule_id: string | null;
@@ -4297,7 +4297,7 @@ export interface components {
             value?: (string | number | boolean)[] | string | number | boolean | null;
         };
         /** @enum {string} */
-        SessionRecordingRetentionPeriodEnum: "30d" | "90d" | "1y" | "5y";
+        SessionRecordingRetentionPeriodEnum: "30d" | "90d" | "6m" | "1y" | "5y";
         SessionReplayListWidgetConfig: {
             /** @default null */
             collectionId?: string | null;
