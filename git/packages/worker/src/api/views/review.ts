@@ -14,7 +14,7 @@ import { openBlockerCount } from "../../db/thread-blocks";
 import {
   type AgentLinkRow,
   type VersionRow,
-  LAUNCH_ONLY_REFS,
+  JOB_ONLY_REFS,
   LAUNCH_REFS,
   findingsCount,
   getAgentLink,
@@ -83,10 +83,10 @@ export const agentLinkView = async (row: AgentLinkRow): Promise<AgentLink> => {
   return {
     kind: row.kind,
     displayName: row.displayName,
-    // A launch's working refs are the job's; `launchPending` alone says one is owed.
+    // A job's working refs are its own; `launchPending` alone says a launch is owed.
     externalRefs: Object.fromEntries(
       Object.entries(row.externalRefs).filter(
-        ([key]) => key === LAUNCH_REFS.pending || !LAUNCH_ONLY_REFS.includes(key),
+        ([key]) => key === LAUNCH_REFS.pending || !JOB_ONLY_REFS.includes(key),
       ),
     ),
     t3EnvironmentId: row.t3EnvironmentId,

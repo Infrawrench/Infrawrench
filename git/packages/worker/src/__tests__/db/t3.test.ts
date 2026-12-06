@@ -15,6 +15,7 @@ import { sweepInstructions } from "../../review/instructions";
 import { handleT3Callback } from "../../t3/callback";
 import { LOCALHOST_REFUSAL } from "../../t3/http";
 import { LAUNCH_LEASE_MS, runT3LaunchJob, t3LaunchesDue } from "../../t3/launch-job";
+import { SETTLE_LEASE_MS, runT3SettleJob, t3SettlesDue } from "../../t3/settle-job";
 import { type FakeT3, fakeT3 } from "../helpers/fake-t3";
 import { type Person, type World, configured, makeWorld, pagePath } from "./world";
 
@@ -368,6 +369,11 @@ describe.skipIf(!configured)("T3 Code, against a real Postgres", () => {
       repo = (await world.repository(alice, alice.username, `t3-${count}`)).path;
       environmentId = await connect(alice);
     });
+    // A person has at most twenty environments: each test's goes when it ends
+    // (from the table, so it costs none of the person's requests a minute).
+    afterEach(async () => {
+      await db.delete(gitT3Environments).where(eq(gitT3Environments.id, environmentId));
+    });
 
     it("clones the repository, launches a thread on a worktree, and names it on the branch", async () => {
       const started = await start(alice, {
@@ -716,6 +722,36 @@ describe.skipIf(!configured)("T3 Code, against a real Postgres", () => {
       expect(told.externalRefs.threadId).toBe(thread.threadId);
     });
 
+    it("settles the thread in T3 Code once its page is merged", async () => {
+      const started = await start(alice, {
+        kind: "t3",
+        displayName: "T3 Code",
+        t3EnvironmentId: environmentId,
+      });
+      const pull = pagePath(repo, started.body.page.key);
+      const thread = t3.threads[0]!;
+      // Open work is left alone.
+      expect(t3.calls.map((call) => call.tool)).not.toContain("t3_thread_organize");
+
+      await world.call("PUT", `${pull}/draft`, { as: alice, body: { draft: false } });
+      const merged = await world.call("POST", `${pull}/merge`, {
+        as: alice,
+        body: { method: "squash" },
+      });
+      expect(merged.status).toBe(200);
+      const organize = t3.calls.filter((call) => call.tool === "t3_thread_organize");
+      expect(organize).toEqual([
+        { tool: "t3_thread_organize", args: { threadId: thread.threadId, action: "settle" } },
+      ]);
+      expect(thread.settled).toBe(true);
+      // Nothing is left owed, and the job's refs were never the page's to show.
+      const agent = (await world.call("GET", `${pull}/agent`, { as: alice })).body.agent;
+      expect(Object.keys(agent.externalRefs).filter((key) => key.startsWith("settle"))).toEqual([]);
+      expect(await t3SettlesDue(new Date(Date.now() + 60 * 60 * 1000))).not.toContain(
+        started.body.page.id,
+      );
+    });
+
     it("forgets an environment and its sign-in, and its branches fall back to asking", async () => {
       const started = await start(alice, {
         kind: "t3",
@@ -842,6 +878,72 @@ describe.skipIf(!configured)("T3 Code, against a real Postgres", () => {
         ).body.agent;
         expect(agent.externalRefs.launchError).toContain("did not answer in time");
         expect(agent.externalRefs.launchPending).toBeUndefined();
+      });
+
+      it("settles a merged page's thread from the queue, again while the environment is away", async () => {
+        const started = await start(alice, {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: environmentId,
+        });
+        const id = started.body.page.id;
+        await runT3LaunchJob(world.env, id);
+        const thread = t3.threads[0]!;
+        sent.length = 0;
+
+        const pull = pagePath(repo, started.body.page.key);
+        await world.call("PUT", `${pull}/draft`, { as: alice, body: { draft: false } });
+        expect(
+          (await world.call("POST", `${pull}/merge`, { as: alice, body: { method: "merge" } }))
+            .status,
+        ).toBe(200);
+        // The merge answered without asking the environment: the job does.
+        expect(sent).toEqual([{ type: "t3-settle", pullRequestId: id }]);
+        expect(thread.settled).toBeUndefined();
+        // A page that settled nothing owes nothing to anyone else.
+        expect(await t3SettlesDue()).not.toContain(id);
+
+        // The laptop is asleep: the settle stays owed.
+        t3.down = true;
+        const quiet = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await runT3SettleJob(world.env, id);
+        expect(thread.settled).toBeUndefined();
+        // Held by that run until its lease runs out, then sent again.
+        expect(await t3SettlesDue()).not.toContain(id);
+        const after = new Date(Date.now() + SETTLE_LEASE_MS + 1000);
+        expect(await t3SettlesDue(after)).toContain(id);
+
+        t3.down = false;
+        await runT3SettleJob(world.env, id, { now: () => after });
+        quiet.mockRestore();
+        expect(thread.settled).toBe(true);
+        expect(await t3SettlesDue(new Date(after.getTime() + 60 * 60 * 1000))).not.toContain(id);
+        // A message delivered twice settles once.
+        const settles = t3.calls.filter((call) => call.tool === "t3_thread_organize").length;
+        await runT3SettleJob(world.env, id, { now: () => after });
+        expect(t3.calls.filter((call) => call.tool === "t3_thread_organize")).toHaveLength(settles);
+      });
+
+      it("gives a settle up when T3 Code refuses it", async () => {
+        const started = await start(alice, {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: environmentId,
+        });
+        const id = started.body.page.id;
+        await runT3LaunchJob(world.env, id);
+        const pull = pagePath(repo, started.body.page.key);
+        await world.call("PUT", `${pull}/draft`, { as: alice, body: { draft: false } });
+        expect(
+          (await world.call("POST", `${pull}/merge`, { as: alice, body: { method: "merge" } }))
+            .status,
+        ).toBe(200);
+        // The thread was deleted in T3 Code meanwhile.
+        t3.threads.length = 0;
+        const quiet = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await runT3SettleJob(world.env, id);
+        quiet.mockRestore();
+        expect(await t3SettlesDue(new Date(Date.now() + 60 * 60 * 1000))).not.toContain(id);
       });
 
       it("writes nothing over an agent that was disconnected while its thread started", async () => {

@@ -602,6 +602,26 @@ export const LAUNCH_ONLY_REFS: readonly string[] = [
 ];
 
 /**
+ * The refs that make settling a merged page's T3 Code thread a job
+ * (`t3/settle-job.ts`): owed while `pending` is there, taken by a run at
+ * `claimedAt`, and `attempts` runs so far. Settling twice does no harm, so
+ * unlike a launch no run's id is kept.
+ */
+export const SETTLE_REFS = {
+  pending: "settlePending",
+  claimedAt: "settleClaimedAt",
+  attempts: "settleAttempts",
+} as const;
+
+export const SETTLE_ONLY_REFS: readonly string[] = Object.values(SETTLE_REFS);
+
+/**
+ * Every ref a job keeps on a link (a launch's and a settle's): none is a
+ * client's to send, and of them only `launchPending` is shown.
+ */
+export const JOB_ONLY_REFS: readonly string[] = [...LAUNCH_ONLY_REFS, ...SETTLE_ONLY_REFS];
+
+/**
  * Take a link's owed launch, when nobody holds it or the run that did has
  * held it longer than `leaseMs` (it died). Counts the attempt. Null when
  * there is nothing to take.
@@ -685,6 +705,98 @@ export const agentLaunchesDue = async (
         sql`${refs} ->> ${LAUNCH_REFS.pending}::text is not null`,
         sql`((${refs} ->> ${LAUNCH_REFS.claimedAt}::text is null and ${refs} ->> ${LAUNCH_REFS.pending}::text < ${lost})
           or ${refs} ->> ${LAUNCH_REFS.claimedAt}::text < ${stale})`,
+      ),
+    )
+    .limit(options.limit);
+  return rows.map((row) => row.pullRequestId);
+};
+
+/**
+ * Owe the page's thread a settle: only a T3 Code link with a thread, so a
+ * page whose agent is anything else, or whose thread never started, owes
+ * nothing. False when it owes nothing.
+ */
+export const oweAgentSettle = async (pullRequestId: string, now: Date): Promise<boolean> => {
+  const refs = gitAgentLinks.externalRefs;
+  const rows = await db
+    .update(gitAgentLinks)
+    .set({
+      externalRefs: sql`(${refs} - ${SETTLE_REFS.claimedAt}::text - ${SETTLE_REFS.attempts}::text)
+        || jsonb_build_object(${SETTLE_REFS.pending}::text, ${now.toISOString()}::text)`,
+    })
+    .where(
+      and(
+        eq(gitAgentLinks.pullRequestId, pullRequestId),
+        eq(gitAgentLinks.kind, "t3"),
+        sql`${refs} ->> 'threadId' is not null`,
+      ),
+    )
+    .returning({ pullRequestId: gitAgentLinks.pullRequestId });
+  return rows.length > 0;
+};
+
+/**
+ * Take a link's owed settle, when no run holds it or the one that did has
+ * held it longer than `leaseMs`. Counts the attempt. Null when there is
+ * nothing to take.
+ */
+export const claimAgentSettle = async (
+  pullRequestId: string,
+  now: Date,
+  leaseMs: number,
+): Promise<AgentLinkRow | null> => {
+  const refs = gitAgentLinks.externalRefs;
+  const stale = new Date(now.getTime() - leaseMs).toISOString();
+  const [row] = await db
+    .update(gitAgentLinks)
+    .set({
+      externalRefs: sql`${refs} || jsonb_build_object(
+        ${SETTLE_REFS.claimedAt}::text, ${now.toISOString()}::text,
+        ${SETTLE_REFS.attempts}::text,
+        (coalesce((${refs} ->> ${SETTLE_REFS.attempts}::text)::int, 0) + 1)::text
+      )`,
+    })
+    .where(
+      and(
+        eq(gitAgentLinks.pullRequestId, pullRequestId),
+        sql`${refs} ->> ${SETTLE_REFS.pending}::text is not null`,
+        sql`(${refs} ->> ${SETTLE_REFS.claimedAt}::text is null or ${refs} ->> ${SETTLE_REFS.claimedAt}::text < ${stale})`,
+      ),
+    )
+    .returning();
+  return row ?? null;
+};
+
+/** The settle is done or given up: the link owes nothing any more. */
+export const finishAgentSettle = async (pullRequestId: string): Promise<void> => {
+  let next: SQL = sql`${gitAgentLinks.externalRefs}`;
+  for (const key of SETTLE_ONLY_REFS) next = sql`(${next} - ${key}::text)`;
+  await db
+    .update(gitAgentLinks)
+    .set({ externalRefs: next })
+    .where(eq(gitAgentLinks.pullRequestId, pullRequestId));
+};
+
+/**
+ * The links whose settle is owed and that no run is carrying: a message
+ * that was lost (owed for over `lostMs`, never taken) or a run that failed
+ * or died (taken over `leaseMs` ago).
+ */
+export const agentSettlesDue = async (
+  now: Date,
+  options: { readonly lostMs: number; readonly leaseMs: number; readonly limit: number },
+): Promise<string[]> => {
+  const refs = gitAgentLinks.externalRefs;
+  const lost = new Date(now.getTime() - options.lostMs).toISOString();
+  const stale = new Date(now.getTime() - options.leaseMs).toISOString();
+  const rows = await db
+    .select({ pullRequestId: gitAgentLinks.pullRequestId })
+    .from(gitAgentLinks)
+    .where(
+      and(
+        sql`${refs} ->> ${SETTLE_REFS.pending}::text is not null`,
+        sql`((${refs} ->> ${SETTLE_REFS.claimedAt}::text is null and ${refs} ->> ${SETTLE_REFS.pending}::text < ${lost})
+          or ${refs} ->> ${SETTLE_REFS.claimedAt}::text < ${stale})`,
       ),
     )
     .limit(options.limit);
