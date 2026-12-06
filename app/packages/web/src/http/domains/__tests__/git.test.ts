@@ -29,6 +29,16 @@ vi.mock("@infrawrench/server-core/git/forge", () => ({
   setGitForgeNamespace: (...args: unknown[]) => mockSetNamespace(...args),
   setGitForgeDefaultVisibility: (...args: unknown[]) => mockSetVisibility(...args),
 }));
+const mockGetMachines = vi.fn();
+const mockSetMachines = vi.fn();
+
+class AgentMachineInputError extends Error {}
+
+vi.mock("@infrawrench/server-core/git/agent-machines/settings", () => ({
+  AgentMachineInputError,
+  getAgentMachineSettings: (...args: unknown[]) => mockGetMachines(...args),
+  setAgentMachineSettings: (...args: unknown[]) => mockSetMachines(...args),
+}));
 vi.mock("../../../services/audit", () => ({
   logAudit: (...args: unknown[]) => mockLogAudit(...args),
 }));
@@ -241,5 +251,82 @@ describe("PUT /git/settings", () => {
       put({ defaultVisibility: "public" }),
     );
     expect(res.status).toBe(404);
+  });
+});
+
+describe("agent machines", () => {
+  const settings = {
+    enabled: true,
+    accountId: "acct-1",
+    model: null,
+    maxMachines: 3,
+    maxCostCents: 2500,
+    hosts: [
+      {
+        accountId: "acct-1",
+        name: "Production",
+        pluginId: "example",
+        label: "Example agents",
+        models: [{ id: "model-a", label: "Model A" }],
+        spendLimit: true,
+        helpLink: null,
+      },
+    ],
+    running: 1,
+  };
+  const input = {
+    enabled: true,
+    accountId: "acct-1",
+    model: null,
+    maxMachines: 3,
+    maxCostCents: 2500,
+  };
+
+  it("reads with git:read and says how long an idle machine is kept", async () => {
+    mockGetMachines.mockResolvedValue(settings);
+    expect((await buildApp(["resources:read"]).request("/agent-machines")).status).toBe(403);
+    const res = await buildApp(["git:read"]).request("/agent-machines");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ...settings, idleMinutes: 5 });
+    expect(mockGetMachines).toHaveBeenCalledWith("org-1");
+  });
+
+  it("writes with git:admin only, and records it", async () => {
+    mockSetMachines.mockResolvedValue(settings);
+    expect((await buildApp(["git:read"]).request("/agent-machines", put(input))).status).toBe(403);
+    expect(mockSetMachines).not.toHaveBeenCalled();
+
+    const res = await buildApp(["git:admin"]).request("/agent-machines", put(input));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ...settings, idleMinutes: 5 });
+    expect(mockSetMachines).toHaveBeenCalledWith("org-1", input, expect.anything());
+    await vi.waitFor(() =>
+      expect(mockLogAudit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "git.agent_machines.update",
+          metadata: expect.objectContaining({ accountId: "acct-1", maxCostCents: 2500 }),
+        }),
+      ),
+    );
+  });
+
+  it("answers a setting the organisation cannot have with 400 and its sentence", async () => {
+    mockSetMachines.mockRejectedValue(
+      new AgentMachineInputError("That connection cannot host agent machines."),
+    );
+    const res = await buildApp(["git:admin"]).request("/agent-machines", put(input));
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(await res.json())).toContain(
+      "That connection cannot host agent machines.",
+    );
+  });
+
+  it("refuses a body that is not settings", async () => {
+    const res = await buildApp(["git:admin"]).request(
+      "/agent-machines",
+      put({ ...input, maxMachines: "many" }),
+    );
+    expect(res.status).toBe(400);
+    expect(mockSetMachines).not.toHaveBeenCalled();
   });
 });

@@ -53,6 +53,7 @@ export { ALL_PERMISSIONS } from "./permission-catalog";
 export * from "./products";
 export * from "./ci";
 export * from "./git-forge";
+export * from "./git-agent-work";
 export * from "./git-bots";
 export * from "./git-names";
 export * from "./open-source";

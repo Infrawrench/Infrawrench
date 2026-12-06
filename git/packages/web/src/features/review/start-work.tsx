@@ -9,6 +9,10 @@
  * none. Another agent starts work itself, with the MCP server's `start_work`,
  * so that choice shows how to install the server and nothing to submit.
  *
+ * An agent machine is offered where the repository's organisation turned
+ * them on and the person can push (`viewer.canUseAgentMachines`). It has
+ * nothing to choose: the app makes the machine once the page exists.
+ *
  * The app's own agent sessions are not offered here. A page one of them
  * already writes still names it (`Agent.tsx`), and the app still starts a
  * session from `/agents?git=&branch=`.
@@ -28,7 +32,7 @@ import { McpSetup } from "./Agent";
 import { branchNameFor, titleFor } from "./branch";
 import { useT3AgentFields } from "./T3Agent";
 
-type Choice = "t3" | "mcp";
+type Choice = "t3" | "machine" | "mcp";
 
 /** What the work is: an ask written here, or an open issue. */
 export type WorkSource =
@@ -42,7 +46,7 @@ export interface StartWork {
   readonly agentPicker: ReactNode;
   /** How to install the MCP server, shown in place of everything else for another agent. */
   readonly mcpSetup: ReactNode;
-  /** T3 Code's environment, thread, project and model. */
+  /** T3 Code's environment, thread, project and model. Nothing for an agent machine. */
   readonly agentFields: ReactNode;
   readonly titleField: ReactNode;
   /** Start from and Branch. */
@@ -66,15 +70,20 @@ export function useStartWork(source: WorkSource): StartWork {
   const [named, setNamed] = useState(false);
   const [picked, setPicked] = useState<Choice | null>(null);
 
-  // T3 Code first; a server without it leaves the one choice.
-  const t3 = useT3AgentFields({ enabled: picked !== "mcp" });
-  const choice: Choice = t3.offered ? (picked ?? "t3") : "mcp";
+  // T3 Code first; a server without it leaves an agent machine, where there are any.
+  const machines = repository.viewer.canUseAgentMachines;
+  const t3 = useT3AgentFields({ enabled: picked === null || picked === "t3" });
+  const fallback: Choice = t3.offered ? "t3" : machines ? "machine" : "mcp";
+  const choice: Choice =
+    picked === null || (picked === "t3" && !t3.offered) || (picked === "machine" && !machines)
+      ? fallback
+      : picked;
 
   // Until the person titles the page, the title is the ask's first line or
   // the issue's, and until they name the branch, it follows the title.
   const titled = title.trim();
-  const fallback = source.kind === "ask" ? source.ask : source.title;
-  const name = named ? branch : branchNameFor(titled === "" ? fallback : titled);
+  const untitled = source.kind === "ask" ? source.ask : source.title;
+  const name = named ? branch : branchNameFor(titled === "" ? untitled : titled);
 
   const agentOf = (): AgentLinkSet | undefined => (choice === "t3" ? t3.agent() : undefined);
 
@@ -89,6 +98,7 @@ export function useStartWork(source: WorkSource): StartWork {
           base,
           ...(name.trim() === "" ? {} : { branch: name.trim() }),
           ...(agent === undefined ? {} : { agent }),
+          ...(choice === "machine" ? { machine: true } : {}),
         },
       });
     },
@@ -102,7 +112,7 @@ export function useStartWork(source: WorkSource): StartWork {
     },
   });
 
-  const ready = choice === "t3" && t3.ready;
+  const ready = choice === "machine" || (choice === "t3" && t3.ready);
   const refExists = mutation.error !== null && isRefExists(mutation.error);
 
   const agentPicker = (
@@ -114,6 +124,15 @@ export function useStartWork(source: WorkSource): StartWork {
       options={[
         ...(t3.offered
           ? [{ value: "t3" as const, label: "T3 Code", icon: <Icon name="code" size={13} /> }]
+          : []),
+        ...(machines
+          ? [
+              {
+                value: "machine" as const,
+                label: "Agent machine",
+                icon: <Icon name="cloud" size={13} />,
+              },
+            ]
           : []),
         { value: "mcp", label: "Another agent", icon: <Icon name="terminal" size={13} /> },
       ]}
@@ -135,7 +154,7 @@ export function useStartWork(source: WorkSource): StartWork {
     </div>
   );
 
-  const agentFields = t3.fields;
+  const agentFields = choice === "t3" ? t3.fields : null;
 
   const titleField = (
     <Field label="Title">

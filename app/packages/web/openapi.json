@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Infrawrench API",
-    "version": "1.139.0",
+    "version": "1.140.0",
     "description": "REST API for the Infrawrench cloud SaaS. Plugin and resource type IDs are enumerated from the live plugin registry at spec-build time, so this document always matches what the running server actually accepts.",
     "license": {
       "name": "BUSL-1.1",
@@ -46061,6 +46061,218 @@
         ],
         "additionalProperties": false,
         "description": "What an installation has **accepted**. An installation made before issue filing existed shows `issues: none` until an owner of the GitHub account approves the app's updated permissions."
+      },
+      "GitAgentMachineSettings": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "accountId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The connection machines run on. One of `hosts`."
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The provider's model name. Null: the provider's default."
+          },
+          "maxMachines": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "The most machines running at once."
+          },
+          "maxCostCents": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most one machine may spend, in US cents. Null: no limit."
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GitAgentMachineHost"
+            },
+            "description": "The organisation's connections that can host an agent machine."
+          },
+          "running": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "Machines that exist right now."
+          },
+          "idleMinutes": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "How long a machine with nothing to do is kept before it is destroyed."
+          }
+        },
+        "required": [
+          "enabled",
+          "accountId",
+          "model",
+          "maxMachines",
+          "maxCostCents",
+          "hosts",
+          "running",
+          "idleMinutes"
+        ],
+        "additionalProperties": false
+      },
+      "GitAgentMachineHost": {
+        "type": "object",
+        "properties": {
+          "accountId": {
+            "type": "string",
+            "description": "The connection's id."
+          },
+          "name": {
+            "type": "string",
+            "description": "The connection's own name."
+          },
+          "pluginId": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string",
+            "description": "The provider's name for what it hosts, e.g. `Claude Managed Agents`."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label"
+              ],
+              "additionalProperties": false
+            },
+            "description": "Models the provider offers. The first is its default."
+          },
+          "spendLimit": {
+            "type": "boolean",
+            "description": "Whether the provider can hold a machine to a spend limit."
+          },
+          "helpLink": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "label",
+                  "url"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "accountId",
+          "name",
+          "pluginId",
+          "label",
+          "models",
+          "spendLimit",
+          "helpLink"
+        ],
+        "additionalProperties": false
+      },
+      "GitAgentMachineSettingsInput": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "accountId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "maxMachines": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "Between 1 and 20."
+          },
+          "maxCostCents": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Between 100 and 1000000, for a connection whose provider can hold a machine to a spend limit. Null: no limit."
+          }
+        },
+        "required": [
+          "enabled",
+          "accountId",
+          "model",
+          "maxMachines",
+          "maxCostCents"
+        ],
+        "additionalProperties": false
       },
       "GitForgeRepositoryList": {
         "type": "object",
@@ -121276,6 +121488,100 @@
         "summary": "The organisation's repositories on git.infrawrench.com",
         "x-required-permission": "git:read",
         "operationId": "getOrgOrgIdGitRepositories"
+      }
+    },
+    "/api/org/{orgId}/git/agent-machines": {
+      "get": {
+        "tags": [
+          "Git"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings, with the connections that can host a machine",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitAgentMachineSettings"
+                }
+              }
+            }
+          }
+        },
+        "description": "An agent machine is a sandbox a connected provider makes for the agent behind a branch page on git.infrawrench.com. One is made when the branch has work for its agent, destroyed after `idleMinutes` with nothing to do, and made again when more work arrives. `hosts` are the connections that can host one.\n\n_Requires permission: `git:read`._",
+        "summary": "The organisation's agent machine settings",
+        "x-required-permission": "git:read",
+        "operationId": "getOrgOrgIdGitAgentMachines"
+      },
+      "put": {
+        "tags": [
+          "Git"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitAgentMachineSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Machines that are running keep what they were started with. Turning machines off, or choosing another connection, destroys the ones that are running. 400 when the connection cannot host a machine, when machines are turned on without one, or when a limit is out of range.\n\n_Requires permission: `git:admin`._",
+        "summary": "Set the organisation's agent machine settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitAgentMachineSettingsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "git:admin",
+        "operationId": "putOrgOrgIdGitAgentMachines"
       }
     },
     "/api/org/{orgId}/workflows": {

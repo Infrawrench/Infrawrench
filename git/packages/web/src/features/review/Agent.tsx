@@ -11,6 +11,13 @@
  * whose environment it is: the same ask, with a model chosen. "Idle" is only
  * ever a thread that exists. An instruction that did not reach the thread
  * (`sendError`) is said too; it stays queued and is sent again.
+ *
+ * An agent the app runs on an agent machine (`onMachine`) shows the machine
+ * instead (`agent-machine.ts`): being made, working, idle with the time it
+ * is destroyed, why the last one went and what it cost, with Stop while one
+ * exists and asking again once it is gone. There is no session in the app
+ * to open, so it links nowhere. A page with no agent can be given a machine
+ * here, where the organisation offers them.
  */
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -29,10 +36,11 @@ import { CopyButton } from "../../components/controls";
 import { Icon, Spinner } from "../../components/icons";
 import { UserLink } from "../../components/people";
 import { InlineError } from "../../components/states";
-import { useRepoRef } from "../../layout/RepoLayout";
+import { useRepoRef, useRepository } from "../../layout/RepoLayout";
 import { plural } from "../../lib/format";
 import { webUrl } from "../../lib/safe-url";
 import { useSession } from "../../lib/session";
+import { machineCost, machinePlace, machineStatus } from "./agent-machine";
 import { isLaunching } from "./branch";
 import { optional } from "./optional";
 import { useT3AgentFields } from "./T3Agent";
@@ -43,6 +51,10 @@ export const AGENT_KIND_LABEL: Record<AgentKind, string> = {
   t3: "T3 Code",
   mcp: "MCP",
 };
+
+/** What an agent is, beside its name: its kind, or that the app runs it on a machine. */
+export const agentKindLabel = (agent: Pick<AgentLink, "kind" | "onMachine">): string =>
+  agent.onMachine ? "Agent machine" : AGENT_KIND_LABEL[agent.kind];
 
 /** The forge's MCP server, which any agent can be pointed at. */
 export const MCP_URL = `${SITE_ORIGIN}/mcp`;
@@ -122,7 +134,8 @@ export function McpSetup() {
 /**
  * Where an agent's session or thread opens: the address it gave, else the
  * T3 Code environment it runs in (when it is one of the viewer's), else the
- * app for an Infrawrench agent.
+ * app for an Infrawrench agent. An agent on a machine has no session in the
+ * app, so nothing to open.
  */
 export function sessionLink(
   agent: AgentLink,
@@ -140,7 +153,7 @@ export function sessionLink(
       ? null
       : { href: environment.baseUrl, label: `Open ${environment.label}` };
   }
-  if (agent.kind === "infrawrench" && appUrl !== null) {
+  if (agent.kind === "infrawrench" && !agent.onMachine && appUrl !== null) {
     return { href: appUrl, label: "Open in Infrawrench" };
   }
   return null;
@@ -156,8 +169,23 @@ export function AgentPanel({
   canEdit: boolean;
 }) {
   const repo = useRepoRef();
+  const repository = useRepository();
   const session = useSession();
   const { agent } = state;
+  const refresh = () => {
+    void invalidate("agents");
+    void invalidate("versions", "branchState");
+  };
+  const askMachine = useMutation({
+    mutationFn: () => api.agents.startMachine({ params: { ...repo, branch: branchKey } }),
+    onSuccess: refresh,
+  });
+  const stopMachine = useMutation({
+    mutationFn: () => api.agents.stopMachine({ params: { ...repo, branch: branchKey } }),
+    onSuccess: refresh,
+  });
+  const machine = machineStatus(agent);
+  const canUseMachines = canEdit && repository.viewer.canUseAgentMachines;
   const environments = useQuery({
     ...optional(queries.t3.list()),
     enabled: agent?.kind === "t3" && session.data?.user != null,
@@ -215,6 +243,15 @@ export function AgentPanel({
       {agent === null ? (
         <div className="space-y-2">
           <p className="text-xs text-on-surface-muted">No agent connected</p>
+          {canUseMachines ? (
+            <div className="space-y-1.5">
+              <Button size="sm" busy={askMachine.isPending} onClick={() => askMachine.mutate()}>
+                <Icon name="cloud" size={12} />
+                Run on an agent machine
+              </Button>
+              <InlineError error={askMachine.error} />
+            </div>
+          ) : null}
           {canEdit && session.data?.user != null ? <ConnectT3 branchKey={branchKey} /> : null}
           {canEdit ? (
             <details className="text-xs">
@@ -234,9 +271,58 @@ export function AgentPanel({
             <span className="min-w-0 truncate font-medium text-on-surface">
               {agent.displayName}
             </span>
-            <span className="shrink-0 text-on-surface-muted">{AGENT_KIND_LABEL[agent.kind]}</span>
+            <span className="shrink-0 text-on-surface-muted">{agentKindLabel(agent)}</span>
           </p>
-          {launching ? (
+          {machine !== null ? (
+            <div className="space-y-1.5">
+              <p
+                role="status"
+                className={`flex items-center gap-1.5 ${
+                  machine.failed ? "font-medium text-danger" : "text-on-surface-secondary"
+                }`}
+              >
+                {machine.busy ? (
+                  <Spinner size={12} className="text-notice" />
+                ) : (
+                  <Icon
+                    name={machine.failed ? "alertCircle" : "circleDot"}
+                    size={12}
+                    className={machine.failed ? "" : "text-on-surface-muted"}
+                  />
+                )}
+                {machine.phase === "working" && working && state.workingOnVersion !== null
+                  ? `Working on v${state.workingOnVersion}`
+                  : machine.text}
+              </p>
+              {machine.detail !== null ? (
+                <p className="break-words text-on-surface-secondary">{machine.detail}</p>
+              ) : null}
+              {machinePlace(agent.machine) !== null ? (
+                <p className="break-words text-on-surface-muted">{machinePlace(agent.machine)}</p>
+              ) : null}
+              {machineCost(agent.machine) !== null ? (
+                <p className="text-on-surface-muted">{machineCost(agent.machine)}</p>
+              ) : null}
+              {canEdit && machine.canStop ? (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  busy={stopMachine.isPending}
+                  onClick={() => stopMachine.mutate()}
+                >
+                  <Icon name="square" size={11} />
+                  Stop
+                </Button>
+              ) : null}
+              {canUseMachines && machine.again !== null ? (
+                <Button size="sm" busy={askMachine.isPending} onClick={() => askMachine.mutate()}>
+                  <Icon name="refresh" size={12} />
+                  {machine.again}
+                </Button>
+              ) : null}
+              <InlineError error={stopMachine.error ?? askMachine.error} />
+            </div>
+          ) : launching ? (
             <p role="status" className="flex items-center gap-1.5 text-on-surface-secondary">
               <Spinner size={12} className="text-notice" />
               Starting the thread

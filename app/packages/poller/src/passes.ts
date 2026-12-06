@@ -22,6 +22,7 @@
  */
 import { runCiStatusPass, runCiUpkeepPass } from "@infrawrench/server-core/ci/pass";
 import { runCiCloudPass } from "@infrawrench/server-core/ci/cloud-jobs";
+import { runGitAgentMachinesPass } from "@infrawrench/server-core/git/agent-machines";
 import { runGitStoragePass } from "@infrawrench/server-core/git/billing";
 import { runGitCommitEmailPass } from "@infrawrench/server-core/git/commit-emails";
 import { runGitTerraformPass } from "@infrawrench/server-core/git-terraform/pass";
@@ -195,6 +196,11 @@ export type Pass = AccountPass | PeriodicPass;
 export const CI_STATUS_LOOP_MS = 1_000;
 /** The same for the gateway's cloud-job pass, which nobody watches by the second. */
 export const CI_CLOUD_LOOP_MS = 10_000;
+/**
+ * And for agent machines on git.infrawrench.com: how soon a branch with
+ * work gets its machine, and how closely the five-minute idle clock is kept.
+ */
+export const GIT_AGENT_MACHINES_LOOP_MS = 10_000;
 
 type Capability =
   "costs" | "credits" | "commitments" | "quotas" | "vulnerabilities" | "seats" | "idleFindings";
@@ -648,6 +654,18 @@ export const PASSES: readonly Pass[] = [
     runtime: "gateway",
     ownLoopMs: CI_CLOUD_LOOP_MS,
     run: guarded("[ci-cloud] tick failed:", () => runCiCloudPass()),
+  },
+  // Agent machines on git.infrawrench.com: starts a sandbox on the
+  // organisation's agent host for a branch page with work for its agent,
+  // gives it what arrives, and destroys it five minutes after it ran out of
+  // work (`git/agent-machines/`). Plugin code for arbitrary accounts, so the
+  // gateway, on a loop of its own so a branch does not wait for the tick.
+  {
+    kind: "periodic",
+    name: "git-agent-machines",
+    runtime: "gateway",
+    ownLoopMs: GIT_AGENT_MACHINES_LOOP_MS,
+    run: guarded("[git-agent-machines] tick failed:", () => runGitAgentMachinesPass()),
   },
 
   // git.infrawrench.com storage: one sample per organisation per hour (the

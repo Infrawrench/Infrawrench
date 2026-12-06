@@ -6198,6 +6198,7 @@ export * from "./starred-schema.js";
 export * from "./ci-schema.js";
 export * from "./git-schema.js";
 export * from "./git-review-schema.js";
+export * from "./git-agent-machine-schema.js";
 export * from "./git-chat-schema.js";
 export * from "./git-crypto-schema.js";
 export * from "./crypto-schema.js";

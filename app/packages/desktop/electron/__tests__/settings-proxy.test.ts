@@ -55,6 +55,18 @@ describe("isAllowedSettingsRequest", () => {
     expect(isAllowedSettingsRequest("POST", "/api/org/o1/jit-accessories")).toBe(false);
   });
 
+  it("allows Settings > Git, the Agent machines card included", () => {
+    expect(isAllowedSettingsRequest("GET", "/api/org/o1/git")).toBe(true);
+    expect(isAllowedSettingsRequest("GET", "/api/org/o1/git/repositories")).toBe(true);
+    expect(isAllowedSettingsRequest("PUT", "/api/org/o1/git/namespace")).toBe(true);
+    expect(isAllowedSettingsRequest("PUT", "/api/org/o1/git/settings")).toBe(true);
+    expect(isAllowedSettingsRequest("GET", "/api/org/o1/git/agent-machines")).toBe(true);
+    expect(isAllowedSettingsRequest("PUT", "/api/org/o1/git/agent-machines")).toBe(true);
+    // The section alternation is whole segments: nothing that merely starts with one.
+    expect(isAllowedSettingsRequest("GET", "/api/org/o1/github")).toBe(false);
+    expect(isAllowedSettingsRequest("GET", "/api/org/o1/gitlab/agent-machines")).toBe(false);
+  });
+
   it("allows virtual tags and read-only business metrics", () => {
     expect(isAllowedSettingsRequest("GET", "/api/org/o1/virtual-tags")).toBe(true);
     expect(isAllowedSettingsRequest("POST", "/api/org/o1/virtual-tags/preview")).toBe(true);

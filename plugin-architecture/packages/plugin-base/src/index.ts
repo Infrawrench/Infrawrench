@@ -342,6 +342,17 @@ export type {
   CiToolArchitecture,
   CiToolDeclaration,
 } from "./ci.js";
+export type {
+  AgentHostDeclaration,
+  AgentHostHandle,
+  AgentHostListed,
+  AgentHostModel,
+  AgentHostSecret,
+  AgentHostStarted,
+  AgentHostStartSpec,
+  AgentHostStatus,
+} from "./agent-host.js";
+export { AGENT_HOST_MACHINE_TAG, AGENT_HOST_TAG } from "./agent-host.js";
 export {
   CI_EXECUTOR_KINDS,
   CI_OPENSSH_CLIENT,

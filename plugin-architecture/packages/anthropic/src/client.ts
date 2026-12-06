@@ -15,6 +15,11 @@ import type {
   MetricSeriesPoint,
   ResourceStatus,
   CreateResourceConfig,
+  AgentHostHandle,
+  AgentHostListed,
+  AgentHostStarted,
+  AgentHostStartSpec,
+  AgentHostStatus,
   CostFetchRange,
   CostRow,
   LogsFetchParams,
@@ -27,6 +32,7 @@ import type {
 import {
   aiCostTags,
   jsonRestFetch,
+  restRequest,
   formatBytes,
   CostSetupError,
   externalIdOf,
@@ -36,6 +42,16 @@ import {
   requireListPage,
 } from "@infrawrench/plugin-base";
 import { anthropicTokenType } from "./ai-rates.js";
+import {
+  MANAGED_AGENTS_BETA,
+  agentSessionStatus,
+  listAgentSessions,
+  managedAgentsFailure,
+  sendToAgentSession,
+  startAgentSession,
+  stopAgentSession,
+} from "./agent-host.js";
+import type { ManagedAgentsRequest } from "./agent-host.js";
 import type { AnalyticsUserRow, AnthropicOrgUser } from "./seats.js";
 import { analyticsEvidence, analyticsWindow, buildClaudeSeats } from "./seats.js";
 
@@ -609,6 +625,58 @@ export class AnthropicClient implements PluginClient {
       { starting_date: startingDate, ending_date: endingDate },
       { analytics: true },
     );
+  }
+
+  // ---- Agent host (Claude Managed Agents, `agent-host.ts`) --------------------
+
+  /** One Managed Agents request with the standard key. Its errors carry the status and no request body. */
+  private readonly managedAgents: ManagedAgentsRequest = <T>(
+    path: string,
+    init?: { method?: string; body?: unknown },
+  ) =>
+    restRequest<T>({
+      vendor: "Anthropic",
+      url: `${BASE_URL}${path}`,
+      errorPath: path,
+      // A DELETE answers 204 or an empty 200.
+      emptyBodyIsUndefined: true,
+      headers: {
+        "x-api-key": this.apiKey,
+        "anthropic-version": ANTHROPIC_VERSION,
+        "anthropic-beta": MANAGED_AGENTS_BETA,
+        Accept: "application/json",
+      },
+      init: {
+        method: init?.method ?? "GET",
+        ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+      },
+      httpError: ({ status, body }) =>
+        managedAgentsFailure(status, path.split("?")[0] ?? path, body),
+      ...(this.services?.http ? { http: this.services.http } : {}),
+      ...(this.caCert ? { caCert: this.caCert } : {}),
+    }).then((answer) => answer.body);
+
+  agentHostStart(spec: AgentHostStartSpec): PluginEffect<AgentHostStarted> {
+    return attempt(() => startAgentSession(this.managedAgents, spec));
+  }
+
+  agentHostSend(handle: AgentHostHandle, message: string): PluginEffect<void> {
+    return attempt(() => sendToAgentSession(this.managedAgents, handle, message));
+  }
+
+  agentHostStatus(handle: AgentHostHandle): PluginEffect<AgentHostStatus> {
+    return attempt(() => agentSessionStatus(this.managedAgents, handle));
+  }
+
+  agentHostStop(handle: AgentHostHandle): PluginEffect<void> {
+    return attempt(() => stopAgentSession(this.managedAgents, handle));
+  }
+
+  agentHostList(
+    tagKey: string,
+    setup: Readonly<Record<string, string>>,
+  ): PluginEffect<AgentHostListed[]> {
+    return attempt(() => listAgentSessions(this.managedAgents, tagKey, setup));
   }
 
   /**

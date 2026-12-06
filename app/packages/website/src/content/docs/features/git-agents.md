@@ -29,6 +29,8 @@ With **Another agent**, the page shows how to install the forge's [MCP server](.
 
 Start work does not start an [agent session](./agents.md#work-on-a-branch-from-gitinfrawrenchcom) in the Infrawrench app.
 
+An organization that has turned on [agent machines](./git-agent-machines.md) also has **Agent machine** under **Start work**, which runs the work on one: a sandbox in one of its connected accounts, made when the branch has work for its agent and destroyed when it has none.
+
 ## Start work on an issue
 
 An open issue has a **Start work** button beside its title for anyone who can push to the repository. It opens the fields of the Start work page in a dialog, without the ask: the agent and, for **T3 Code**, the environment, thread, project and model, then the title, the branch to start from and the branch's name. **Title** starts as the issue's title and you can change it. **Branch** follows the title until you change it.

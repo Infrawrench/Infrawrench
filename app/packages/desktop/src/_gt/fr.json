@@ -24230,5 +24230,18 @@
   "cbdb5586091c016b": "Indique si l'équilibreur de charge négocie l'échange de clés hybride X25519MLKEM768 avec les clients qui le prennent en charge. DEFERRED le désactive jusqu'en octobre 2027",
   "69d9565998dd488e": "Quelles suites de chiffrement sont proposées. FIPS_202205 nécessite au minimum TLS 1.2, et un minimum de TLS 1.3 nécessite RESTRICTED",
   "e402e46785a958c1": "Rotation annuelle du matériel de clé. Seules les clés de chiffrement symétriques dont le matériel de clé est généré par AWS font l'objet d'une rotation.",
-  "620e95acd256d27c": "Où la cryptographie RSA et à courbes elliptiques est utilisée, du plus urgent au moins urgent."
+  "620e95acd256d27c": "Où la cryptographie RSA et à courbes elliptiques est utilisée, du plus urgent au moins urgent.",
+  "f22f0ada41142675": "À propos de Claude Managed Agents",
+  "64dadebc875cfd5a": "Claude Managed Agents",
+  "86986bfd130bc52c": "Le nombre de machines simultanées est un entier compris entre 1 et {max}",
+  "218af18fb84de765": "La limite de dépenses est un montant compris entre {min} et {max}",
+  "307ff4de96b35775": "Impossible d'enregistrer les paramètres des machines d'agents",
+  "a19bfa801071f9c2": "Impossible de charger les paramètres des machines d'agents",
+  "e8be60bc6f43d6e2": "Machines d'agents",
+  "c72ea32419434944": "En cours d'exécution : {count}",
+  "f940a81892018e1e": "Aucun compte connecté ne peut héberger une machine d'agents.",
+  "4daf03bd386ddfb3": "Exécuter les agents sur des machines",
+  "7ad14ef7c145ddfd": "Choisissez une connexion",
+  "b18812bd6859eec9": "Machines simultanées (de 1 à {max})",
+  "57b2fb1f49895ba9": "Limite de dépenses par machine (USD)"
 }

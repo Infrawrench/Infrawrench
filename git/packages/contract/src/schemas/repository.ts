@@ -85,6 +85,10 @@ export const RepositoryViewer = Schema.Struct({
   canPush: Schema.Boolean,
   canTriage: Schema.Boolean,
   canFork: Schema.Boolean,
+  canUseAgentMachines: Schema.Boolean.annotate({
+    description:
+      "May run a branch's agent on an agent machine (`agents.startMachine`, `agents.startWork` with `machine`): a signed-in person who can push, in a repository of an organisation that turned agent machines on.",
+  }),
   hasStarred: Schema.Boolean,
 }).annotate({ identifier: "RepositoryViewer" });
 export type RepositoryViewer = typeof RepositoryViewer.Type;

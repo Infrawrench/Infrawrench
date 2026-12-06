@@ -117,6 +117,47 @@ export interface GitForgeRepositoryList {
   repositories: GitForgeRepository[];
 }
 
+/**
+ * A connection that can host an agent machine (`/api/org/:orgId/git/agent-machines`).
+ * Which providers can is the plugins' to say, so everything a form shows of
+ * one (its name for what it hosts, its models, its link) arrives here.
+ */
+export interface GitAgentMachineHost {
+  accountId: string;
+  /** The connection's own name. */
+  name: string;
+  pluginId: string;
+  /** The provider's name for what it hosts. */
+  label: string;
+  /** Models the provider offers. The first is its default. */
+  models: Array<{ id: string; label: string }>;
+  /** Whether the provider can hold a machine to a spend limit. */
+  spendLimit: boolean;
+  helpLink: { label: string; url: string } | null;
+}
+
+/** What an organisation's agent machines run on and within. The limits are `GIT_AGENT_MACHINE_LIMITS`. */
+export interface GitAgentMachineSettingsInput {
+  enabled: boolean;
+  /** The connection machines run on: one of the settings' `hosts`. */
+  accountId: string | null;
+  /** The provider's model name. Null is the provider's default. */
+  model: string | null;
+  /** The most machines running at once. */
+  maxMachines: number;
+  /** The most one machine may spend, in US cents. Null is no limit. */
+  maxCostCents: number | null;
+}
+
+export interface GitAgentMachineSettings extends GitAgentMachineSettingsInput {
+  /** The organisation's connections that can host an agent machine. */
+  hosts: GitAgentMachineHost[];
+  /** Machines that exist right now. */
+  running: number;
+  /** How long a machine with nothing to do is kept before it is destroyed. */
+  idleMinutes: number;
+}
+
 /** Where a refusal that a paid plan lifts sends its reader. */
 export const GIT_FORGE_UPGRADE =
   "upgrade under Settings > Billing in the Infrawrench app, where an open source project can also verify for a free plan";

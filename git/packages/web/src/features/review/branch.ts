@@ -29,6 +29,7 @@ import {
   staticCheckOf,
 } from "@infrawrench/git-contract";
 import { plural } from "../../lib/format";
+import { machineIsLive } from "./agent-machine";
 
 export type DiffMode = "whole" | "step" | "since";
 
@@ -154,6 +155,7 @@ export const isLive = (state: BranchPageState | undefined): boolean =>
   state !== undefined &&
   (state.state === "agent_working" ||
     isLaunching(state.agent) ||
+    machineIsLive(state.agent) ||
     state.openInstructions > 0 ||
     state.reviewRun === "queued" ||
     state.reviewRun === "running");

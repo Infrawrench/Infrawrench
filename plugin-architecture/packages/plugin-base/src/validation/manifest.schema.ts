@@ -514,6 +514,15 @@ export const pluginManifestSchema = Schema.Struct({
       helpLink: Schema.optional(Schema.Struct({ label: NonEmpty, url: Url })),
     }),
   ),
+  agentHost: Schema.optional(
+    Schema.Struct({
+      label: NonEmpty,
+      typicalStartSeconds: Schema.optional(PositiveInt),
+      models: Schema.optional(Schema.Array(Schema.Struct({ id: NonEmpty, label: NonEmpty }))),
+      spendLimit: Schema.optional(Schema.Boolean),
+      helpLink: Schema.optional(Schema.Struct({ label: NonEmpty, url: Url })),
+    }),
+  ),
   ciCredential: Schema.optional(
     Schema.Struct({
       description: NonEmpty,

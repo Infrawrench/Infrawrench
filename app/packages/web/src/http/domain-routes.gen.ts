@@ -509,6 +509,8 @@ export const DOMAIN_ROUTES: readonly DomainRoute[] = [
   ["git","PUT","/api/org/:orgId/git/namespace"],
   ["git","PUT","/api/org/:orgId/git/settings"],
   ["git","GET","/api/org/:orgId/git/repositories"],
+  ["git","GET","/api/org/:orgId/git/agent-machines"],
+  ["git","PUT","/api/org/:orgId/git/agent-machines"],
   ["workflows","GET","/api/org/:orgId/workflows"],
   ["workflows","POST","/api/org/:orgId/workflows"],
   ["workflows","GET","/api/org/:orgId/workflows/:id"],

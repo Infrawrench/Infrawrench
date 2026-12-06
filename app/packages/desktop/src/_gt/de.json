@@ -24229,5 +24229,18 @@
   "cbdb5586091c016b": "Ob der Load Balancer den hybriden Schlüsselaustausch X25519MLKEM768 mit Clients aushandelt, die ihn unterstützen. DEFERRED schaltet ihn bis Oktober 2027 aus",
   "69d9565998dd488e": "Welche Cipher-Suites angeboten werden. FIPS_202205 erfordert mindestens TLS 1.2, und ein Minimum von TLS 1.3 erfordert RESTRICTED",
   "e402e46785a958c1": "Jährliche Rotation des Schlüsselmaterials. Nur symmetrische Verschlüsselungsschlüssel mit von AWS erzeugtem Schlüsselmaterial rotieren.",
-  "620e95acd256d27c": "Wo RSA- und Elliptische-Kurven-Kryptografie verwendet wird, das Dringendste zuerst."
+  "620e95acd256d27c": "Wo RSA- und Elliptische-Kurven-Kryptografie verwendet wird, das Dringendste zuerst.",
+  "f22f0ada41142675": "Über Claude Managed Agents",
+  "64dadebc875cfd5a": "Claude Managed Agents",
+  "86986bfd130bc52c": "Die Anzahl gleichzeitiger Maschinen ist eine ganze Zahl von 1 bis {max}",
+  "218af18fb84de765": "Das Ausgabenlimit ist ein Betrag von {min} bis {max}",
+  "307ff4de96b35775": "Einstellungen der Agentenmaschinen konnten nicht gespeichert werden",
+  "a19bfa801071f9c2": "Einstellungen der Agentenmaschinen konnten nicht geladen werden",
+  "e8be60bc6f43d6e2": "Agentenmaschinen",
+  "c72ea32419434944": "Derzeit aktiv: {count}",
+  "f940a81892018e1e": "Kein verbundenes Konto kann eine Agentenmaschine hosten.",
+  "4daf03bd386ddfb3": "Agenten auf Maschinen ausführen",
+  "7ad14ef7c145ddfd": "Verbindung auswählen",
+  "b18812bd6859eec9": "Gleichzeitige Maschinen (1 bis {max})",
+  "57b2fb1f49895ba9": "Ausgabenlimit pro Maschine (USD)"
 }

@@ -1,12 +1,12 @@
 ---
 title: Git (git.infrawrench.com)
-description: Claim your organization's namespace on git.infrawrench.com, set what new repositories start as, and see repositories and storage against your plan.
+description: Claim your organization's namespace on git.infrawrench.com, set what new repositories start as, choose where agent machines run, and see repositories and storage against your plan.
 sidebar_order: 6
 ---
 
 [git.infrawrench.com](https://git.infrawrench.com) is Infrawrench's Git forge: repositories, branches and their review, issues, [CI](./ci.md) and Terraform state. It is its own site with its own pages. The app does not embed it. It links to it, and keeps the few settings that belong to your organization in **Settings > Git**.
 
-Using the forge itself is covered in [Get started on git.infrawrench.com](./git-getting-started.md) (signing in, access tokens, cloning and pushing over HTTPS), [Issues and branches](./git-branches.md) (branch pages, reviews, merging, protected branches, forks) and [Agents and MCP](./git-agents-and-mcp.md) (connecting Claude Code, Codex, Cursor or another agent).
+Using the forge itself is covered in [Get started on git.infrawrench.com](./git-getting-started.md) (signing in, access tokens, cloning and pushing over HTTPS), [Issues and branches](./git-branches.md) (branch pages, reviews, merging, protected branches, forks) [Agents and MCP](./git-agents-and-mcp.md) (connecting Claude Code, Codex, Cursor or another agent) and [Agent machines](./git-agent-machines.md) (running a branch's agent in a sandbox in one of your connected accounts).
 
 Coding agents can learn to work on the forge and with its CI from two skills, listed under [Skills for your coding agent](./git-getting-started.md#skills-for-your-coding-agent).
 
@@ -55,6 +55,30 @@ git remote set-url origin https://git.infrawrench.com/<new-namespace>/<repositor
 
 Anyone can read and clone a public repository, signed in or not. Only people with access can see a private one.
 
+## Agent machines
+
+The **Agent machines** card sets where the agent behind a branch's page runs when it runs on an [agent machine](./git-agent-machines.md): a sandbox one of your connected accounts hosts, made when the branch has work and destroyed five minutes after the work runs out. The card appears once your organization has a namespace.
+
+| Control                     | What it sets                                                                                                                                                                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Run agents on machines**  | Turns agent machines on or off. Off by default. Turning it off destroys every machine that is running.                                                                                                                           |
+| **Connection**              | The connected account that hosts the machines, shown by its name with what its provider calls the machine in brackets. Only connections that can host one are listed. Changing it destroys every machine running on the old one. |
+| **Model**                   | The model the agent runs on, from the chosen connection's provider. **Default** leaves the choice to the provider.                                                                                                               |
+| **Machines at once**        | The most machines your organization runs at the same time, from 1 to 20. It starts at 3. A branch with work beyond that waits for a machine to end.                                                                              |
+| **Spend limit per machine** | The most one machine may cost, in US dollars, from 1 to 10,000. Leave it empty for no limit. Shown only when the chosen connection's provider can hold a machine to a budget.                                                    |
+
+**Running now** at the top of the card counts the machines that exist at the moment. The button beside it reads the count again.
+
+Under the fields, a link opens the provider's own page about what hosts the machine. Changes take effect when you click **Save**, and apply to machines made afterwards: a machine that is already running keeps the model and the limit it was started with.
+
+When none of your connections can host a machine, the card says **No connected account can host an agent machine** and has nothing to set. [Connect an account](../getting-started/add-first-account.md) from a provider that can; [Agent machines](./git-agent-machines.md#where-a-machine-runs) lists them.
+
+Anyone with `git:read` sees the card. Changing it needs `git:admin`.
+
+<insert [Settings > Git, the Agent machines card: the Run agents on machines switch on, Connection set to an Anthropic connection named "Platform team" with "Claude Managed Agents" in brackets, the Model picker open showing Default and the provider's models, Machines at once set to 3, Spend limit per machine set to 25, "Running now: 2" with the refresh button at the top right, the provider's help link at the bottom left and the Save button at the bottom right] here>
+
+<insert [Settings > Git, the Agent machines card in an organization with no connection that can host a machine: the heading, "Running now: 0" at the top right, and the single line "No connected account can host an agent machine." with no switch, pickers or Save button] here>
+
 ## Usage and plan limits
 
 The **Usage** card shows what your namespace holds against your plan:
@@ -84,17 +108,17 @@ The table lists your organization's repositories, most recently pushed first: vi
 
 Creating, renaming, transferring and deleting repositories, collaborators and protected branches are all on the forge, in each repository's settings.
 
-<insert [Settings > Git on a paid plan: the Namespace, New repositories and Usage cards, and the Repositories table with CI status, open branches, last push and size columns] here>
+<insert [Settings > Git on a paid plan: the Namespace, New repositories, Agent machines and Usage cards, and the Repositories table with CI status, open branches, last push and size columns] here>
 
 ## Other places
 
 - **[CLI](./cli.md#git-repositories):** `infrawrench git` prints the namespace and usage, `infrawrench git repos` lists repositories. Both take `--json`.
 - **[Mobile app](./mobile-app.md):** **Git** on the Resources tab shows the namespace, usage and repositories, read-only. Tapping a repository opens it in the browser.
-- **API:** `GET /api/org/:orgId/git`, `PUT /git/namespace`, `PUT /git/settings` and `GET /git/repositories`, described in the [OpenAPI document](../team-and-billing/openapi.md).
+- **API:** `GET /api/org/:orgId/git`, `PUT /git/namespace`, `PUT /git/settings`, `GET /git/repositories`, and `GET` and `PUT /git/agent-machines`, described in the [OpenAPI document](../team-and-billing/openapi.md).
 
 ## Permissions
 
-| Permission  | What it allows here                                           | Default roles        |
-| ----------- | ------------------------------------------------------------- | -------------------- |
-| `git:read`  | See Settings > Git, the sidebar entry and the repository list | Member, Admin, Owner |
-| `git:admin` | Claim or rename the namespace, set the default visibility     | Admin, Owner         |
+| Permission  | What it allows here                                                              | Default roles        |
+| ----------- | -------------------------------------------------------------------------------- | -------------------- |
+| `git:read`  | See Settings > Git, the sidebar entry and the repository list                    | Member, Admin, Owner |
+| `git:admin` | Claim or rename the namespace, set the default visibility, change agent machines | Admin, Owner         |

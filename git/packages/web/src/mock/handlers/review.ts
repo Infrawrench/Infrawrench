@@ -75,6 +75,13 @@ const now = (): string => new Date().toISOString();
 const DELIVER_MS = 3_000;
 const PUSH_MS = 11_000;
 const REVIEW_MS = 5_000;
+/** How long the mock's app takes to make an agent machine, to destroy one, and to keep an idle one. */
+const MACHINE_CLAIM_MS = 1_500;
+const MACHINE_START_MS = 2_500;
+const MACHINE_STOP_MS = 2_000;
+const MACHINE_IDLE_MS = 5 * 60_000;
+/** When a person asked for a machine to be stopped, by the machine's id. */
+const machineStops = new Map<string, number>();
 
 const identityOf = (agent: AgentLink | null): AgentIdentity | null =>
   agent === null
@@ -219,10 +226,103 @@ function blankRun(
   };
 }
 
+/** A machine's link, as the forge writes it: a new ask every time. */
+function machineLink(
+  user: NonNullable<AgentLink["connectedBy"]>,
+  createdAt: string | undefined,
+  machine: AgentLink["machine"],
+): Mutable<AgentLink> {
+  const at = now();
+  return {
+    kind: "infrawrench",
+    displayName: "Infrawrench agent",
+    externalRefs: { machine: "1", machineAsk: newId("ask"), organizationId: "org_acme" },
+    t3EnvironmentId: null,
+    onMachine: true,
+    machine,
+    connectedBy: user,
+    createdAt: createdAt ?? at,
+    updatedAt: at,
+  };
+}
+
+/**
+ * What the app's pass does to a page's agent machine, played by the clock:
+ * one is made for a page that was asked or has work, it works while there
+ * is work, waits five minutes with none, and goes when a person stops it.
+ */
+function advanceMachine(thread: ThreadRecord, state: ReviewState): void {
+  const link = state.agent;
+  if (link === null || !link.onMachine) return;
+  const at = Date.now();
+  const end = (outcome: "idle" | "closed" | "stopped", reason: string) => {
+    link.machine = {
+      ...link.machine!,
+      activity: "gone",
+      outcome,
+      reason,
+      destroyAt: null,
+      finishedAt: now(),
+      stopRequested: false,
+    };
+  };
+  const machine = link.machine;
+  if (machine !== null && machine.activity !== "gone") {
+    const cost = { costMinor: Math.round((at - Date.parse(machine.startedAt)) / 1000) };
+    if (thread.state !== "open") {
+      end("closed", "Its branch's page closed or was given another agent.");
+    } else if (machine.stopRequested) {
+      if (at - (machineStops.get(machine.id) ?? 0) >= MACHINE_STOP_MS) {
+        state.work = [];
+        end("stopped", "It was stopped.");
+      }
+    } else if (machine.activity === "starting") {
+      if (at - Date.parse(machine.startedAt) >= MACHINE_START_MS) {
+        link.machine = { ...machine, activity: "working", session: "Session sesn_mock" };
+      }
+    } else if (state.work.length > 0) {
+      link.machine = { ...machine, ...cost, activity: "working", destroyAt: null };
+    } else if (machine.activity === "working") {
+      link.machine = {
+        ...machine,
+        ...cost,
+        activity: "idle",
+        destroyAt: new Date(at + MACHINE_IDLE_MS).toISOString(),
+      };
+    } else if (machine.destroyAt !== null && at >= Date.parse(machine.destroyAt)) {
+      end("idle", "It had nothing to do for five minutes.");
+    }
+    return;
+  }
+  if (thread.state !== "open") return;
+  // None exists: one is owed to a page asked since the last ended, or with work waiting.
+  const asked = Date.parse(link.updatedAt);
+  const owed =
+    machine === null ||
+    asked > Date.parse(machine.finishedAt ?? machine.startedAt) ||
+    state.work.length > 0;
+  if (!owed || at - asked < MACHINE_CLAIM_MS) return;
+  link.machine = {
+    id: newId("machine"),
+    activity: "starting",
+    host: "Claude Managed Agents",
+    session: null,
+    outcome: null,
+    reason: null,
+    startedAt: now(),
+    destroyAt: null,
+    finishedAt: null,
+    costMinor: 0,
+    currency: "USD",
+    stopRequested: false,
+  };
+}
+
 /** Brings a branch page's review state up to the present: versions, the agent's work, review runs. */
 function advance(repo: RepositoryRecord, thread: ThreadRecord, state: ReviewState): void {
   const page = thread.page!;
   seedThreadVersions(repo, thread, state);
+  advanceMachine(thread, state);
   const refs = refsOf(repo, page);
   if (commitsOf(refs).length > 0) {
     syncVersions(state, {
@@ -237,6 +337,11 @@ function advance(repo: RepositoryRecord, thread: ThreadRecord, state: ReviewStat
     const drop = () => state.work.splice(state.work.indexOf(work), 1);
     if (instruction?.status === "dismissed" || state.agent === null || thread.state !== "open") {
       drop();
+      continue;
+    }
+    // A machine's work waits for the machine: its clock starts when there is one to give it to.
+    if (state.agent.onMachine && state.agent.machine?.activity !== "working") {
+      work.since = Date.now();
       continue;
     }
     if (age >= DELIVER_MS && !work.started) {
@@ -293,6 +398,16 @@ function open(owner: string, name: string, key: string) {
 
 const canWrite = (repo: RepositoryRecord): boolean =>
   currentUser() !== null && ["write", "admin"].includes(accessTo(repo));
+
+/** Agent machines run in an organisation: the mock's all offer them. */
+function requireMachines(repo: RepositoryRecord): void {
+  if (repo.owner.kind !== "org") {
+    throw unprocessable(
+      "Agent machines run in an organisation. This repository is a person's: choose another agent",
+      "agent_machines_unavailable",
+    );
+  }
+}
 
 function requireWrite(repo: RepositoryRecord) {
   const user = requireUser();
@@ -458,6 +573,8 @@ const slug = (text: string): string =>
 
 /** The refs only the forge writes: what a client sends of them is dropped. */
 const FORGE_REFS = [
+  "machine",
+  "machineAsk",
   "launchError",
   "modelProviderId",
   "modelId",
@@ -1014,6 +1131,8 @@ export default defineMockHandlers({
         displayName: payload.displayName,
         externalRefs: agentRefsOf(repo, payload),
         t3EnvironmentId: payload.t3EnvironmentId ?? null,
+        onMachine: false,
+        machine: null,
         connectedBy: user,
         createdAt: state.agent?.createdAt ?? at,
         updatedAt: at,
@@ -1026,9 +1145,50 @@ export default defineMockHandlers({
       state.agent = null;
       return ok;
     },
+    startMachine: ({ params }) => {
+      const { repo, thread, state } = open(params.owner, params.repo, params.branch);
+      const user = requireWrite(repo);
+      requireMachines(repo);
+      if (thread.state !== "open") {
+        throw unprocessable("This branch page is not open: there is no work to do");
+      }
+      // The last machine stays on the link, for what it cost and why it went, until the next is made.
+      const last = state.agent?.onMachine === true ? state.agent.machine : null;
+      state.agent = machineLink(
+        user,
+        state.agent?.createdAt,
+        last?.activity === "gone" ? last : null,
+      );
+      if (state.work.length === 0) {
+        state.work.push({
+          instructionId: null,
+          since: Date.now(),
+          note: thread.body ?? thread.title,
+          started: false,
+        });
+      }
+      return { agent: state.agent };
+    },
+    stopMachine: ({ params }) => {
+      const { repo, state } = open(params.owner, params.repo, params.branch);
+      requireWrite(repo);
+      const link = state.agent;
+      if (link === null || !link.onMachine) {
+        throw unprocessable("This branch's agent does not run on an agent machine");
+      }
+      if (link.machine !== null && link.machine.activity !== "gone") {
+        machineStops.set(link.machine.id, Date.now());
+        link.machine = { ...link.machine, stopRequested: true, destroyAt: null };
+      }
+      return { agent: link };
+    },
     startWork: ({ params, payload }) => {
       const repo = findRepository(params.owner, params.repo);
       const user = requireWrite(repo);
+      if (payload.machine === true && payload.agent !== undefined) {
+        throw badRequest("Name an agent or ask for an agent machine, not both");
+      }
+      if (payload.machine === true) requireMachines(repo);
       const fx = gitOf(repo);
       const baseRef = payload.base ?? repo.defaultBranch;
       const base = fx.branches[baseRef];
@@ -1098,6 +1258,8 @@ export default defineMockHandlers({
           displayName: payload.agent.displayName,
           externalRefs: agentRefsOf(repo, payload.agent),
           t3EnvironmentId: payload.agent.t3EnvironmentId ?? null,
+          onMachine: false,
+          machine: null,
           connectedBy: user,
           createdAt: at,
           updatedAt: at,
@@ -1119,6 +1281,23 @@ export default defineMockHandlers({
           });
           state.work.push({ instructionId: null, since: Date.now(), note: ask, started: false });
         }
+      }
+      if (payload.machine === true) {
+        state.agent = machineLink(user, undefined, null);
+        state.traces.push({
+          id: newId("trace"),
+          kind: "ask",
+          body: ask,
+          anchors: [],
+          needsCode: false,
+          evidence: null,
+          author: user,
+          agent: identityOf(state.agent),
+          branch,
+          version: null,
+          createdAt: at,
+        });
+        state.work.push({ instructionId: null, since: Date.now(), note: ask, started: false });
       }
       return { page: toBranchPage(repo, thread), branch, agent: state.agent };
     },

@@ -546,7 +546,8 @@ describe("start work", () => {
     const router = open("/acme/infra/start");
     await screen.findByPlaceholderText("What should change", {}, wait);
     const agents = screen.getAllByRole("radio").map((radio) => (radio as HTMLInputElement).value);
-    expect(agents).toEqual(["t3", "mcp"]);
+    // An agent machine is offered too, where the organisation has them: never the first choice.
+    expect(agents).toEqual(["t3", "machine", "mcp"]);
     expect((screen.getAllByRole("radio")[0] as HTMLInputElement).checked).toBe(true);
     expect(await screen.findByLabelText("Environment", {}, wait)).toBeTruthy();
 
@@ -897,6 +898,109 @@ describe("connecting an agent to a page that has none", () => {
   });
 });
 
+describe("an agent machine", () => {
+  // The mock's app makes a machine a moment after it is asked for, and the page asks every four seconds.
+  const slow = { timeout: 15_000 };
+  const panelOf = async () =>
+    (await screen.findByRole("heading", { name: "Agent" }, wait)).closest("section") as HTMLElement;
+
+  it("starts work with nothing to choose, shows the machine, stops it and asks again", async () => {
+    serve();
+    const router = open("/acme/infra/start");
+    const ask = await screen.findByPlaceholderText("What should change", {}, wait);
+    fireEvent.click(screen.getByRole("radio", { name: /Agent machine/ }));
+    // Nothing of T3 Code's is asked for, and Start waits only for the ask.
+    expect(screen.queryByLabelText("Environment")).toBeNull();
+    expect(screen.queryByLabelText("Model")).toBeNull();
+    const start = screen.getByRole("button", { name: "Start work" }) as HTMLButtonElement;
+    expect(start.disabled).toBe(true);
+    fireEvent.change(ask, { target: { value: "Rotate the deploy keys" } });
+    expect(start.disabled).toBe(false);
+    fireEvent.click(start);
+    const key = "work/rotate-the-deploy-keys";
+    await waitFor(() => expect(pathOf(router)).toBe(`/acme/infra/branches/${key}`), wait);
+    const params = { owner: "acme", repo: "infra", branch: key };
+    const { agent } = await api.agents.get({ params });
+    expect(agent).toMatchObject({ kind: "infrawrench", onMachine: true });
+    expect(agent?.externalRefs).toMatchObject({ machine: "1" });
+    expect(agent?.externalRefs["sessionId"]).toBeUndefined();
+
+    const panel = await panelOf();
+    expect(await within(panel).findByText("Waiting for a machine", {}, wait)).toBeTruthy();
+    expect(within(panel).getByText("Infrawrench agent")).toBeTruthy();
+    expect(within(panel).getByText("Agent machine")).toBeTruthy();
+    // There is no session in the app to open, and nothing to stop yet.
+    expect(within(panel).queryByText("Open in Infrawrench")).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Stop" })).toBeNull();
+
+    // The page asks again by itself until the machine is there and at work.
+    expect(await within(panel).findByText("Starting a machine", {}, slow)).toBeTruthy();
+    expect(within(panel).getByText("Claude Managed Agents")).toBeTruthy();
+    expect(await within(panel).findByText(/^Working/, {}, slow)).toBeTruthy();
+    expect(within(panel).getByText("Claude Managed Agents, Session sesn_mock")).toBeTruthy();
+    expect(within(panel).getByText(/^Cost so far \$\d+\.\d\d$/)).toBeTruthy();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Stop" }));
+    expect(await within(panel).findByText("Stopping", {}, wait)).toBeTruthy();
+    expect(within(panel).queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(await within(panel).findByText("Machine stopped", {}, slow)).toBeTruthy();
+    expect(within(panel).getByText(/^Cost \$\d+\.\d\d$/)).toBeTruthy();
+    expect(within(panel).queryByRole("button", { name: "Stop" })).toBeNull();
+
+    const before = (await api.agents.get({ params })).agent?.externalRefs["machineAsk"];
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    expect(await within(panel).findByText("Waiting for a machine", {}, wait)).toBeTruthy();
+    expect(within(panel).queryByRole("button", { name: "Try again" })).toBeNull();
+    const after = (await api.agents.get({ params })).agent?.externalRefs["machineAsk"];
+    expect(after).toBeTruthy();
+    expect(after).not.toBe(before);
+  }, 60_000);
+
+  it("can be given a page that has no agent, where the organisation has machines", async () => {
+    serve();
+    const made = await api.agents.startWork({
+      params: { owner: "acme", repo: "infra" },
+      payload: { ask: "Prune the stale DNS records", base: "main" },
+    });
+    open(`/acme/infra/branches/${made.page.key}`);
+    const panel = (await screen.findByText("No agent connected", {}, wait)).closest(
+      "section",
+    ) as HTMLElement;
+    fireEvent.click(within(panel).getByRole("button", { name: "Run on an agent machine" }));
+    expect(await within(panel).findByText("Waiting for a machine", {}, wait)).toBeTruthy();
+    expect(within(panel).queryByText("No agent connected")).toBeNull();
+    // Disconnecting is still the way to take the agent off the page.
+    fireEvent.click(within(panel).getByRole("button", { name: "Disconnect" }));
+    expect(await within(panel).findByText("No agent connected", {}, wait)).toBeTruthy();
+  });
+
+  it("is not offered in a person's own repository", async () => {
+    serve();
+    open("/mara/route-lab/start");
+    await screen.findByPlaceholderText("What should change", {}, wait);
+    expect(screen.getAllByRole("radio").map((radio) => (radio as HTMLInputElement).value)).toEqual([
+      "t3",
+      "mcp",
+    ]);
+    await expect(
+      api.agents.startWork({
+        params: { owner: "mara", repo: "route-lab" },
+        payload: { ask: "Try a machine", machine: true },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "agent_machines_unavailable" });
+    cleanup();
+    const made = await api.agents.startWork({
+      params: { owner: "mara", repo: "route-lab" },
+      payload: { ask: "Weigh the canary route", base: "main" },
+    });
+    open(`/mara/route-lab/branches/${made.page.key}`);
+    const panel = (await screen.findByText("No agent connected", {}, wait)).closest(
+      "section",
+    ) as HTMLElement;
+    expect(within(panel).queryByRole("button", { name: "Run on an agent machine" })).toBeNull();
+  });
+});
+
 describe("start work on an issue", () => {
   it("opens Start work's fields without an ask, the title the issue's, and the issue as the page's body", async () => {
     serve();
@@ -908,7 +1012,7 @@ describe("start work on an issue", () => {
       within(dialog)
         .getAllByRole("radio")
         .map((radio) => (radio as HTMLInputElement).value),
-    ).toEqual(["t3", "mcp"]);
+    ).toEqual(["t3", "machine", "mcp"]);
     expect(await within(dialog).findByLabelText("Environment", {}, wait)).toBeTruthy();
     expect(within(dialog).queryByPlaceholderText("What should change")).toBeNull();
 

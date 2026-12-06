@@ -95,7 +95,7 @@ The VM gets a credential that pushes that one branch and nothing else. It can't 
 
 The desktop app doesn't open these links yet. The work can only be started from the web app.
 
-**Start work** on git.infrawrench.com does not offer Infrawrench as an agent. A page gets this link when its agent is set to Infrawrench through the forge's API.
+**Start work** on git.infrawrench.com does not offer an agent session as an agent. A page gets this link when its agent is set to Infrawrench through the forge's API. To have the branch worked on with no session for anyone to open, choose **Agent machine** under **Start work** instead: see [Agent machines](./git-agent-machines.md).
 
 ## Work with a session
 

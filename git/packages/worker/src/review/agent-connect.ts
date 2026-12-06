@@ -22,6 +22,11 @@
  *   launch that fails leaves the link with `launchError`; setting the agent
  *   again tries again, and finds the same thread if it was made after all.
  * - **`mcp`**: any agent that reaches the forge itself. Nothing to start.
+ *
+ * An agent the app runs by itself on an agent machine is an `infrawrench`
+ * link too, but it is never named here: `agent-machine.ts` writes it, for a
+ * signed-in person only, and the refs that make a link a machine's are
+ * dropped from whatever a client sends to this one.
  */
 import type { AgentLinkSet } from "@infrawrench/git-contract";
 import { unprocessable } from "@infrawrench/git-contract";
@@ -36,6 +41,7 @@ import { T3Error } from "../t3/http";
 import { owedLaunchRefs, runT3LaunchJob } from "../t3/launch-job";
 import { FORGE_REFS, T3_REFS, projectFor } from "../t3/work";
 import { secretAccessOf } from "../api/handlers/secrets";
+import { MACHINE_REFS } from "./agent-machine";
 
 /** What was settled before the branch and its page were made. */
 export interface PreparedAgent {
@@ -116,7 +122,7 @@ export const connectAgent = async (
   const ready = prepared ?? (await prepareAgent(cx, agent));
   const refs: Record<string, string> = { ...(agent.externalRefs ?? {}) };
   // Never what a client sent: these are the forge's to say.
-  for (const key of [...FORGE_REFS, ...JOB_ONLY_REFS]) delete refs[key];
+  for (const key of [...FORGE_REFS, ...JOB_ONLY_REFS, ...MACHINE_REFS]) delete refs[key];
 
   if (agent.kind === "infrawrench") {
     const organizationId = cx.repo.owner.organizationId;

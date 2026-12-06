@@ -138,6 +138,7 @@ export const ERROR_CODES = [
   "static_check_off",
   "review_agents_off",
   "ai_unavailable",
+  "agent_machines_unavailable",
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

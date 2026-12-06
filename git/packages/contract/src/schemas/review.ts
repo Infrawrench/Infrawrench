@@ -250,7 +250,7 @@ export const AGENT_KINDS = ["infrawrench", "t3", "mcp"] as const;
 export const AgentKind = Schema.Literals(AGENT_KINDS).annotate({
   identifier: "AgentKind",
   description:
-    "`infrawrench`: an Infrawrench agent session in the app. `t3`: a T3 Code thread in one of the person's environments. `mcp`: any agent that reaches the forge through its API or MCP tools.",
+    "`infrawrench`: an Infrawrench agent, either a session a person opened in the app or one the app runs by itself on an agent machine (`AgentLink.onMachine`). `t3`: a T3 Code thread in one of the person's environments. `mcp`: any agent that reaches the forge through its API or MCP tools.",
 });
 export type AgentKind = typeof AgentKind.Type;
 
@@ -275,7 +275,7 @@ const AgentIdentityInput = Schema.Struct({
 
 const ExternalRefs = Schema.Record(Schema.String, Schema.String).annotate({
   description:
-    "What names the agent where it runs: `threadId` and `projectId` for T3 Code, `sessionId` and `organizationId` for an Infrawrench agent, or whatever an MCP client gave.",
+    "What names the agent where it runs: `threadId` and `projectId` for T3 Code, `sessionId` and `organizationId` for an Infrawrench agent session, or whatever an MCP client gave. `machine` and `machineAsk` are the forge's own (an agent machine and the ask it works for) and are never taken from a client.",
 });
 
 /** The agent that writes a branch page's branch. */
@@ -288,12 +288,77 @@ export const AgentToken = Schema.Struct({
 });
 export type AgentToken = typeof AgentToken.Type;
 
+export const AGENT_MACHINE_ACTIVITIES = [
+  "starting",
+  "working",
+  "idle",
+  "stopping",
+  "gone",
+] as const;
+export const AgentMachineActivity = Schema.Literals(AGENT_MACHINE_ACTIVITIES).annotate({
+  identifier: "AgentMachineActivity",
+  description:
+    "`starting`: being made. `working`: its agent is busy. `idle`: it waits for work and is destroyed at `destroyAt` unless some arrives. `stopping`: being destroyed. `gone`: there is none; `outcome` says how the last one ended.",
+});
+export type AgentMachineActivity = typeof AgentMachineActivity.Type;
+
+export const AGENT_MACHINE_OUTCOMES = ["idle", "closed", "stopped", "expired", "error"] as const;
+export const AgentMachineOutcome = Schema.Literals(AGENT_MACHINE_OUTCOMES).annotate({
+  identifier: "AgentMachineOutcome",
+  description:
+    "Why a machine ended. `idle`: it had nothing to do for five minutes; the next is made when there is work. `closed`: its page was merged, closed or given another agent, or the organisation turned agent machines off. `stopped`: a person stopped it. `expired`: it reached the longest a machine runs; the next is made when there is work. `error`: it could not start, its agent failed, or its host lost it. After `stopped` and `error` no machine is made until a person asks again (`agents.startMachine`) or sends an instruction of their own.",
+});
+export type AgentMachineOutcome = typeof AgentMachineOutcome.Type;
+
+/**
+ * The agent machine of a branch page: the sandbox the app made in the
+ * organisation's connected account to run the page's agent in. The newest
+ * one, kept after it is gone.
+ */
+export const AgentMachine = Schema.Struct({
+  id: Schema.String,
+  activity: AgentMachineActivity,
+  host: Schema.String.annotate({
+    description: "Where it runs, in the host's own name for itself.",
+  }),
+  session: Schema.NullOr(Schema.String).annotate({
+    description: "The host's name for the session, once it has started one.",
+  }),
+  outcome: Schema.NullOr(AgentMachineOutcome).annotate({
+    description: "How it ended. Null while there is one.",
+  }),
+  reason: Schema.NullOr(Schema.String).annotate({
+    description: "Why it ended, or what its last turn failed with, in a sentence.",
+  }),
+  startedAt: IsoDateTime,
+  destroyAt: Schema.NullOr(IsoDateTime).annotate({
+    description: "When an `idle` machine is destroyed unless work arrives. Null otherwise.",
+  }),
+  finishedAt: Schema.NullOr(IsoDateTime),
+  costMinor: Schema.NullOr(Schema.Int).annotate({
+    description: "What it has cost so far, in minor units of `currency`, when its host says.",
+  }),
+  currency: Schema.NullOr(Schema.String),
+  stopRequested: Schema.Boolean.annotate({
+    description: "A person asked for it to be stopped and it has not been destroyed yet.",
+  }),
+}).annotate({ identifier: "AgentMachine" });
+export type AgentMachine = typeof AgentMachine.Type;
+
 export const AgentLink = Schema.Struct({
   kind: AgentKind,
   displayName: Schema.String,
   externalRefs: ExternalRefs,
   t3EnvironmentId: Schema.NullOr(Schema.String),
   connectedBy: Schema.NullOr(UserRef),
+  onMachine: Schema.Boolean.annotate({
+    description:
+      "The app runs this agent by itself on an agent machine (`agents.startMachine`), with no session a person opened. A machine is made when the branch has work for its agent and destroyed once it has had none for five minutes.",
+  }),
+  machine: Schema.NullOr(AgentMachine).annotate({
+    description:
+      "The page's agent machine, while `onMachine`. Null for any other agent, and until the first machine has been made.",
+  }),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 }).annotate({ identifier: "AgentLink" });
@@ -1005,6 +1070,12 @@ export const StartWork = Schema.Struct({
     }),
   ),
   agent: Schema.optionalKey(AgentLinkSet),
+  machine: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        "Run the work on an agent machine: the app makes a sandbox in the organisation's connected account and its agent works on the branch by itself. In place of `agent`. 422 `agent_machines_unavailable` when the repository is not an organisation's or the organisation has not turned agent machines on.",
+    }),
+  ),
 }).annotate({ identifier: "StartWork" });
 export type StartWork = typeof StartWork.Type;
 

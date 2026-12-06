@@ -16,6 +16,12 @@
  * Every secret reaches the VM on an SSH channel's stdin, never in a command
  * line, so nothing that logs commands or their output sees it.
  */
+import {
+  GIT_WORK_AGENT_KIND,
+  GIT_WORK_TOKEN_ENV,
+  gitWorkReviewerSteps,
+} from "@infrawrench/client-core";
+
 /** POSIX single-quote `value` as one shell word (launch-command.ts has the same; it imports this module). */
 const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
@@ -30,10 +36,7 @@ export const GIT_WORK_CREDENTIAL_HELPER = ".infrawrench-agent/git-credential";
  */
 export const GIT_WORK_PROMPT_FILE = ".infrawrench-agent/first-prompt.md";
 export const GIT_WORK_PROMPT_SENT_FILE = ".infrawrench-agent/first-prompt.sent.md";
-/** The environment variable the tool's process gets the token in. */
-export const GIT_WORK_TOKEN_ENV = "INFRAWRENCH_GIT_TOKEN";
-/** How the session names itself to the forge's trace and instruction endpoints. */
-export const GIT_WORK_AGENT_KIND = "infrawrench";
+export { GIT_WORK_AGENT_KIND, GIT_WORK_TOKEN_ENV };
 
 export interface GitWorkPromptInput {
   /** The namespace's and the repository's names on the forge. */
@@ -58,39 +61,12 @@ export interface GitWorkPromptInput {
 }
 
 /**
- * One path segment of a forge API URL. `encodeURIComponent` leaves `'`
- * alone, and these URLs sit inside single quotes in the prompt's commands.
- */
-const pathSegment = (value: string): string =>
-  encodeURIComponent(value).replace(
-    /[!'()*]/g,
-    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-
-/**
  * The prompt a session started from a branch page begins with: the ask,
  * where to push, and how to keep reviewers informed through the forge's API.
  * The ask is the person's markdown and is passed to the tool as one argument
  * read from a file, so nothing in it is ever interpreted by a shell.
  */
 export function buildGitWorkPrompt(input: GitWorkPromptInput): string {
-  const origin = input.forgeOrigin.replace(/\/+$/, "");
-  const api = `${origin}/api/repos/${pathSegment(input.owner)}/${pathSegment(input.repo)}`;
-  const instructions = `${api}/branches/${pathSegment(input.key)}/instructions`;
-  const auth = `-H "Authorization: Bearer $${GIT_WORK_TOKEN_ENV}"`;
-  const json = `-H 'Content-Type: application/json'`;
-  const agent = JSON.stringify({
-    kind: GIT_WORK_AGENT_KIND,
-    name: "Infrawrench agent",
-    sessionRef: input.sessionId,
-  });
-  // A branch's name may hold `'`, which JSON leaves as it is: written as
-  // `'`, so the body stays one single-quoted shell word.
-  const traceBody =
-    `{"branch":${JSON.stringify(input.branch)},"agent":${agent},"entries":[{"kind":"step","body":"What you did and why"}]}`.replace(
-      /'/g,
-      "\\u0027",
-    );
   // A branch's name may hold `;`, `$` or `'` too; quoted then.
   const branchWord = /^[A-Za-z0-9._/-]+$/.test(input.branch)
     ? input.branch
@@ -115,31 +91,7 @@ export function buildGitWorkPrompt(input: GitWorkPromptInput): string {
     "",
     `Every call below authenticates with the token in \`$${GIT_WORK_TOKEN_ENV}\`. It lasts at most 6 hours. When a push or a call answers 401, it has expired: ask the person to open this session again in Infrawrench, which writes a fresh token to \`~/${GIT_WORK_TOKEN_FILE}\`, then run \`export ${GIT_WORK_TOKEN_ENV}="$(cat ~/${GIT_WORK_TOKEN_FILE})"\`. Git reads the file by itself.`,
     "",
-    "1. Record what you do as you go (a trace), so a reviewer can follow your reasoning. Entry kinds: `ask`, `step`, `decision`, `evidence` (a command you ran and what it showed), `doubt`, `note`. Entries recorded before a push belong to that push's version.",
-    "",
-    "```sh",
-    `curl -fsS -X POST ${auth} ${json} '${api}/traces' --data '${traceBody}'`,
-    "```",
-    "",
-    "2. Reviewers send instructions. Read the queued ones before you start, and again after every push:",
-    "",
-    "```sh",
-    `curl -fsS ${auth} '${instructions}?status=queued'`,
-    "```",
-    "",
-    "3. When you read an instruction, mark it delivered:",
-    "",
-    "```sh",
-    `curl -fsS -X PUT ${auth} ${json} '${instructions}/<id>/delivered' --data '{"via":"${GIT_WORK_AGENT_KIND}"}'`,
-    "```",
-    "",
-    "4. Once you have made the change an instruction asks for, mark it answered before you push: the next version you push is the one that answers it.",
-    "",
-    "```sh",
-    `curl -fsS -X PUT ${auth} ${json} '${instructions}/<id>/answered' --data '{}'`,
-    "```",
-    "",
-    "Then push.",
+    ...gitWorkReviewerSteps(input),
   ].join("\n");
 }
 

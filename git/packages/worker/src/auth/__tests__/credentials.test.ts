@@ -647,6 +647,51 @@ describe("authenticateRequest before any credential is looked up", () => {
       refused: false,
       principal: { kind: "job", repositoryId: "repo_1", write: true, ref },
     });
+    // As a Bearer header too, on each smart HTTP request of a clone and a push: an agent
+    // machine's Git sends `Authorization: Bearer` (`http.<origin>/.extraHeader`), because its
+    // sandbox holds a placeholder that base64 would hide from the host that fills it in.
+    for (const [method, path] of [
+      ["GET", "/acme/infra.git/info/refs?service=git-upload-pack"],
+      ["POST", "/acme/infra.git/git-upload-pack"],
+      ["GET", "/acme/infra.git/info/refs?service=git-receive-pack"],
+      ["POST", "/acme/infra.git/git-receive-pack"],
+    ] as const) {
+      for (const headers of [basic, bearer]) {
+        const result = await authenticateRequest(
+          new Request(`https://git.example.test${path}`, { method, headers }),
+          env,
+          { refTokens: true },
+        );
+        expect(result, `${method} ${path}`).toMatchObject({
+          refused: false,
+          principal: { kind: "job", repositoryId: "repo_1", write: true, ref, agentRef: null },
+        });
+      }
+    }
+    // And on the API, as the server asks (`api/server.ts`): its trace and its instructions.
+    for (const [method, path, accepted] of [
+      ["POST", "/api/repos/acme/infra/traces", true],
+      ["GET", "/api/repos/acme/infra/branches/work%2Ffix/instructions?status=queued", true],
+      ["PUT", "/api/repos/acme/infra/branches/work%2Ffix/instructions/i_1/delivered", true],
+      ["PUT", "/api/repos/acme/infra/branches/work%2Ffix/instructions/i_1/answered", true],
+      // Never the agent itself: a machine's own credential starts, asks again and stops nothing.
+      ["POST", "/api/repos/acme/infra/branches/work%2Ffix/agent/machine", false],
+      ["DELETE", "/api/repos/acme/infra/branches/work%2Ffix/agent/machine", false],
+      ["PUT", "/api/repos/acme/infra/branches/work%2Ffix/agent", false],
+      ["POST", "/api/repos/acme/infra/work", false],
+    ] as const) {
+      const { pathname } = new URL(`https://git.example.test${path}`);
+      const result = await authenticateRequest(
+        new Request(`https://git.example.test${path}`, { method, headers: bearer }),
+        env,
+        { refTokens: apiAcceptsRefTokens(pathname), agentTokens: apiAcceptsAgentTokens(pathname) },
+      );
+      expect(result, `${method} ${path}`).toMatchObject(
+        accepted
+          ? { refused: false, principal: { kind: "job", write: true, ref } }
+          : { refused: true, principal: { kind: "anonymous" } },
+      );
+    }
     // The API takes it on the trace and instructions paths, never on statuses.
     expect(apiAcceptsRefTokens("/api/repos/acme/infra/traces")).toBe(true);
     expect(apiAcceptsRefTokens("/api/repos/acme/infra/branches/work%2Fa/instructions")).toBe(true);

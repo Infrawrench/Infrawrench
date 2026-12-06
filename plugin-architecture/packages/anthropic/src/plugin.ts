@@ -19,6 +19,7 @@ import { WorkspaceMemberResourceType } from "./resources/workspace-member.js";
 import { RateLimitResourceType } from "./resources/rate-limit.js";
 import { SkillResourceType } from "./resources/skill.js";
 import { anthropicSeatRemediationCommands } from "./remediation.js";
+import { anthropicAgentHost } from "./agent-host.js";
 import { SEAT_PRODUCT } from "./seats.js";
 
 // Anthropic's corporate "A" mark, taken verbatim from the official logo
@@ -105,6 +106,9 @@ export const manifest = {
   // Claude Enterprise members are paid seats; Console organizations have no
   // per-seat charge and report none. Removal is DELETE /v1/organizations/users/{id}.
   seats: { products: [SEAT_PRODUCT], removal: true },
+  // Claude Managed Agents: a coding agent in a sandbox Anthropic provisions,
+  // started and destroyed with the standard API key.
+  agentHost: anthropicAgentHost,
 } satisfies PluginManifest;
 
 export type Credentials = CredentialsOf<typeof manifest>;

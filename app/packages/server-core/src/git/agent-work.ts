@@ -220,6 +220,64 @@ export async function resolveGitWork(
 export const INFRAWRENCH_AGENT_DISPLAY_NAME = "Infrawrench agent";
 
 /**
+ * `externalRefs.machine` on an `infrawrench` agent link: the app runs the
+ * agent by itself on an agent machine (`git/agent-machines/`), with no
+ * session a person opened.
+ */
+export const GIT_AGENT_MACHINE_REF = "machine";
+/**
+ * `externalRefs.machineAsk`: which ask of the page's the machine works
+ * for. The forge writes a new value each time the page is asked (Start
+ * work, Try again), and a machine that was started for another one is
+ * given the ask again.
+ */
+export const GIT_AGENT_MACHINE_ASK_REF = "machineAsk";
+
+/** A branch page whose agent is an agent machine. */
+export interface GitMachineWork {
+  readonly work: GitWork;
+  /** The link's `machineAsk`, `""` when it names none. */
+  readonly ask: string;
+  /** Who asked for the agent. */
+  readonly userId: string | null;
+}
+
+/**
+ * The work of a branch page whose agent is an agent machine of this
+ * organisation: null when the page names another agent, has closed, or is
+ * not this organisation's to work on.
+ */
+export async function gitWorkForMachine(
+  organizationId: string,
+  pageId: string,
+): Promise<GitMachineWork | null> {
+  const [row] = await db
+    .select({
+      ...workColumns,
+      refs: gitAgentLinks.externalRefs,
+      userId: gitAgentLinks.connectedByUserId,
+    })
+    .from(gitAgentLinks)
+    .innerJoin(gitPullRequests, eq(gitPullRequests.issueId, gitAgentLinks.pullRequestId))
+    .innerJoin(gitIssues, eq(gitIssues.id, gitPullRequests.issueId))
+    .innerJoin(gitRepositories, eq(gitRepositories.id, gitPullRequests.repositoryId))
+    .innerJoin(gitNamespaces, eq(gitNamespaces.id, gitRepositories.namespaceId))
+    .where(
+      and(
+        eq(gitAgentLinks.pullRequestId, pageId),
+        eq(gitAgentLinks.kind, "infrawrench"),
+        sql`${gitAgentLinks.externalRefs}->>'machine' = '1'`,
+        eq(gitNamespaces.kind, "org"),
+        eq(gitNamespaces.organizationId, organizationId),
+      ),
+    )
+    .limit(1);
+  const work = toWork(organizationId, row);
+  if (!row || !work) return null;
+  return { work, ask: row.refs[GIT_AGENT_MACHINE_ASK_REF] ?? "", userId: row.userId };
+}
+
+/**
  * Names the agent session as the branch page's agent (`git_agent_links`,
  * kind `infrawrench`): the forge shows it, and setup finds the work again
  * from it ({@link gitWorkForSession}). Replaces whatever agent the page

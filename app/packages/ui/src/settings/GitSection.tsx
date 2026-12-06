@@ -17,6 +17,7 @@ import { BetaBadge } from "../components/BetaBadge.js";
 import { CiStatusIcon } from "../ci/CiStatusIcon.js";
 import { useStableGT } from "../i18n/stable-gt.js";
 import { notifyGitForgeNamespaceChanged } from "../git/forge-link.js";
+import { GitAgentMachinesCard } from "./GitAgentMachinesCard.js";
 import { useSettingsHost } from "./host.js";
 import { CARD, INPUT, LABEL, PRIMARY_BUTTON, SECONDARY_BUTTON } from "./styles.js";
 
@@ -207,6 +208,7 @@ export function GitSection() {
             onSaved={(saved) => setOverview({ ...overview, namespace: saved })}
           />
         )}
+        {namespace && <GitAgentMachinesCard canAdmin={canAdmin} />}
         <UsageCard overview={overview} onUpgrade={() => openSection("billing")} />
         {namespace && (
           <RepositoriesCard repositories={repositories ?? []} openExternal={openExternal} />

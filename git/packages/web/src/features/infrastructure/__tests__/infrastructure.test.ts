@@ -76,6 +76,7 @@ describe("canRunPlan", () => {
     canPush,
     canTriage: true,
     canFork: true,
+    canUseAgentMachines: false,
     hasStarred: false,
   });
   const owner = (kind: "org" | "user") => ({ slug: "x", kind, displayName: null, avatarUrl: null });

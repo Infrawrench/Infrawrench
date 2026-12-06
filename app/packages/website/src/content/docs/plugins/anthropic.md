@@ -51,6 +51,15 @@ Members of a **Claude Enterprise** organization appear on the **Seats** page as 
 - **Remove** deletes the member and returns their seat to your organization's pool. You keep paying for the seat until you lower the seat count in claude.ai billing. Owners, membership admins and the primary owner can't be removed through the API, and members provisioned by SCIM are removed in your identity provider.
 - **Scopes**: `read:members` on the Admin key to list seats, `write:members` to remove them, and `read:analytics` on the Analytics key for activity.
 
+## Agent machines
+
+An Anthropic connection can host [agent machines](../features/git-agent-machines.md): the agent behind a branch page on git.infrawrench.com, running as a **Claude Managed Agents** session in your own Anthropic organization. Choose the connection in **Settings > Git**.
+
+- **Key**: the standard **API Key**. No admin key is needed.
+- **What it creates in your organization**: one agent definition and one environment, made the first time a machine starts and reused after that, then one session per machine with a vault that holds the machine's Git credential. The session and its vault are deleted when the machine is destroyed.
+- **Billing**: Anthropic bills the session's tokens and running time to your organization at its usual rates. A spend limit per machine, set in **Settings > Git**, is passed to the session as its budget.
+- **Models**: the model picker lists current Claude models. Leave it on the default to use the one the agent definition was made with.
+
 ## Tips & limits
 
 - **There's no speech API.** Anthropic has no text-to-speech or transcription endpoint, so there's no [Speech tab](../features/speech-testing.md) for this provider.

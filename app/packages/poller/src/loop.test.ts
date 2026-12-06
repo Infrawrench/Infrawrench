@@ -102,6 +102,12 @@ vi.mock("@infrawrench/server-core/git/commit-emails", () => ({
   runGitCommitEmailPass: () => Promise.resolve(0),
 }));
 
+// Agent machines read the forge's columns at module scope too; the pass is
+// driven against a real database by server-core's `db/git-agent-machines`.
+vi.mock("@infrawrench/server-core/git/agent-machines", () => ({
+  runGitAgentMachinesPass: () => Promise.resolve(),
+}));
+
 // The analytics prune issues DELETEs this suite has no database for.
 const pruneAnalytics = vi.fn();
 vi.mock("@infrawrench/server-core/analytics/retention", () => ({

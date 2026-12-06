@@ -13,6 +13,12 @@
  * read from its environment when the agent is asked for (`externalRefs`
  * `threadStatus`), and only there: the branch page's state stays a read of
  * Postgres.
+ *
+ * An agent machine (`review/agent-machine.ts`) is named by `startMachine`
+ * or by starting work with `machine`, and stopped by `stopMachine`: the
+ * forge writes the link and the stop request, and the app's pass makes and
+ * destroys the sandbox. Whether there are machines to ask for is settled
+ * before a branch is made, like everything else an agent can refuse.
  */
 import { agentSecretFiles, secretFilesFields } from "./secrets";
 import { HttpApiBuilder } from "effect/http-api";
@@ -39,6 +45,11 @@ import {
   updateReviewSettings,
 } from "../../db/review";
 import { connectAgent, prepareAgent } from "../../review/agent-connect";
+import {
+  machineOrganization,
+  startAgentMachine,
+  stopAgentMachine,
+} from "../../review/agent-machine";
 import { acceptsReviewPointOptions, allReviewPointOptions } from "../../review/points";
 import {
   acceptsStaticCheckOptions,
@@ -140,9 +151,26 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
       repoOp(async (cx, { params }) => mintAgentToken(cx, await pageOr404(cx, params.branch))),
     )
     .handle(
+      "startMachine",
+      repoOp(async (cx, { params }) => {
+        const found = await pageOr404(cx, params.branch);
+        return { agent: await agentLinkView(await startAgentMachine(cx, found)) };
+      }),
+    )
+    .handle(
+      "stopMachine",
+      repoOp(async (cx, { params }) => {
+        const found = await pageOr404(cx, params.branch);
+        return { agent: await agentLinkView(await stopAgentMachine(cx, found)) };
+      }),
+    )
+    .handle(
       "startWork",
       repoOp(async (cx, { payload }) => {
         const { repository } = cx.repo;
+        if (payload.machine === true && payload.agent !== undefined) {
+          throw badRequest("Name an agent or ask for an agent machine, not both");
+        }
         const baseName = payload.base ?? repository.defaultBranch;
         const base = await cx.git.getBranch(baseName);
         if (!base) throw unprocessable(`There is no branch named ${baseName}`, "ref_not_found");
@@ -168,6 +196,7 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
         }
         // Whatever the agent can refuse, it refuses before a branch exists.
         const prepared = payload.agent ? await prepareAgent(cx, payload.agent) : undefined;
+        if (payload.machine === true) await machineOrganization(cx);
         const rules = await listProtectedBranches(repository.id);
         const generated = branchFrom(title);
         let branch: string | null = null;
@@ -222,7 +251,9 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
         await noteMentions(created.thread, `${title}\n${ask}`, cx.userId);
         const agent = payload.agent
           ? await connectAgent(cx, created, payload.agent, prepared)
-          : null;
+          : payload.machine === true
+            ? await startAgentMachine(cx, created)
+            : null;
         return {
           page: await pageDetail(cx, created),
           branch,

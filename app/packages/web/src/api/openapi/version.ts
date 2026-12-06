@@ -665,4 +665,10 @@
 // (`RevokeApiKeyByPossessionRequest` -> `RevokeApiKeyByPossessionResult`)
 // takes no credentials: the `iwk_` key in the body is the authorization, and
 // the key is revoked whichever organization owns it. Additive.
-export const API_VERSION = "1.139.0";
+// 1.140.0: Agent machines for git.infrawrench.com. `GET` and `PUT
+// /org/{orgId}/git/agent-machines` (`GitAgentMachineSettings`,
+// `GitAgentMachineSettingsInput`): the connection a branch page's agent runs
+// on (`hosts` lists the ones whose provider can host one, as
+// `GitAgentMachineHost`), the model, how many run at once and what one may
+// spend. Additive.
+export const API_VERSION = "1.140.0";

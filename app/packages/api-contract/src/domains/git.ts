@@ -9,7 +9,11 @@
  */
 import { Schema } from "effect";
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
-import { GIT_FORGE_VISIBILITIES, GIT_NAME_MAX_LENGTH } from "@infrawrench/client-core";
+import {
+  GIT_AGENT_MACHINE_LIMITS,
+  GIT_FORGE_VISIBILITIES,
+  GIT_NAME_MAX_LENGTH,
+} from "@infrawrench/client-core";
 import { maxLength, minLength } from "../schemas";
 import { InvalidRequestMessage, RequiredPermission, SuccessDescription } from "../http/annotations";
 import { withApiDefaults } from "../http/api-defaults";
@@ -121,6 +125,58 @@ export const GitForgeSettingsInput = Schema.Struct({
   defaultVisibility: GitForgeVisibility,
 }).annotate({ identifier: "GitForgeSettingsInput" });
 
+export const GitAgentMachineHost = Schema.Struct({
+  accountId: Schema.String.annotate({ description: "The connection's id." }),
+  name: Schema.String.annotate({ description: "The connection's own name." }),
+  pluginId: Schema.String,
+  label: Schema.String.annotate({
+    description: "The provider's name for what it hosts, e.g. `Claude Managed Agents`.",
+  }),
+  models: Schema.Array(Schema.Struct({ id: Schema.String, label: Schema.String })).annotate({
+    description: "Models the provider offers. The first is its default.",
+  }),
+  spendLimit: Schema.Boolean.annotate({
+    description: "Whether the provider can hold a machine to a spend limit.",
+  }),
+  helpLink: Schema.NullOr(Schema.Struct({ label: Schema.String, url: Schema.String })),
+}).annotate({ identifier: "GitAgentMachineHost" });
+
+export const GitAgentMachineSettings = Schema.Struct({
+  enabled: Schema.Boolean,
+  accountId: Schema.NullOr(Schema.String).annotate({
+    description: "The connection machines run on. One of `hosts`.",
+  }),
+  model: Schema.NullOr(Schema.String).annotate({
+    description: "The provider's model name. Null: the provider's default.",
+  }),
+  maxMachines: Schema.Int.annotate({ description: "The most machines running at once." }),
+  maxCostCents: Schema.NullOr(Schema.Int).annotate({
+    description: "The most one machine may spend, in US cents. Null: no limit.",
+  }),
+  hosts: Schema.Array(GitAgentMachineHost).annotate({
+    description: "The organisation's connections that can host an agent machine.",
+  }),
+  running: Schema.Int.annotate({ description: "Machines that exist right now." }),
+  idleMinutes: Schema.Int.annotate({
+    description: "How long a machine with nothing to do is kept before it is destroyed.",
+  }),
+}).annotate({ identifier: "GitAgentMachineSettings" });
+
+export const GitAgentMachineSettingsInput = Schema.Struct({
+  enabled: Schema.Boolean,
+  accountId: Schema.NullOr(Schema.String),
+  model: Schema.NullOr(Schema.String.check(maxLength(100))),
+  maxMachines: Schema.Int.annotate({
+    description: `Between 1 and ${GIT_AGENT_MACHINE_LIMITS.maxMachines}.`,
+  }),
+  maxCostCents: Schema.NullOr(Schema.Int).annotate({
+    description:
+      `Between ${GIT_AGENT_MACHINE_LIMITS.minCostCents} and ` +
+      `${GIT_AGENT_MACHINE_LIMITS.maxCostCents}, for a connection whose provider can hold a ` +
+      "machine to a spend limit. Null: no limit.",
+  }),
+}).annotate({ identifier: "GitAgentMachineSettingsInput" });
+
 export class GitForgeGroup extends HttpApiGroup.make("gitForge")
   .add(
     HttpApiEndpoint.get("overview", "/", {
@@ -179,6 +235,37 @@ export class GitForgeGroup extends HttpApiGroup.make("gitForge")
           "and the latest CI run of its default branch. At most 500; the forge lists the rest.",
       )
       .annotate(SuccessDescription, "Repositories"),
+    HttpApiEndpoint.get("agentMachines", "/agent-machines", {
+      params: OrgParams,
+      success: GitAgentMachineSettings,
+    })
+      .annotate(RequiredPermission, "git:read")
+      .annotate(OpenApi.Summary, "The organisation's agent machine settings")
+      .annotate(
+        OpenApi.Description,
+        "An agent machine is a sandbox a connected provider makes for the agent behind a " +
+          "branch page on git.infrawrench.com. One is made when the branch has work for its " +
+          "agent, destroyed after `idleMinutes` with nothing to do, and made again when more " +
+          "work arrives. `hosts` are the connections that can host one.",
+      )
+      .annotate(SuccessDescription, "Settings, with the connections that can host a machine"),
+    HttpApiEndpoint.put("setAgentMachines", "/agent-machines", {
+      params: OrgParams,
+      payload: GitAgentMachineSettingsInput,
+      success: GitAgentMachineSettings,
+      error: [BadRequest],
+    })
+      .annotate(RequiredPermission, "git:admin")
+      .annotate(OpenApi.Summary, "Set the organisation's agent machine settings")
+      .annotate(
+        OpenApi.Description,
+        "Machines that are running keep what they were started with. Turning machines off, or " +
+          "choosing another connection, destroys the ones that are running. 400 when the " +
+          "connection cannot host a machine, when machines are turned on without one, or when " +
+          "a limit is out of range.",
+      )
+      .annotate(SuccessDescription, "The settings")
+      .annotate(InvalidRequestMessage, "Invalid agent machine settings"),
   )
   .prefix("/api/org/:orgId/git")
   .middleware(OrgAuth)

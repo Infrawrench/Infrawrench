@@ -232,6 +232,22 @@ describe("GitApi", () => {
     expect(gate("agents.startWork")).toBe("write");
   });
 
+  it("leaves an agent machine to a signed-in person with write", () => {
+    for (const name of ["startMachine", "stopMachine"]) {
+      const found = endpoints.find((e) => e.group === "agents" && e.name === name);
+      expect(found, name).toBeDefined();
+      // Both gates are annotations, so the middleware refuses before a payload is decoded:
+      // an API key, a CI job's token and an agent's own token never start or stop one.
+      expect(Context.get(found!.annotations, RequiredAccess), name).toBe("write");
+      expect(Context.get(found!.annotations, RequiresUser), name).toBe(true);
+      expect(found!.path, name).toBe(`${REPO_PREFIX}/branches/:branch/agent/machine`);
+      expect(OPEN.has(`agents.${name}`), name).toBe(false);
+    }
+    // Starting work on one is starting work: a person's already.
+    const startWork = endpoints.find((e) => e.group === "agents" && e.name === "startWork");
+    expect(Context.get(startWork!.annotations, RequiresUser)).toBe(true);
+  });
+
   it("builds an OpenAPI document", () => {
     const spec = OpenApi.fromApi(GitApi);
     expect(Object.keys(spec.paths).length).toBeGreaterThan(60);

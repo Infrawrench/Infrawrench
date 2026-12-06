@@ -458,6 +458,32 @@ export class AgentsGroup extends HttpApiGroup.make("agents")
         "A token good for six hours that records this branch's trace, reads and answers its instructions and reports findings on it, through the API and the MCP server, and does nothing else: it does not clone or push. Asked for with a personal access token, an API key or a session that has write access; asking again is how it is renewed. 422 for a branch page that is closed or a fork's.",
       )
       .annotate(SuccessDescription, "The token"),
+    HttpApiEndpoint.post("startMachine", "/branches/:branch/agent/machine", {
+      params: BranchParams,
+      success: Schema.Struct({ agent: AgentLink }),
+      error: UnprocessableEntity,
+    })
+      .annotate(RequiredAccess, "write")
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "Run a branch's agent on an agent machine")
+      .annotate(
+        OpenApi.Description,
+        "Names an agent machine as the branch's agent, in place of whatever agent it had, and asks it to work: the app makes a sandbox in the organisation's connected account when the branch has work for its agent, destroys it once it has had none for five minutes, and makes another when more arrives. Calling it again asks again: a machine is made even if the last one failed or was stopped. A person's, with `write`: a session or a personal access token, never an API key, a CI job's token or an agent's. 422 for a branch page that is closed, a fork's or whose branch is gone, and `agent_machines_unavailable` when the repository is not an organisation's or the organisation has not turned agent machines on.",
+      )
+      .annotate(SuccessDescription, "The agent"),
+    HttpApiEndpoint.delete("stopMachine", "/branches/:branch/agent/machine", {
+      params: BranchParams,
+      success: Schema.Struct({ agent: AgentLink }),
+      error: UnprocessableEntity,
+    })
+      .annotate(RequiredAccess, "write")
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "Stop a branch's agent machine")
+      .annotate(
+        OpenApi.Description,
+        "The machine is destroyed within seconds, and none is made for the branch again until a person asks again (`agents.startMachine`) or sends an instruction of their own. The agent stays named; `agents.remove` disconnects it. Answers the agent as it is when there is no machine to stop. A person's, with `write`. 422 when the branch's agent does not run on an agent machine.",
+      )
+      .annotate(SuccessDescription, "The agent"),
     HttpApiEndpoint.post("startWork", "/work", {
       params: RepoParams,
       payload: StartWork,
@@ -475,7 +501,7 @@ export class AgentsGroup extends HttpApiGroup.make("agents")
       .annotate(OpenApi.Summary, "Start work from an ask")
       .annotate(
         OpenApi.Description,
-        "Creates the branch at the base's commit and opens a draft branch page whose body is the ask, or the issue's description when it starts from an issue. 400 `ask_missing` with neither an ask nor an issue; 409 `ref_exists` when the branch name is taken; 422 `ref_not_found` for a base that is not a branch, `issue_not_found` and `issue_closed` for an issue that cannot be worked on.",
+        "Creates the branch at the base's commit and opens a draft branch page whose body is the ask, or the issue's description when it starts from an issue. With `machine`, the work is done on an agent machine (`agents.startMachine`). 400 `ask_missing` with neither an ask nor an issue; 409 `ref_exists` when the branch name is taken; 422 `ref_not_found` for a base that is not a branch, `issue_not_found` and `issue_closed` for an issue that cannot be worked on, `agent_machines_unavailable` for `machine` where there are none.",
       )
       .annotate(SuccessDescription, "The branch and its branch page"),
   )

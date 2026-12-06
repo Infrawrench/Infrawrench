@@ -26,6 +26,7 @@ import {
   versionCounts,
   versionsForPull,
 } from "../../db/review";
+import { isMachineLink, machineOf } from "../../review/agent-machine";
 import type { RepoCx } from "../context";
 import { PAGE_TRIAL_WAIT_MS, mergeabilityDetail } from "./branch-pages";
 import { iso, isoOrNull, peopleById } from "./repositories";
@@ -79,7 +80,10 @@ export const versionViews = async (
 };
 
 export const agentLinkView = async (row: AgentLinkRow): Promise<AgentLink> => {
-  const person = await peopleById([row.connectedByUserId]);
+  const [person, machine] = await Promise.all([
+    peopleById([row.connectedByUserId]),
+    machineOf(row),
+  ]);
   return {
     kind: row.kind,
     displayName: row.displayName,
@@ -91,6 +95,8 @@ export const agentLinkView = async (row: AgentLinkRow): Promise<AgentLink> => {
     ),
     t3EnvironmentId: row.t3EnvironmentId,
     connectedBy: person(row.connectedByUserId),
+    onMachine: isMachineLink(row),
+    machine,
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
   };

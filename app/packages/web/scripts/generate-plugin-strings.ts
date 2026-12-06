@@ -56,6 +56,8 @@ for (const plugin of BUNDLED_PLUGINS) {
     add(kind.regionLabel);
   }
   add(manifest.ciExecutor?.helpLink?.label);
+  add(manifest.agentHost?.label);
+  add(manifest.agentHost?.helpLink?.label);
   add(manifest.ciCredential?.description);
   add(manifest.warehouseSink?.label);
   add(manifest.warehouseSink?.description);

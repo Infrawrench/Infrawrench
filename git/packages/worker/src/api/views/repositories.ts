@@ -22,6 +22,7 @@ import { type RepositoryWithOwner, starredAmong } from "../../db/repositories";
 import { visibleRepositoriesById } from "../../db/repository-lists";
 import { type UserRefRow, userRefs } from "../../db/users";
 import { siteOrigin, sshEnabled, sshHost } from "../../env";
+import { mayUseAgentMachines } from "../../review/agent-machine";
 import type { Cx, RepoCx } from "../context";
 
 export const iso = (date: Date): string => date.toISOString();
@@ -112,7 +113,8 @@ export const repositoryDetail = async (
 ): Promise<Repository> => {
   const { repository, owner } = found;
   const [summary] = await repositorySummaries(cx, [found]);
-  const [hasCi, hasTerraform] = await Promise.all([
+  const canPush = accessAtLeast(level.access, "write");
+  const [hasCi, hasTerraform, canUseAgentMachines] = await Promise.all([
     exists(sql`select 1 from ${ciRuns} where ${ciRuns.gitRepositoryId} = ${repository.id}`),
     // Workspaces, or a scan that found a root: Terraform nobody runs here yet still shows.
     exists(
@@ -121,6 +123,8 @@ export const repositoryDetail = async (
           select 1 from ${gitTerraformScans} where ${gitTerraformScans.repositoryId} = ${repository.id}
             and jsonb_array_length(${gitTerraformScans.summary}->'roots') > 0`,
     ),
+    // Asked only for a person who can push to an organisation's repository: nobody else is offered one.
+    mayUseAgentMachines(cx, owner.organizationId, canPush),
   ]);
   const ref = { owner: owner.slug, repo: repository.name };
   return {
@@ -145,9 +149,10 @@ export const repositoryDetail = async (
     viewer: {
       access: level.access,
       canAdminister: accessAtLeast(level.unarchived, "admin"),
-      canPush: accessAtLeast(level.access, "write"),
+      canPush,
       canTriage: accessAtLeast(level.access, "triage"),
       canFork: cx.userId !== null && cx.username !== null,
+      canUseAgentMachines,
       hasStarred: summary!.viewerHasStarred,
     },
   };

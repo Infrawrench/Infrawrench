@@ -398,6 +398,13 @@ export interface PluginManifest {
    */
   ciExecutor?: CiExecutorDeclaration;
   /**
+   * If present, this plugin can run a coding agent for the connected account
+   * in a sandbox of its own: the host starts a session with what to do, sends
+   * it more as it comes, and destroys it when the work is done. See
+   * `agent-host.ts`.
+   */
+  agentHost?: AgentHostDeclaration;
+  /**
    * If present, this plugin can lend a connection to a CI job (files and
    * environment variables, minted short-lived where the provider allows),
    * and an organization can opt the connection in to lending. See `ci.ts`.
@@ -1177,6 +1184,32 @@ export interface PluginClient {
    */
   ciListTagged?(tagKey: string, regions: readonly string[]): PluginEffect<CiTaggedCompute[]>;
   /**
+   * Start a session with its first message. Required when the manifest
+   * declares `agentHost`. See `agent-host.ts`.
+   */
+  agentHostStart?(spec: AgentHostStartSpec): PluginEffect<AgentHostStarted>;
+  /**
+   * Send a session another message. It is queued behind what the agent is
+   * doing. Required with `agentHost`.
+   */
+  agentHostSend?(handle: AgentHostHandle, message: string): PluginEffect<void>;
+  /** What a session is doing. Required with `agentHost`. */
+  agentHostStatus?(handle: AgentHostHandle): PluginEffect<AgentHostStatus>;
+  /**
+   * Destroy a session, its sandbox and every secret stored for it. Required
+   * with `agentHost`. Must succeed when it is already gone.
+   */
+  agentHostStop?(handle: AgentHostHandle): PluginEffect<void>;
+  /**
+   * Every session this plugin started that carries the `tagKey` tag, given
+   * the `setup` an earlier start returned, so the host can destroy what none
+   * of its records owns any more. Required with `agentHost`.
+   */
+  agentHostList?(
+    tagKey: string,
+    setup: Readonly<Record<string, string>>,
+  ): PluginEffect<AgentHostListed[]>;
+  /**
    * The files and environment one CI job gets for this connection. Required
    * when the manifest declares `ciCredential`. See `ci.ts`.
    */
@@ -1722,6 +1755,14 @@ import type {
   AiRequestLogsCapabilityDeclaration,
 } from "./ai-requests.js";
 import type { PolicyTemplate, PreflightDeclaration, PreflightResult } from "./preflight.js";
+import type {
+  AgentHostDeclaration,
+  AgentHostHandle,
+  AgentHostListed,
+  AgentHostStarted,
+  AgentHostStartSpec,
+  AgentHostStatus,
+} from "./agent-host.js";
 import type {
   CiComputeStatus,
   CiCredentialDeclaration,

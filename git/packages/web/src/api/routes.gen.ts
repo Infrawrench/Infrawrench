@@ -149,6 +149,8 @@ export const API_ROUTES = {
     set: ["PUT", "/api/repos/:owner/:repo/branches/:branch/agent"],
     remove: ["DELETE", "/api/repos/:owner/:repo/branches/:branch/agent"],
     token: ["POST", "/api/repos/:owner/:repo/branches/:branch/agent/token"],
+    startMachine: ["POST", "/api/repos/:owner/:repo/branches/:branch/agent/machine"],
+    stopMachine: ["DELETE", "/api/repos/:owner/:repo/branches/:branch/agent/machine"],
     startWork: ["POST", "/api/repos/:owner/:repo/work"],
   },
   reviewSettings: {

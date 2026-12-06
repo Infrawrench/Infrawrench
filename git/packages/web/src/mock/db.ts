@@ -802,6 +802,8 @@ export function toRepository(repo: RepositoryRecord): Repository {
       canPush: admin && !repo.archived,
       canTriage: admin && !repo.archived,
       canFork: user !== null && !repo.isEmpty,
+      // The mock's organisations all offer agent machines.
+      canUseAgentMachines: admin && !repo.archived && repo.owner.kind === "org",
       hasStarred: user !== null && repo.stars.has(user.id),
     },
   };
