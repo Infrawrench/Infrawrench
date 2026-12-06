@@ -484,16 +484,16 @@ export interface components {
         };
         DefaultParameters: {
             /** Format: double */
-            frequency_penalty?: ((number | null) | null) | null;
+            frequency_penalty?: number | null;
             /** Format: double */
-            presence_penalty?: ((number | null) | null) | null;
+            presence_penalty?: number | null;
             /** Format: double */
-            repetition_penalty?: ((number | null) | null) | null;
+            repetition_penalty?: number | null;
             /** Format: double */
-            temperature?: ((number | null) | null) | null;
+            temperature?: number | null;
             top_k?: number | null;
             /** Format: double */
-            top_p?: ((number | null) | null) | null;
+            top_p?: number | null;
         } | null;
         DeleteBYOKKeyResponse: {
             /** @constant */
@@ -1625,9 +1625,9 @@ export interface components {
             } | null;
         };
         TopProviderInfo: {
-            context_length?: ((number | null) | null) | null;
+            context_length?: number | null;
             is_moderated: boolean;
-            max_completion_tokens?: ((number | null) | null) | null;
+            max_completion_tokens?: number | null;
         };
         TraceConfig: {
             generation_name?: string;
@@ -2229,7 +2229,6 @@ export interface operations {
                     /** Format: date-time */
                     expires_at?: string | null;
                     external?: {
-                        api_key?: string;
                         user: string;
                     };
                     include_byok_in_limit?: boolean;
