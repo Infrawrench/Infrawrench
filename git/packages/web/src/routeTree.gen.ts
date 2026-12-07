@@ -22,6 +22,7 @@ import { Route as OnboardingUsernameRouteImport } from './routes/onboarding.user
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsGithubRouteImport } from './routes/settings.github'
 import { Route as SettingsKeysRouteImport } from './routes/settings.keys'
+import { Route as SettingsNotificationsRouteImport } from './routes/settings.notifications'
 import { Route as SettingsOrganisationsRouteImport } from './routes/settings.organisations'
 import { Route as SettingsT3RouteImport } from './routes/settings.t3'
 import { Route as SettingsTokensRouteImport } from './routes/settings.tokens'
@@ -140,6 +141,11 @@ const SettingsGithubRoute = SettingsGithubRouteImport.update({
 const SettingsKeysRoute = SettingsKeysRouteImport.update({
   id: '/keys',
   path: '/keys',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsNotificationsRoute = SettingsNotificationsRouteImport.update({
+  id: '/notifications',
+  path: '/notifications',
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsOrganisationsRoute = SettingsOrganisationsRouteImport.update({
@@ -440,6 +446,7 @@ export interface FileRoutesByFullPath {
   '/onboarding/username': typeof OnboardingUsernameRoute
   '/settings/github': typeof SettingsGithubRoute
   '/settings/keys': typeof SettingsKeysRoute
+  '/settings/notifications': typeof SettingsNotificationsRoute
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
   '/settings/tokens': typeof SettingsTokensRoute
@@ -507,6 +514,7 @@ export interface FileRoutesByTo {
   '/onboarding/username': typeof OnboardingUsernameRoute
   '/settings/github': typeof SettingsGithubRoute
   '/settings/keys': typeof SettingsKeysRoute
+  '/settings/notifications': typeof SettingsNotificationsRoute
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
   '/settings/tokens': typeof SettingsTokensRoute
@@ -575,6 +583,7 @@ export interface FileRoutesById {
   '/onboarding/username': typeof OnboardingUsernameRoute
   '/settings/github': typeof SettingsGithubRoute
   '/settings/keys': typeof SettingsKeysRoute
+  '/settings/notifications': typeof SettingsNotificationsRoute
   '/settings/organisations': typeof SettingsOrganisationsRoute
   '/settings/t3': typeof SettingsT3Route
   '/settings/tokens': typeof SettingsTokensRoute
@@ -646,6 +655,7 @@ export interface FileRouteTypes {
     | '/onboarding/username'
     | '/settings/github'
     | '/settings/keys'
+    | '/settings/notifications'
     | '/settings/organisations'
     | '/settings/t3'
     | '/settings/tokens'
@@ -713,6 +723,7 @@ export interface FileRouteTypes {
     | '/onboarding/username'
     | '/settings/github'
     | '/settings/keys'
+    | '/settings/notifications'
     | '/settings/organisations'
     | '/settings/t3'
     | '/settings/tokens'
@@ -780,6 +791,7 @@ export interface FileRouteTypes {
     | '/onboarding/username'
     | '/settings/github'
     | '/settings/keys'
+    | '/settings/notifications'
     | '/settings/organisations'
     | '/settings/t3'
     | '/settings/tokens'
@@ -942,6 +954,13 @@ declare module '@tanstack/react-router' {
       path: '/keys'
       fullPath: '/settings/keys'
       preLoaderRoute: typeof SettingsKeysRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/notifications': {
+      id: '/settings/notifications'
+      path: '/notifications'
+      fullPath: '/settings/notifications'
+      preLoaderRoute: typeof SettingsNotificationsRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/settings/organisations': {
@@ -1328,6 +1347,7 @@ declare module '@tanstack/react-router' {
 interface SettingsRouteChildren {
   SettingsGithubRoute: typeof SettingsGithubRoute
   SettingsKeysRoute: typeof SettingsKeysRoute
+  SettingsNotificationsRoute: typeof SettingsNotificationsRoute
   SettingsOrganisationsRoute: typeof SettingsOrganisationsRoute
   SettingsT3Route: typeof SettingsT3Route
   SettingsTokensRoute: typeof SettingsTokensRoute
@@ -1338,6 +1358,7 @@ interface SettingsRouteChildren {
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsGithubRoute: SettingsGithubRoute,
   SettingsKeysRoute: SettingsKeysRoute,
+  SettingsNotificationsRoute: SettingsNotificationsRoute,
   SettingsOrganisationsRoute: SettingsOrganisationsRoute,
   SettingsT3Route: SettingsT3Route,
   SettingsTokensRoute: SettingsTokensRoute,

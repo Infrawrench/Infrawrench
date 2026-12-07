@@ -65,6 +65,15 @@ describe("admission", () => {
     ).toBeNull();
   });
 
+  it("counts an unsubscribe link by address: its token is no credential of the site's", async () => {
+    const gate = admission();
+    const unsubscribe = () => request("/-/notifications/unsubscribe?token=abc.def", {}, "POST");
+    for (let i = 0; i < DEFAULT_RATE_BUDGETS.write.anonymous.limit; i++) {
+      expect(await gate.refuse(unsubscribe())).toBeNull();
+    }
+    expect((await gate.refuse(unsubscribe()))?.status).toBe(429);
+  });
+
   it("counts an IPv6 caller by its /64", async () => {
     const gate = admission();
     const clone = (host: string) =>

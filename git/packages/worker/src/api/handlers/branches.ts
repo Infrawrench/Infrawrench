@@ -66,6 +66,7 @@ import { queueStaticForVersion } from "../../events/static";
 import { queuePullRequestPlans } from "../../events/terraform";
 import { titleOf } from "../../events/versions";
 import { describeError } from "../../http/log";
+import { tellThread } from "../../notifications/notify";
 import { type RepoReader, RepoReaderError } from "../../repo/reader";
 import { pageOr404, pageOrOpen } from "../branch-page";
 import { type RepoCx, locatorOf, repoOp } from "../context";
@@ -200,6 +201,13 @@ const currentVersion = async (found: PullRequestWithThread): Promise<number | nu
 
 const REVIEW_STATES = {
   comment: "commented",
+  approve: "approved",
+  request_changes: "changes_requested",
+} as const;
+
+/** What a submitted review is called in the mail about it (`notifications/notify.ts`). */
+const REVIEW_ACTIONS = {
+  comment: "reviewed",
   approve: "approved",
   request_changes: "changes_requested",
 } as const;
@@ -343,6 +351,8 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
         }
         const title = payload.title ?? titleOf(payload.head, null);
         const triage = canTriage(cx);
+        const assigneeUserIds =
+          triage && payload.assignees ? await userIdsFor(payload.assignees) : [];
         const created = await createPullRequest({
           repositoryId: repository.id,
           title,
@@ -350,7 +360,7 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           authorUserId: cx.userId,
           labelIds:
             triage && payload.labels ? await labelIdsFor(repository.id, payload.labels) : [],
-          assigneeUserIds: triage && payload.assignees ? await userIdsFor(payload.assignees) : [],
+          assigneeUserIds,
           milestoneId:
             triage && payload.milestone !== undefined
               ? await milestoneIdFor(repository.id, payload.milestone)
@@ -390,6 +400,12 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           oid: created.pull.headOid,
         });
         await noteMentions(created.thread, `${title}\n${payload.body ?? ""}`, cx.userId);
+        tellThread(cx, created.thread, {
+          action: "opened",
+          text: payload.body ?? "",
+          mentionsIn: `${title}\n${payload.body ?? ""}`,
+          assignedUserIds: assigneeUserIds,
+        });
         announce(cx, created, "opened", head);
         return detail(cx, created);
       }),
@@ -452,7 +468,9 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           throw forbidden("Only its author or a maintainer can close this");
         }
         if (pull.mergedAt) throw unprocessable("This branch has been merged", "already_merged");
-        await applyState(thread, "closed", { userId: cx.userId });
+        if (await applyState(thread, "closed", { userId: cx.userId })) {
+          tellThread(cx, thread, { action: "closed" });
+        }
         return detail(cx, found);
       }),
     )
@@ -477,7 +495,9 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           throw unprocessable("This branch has another open page", "branch_page_exists");
         }
         await syncPullRequest(pull.issueId, { headOid: branch.commit.oid, headRefExists: true });
-        await applyState(thread, "open", { userId: cx.userId });
+        if (await applyState(thread, "open", { userId: cx.userId })) {
+          tellThread(cx, thread, { action: "reopened" });
+        }
         const reopened = await getPullRequest(cx.repo.repository.id, thread.number);
         if (!reopened) throw notFound("No such branch page");
         await cx.git.setPullRef({
@@ -646,6 +666,7 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
               ref: pull.baseRef,
             },
           });
+          tellThread(cx, thread, { action: "merged" });
           // Merged: the branch's versions are kept thirty days from now.
           if (pull.headRepositoryId !== null) {
             await markBranchForPruning(pull.headRepositoryId, pull.headRef, new Date());
@@ -830,6 +851,15 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           }
           return row;
         });
+        // A pending review is a draft nobody else sees: it tells nobody until it is submitted.
+        if (payload.event) {
+          const said = [payload.body ?? "", ...drafts.map((draft) => draft.body)];
+          tellThread(cx, thread, {
+            action: REVIEW_ACTIONS[payload.event],
+            text: said.find((text) => text.trim() !== ""),
+            mentionsIn: said.join("\n"),
+          });
+        }
         return reviewOf(cx, found, review);
       }),
     )
@@ -853,6 +883,18 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           commitOid: found.pull.headOid,
         });
         if (!submitted) throw unprocessable("This review has already been submitted");
+        // Its comments were drafts until now: this is when the people they name hear of them.
+        const said = [
+          submitted.body,
+          ...(await listReviewComments(found.pull.issueId, cx.userId))
+            .filter((comment) => comment.reviewId === submitted.id)
+            .map((comment) => comment.body),
+        ];
+        tellThread(cx, found.thread, {
+          action: REVIEW_ACTIONS[payload.event],
+          text: said.find((text) => text.trim() !== ""),
+          mentionsIn: said.join("\n"),
+        });
         return reviewOf(cx, found, submitted);
       }),
     )
@@ -970,6 +1012,10 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
             versionNumber,
           });
         });
+        // Added to a pending review, it is a draft: the review's submission tells people.
+        if (payload.pending !== true) {
+          tellThread(cx, found.thread, { action: "commented", text: payload.body });
+        }
         const threads = await threadsOf(cx, found);
         const thread = threads.find((item) => item.id === (anchor.rootId ?? created.id));
         const comment = thread?.comments.find((item) => item.id === created.id);

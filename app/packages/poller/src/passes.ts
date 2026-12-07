@@ -24,6 +24,7 @@ import { runCiStatusPass, runCiUpkeepPass } from "@infrawrench/server-core/ci/pa
 import { runCiCloudPass } from "@infrawrench/server-core/ci/cloud-jobs";
 import { runGitStoragePass } from "@infrawrench/server-core/git/billing";
 import { runGitCommitEmailPass } from "@infrawrench/server-core/git/commit-emails";
+import { runGitNotificationPass } from "@infrawrench/server-core/git/notifications";
 import { runGitTerraformPass } from "@infrawrench/server-core/git-terraform/pass";
 import { runOpenSourcePass } from "@infrawrench/server-core/open-source/program";
 import { eq } from "drizzle-orm";
@@ -669,6 +670,18 @@ export const PASSES: readonly Pass[] = [
     runtime: "edge",
     run: guarded("[git] commit email codes failed:", async () => {
       await runGitCommitEmailPass();
+    }),
+  },
+  // git.infrawrench.com's email notifications: mail each message the forge
+  // queued for a person (a mention, a review, a comment on their thread), for
+  // the same reason as above, and sweep the rows that are sent or too old to
+  // send. Postgres and Mailgun only.
+  {
+    kind: "periodic",
+    name: "git-notifications",
+    runtime: "edge",
+    run: guarded("[git] notification emails failed:", async () => {
+      await runGitNotificationPass();
     }),
   },
 

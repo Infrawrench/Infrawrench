@@ -64,6 +64,9 @@ export * from "./ci-notes";
 // The job token CI reads a git.infrawrench.com repository with: signed by
 // the app, checked by the forge's Worker.
 export * from "./git-job-token";
+// git.infrawrench.com's email notifications: the kinds, a person's settings
+// and the unsubscribe link, shared by the forge's Worker and the app's poller.
+export * from "./git-notifications";
 export * from "./git-username-checkout-token";
 export * from "./git-workspace-checkout-token";
 // The instance pricing warehouse's tables, as data: documented by the API

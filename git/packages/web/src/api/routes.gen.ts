@@ -274,6 +274,8 @@ export const API_ROUTES = {
     sendCommitEmailCode: ["POST", "/api/user/commit-emails/:emailId/send"],
     verifyCommitEmail: ["POST", "/api/user/commit-emails/:emailId/verify"],
     removeCommitEmail: ["DELETE", "/api/user/commit-emails/:emailId"],
+    getNotifications: ["GET", "/api/user/notifications"],
+    setNotifications: ["PUT", "/api/user/notifications"],
   },
   githubAccount: {
     get: ["GET", "/api/user/github"],

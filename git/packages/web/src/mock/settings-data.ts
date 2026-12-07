@@ -8,6 +8,7 @@ import type {
   Collaborator,
   CommitEmail,
   DeployKey,
+  NotificationSettings,
   OrganizationAccess,
   ProtectedBranch,
   UserKey,
@@ -242,6 +243,13 @@ const usedFingerprints = (): Set<string> => {
 };
 
 export const keyInUse = (fingerprint: string): boolean => usedFingerprints().has(fingerprint);
+
+/** What the signed-in person is mailed about; the address is the one on their account. */
+export const notificationSettings: Mutable<NotificationSettings> = {
+  email: true,
+  address: "mara@acme.example",
+  kinds: { mention: true, assigned: true, review: true, state: true, comment: false },
+};
 
 /** The code the mock "mails": there is no mailbox to read one from. */
 export const MOCK_COMMIT_EMAIL_CODE = "ABCD-2345";

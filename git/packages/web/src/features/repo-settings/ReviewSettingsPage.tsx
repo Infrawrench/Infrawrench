@@ -16,6 +16,7 @@ import { api } from "../../api/client";
 import { queries, queryClient } from "../../api/queries";
 import { Badge } from "../../components/Badge";
 import { Button } from "../../components/Button";
+import { Switch } from "../../components/controls";
 import { Checkbox, Select } from "../../components/forms";
 import { Panel } from "../../components/Panel";
 import { SettingsRow, SettingsSection } from "../../components/SideNav";
@@ -51,39 +52,6 @@ const CRYPTO_SEVERITY_LABEL: Readonly<Record<CryptoCheckSeverity, string>> = {
   "should-fix": "Should fix",
   "must-fix": "Must fix",
 };
-
-function Switch({
-  on,
-  busy,
-  disabled,
-  label,
-  onChange,
-}: {
-  on: boolean;
-  busy: boolean;
-  disabled: boolean;
-  /** What is switched, for the button's accessible name. */
-  label: string;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <span className="flex flex-wrap items-center gap-2">
-      <Badge tone={on ? "success" : "neutral"}>
-        <span role="status">{on ? "On" : "Off"}</span>
-      </Badge>
-      {disabled ? null : (
-        <Button
-          size="sm"
-          busy={busy}
-          aria-label={`${on ? "Switch off" : "Switch on"}: ${label}`}
-          onClick={() => onChange(!on)}
-        >
-          {on ? "Switch off" : "Switch on"}
-        </Button>
-      )}
-    </span>
-  );
-}
 
 /**
  * How a repository's branches are reviewed: whether each gets a page at its

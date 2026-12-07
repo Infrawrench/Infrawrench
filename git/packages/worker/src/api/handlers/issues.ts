@@ -48,6 +48,7 @@ import {
   waitsOn,
 } from "../../db/thread-blocks";
 import { userByUsername } from "../../db/users";
+import { tellThread } from "../../notifications/notify";
 import { otherRepository } from "../repos";
 import { type RepoCx, repoOp } from "../context";
 import {
@@ -172,6 +173,8 @@ export const IssuesHandlers = HttpApiBuilder.group(GitApi, "issues", (handlers) 
         if (!repository.hasIssues) throw unprocessable("Issues are switched off here");
         const triage = canTriage(cx);
         // Labels, assignees and a milestone from someone without triage are left out, not refused.
+        const assigneeUserIds =
+          triage && payload.assignees ? await userIdsFor(payload.assignees) : [];
         const issue = await createIssue({
           repositoryId: repository.id,
           title: payload.title,
@@ -179,13 +182,19 @@ export const IssuesHandlers = HttpApiBuilder.group(GitApi, "issues", (handlers) 
           authorUserId: cx.userId,
           labelIds:
             triage && payload.labels ? await labelIdsFor(repository.id, payload.labels) : [],
-          assigneeUserIds: triage && payload.assignees ? await userIdsFor(payload.assignees) : [],
+          assigneeUserIds,
           milestoneId:
             triage && payload.milestone !== undefined
               ? await milestoneIdFor(repository.id, payload.milestone)
               : null,
         });
         await noteMentions(issue, `${issue.title}\n${issue.body}`, cx.userId);
+        tellThread(cx, issue, {
+          action: "opened",
+          text: issue.body,
+          mentionsIn: `${issue.title}\n${issue.body}`,
+          assignedUserIds: assigneeUserIds,
+        });
         return issueDetail(cx, issue);
       }),
     )
@@ -226,10 +235,13 @@ export const IssuesHandlers = HttpApiBuilder.group(GitApi, "issues", (handlers) 
         await applyText(cx, issue, payload);
         await applyTriage(cx, issue, payload);
         if (payload.state !== undefined && payload.state !== issue.state) {
-          await applyState(issue, payload.state, {
+          const changed = await applyState(issue, payload.state, {
             userId: cx.userId,
             reason: payload.state === "closed" ? (payload.stateReason ?? "completed") : null,
           });
+          if (changed) {
+            tellThread(cx, issue, { action: payload.state === "closed" ? "closed" : "reopened" });
+          }
         }
         return issueDetail(cx, await issueOr404(cx, params.number));
       }),
@@ -368,6 +380,7 @@ export const IssuesHandlers = HttpApiBuilder.group(GitApi, "issues", (handlers) 
           body: payload.body,
         });
         await noteMentions(thread, payload.body, cx.userId);
+        tellThread(cx, thread, { action: "commented", text: payload.body });
         const [view] = await commentViews(cx, thread, [comment]);
         return view!;
       }),

@@ -26,6 +26,8 @@ import {
   CommitEmailVerify,
   DeployKey,
   DeployKeyCreate,
+  NotificationSettings,
+  NotificationSettingsUpdate,
   OrganizationAccess,
   ProtectedBranch,
   ProtectedBranchCreate,
@@ -175,9 +177,10 @@ export class DeployKeysGroup extends HttpApiGroup.make("deployKeys")
   .annotate(OpenApi.Title, "Deploy keys") {}
 
 /**
- * A person's own SSH keys, access tokens and commit emails. Session only: a
- * token cannot mint or revoke credentials, its own included, nor say which
- * addresses are its person's.
+ * A person's own SSH keys, access tokens, commit emails and email
+ * notifications. Session only: a token cannot mint or revoke credentials,
+ * its own included, nor say which addresses are its person's or what they
+ * are mailed.
  */
 export class AccountGroup extends HttpApiGroup.make("account")
   .add(
@@ -283,6 +286,27 @@ export class AccountGroup extends HttpApiGroup.make("account")
       .annotate(RequiresUser, true)
       .annotate(OpenApi.Summary, "Remove a commit email")
       .annotate(SuccessDescription, "Removed"),
+    HttpApiEndpoint.get("getNotifications", "/notifications", {
+      success: NotificationSettings,
+    })
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "The caller's email notifications")
+      .annotate(
+        OpenApi.Description,
+        "Whether the caller is mailed about issues and branches, and for which reasons. Everything is on until they change it. A message goes only to someone who can read the repository when the change is made; a mention or an assignment in a public repository reaches only someone who works on it or already takes part in the thread.",
+      )
+      .annotate(SuccessDescription, "The settings"),
+    HttpApiEndpoint.put("setNotifications", "/notifications", {
+      payload: NotificationSettingsUpdate,
+      success: NotificationSettings,
+    })
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "Change the caller's email notifications")
+      .annotate(
+        OpenApi.Description,
+        "What is left out stays as it is. Turning mail off also stops what is queued and not yet sent.",
+      )
+      .annotate(SuccessDescription, "The settings"),
   )
   .prefix("/api/user")
   .middleware(Authentication)

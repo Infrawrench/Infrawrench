@@ -363,6 +363,7 @@ Two skills teach a coding agent to work here. Add them from their cards: **Add i
 ## Next
 
 - [Home and your work](./git-home.md): the sidebar, the home page, and the Changes, Reviews and Mentions lists.
+- [Email notifications](./git-notifications.md): what you are emailed about, and how to change it.
 - [Issues and branches](./git-branches.md): branch pages, reviews, merging, protected branches and forks.
 - [CI](./ci.md): pipelines in `.infrawrench/ci/` run on every push to an organization's repositories.
 - [Terraform](./git-terraform.md): state, plans on branches and applies on merge.

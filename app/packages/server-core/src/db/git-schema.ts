@@ -1271,6 +1271,86 @@ export const gitTimelineEvents = pgTable(
   }),
 );
 
+/** Why a person is mailed about a change on the forge (client-core `git-notifications.ts`). */
+export type GitNotificationKind = "mention" | "assigned" | "review" | "state" | "comment";
+/** What the message says happened. */
+export type GitNotificationAction =
+  | "opened"
+  | "commented"
+  | "assigned"
+  | "approved"
+  | "changes_requested"
+  | "reviewed"
+  | "closed"
+  | "reopened"
+  | "merged";
+
+/**
+ * A person's email notification settings on the forge (Settings >
+ * Notifications there; `git/notifications.ts`). No row is the defaults:
+ * mail on, for every kind. The kinds are stored as the ones turned off, so
+ * a kind added later is on for everyone who has not said otherwise.
+ */
+export const gitNotificationSettings = pgTable("git_notification_settings", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  /** False: nothing is mailed, whatever the kinds say. The unsubscribe link sets this. */
+  emailEnabled: boolean("email_enabled").notNull().default(true),
+  disabledKinds: jsonb("disabled_kinds").$type<GitNotificationKind[]>().notNull().default([]),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+/**
+ * A message owed to one person about one change to a thread
+ * (`git/notifications.ts`). The forge's Worker writes the row when the
+ * change is made, for a person who can read the repository at that moment
+ * and wants this kind of mail; the app's poller sends it, because the
+ * Worker holds no mail key, and stamps `sentAt` in the statement that takes
+ * it. A row nobody could send is dropped once it is an hour old (the
+ * decision that the person may read the repository is not kept for longer),
+ * and every row is deleted a week after it was written.
+ */
+export const gitNotifications = pgTable(
+  "git_notifications",
+  {
+    id: text("id").primaryKey(),
+    /** Who is told. */
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    repositoryId: text("repository_id")
+      .notNull()
+      .references(() => gitRepositories.id, { onDelete: "cascade" }),
+    /** The issue or the branch page it is about. */
+    issueId: text("issue_id")
+      .notNull()
+      .references(() => gitIssues.id, { onDelete: "cascade" }),
+    /** Why this person is told: the setting the message goes out under. */
+    kind: text("kind").$type<GitNotificationKind>().notNull(),
+    action: text("action").$type<GitNotificationAction>().notNull(),
+    /** Who did it. Null for a job or the system, and once the account is gone. */
+    actorUserId: text("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    /** The comment or the description, cut to what a message carries. Empty when there is no text. */
+    excerpt: text("excerpt").notNull().default(""),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    /** When the app took it to send. Null: owed. */
+    sentAt: timestamp("sent_at"),
+    /** How many times the app has taken it. A send that fails gives the row back, a few times. */
+    attempts: integer("attempts").notNull().default(0),
+  },
+  (t) => ({
+    /** The poller's question: which rows are owed, the oldest first. */
+    owedIdx: index("git_notifications_owed_idx")
+      .on(t.createdAt)
+      .where(sql`${t.sentAt} IS NULL`),
+    /** The sweep of old rows. */
+    createdIdx: index("git_notifications_created_idx").on(t.createdAt),
+    userIdx: index("git_notifications_user_idx").on(t.userId),
+    issueIdx: index("git_notifications_issue_idx").on(t.issueId),
+  }),
+);
+
 /**
  * A push mirror: another Git host that is kept equal to a repository here.
  *

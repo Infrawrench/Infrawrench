@@ -122,6 +122,15 @@ const routes: Routes = {
     return withDb(env, ctx, () => handleGithubWebhook(request, env));
   },
 
+  // A mail client's unsubscribe button: the token says whose mail stops (`notifications/unsubscribe.ts`).
+  unsubscribe: async (request, env, ctx) => {
+    const [{ withDb }, { handleUnsubscribe }] = await Promise.all([
+      database(),
+      import("./notifications/unsubscribe"),
+    ]);
+    return withDb(env, ctx, () => handleUnsubscribe(request, env));
+  },
+
   // The MCP server agents connect to. Its tools call the API above, in this process (`mcp/mount.ts`).
   mcp: async (request, env, ctx) => {
     const [{ mcpFetch }, handler] = await Promise.all([mcp(), api()]);
