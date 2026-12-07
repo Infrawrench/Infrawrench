@@ -1,0 +1,1 @@
+ALTER TABLE "git_chats" ADD COLUMN "bootstrap" jsonb;

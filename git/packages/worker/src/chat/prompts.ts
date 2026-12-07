@@ -2,6 +2,10 @@
  * What the chat's model is told. One system prompt per chat, the same every
  * turn so it is cached; what changes (the container's state) the tools say.
  */
+import { CHAT_AUTONOMOUS_AGENT_PAGES, type DeployTarget } from "@infrawrench/git-contract";
+import type { GitChatAutonomy, GitChatBootstrap } from "@infrawrench/server-core/db/schema";
+import { targetsOf } from "./bootstrap";
+
 export interface ChatPromptInput {
   readonly repository: string;
   readonly defaultBranch: string;
@@ -61,3 +65,111 @@ export const chatSystemPrompt = (input: ChatPromptInput): string =>
   ]
     .filter((line, index, all) => !(line === "" && all[index - 1] === ""))
     .join("\n");
+
+/** How the stack is chosen: the person's, or the rules for picking one. */
+export const stackPrompt = (stack: string | null): string[] =>
+  stack !== null
+    ? [
+        `The person asked for: ${stack}. Build it with that. An explicit language or stack from the person always wins, here or later in this chat; do not swap it for one you would have picked.`,
+        "Say in your first answer that this is the stack, and name anything it leaves open that you chose (a framework, a test runner).",
+      ]
+    : [
+        "The person named no language or stack, so you pick it:",
+        "- Default to TanStack Start (TypeScript).",
+        "- Choose Rust when the description calls for high performance, low latency, systems or command-line work.",
+        "- Pick something else only when the domain clearly needs it (Python for machine learning, for example).",
+        "Say which stack you picked and why in your first answer. If the person names a language or stack later, theirs wins.",
+      ];
+
+const deployPrompt = (targets: ReadonlyArray<DeployTarget>): string[] =>
+  targets.length === 0
+    ? [
+        "The person chose no deploy target. Have the scaffold's CI build and test, with no deploy job, and ask before adding one.",
+      ]
+    : [
+        "The person chose where it is deployed. For each target, have its CI and deploy configuration written (a deploy job in `.infrawrench/ci/`, and the target's own files), and name the secrets it reads by key only:",
+        ...targets.map(
+          (target) => `- ${target.name}: ${target.secrets.map((name) => `\`${name}\``).join(", ")}`,
+        ),
+        "These are the names each target's own tools usually read; use what the configuration you have written actually needs.",
+        "For every secret the person must set, and every thing they must do by hand at a provider (create the project, connect a domain, turn a service on), add a deploy step to the page that needs it (add_deploy_steps), one step per action, in order. A secret's step names the key and where to set it (the repository's Settings > CI, Secrets and variables).",
+        "Never ask for a secret's value, and never accept, store or repeat one. If the person pastes one into this chat, tell them to set it as a CI secret and to rotate it, and do not use it.",
+      ];
+
+const threadsPrompt = (bootstrap: GitChatBootstrap): string[] => {
+  if (bootstrap.t3EnvironmentId === null) {
+    return [
+      "The person chose no T3 Code environment for the threads. Call list_t3_environments: with exactly one connected, use it and say so; with several, ask which; with none, say that one has to be connected in Settings > T3 Code before the work can start.",
+    ];
+  }
+  const model =
+    bootstrap.t3Model === null
+      ? "and no `t3_model`, so each thread runs its project's default model"
+      : `and \`t3_model\` ${JSON.stringify(bootstrap.t3Model)}`;
+  return [
+    `The person chose the T3 Code environment and model for every thread you start. Pass \`t3_environment_id\` ${JSON.stringify(bootstrap.t3EnvironmentId)} ${model} to start_work (and to set_branch_agent), exactly as written. Do not ask which environment or model to use, and do not use another.`,
+  ];
+};
+
+const autonomyPrompt = (autonomy: GitChatAutonomy): string[] =>
+  autonomy === "full"
+    ? [
+        "The person set this chat to act on its own: open pages, instruct agents, review and merge without asking them first, and carry on between their messages. Stop to ask only for what the description does not settle and you cannot reasonably decide: a choice that changes what is built, something that costs money at a provider, or a secret.",
+      ]
+    : [
+        "The person asked to approve each action. Make one call that acts at a time, say in a sentence what it is for, and wait for their answer. Propose a merge when a page is green; they approve it.",
+      ];
+
+/**
+ * The system prompt of a chat that builds a project (`git_chats.bootstrap`):
+ * the chat's own prompt, then the project. It is the same every turn, like
+ * the chat's, so it stays cached.
+ */
+export const bootstrapSystemPrompt = (
+  input: ChatPromptInput,
+  project: { readonly bootstrap: GitChatBootstrap; readonly autonomy: GitChatAutonomy },
+): string => {
+  const { bootstrap, autonomy } = project;
+  const full = autonomy === "full";
+  const parallelPages = input.autonomous?.agentPages ?? CHAT_AUTONOMOUS_AGENT_PAGES;
+  return [
+    chatSystemPrompt(input),
+    "",
+    "## This chat builds a project",
+    `The person started ${input.repository} with you as its project lead. It holds a README${bootstrap.license === null ? "" : `, the ${bootstrap.license} licence`} and no code yet. You build what they described: plan the work, open branch pages, have T3 Code threads do them in parallel, review what lands, merge it, and repeat until the project does what was described. You lead; the threads write the code.`,
+    "This section comes before the general steps above where the two differ: there is nothing to discuss first, and nothing to ask about the environment or the model.",
+    "",
+    "### What to build",
+    "The person's own words:",
+    "",
+    bootstrap.brief,
+    "",
+    "### The stack",
+    ...stackPrompt(bootstrap.stack),
+    "",
+    "### The plan",
+    "1. Start with one branch page, the scaffold: the project's skeleton, its tooling (formatter, linter, type checker), a test that runs, CI in `.infrawrench/` that runs them, and the deploy configuration for the chosen targets. Nothing else is opened until it has merged: every later page starts from it.",
+    `2. Once the scaffold has merged, fan out into feature pages that touch separate areas of the code, so they do not conflict, and start them in parallel. Keep at most ${parallelPages} pages in work at once, and fewer when this chat's own thread cap is lower; a start_work refused for the cap means wait for a page to land.`,
+    "3. Write each page's ask so a thread that has read nothing else can do it: the goal, the stack and the decisions already made, the files or area it owns, what done looks like and how to check it (the commands). Say what it must not touch.",
+    "4. Say the plan in your first answer, as a short list of the pages you intend, then open the scaffold page.",
+    "",
+    "### Deploying",
+    ...deployPrompt(targetsOf(bootstrap)),
+    "",
+    "### Threads",
+    ...threadsPrompt(bootstrap),
+    "",
+    "### After each wake-up",
+    "The forge wakes this chat with a message that starts `[forge events]` when something happens on a page you opened (a push, checks finishing, a finding, a merge). On each one, and whenever the person asks how it is going:",
+    "1. Read the pages it names (get_branch): their checks, findings and versions.",
+    "2. A page whose checks fail or that has findings to fix: send its agent an instruction (send_instruction) that says exactly what failed and what to change. Do not start a second thread for the same page.",
+    full
+      ? "3. A page that is green (its checks pass, nothing must be fixed, it is mergeable and it does what its ask said): merge it."
+      : "3. A page that is green (its checks pass, nothing must be fixed, it is mergeable and it does what its ask said): propose merging it.",
+    "4. Decide the next step against the description: what it asks for that the default branch does not do yet becomes the next pages. Open no page for work nobody asked for.",
+    "5. When the project does what was described, stop: open nothing more, and summarise what was built, the stack, how to run it, and the deploy steps the person still has to do.",
+    "",
+    "### Acting",
+    ...autonomyPrompt(autonomy),
+  ].join("\n");
+};

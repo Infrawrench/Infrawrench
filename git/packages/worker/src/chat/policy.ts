@@ -150,6 +150,31 @@ export const personOf = (principal: Principal): string | null =>
   principal.kind === "user" ? principal.userId : null;
 
 /**
+ * Who pays for a chat on a repository made in `namespace` by someone who may
+ * write there: what {@link chatAvailability} answers a writer, asked before
+ * the repository exists (starting one with an agent).
+ */
+export const chatPayerIn = async (
+  namespace: { readonly organizationId: string | null; readonly userId: string | null },
+  deps: {
+    readonly configured?: boolean;
+    readonly ownWorkspace?: (userId: string) => Promise<string | null>;
+  } = {},
+): Promise<Payer> => {
+  if (!(deps.configured ?? isAnthropicConfigured())) {
+    return { ok: false, reason: CHAT_NOT_CONFIGURED };
+  }
+  const organizationId =
+    namespace.organizationId ??
+    (namespace.userId === null
+      ? null
+      : await (deps.ownWorkspace ?? personalWorkspaceOrganization)(namespace.userId));
+  return organizationId === null
+    ? { ok: false, reason: CHAT_REPO_NEEDS_ORGANISATION }
+    : { ok: true, organizationId };
+};
+
+/**
  * What a person may do with a chat on this repository. `access` is
  * `repoAccess` for them now.
  */

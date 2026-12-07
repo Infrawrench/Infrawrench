@@ -31,7 +31,7 @@ import { type ChatModel, type TurnInput, runTurn } from "./agent";
 import { chatAutonomy } from "./autonomy";
 import { waitingEvents, wakeChats } from "./events";
 import { type Availability, type ChatLimits, chatUsageSource } from "./policy";
-import { chatSystemPrompt } from "./prompts";
+import { bootstrapSystemPrompt, chatSystemPrompt } from "./prompts";
 import { sandboxFor } from "./sandbox";
 import {
   type ChatKey,
@@ -133,26 +133,33 @@ export const runClaimedTurn = async (turn: ClaimedTurn): Promise<void> => {
     ) {
       await rememberChoice(chat.id, options);
     }
+    const prompt = {
+      repository: `${owner}/${name}`,
+      defaultBranch: found.repository.defaultBranch,
+      ref: chat.ref,
+      username,
+      canWrite,
+      autonomous: autonomous
+        ? {
+            agentPages: limits.autonomousAgentPages,
+            budgetMicros: limits.autonomousBudgetMicros,
+          }
+        : null,
+      container: sandbox !== null,
+      containerReason: availability.container.ok ? null : availability.container.reason,
+      site: siteOrigin(env),
+    };
     const outcome = await runTurn(input, {
       model: turn.model,
       modelId: options.model,
       effort: options.effort,
-      system: chatSystemPrompt({
-        repository: `${owner}/${name}`,
-        defaultBranch: found.repository.defaultBranch,
-        ref: chat.ref,
-        username,
-        canWrite,
-        autonomous: autonomous
-          ? {
-              agentPages: limits.autonomousAgentPages,
-              budgetMicros: limits.autonomousBudgetMicros,
-            }
-          : null,
-        container: sandbox !== null,
-        containerReason: availability.container.ok ? null : availability.container.reason,
-        site: siteOrigin(env),
-      }),
+      // A chat that builds a project is told the project too (`bootstrap.ts`), for both person and woken turns.
+      system: chat.bootstrap
+        ? bootstrapSystemPrompt(prompt, {
+            bootstrap: chat.bootstrap,
+            autonomy: turn.claimed.autonomy,
+          })
+        : chatSystemPrompt(prompt),
       tools,
       autonomy: chatAutonomy({
         limits,

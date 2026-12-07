@@ -24,6 +24,7 @@ export const API_ROUTES = {
   },
   repositoryLists: {
     create: ["POST", "/api/repos"],
+    bootstrap: ["POST", "/api/repos/with-agent"],
     nameAvailability: ["GET", "/api/namespaces/:namespace/repository-name-availability"],
     listForNamespace: ["GET", "/api/namespaces/:namespace/repos"],
     listStarredBy: ["GET", "/api/namespaces/:namespace/starred"],

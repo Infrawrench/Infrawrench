@@ -42,6 +42,8 @@ interface ChatRecord {
   wakeAt?: string | null;
   /** The open pages the chat watches. Left out: none. */
   watching?: number;
+  /** A chat that builds a project (the new-repository page's "Start with an agent"). */
+  bootstrap?: { readonly stack: string | null };
 }
 
 const minutesAgo = (minutes: number): string =>
@@ -481,6 +483,40 @@ function script(chat: ChatRecord, request: ChatTurnRequest): ChatTurnEvent[] {
   // A message while a call waits declines it, and those after it do not run.
   turnedDown("Declined");
   const message = request.message;
+  if (
+    chat.bootstrap !== undefined &&
+    chat.items.filter((item) => item.kind === "user").length <= 1
+  ) {
+    // A project's first turn: the stack, the plan, and the scaffold's page.
+    const { stack } = chat.bootstrap;
+    say(
+      stack === null
+        ? "I will build this with **TanStack Start (TypeScript)**: nothing in the description calls for anything lower level.\n\n"
+        : `I will build this with **${stack}**, as you asked.\n\n`,
+    );
+    say(
+      "The plan:\n\n1. **Scaffold**: the skeleton, tooling, a test, CI and the deploy configuration.\n2. Then the features, in parallel, each on its own page.\n\n",
+    );
+    const id = `toolu_${Math.random().toString(36).slice(2, 10)}`;
+    const input = JSON.stringify({ title: "Scaffold the project", branch: "scaffold" });
+    if (chat.autonomy === "ask") {
+      say("The scaffold's page waits for your approval.");
+      events.push({ type: "approval", id, name: "start_work", title: "Start a branch", input });
+      return events;
+    }
+    events.push({
+      type: "tool",
+      id,
+      name: "start_work",
+      title: "Start a branch",
+      input,
+      acts: true,
+      auto: true,
+    });
+    events.push({ type: "tool_result", id, state: "ok", summary: "Opened the branch's page" });
+    say("The scaffold's page is open and a thread has started on it.");
+    return events;
+  }
   say("Let me look at the repository first.");
   const readId = `toolu_${Math.random().toString(36).slice(2, 10)}`;
   events.push({
@@ -633,7 +669,10 @@ export const mockChatTurn: ChatTurnTransport = async (repo, chatId, request, sig
   }
   if ("message" in request) {
     chat.items.push({ kind: "user", text: request.message });
-    if (chat.items.length === 1) chat.title = request.message.split("\n")[0]!.slice(0, 80);
+    // A chat that builds a project was titled from what to build when it was made.
+    if (chat.items.length === 1 && chat.bootstrap === undefined) {
+      chat.title = request.message.split("\n")[0]!.slice(0, 80);
+    }
   }
   const events = script(chat, request);
   chat.status = "running";

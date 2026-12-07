@@ -30,6 +30,7 @@ import {
 } from "drizzle-orm";
 import {
   type GitChatAutonomy,
+  type GitChatBootstrap,
   type GitChatMessageEvents,
   type GitChatPendingAction,
   type GitChatRole,
@@ -83,6 +84,8 @@ export const createChat = async (
     readonly ref: string;
     /** `ask` when omitted. */
     readonly autonomy?: GitChatAutonomy;
+    /** For a chat that builds a project (`bootstrap.ts`). */
+    readonly bootstrap?: GitChatBootstrap;
   },
   keep: number,
 ): Promise<ChatRow> => {

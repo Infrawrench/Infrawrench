@@ -1,9 +1,24 @@
-/** Create a repository: where, its name, who can see it, and whether it starts with a README. */
+/**
+ * Create a repository: where, its name, who can see it, and how it starts:
+ * empty, with a README, or with an agent. Started with an agent, the form
+ * also takes what to build and what the chat that builds it is given, and
+ * lands on that chat as its first turn begins.
+ */
 import { useState, type FormEvent } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { REPOSITORY_NAME_MAX_LENGTH, type Visibility } from "@infrawrench/git-contract";
+import {
+  BOOTSTRAP_BRIEF_MAX_CHARS,
+  BOOTSTRAP_STACK_MAX_CHARS,
+  DEPLOY_TARGETS,
+  REPOSITORY_LICENSES,
+  REPOSITORY_NAME_MAX_LENGTH,
+  type ChatAutonomy,
+  type DeployTargetId,
+  type RepositoryLicenseId,
+  type Visibility,
+} from "@infrawrench/git-contract";
 import { ApiError, api } from "../../api/client";
-import { invalidate } from "../../api/queries";
+import { invalidate, queries, queryClient } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
 import { Button, ButtonLink, buttonClass } from "../../components/Button";
 import { Checkbox, Field, Input, RadioCards, Select, Textarea } from "../../components/forms";
@@ -14,6 +29,9 @@ import { mayUseName, useNewNameAvailability } from "../../lib/name-availability"
 import { paths } from "../../lib/paths";
 import { signInHref, useSession } from "../../lib/session";
 import { ownersOf, visibilityFor, type Owner } from "../../lib/owners";
+import { readChoice } from "../chat/ModelPicker";
+import { startTurn } from "../chat/live";
+import { useT3EnvironmentFields } from "../review/T3Agent";
 
 export function NewRepositoryPage({ owner: initialOwner }: { owner?: string | undefined }) {
   const session = useSession();
@@ -66,24 +84,70 @@ function NewRepositoryForm({
   const [visibility, setVisibility] = useState<Visibility | null>(null);
   const [readme, setReadme] = useState(true);
   const [touched, setTouched] = useState(false);
+  const [agent, setAgent] = useState(false);
+  const [brief, setBrief] = useState("");
+  const [briefTouched, setBriefTouched] = useState(false);
+  // Set by the button, not by leaving a field: a model is not owed until then.
+  const [asked, setAsked] = useState(false);
+  const [stack, setStack] = useState("");
+  const [license, setLicense] = useState<RepositoryLicenseId | "">("");
+  // TODO: start with the targets of the providers connected to the person's
+  // Infrawrench workspace. The forge does not read them today.
+  const [targets, setTargets] = useState<ReadonlyArray<DeployTargetId>>([]);
+  const [autonomy, setAutonomy] = useState<ChatAutonomy>("full");
+  const threads = useT3EnvironmentFields({ enabled: agent, repo: null });
 
   const owner = owners.find((o) => o.slug === ownerSlug) ?? owners[0]!;
   const effectiveVisibility = visibilityFor(owner, visibility);
   const availability = useNewNameAvailability(owner.slug, name);
   const create = useMutation({
-    mutationFn: () =>
-      api.repositoryLists.create({
+    mutationFn: async () => {
+      const shared = {
+        owner: owner.slug,
+        name,
+        visibility: effectiveVisibility,
+        ...(description.trim() === "" ? {} : { description: description.trim() }),
+      };
+      if (!agent) {
+        const repository = await api.repositoryLists.create({
+          payload: { ...shared, ...(readme ? { initialize: { readme: true } } : {}) },
+        });
+        return { repository, chat: null };
+      }
+      const chosen = threads.choice();
+      const started = await api.repositoryLists.bootstrap({
         payload: {
-          owner: owner.slug,
-          name,
-          visibility: effectiveVisibility,
-          ...(description.trim() === "" ? {} : { description: description.trim() }),
-          ...(readme ? { initialize: { readme: true } } : {}),
+          ...shared,
+          brief: brief.trim(),
+          ...(stack.trim() === "" ? {} : { stack: stack.trim() }),
+          ...(license === "" ? {} : { license }),
+          targets,
+          autonomy,
+          ...(chosen === undefined
+            ? {}
+            : {
+                t3EnvironmentId: chosen.environmentId,
+                ...(chosen.model === undefined ? {} : { t3Model: chosen.model }),
+              }),
         },
-      }),
-    onSuccess: (repository) => {
+      });
+      return { repository: started.repository, chat: started };
+    },
+    onSuccess: ({ repository, chat }) => {
       void invalidate("repositoryLists");
-      go(paths.repo({ owner: repository.owner.slug, repo: repository.name }));
+      const repo = { owner: repository.owner.slug, repo: repository.name };
+      if (chat === null) {
+        go(paths.repo(repo));
+        return;
+      }
+      // As a new chat's first message: shown empty while its first turn streams.
+      queryClient.setQueryData(
+        queries.chats.get({ params: { ...repo, chatId: chat.chat.id } }).queryKey,
+        { ...chat.chat, items: [] },
+      );
+      const { model, effort } = readChoice();
+      void startTurn(repo, chat.chat.id, { model, effort, message: chat.message }, []);
+      go(paths.chat(repo, chat.chat.id));
     },
   });
 
@@ -99,9 +163,17 @@ function NewRepositoryForm({
           ? (create.error?.message ?? null)
           : null;
 
+  const briefError =
+    agent && briefTouched && brief.trim() === "" ? "Say what the agent is to build" : null;
+  // Its threads run in parallel and unattended: the model is the person's to pick, not a default's.
+  const modelMissing = agent && asked && !threads.ready;
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
     setTouched(true);
+    setBriefTouched(true);
+    setAsked(true);
+    if (agent && (brief.trim() === "" || !threads.ready)) return;
     // A name still being checked is the server's to refuse.
     if (mayUseName(availability) || availability.state === "checking") create.mutate();
   };
@@ -205,17 +277,127 @@ function NewRepositoryForm({
           ]}
         />
 
-        <Checkbox
-          label="Initialise with a README"
-          checked={readme}
-          onChange={(event) => setReadme(event.target.checked)}
-        />
+        <div className="space-y-2">
+          {agent ? null : (
+            <Checkbox
+              label="Initialise with a README"
+              checked={readme}
+              onChange={(event) => setReadme(event.target.checked)}
+            />
+          )}
+          <Checkbox
+            label="Start with an agent"
+            checked={agent}
+            onChange={(event) => setAgent(event.target.checked)}
+          />
+        </div>
+
+        {agent ? (
+          <div className="space-y-4 rounded border border-border p-3">
+            <Field label="What to build" error={briefError}>
+              {(control) => (
+                <Textarea
+                  {...control}
+                  required
+                  rows={6}
+                  maxLength={BOOTSTRAP_BRIEF_MAX_CHARS}
+                  value={brief}
+                  onChange={(event) => setBrief(event.target.value)}
+                  onBlur={() => setBriefTouched(brief !== "")}
+                />
+              )}
+            </Field>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Language or stack" optional hint="Left empty, the agent picks one">
+                {(control) => (
+                  <Input
+                    {...control}
+                    autoComplete="off"
+                    maxLength={BOOTSTRAP_STACK_MAX_CHARS}
+                    placeholder="Rust + Axum"
+                    value={stack}
+                    onChange={(event) => setStack(event.target.value)}
+                  />
+                )}
+              </Field>
+              <Field label="Licence">
+                {(control) => (
+                  <Select
+                    {...control}
+                    value={license}
+                    onChange={(event) => setLicense(event.target.value as RepositoryLicenseId | "")}
+                  >
+                    <option value="">None</option>
+                    {REPOSITORY_LICENSES.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.name}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
+            </div>
+
+            <fieldset className="space-y-1">
+              <legend className="mb-1 text-xs font-medium text-on-surface">Deploy targets</legend>
+              <div className="grid gap-x-3 gap-y-1.5 sm:grid-cols-2">
+                {DEPLOY_TARGETS.map((target) => (
+                  <Checkbox
+                    key={target.id}
+                    label={target.name}
+                    checked={targets.includes(target.id)}
+                    onChange={(event) =>
+                      setTargets((chosen) =>
+                        event.target.checked
+                          ? [...chosen, target.id]
+                          : chosen.filter((id) => id !== target.id),
+                      )
+                    }
+                  />
+                ))}
+              </div>
+            </fieldset>
+
+            <RadioCards
+              legend="Autonomy"
+              name="autonomy"
+              value={autonomy}
+              onChange={setAutonomy}
+              options={[
+                {
+                  value: "full",
+                  label: "Fully autonomous",
+                  detail:
+                    "It opens branch pages, instructs agents and merges without asking, on the owner's AI allowance",
+                },
+                {
+                  value: "ask",
+                  label: "Ask me before each action",
+                  detail: "Each of those waits for your approval in the chat",
+                },
+              ]}
+            />
+
+            {threads.offered ? (
+              <section aria-label="Threads" className="space-y-1">
+                <h2 className="text-xs font-medium text-on-surface">Threads</h2>
+                {threads.fields}
+                {modelMissing ? (
+                  <p role="alert" className="text-xs text-danger">
+                    Choose the model its threads run
+                  </p>
+                ) : null}
+              </section>
+            ) : null}
+          </div>
+        ) : null}
 
         {nameTaken ? null : <InlineError error={create.error} />}
 
         <div className="flex items-center gap-2 border-t border-border pt-4">
           <Button type="submit" variant="primary" busy={create.isPending}>
-            Create repository
+            {agent ? "Create and start" : "Create repository"}
           </Button>
           <ButtonLink variant="ghost" href={paths.home()}>
             Cancel

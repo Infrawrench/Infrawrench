@@ -19,6 +19,7 @@ import type { RepoReaderFactory } from "../../repo/select";
 import { isTerraformScanFile } from "@infrawrench/git-terraform";
 import { classifyScanPath, scanCryptoFile } from "@infrawrench/client-core";
 import { FORGE_SCAN_OPTIONS } from "../../static-checks/scanner";
+import { licenseFor, readmeFor } from "../../repo/queries/templates";
 
 const hex = (n: number): string => n.toString(16).padStart(40, "0");
 
@@ -393,7 +394,16 @@ export const fakeStorage = (): FakeStorage => {
         if (!input.initialize) return { headOid: null };
         const oid = nextOid();
         state.branches.set(input.defaultBranch, oid);
-        if (input.initialize.readme) state.files.set("README.md", `# ${input.initialize.title}\n`);
+        // The real first commit's texts (`repo/queries/index.ts` `init`).
+        const start = input.initialize;
+        if (start.readme) {
+          state.files.set("README.md", readmeFor(start.title, start.description));
+        }
+        const license =
+          start.license === undefined
+            ? null
+            : licenseFor(start.license, new Date().getUTCFullYear(), start.author.name);
+        if (license !== null) state.files.set("LICENSE", license);
         return { headOid: oid };
       },
       destroy: async () => {

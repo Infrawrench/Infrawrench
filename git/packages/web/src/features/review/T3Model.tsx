@@ -60,7 +60,8 @@ export function useT3ModelFields({
   required = false,
 }: {
   environmentId: string | null;
-  repo: { owner: string; repo: string };
+  /** The repository whose project's default model is chosen to begin with. Null where there is none yet. */
+  repo: { owner: string; repo: string } | null;
   enabled: boolean;
   /** The model a thread already runs, preselected when present in the environment's list. */
   initial?: {
@@ -76,7 +77,7 @@ export function useT3ModelFields({
   const [level, setLevel] = useState<{ key: string; level: string } | null>(null);
   const models = useQuery({
     ...optional(
-      queries.t3.listModels({ params: { environmentId: environmentId ?? "" }, query: repo }),
+      queries.t3.listModels({ params: { environmentId: environmentId ?? "" }, query: repo ?? {} }),
     ),
     enabled: enabled && environmentId !== null,
   });

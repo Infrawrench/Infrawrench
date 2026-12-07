@@ -22,6 +22,7 @@ export * from "./trailers";
 export * from "./references";
 export * from "./bots";
 export * from "./languages";
+export * from "./bootstrap";
 export * from "./repository-lists";
 export * from "./schemas/common";
 export * from "./schemas/people";

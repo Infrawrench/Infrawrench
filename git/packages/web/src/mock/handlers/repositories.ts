@@ -1,10 +1,21 @@
 import {
   REPOSITORY_NAME_MAX_LENGTH,
+  deployTarget,
   nameProblemMessage,
   repositoryNameProblem,
 } from "@infrawrench/git-contract";
 import { ApiError } from "../../api/client";
-import { badRequest, conflict, defineMockHandlers, mockError, ok, paginate } from "../define";
+import { addChat, newChatId, toChatSummary } from "../chats-data";
+import {
+  badRequest,
+  conflict,
+  defineMockHandlers,
+  mockError,
+  ok,
+  paginate,
+  unprocessable,
+} from "../define";
+import { t3Environments } from "../t3-data";
 import {
   createRepository,
   currentUser,
@@ -108,6 +119,67 @@ export default defineMockHandlers({
         language: payload.initialize?.readme === true ? "TypeScript" : null,
       });
       return toRepository(record);
+    },
+    bootstrap: ({ payload }) => {
+      const user = requireUser();
+      const namespace = findNamespace(payload.owner);
+      if (!isMember(namespace)) throw mockError(404, "No user or organisation by that name");
+      checkName(payload.name, namespace.slug);
+      if (payload.visibility === "private") checkPrivateAllowed(namespace);
+      const brief = payload.brief.trim();
+      if (brief === "") throw badRequest("Say what to build");
+      if (
+        payload.t3EnvironmentId !== undefined &&
+        !t3Environments.some((each) => each.id === payload.t3EnvironmentId)
+      ) {
+        throw unprocessable("That is not one of your T3 Code environments");
+      }
+      const firstLine = brief.split("\n")[0]!;
+      const record = createRepository({
+        owner: namespace.slug,
+        name: payload.name,
+        description: payload.description ?? firstLine.slice(0, 350),
+        visibility: payload.visibility,
+        fixture: "edge-router",
+        language: "TypeScript",
+      });
+      const stack = payload.stack?.trim() ?? "";
+      const now = new Date().toISOString();
+      const chat = addChat({
+        id: newChatId(),
+        userId: user.id,
+        repositoryId: record.id,
+        title: firstLine.slice(0, 80),
+        ref: record.defaultBranch,
+        status: "idle",
+        container: false,
+        autonomy: payload.autonomy ?? "full",
+        autonomyNote: null,
+        costMicros: 0,
+        createdAt: now,
+        updatedAt: now,
+        items: [],
+        bootstrap: {
+          stack: stack === "" ? null : stack,
+        },
+      });
+      const targets = (payload.targets ?? []).flatMap((id) => deployTarget(id)?.name ?? []);
+      return {
+        repository: toRepository(record),
+        chat: toChatSummary(chat),
+        // The worker's `chat/bootstrap.ts` `bootstrapFirstMessage`.
+        message: [
+          `Build this project in ${namespace.slug}/${record.name}.`,
+          "",
+          brief,
+          "",
+          `Stack: ${stack === "" ? "your choice" : stack}`,
+          `Licence: ${payload.license ?? "none"}`,
+          `Deploy targets: ${targets.length === 0 ? "none" : targets.join(", ")}`,
+          "",
+          "Tell me the stack and the plan, then start on the scaffold.",
+        ].join("\n"),
+      };
     },
     nameAvailability: ({ params, query }) => {
       requireUser();

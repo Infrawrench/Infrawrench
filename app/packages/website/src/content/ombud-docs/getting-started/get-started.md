@@ -106,6 +106,7 @@ Profiles are edited in a signed-in browser. An access token cannot change one.
    - **Public**: anyone can read and clone it, signed in or not.
    - **Private**: only people with access can see it. To everyone else it does not exist: its pages, its API and its clone address all answer as a repository that is not there.
 4. Leave **Initialise with a README** ticked to start with a first commit, or untick it to push an existing repository. An empty repository's page shows the commands to push to it.
+5. Or tick **Start with an agent** to describe a project and have a chat build it: see [Start a repository with an agent](../collaboration/chat#start-a-repository-with-an-agent).
 
 ![The New repository page: Owner set to an organization, a name typed in, Private selected, and Initialise with a README ticked](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/new-repository.png)
 

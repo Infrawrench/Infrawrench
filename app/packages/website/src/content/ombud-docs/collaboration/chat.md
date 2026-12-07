@@ -139,6 +139,61 @@ A chat stops answering by itself when it can no longer run a turn: you lost acce
 
 When one is reached the chat says which, and you can go on in a new chat.
 
+## Start a repository with an agent
+
+The [New repository](../getting-started/get-started) page has **Start with an agent**. Tick it and the repository starts with a chat that builds the project you describe: it plans the work, opens branch pages, starts T3 Code threads on them in parallel, reviews what they push, merges it, and goes on until the project does what you asked for.
+
+<insert [The New repository page with Start with an agent ticked: What to build filled in, Language or stack left empty, Licence set to MIT License, two deploy targets ticked, Fully autonomous selected under Autonomy, and the Threads section showing an Environment and a Model] here>
+
+| Field             | What it does                                                                                                                                                                                   |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| What to build     | The description the chat works towards, in your words. Required. It is also the README's first text.                                                                                           |
+| Language or stack | Optional, for example `Go` or `Rust + Axum`. What you write here always wins.                                                                                                                  |
+| Licence           | None, MIT, ISC or Apache 2.0, added to the first commit as `LICENSE`.                                                                                                                          |
+| Deploy targets    | Where the project is to run. The chat has CI and deploy configuration written for each one.                                                                                                    |
+| Autonomy          | **Fully autonomous** (the default here): it opens pages, instructs agents and merges without asking you. **Ask me before each action**: each of those waits for your approval, as in any chat. |
+| Threads           | The [T3 Code environment](../collaboration/agents) and the model every thread it starts runs on.                                                                                               |
+
+**Create and start** makes the repository with a README and the licence, opens its chat, and sends the first message for you: what to build and what you chose. The chat answers with the stack and the plan.
+
+### How the stack is chosen
+
+A language or stack you name is used as it is. When you leave the field empty, the chat picks:
+
+- **TanStack Start (TypeScript)** by default.
+- **Rust** when the description calls for high performance, low latency, systems or command-line work.
+- Something else only when the domain clearly needs it, Python for machine learning for example.
+
+It says which it picked and why in its first answer. Tell it to use something else and it does.
+
+### How it works through the project
+
+1. One branch page first, the scaffold: the project's skeleton, tooling, a test, CI under `.infrawrench/` and the deploy configuration for your targets.
+2. Once that has merged, feature pages that touch separate areas of the code, a few at a time in parallel.
+3. As each page's thread pushes, the chat reads its checks and findings, sends the thread instructions to fix what failed, and merges what is green.
+4. It stops and summarises when the project does what you described.
+
+### Deploy targets and secrets
+
+The chat never asks for a secret and never handles one. For each target it names the CI secrets the deploy reads, by key only, and adds a [deploy step](../collaboration/branches) to the branch page for every secret you have to set and everything you have to do by hand at the provider. Set the secrets under the repository's **Settings > CI**, **Secrets and variables**.
+
+| Target                       | Secrets its deploy usually reads                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------ |
+| Cloudflare Workers and Pages | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`                                      |
+| Vercel                       | `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`                                 |
+| Netlify                      | `NETLIFY_AUTH_TOKEN`, `NETLIFY_SITE_ID`                                              |
+| Fly.io                       | `FLY_API_TOKEN`                                                                      |
+| AWS                          | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`                           |
+| Google Cloud                 | `GOOGLE_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`                                         |
+| Azure                        | `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` |
+| Railway                      | `RAILWAY_TOKEN`                                                                      |
+| Render                       | `RENDER_API_KEY`, `RENDER_SERVICE_ID`                                                |
+| Neon                         | `NEON_API_KEY`, `NEON_PROJECT_ID`, `DATABASE_URL`                                    |
+| Supabase                     | `SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD`, `SUPABASE_PROJECT_ID`               |
+| PlanetScale                  | `PLANETSCALE_SERVICE_TOKEN_ID`, `PLANETSCALE_SERVICE_TOKEN`                          |
+
+Starting with an agent needs what any chat needs: the repository's owner has to be an organisation, or your own namespace connected to one, so there is an AI allowance to run on. Without one the form says so and creates nothing. The chat's [limits](#limits) apply to it as to any other.
+
 ## From a discussion to a branch page
 
 1. Ask about the code and discuss the change.

@@ -69,6 +69,31 @@ export interface GitChatPendingAction extends GitChatToolCall {
   readonly reason?: string;
 }
 
+/**
+ * What a chat was started with when it is to build a project from nothing
+ * (the new-repository page's "Start with an agent"): what to build, and what
+ * every thread it starts is given. The worker's `chat/bootstrap.ts` checks
+ * it on the way in; contract `ChatBootstrap` is its shape on the wire.
+ */
+export interface GitChatBootstrap {
+  /** What to build, in the person's words. */
+  readonly brief: string;
+  /** The language or stack the person asked for. Null leaves it to the chat. */
+  readonly stack: string | null;
+  /** The licence the repository was started with, an SPDX id. */
+  readonly license: string | null;
+  /** Deploy target ids (contract `DEPLOY_TARGETS`). */
+  readonly targets: readonly string[];
+  /** The T3 Code environment its threads run on. Null when none was chosen. */
+  readonly t3EnvironmentId: string | null;
+  /** The model its threads run, as `t3.listModels` names it. */
+  readonly t3Model: {
+    readonly providerId: string;
+    readonly model: string;
+    readonly reasoning?: { readonly optionId: string; readonly level: string };
+  } | null;
+}
+
 export const gitChats = pgTable(
   "git_chats",
   {
@@ -101,6 +126,8 @@ export const gitChats = pgTable(
     /** The model and effort of the person's last turn, which a turn the forge starts answers with. */
     model: text("model"),
     effort: text("effort"),
+    /** Set on a chat that builds a project from a description; null on every other. */
+    bootstrap: jsonb("bootstrap").$type<GitChatBootstrap>(),
     /** The commit the chat's container was filled from, while it has one. */
     sandboxCommit: text("sandbox_commit"),
     sandboxStartedAt: timestamp("sandbox_started_at"),

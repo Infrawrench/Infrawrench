@@ -12,7 +12,7 @@
  */
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { AgentLinkSet } from "@infrawrench/git-contract";
+import type { AgentLinkSet, T3Environment, T3ModelChoice } from "@infrawrench/git-contract";
 import { queries } from "../../api/queries";
 import { AppLink } from "../../components/AppLink";
 import { Button } from "../../components/Button";
@@ -40,20 +40,149 @@ export interface T3AgentFields {
 /** What a list from the environment failed with, as a sentence. */
 const reason = (error: Error): string => error.message || "No answer";
 
-export function useT3AgentFields({ enabled }: { enabled: boolean }): T3AgentFields {
-  const repo = useRepoRef();
+const retry = (what: () => unknown) => (
+  <Button size="sm" variant="ghost" onClick={() => void what()}>
+    Retry
+  </Button>
+);
+
+/**
+ * The person's connected environments and the one picked, with what to show
+ * in place of the fields while there is none to pick: the list failing,
+ * still loading, or empty.
+ */
+function useT3Environments(enabled: boolean): {
+  readonly offered: boolean;
+  readonly connected: ReadonlyArray<T3Environment>;
+  readonly environment: T3Environment | null;
+  readonly pick: (environmentId: string) => void;
+  /** Null once there is an environment to show fields for. */
+  readonly instead: ReactNode;
+  /** The list has answered or failed: nothing more is coming. */
+  readonly settled: boolean;
+} {
   const session = useSession();
   const signedIn = session.data?.user != null;
   const [environmentId, setEnvironmentId] = useState<string | null>(null);
-  const [threadId, setThreadId] = useState(NEW_THREAD);
-  const [projectId, setProjectId] = useState("");
-
-  const environments = useQuery({ ...optional(queries.t3.list()), enabled: signedIn });
+  const environments = useQuery({ ...optional(queries.t3.list()), enabled: signedIn && enabled });
   const offered = !isUnavailable(environments.error);
   const connected = (environments.data?.environments ?? []).filter(
     (item) => item.status === "connected",
   );
   const environment = connected.find((item) => item.id === environmentId) ?? connected[0] ?? null;
+
+  let instead: ReactNode = null;
+  if (environments.error !== null && offered) {
+    instead = (
+      <p role="alert" className="flex flex-wrap items-center gap-x-2 text-xs text-danger">
+        T3 Code environments could not be listed ({reason(environments.error)})
+        {retry(environments.refetch)}
+      </p>
+    );
+  } else if (environments.data === undefined) {
+    instead = <Loading shape="rows" count={2} />;
+  } else if (environment === null) {
+    instead = (
+      <p className="flex flex-wrap items-center gap-x-2 text-xs text-on-surface-muted">
+        No T3 Code environment connected
+        <AppLink
+          href={paths.settings("t3")}
+          className="font-medium text-on-surface hover:underline"
+        >
+          Connect one
+        </AppLink>
+      </p>
+    );
+  }
+  return {
+    offered,
+    connected,
+    environment,
+    pick: setEnvironmentId,
+    instead,
+    settled: environments.data !== undefined || environments.error !== null,
+  };
+}
+
+function EnvironmentField({
+  connected,
+  value,
+  onChange,
+}: {
+  connected: ReadonlyArray<T3Environment>;
+  value: string;
+  onChange: (environmentId: string) => void;
+}) {
+  return (
+    <Field label="Environment">
+      {(control) => (
+        <Select {...control} value={value} onChange={(event) => onChange(event.target.value)}>
+          {connected.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.label}
+            </option>
+          ))}
+        </Select>
+      )}
+    </Field>
+  );
+}
+
+export interface T3EnvironmentFields {
+  /** False where the server does not serve T3 Code at all. */
+  readonly offered: boolean;
+  /** The Environment and Model fields, or why there are none. */
+  readonly fields: ReactNode;
+  /** False only while a list is still loading: with no environment there is nothing to wait for. */
+  readonly ready: boolean;
+  /** The environment new threads start on and the model they run. Undefined with no environment. */
+  readonly choice: () =>
+    { readonly environmentId: string; readonly model: T3ModelChoice | undefined } | undefined;
+}
+
+/**
+ * The environment and model for threads that do not exist yet, where there
+ * is no thread or project to pick: a chat that starts them itself. `repo` is
+ * the repository whose project's default model is chosen to begin with, or
+ * null before there is one.
+ */
+export function useT3EnvironmentFields({
+  enabled,
+  repo,
+}: {
+  enabled: boolean;
+  repo: { owner: string; repo: string } | null;
+}): T3EnvironmentFields {
+  const { offered, connected, environment, pick, instead, settled } = useT3Environments(enabled);
+  const model = useT3ModelFields({
+    environmentId: environment?.id ?? null,
+    repo,
+    enabled: enabled && environment !== null,
+  });
+  return {
+    offered,
+    fields:
+      environment === null ? (
+        instead
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <EnvironmentField connected={connected} value={environment.id} onChange={pick} />
+          {model.fields}
+        </div>
+      ),
+    ready: environment === null ? settled : model.ready,
+    choice: () =>
+      environment === null ? undefined : { environmentId: environment.id, model: model.choice },
+  };
+}
+
+export function useT3AgentFields({ enabled }: { enabled: boolean }): T3AgentFields {
+  const repo = useRepoRef();
+  // Asked for whether or not the fields show: `offered` decides if they are offered at all.
+  const { offered, connected, environment, pick, instead } = useT3Environments(true);
+  const [threadId, setThreadId] = useState(NEW_THREAD);
+  const [projectId, setProjectId] = useState("");
+
   const threads = useQuery({
     ...optional(queries.t3.listThreads({ params: { environmentId: environment?.id ?? "" } })),
     enabled: enabled && environment !== null,
@@ -91,56 +220,21 @@ export function useT3AgentFields({ enabled }: { enabled: boolean }): T3AgentFiel
     };
   };
 
-  const retry = (what: () => unknown) => (
-    <Button size="sm" variant="ghost" onClick={() => void what()}>
-      Retry
-    </Button>
-  );
-
   let fields: ReactNode;
-  if (environments.error !== null && offered) {
-    fields = (
-      <p role="alert" className="flex flex-wrap items-center gap-x-2 text-xs text-danger">
-        T3 Code environments could not be listed ({reason(environments.error)})
-        {retry(environments.refetch)}
-      </p>
-    );
-  } else if (environments.data === undefined) {
-    fields = <Loading shape="rows" count={2} />;
-  } else if (environment === null) {
-    fields = (
-      <p className="flex flex-wrap items-center gap-x-2 text-xs text-on-surface-muted">
-        No T3 Code environment connected
-        <AppLink
-          href={paths.settings("t3")}
-          className="font-medium text-on-surface hover:underline"
-        >
-          Connect one
-        </AppLink>
-      </p>
-    );
+  if (environment === null) {
+    fields = instead;
   } else {
     fields = (
       <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Environment">
-          {(control) => (
-            <Select
-              {...control}
-              value={environment.id}
-              onChange={(event) => {
-                setEnvironmentId(event.target.value);
-                setThreadId(NEW_THREAD);
-                setProjectId("");
-              }}
-            >
-              {connected.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.label}
-                </option>
-              ))}
-            </Select>
-          )}
-        </Field>
+        <EnvironmentField
+          connected={connected}
+          value={environment.id}
+          onChange={(environmentId) => {
+            pick(environmentId);
+            setThreadId(NEW_THREAD);
+            setProjectId("");
+          }}
+        />
         <Field label="Thread">
           {(control) => (
             <Select

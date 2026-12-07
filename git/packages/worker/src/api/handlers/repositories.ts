@@ -24,6 +24,14 @@ import {
 import { gitPrivateRepositoryRefusal } from "@infrawrench/server-core/git/quota";
 import type { RepoAccess } from "../../auth/access";
 import { repoAccess } from "../../auth/repo-access";
+import {
+  bootstrapFirstMessage,
+  bootstrapSettings,
+  descriptionFromBrief,
+} from "../../chat/bootstrap";
+import { CHAT_LIMITS, CHAT_NEEDS_SIGN_IN, chatPayerIn, personOf } from "../../chat/policy";
+import { type ChatRow, createChat } from "../../chat/store";
+import { chatSummary, titleFrom } from "../../chat/views";
 import { moveWorkspacesToOrganization } from "../../db/automation";
 import { copyCollaborators } from "../../db/collaborators";
 import { type NamespaceRow, getNamespaceBySlug } from "../../db/namespaces";
@@ -44,6 +52,7 @@ import {
 import { searchRepositories } from "../../db/repository-lists";
 import { getUser } from "../../db/users";
 import { RepoReaderError } from "../../repo/reader";
+import { getEnvironment } from "../../t3/environments";
 import { type Cx, type RepoCx, op, repoOp } from "../context";
 import { peopleById, repositoryDetail, repositorySummaries } from "../views/repositories";
 
@@ -169,59 +178,163 @@ const page = async (
   nextCursor: found.nextCursor,
 });
 
+/** What `create` refuses before it makes anything. */
+const checkNewRepository = async (
+  namespace: NamespaceRow,
+  input: { readonly name: string; readonly visibility: "public" | "private" },
+  defaultBranch: string,
+): Promise<void> => {
+  checkName(input.name);
+  if (!isValidRefName(defaultBranch)) {
+    throw badRequest("That is not a valid branch name", "name_invalid");
+  }
+  if (input.visibility === "private") await checkPrivateAllowed(namespace);
+};
+
+/**
+ * The record and its storage, with the first commit when `initialize` asks
+ * for one. `readme` is the README's text under the title, where it is not
+ * the description (a repository started with an agent has its brief there).
+ */
+const makeRepository = async (
+  cx: Cx,
+  namespace: NamespaceRow,
+  input: {
+    readonly name: string;
+    readonly description: string | null;
+    readonly visibility: "public" | "private";
+    readonly defaultBranch: string;
+    readonly initialize?:
+      | {
+          readonly readme: boolean;
+          readonly gitignore?: string | undefined;
+          readonly license?: string | undefined;
+        }
+      | undefined;
+    readonly readme?: string;
+  },
+) => {
+  const row = await createRepository({
+    namespaceId: namespace.id,
+    name: input.name,
+    description: input.description,
+    visibility: input.visibility,
+    defaultBranch: input.defaultBranch,
+    createdByUserId: cx.userId,
+  });
+  if (!row) throw conflict("A repository with that name exists there", "name_taken");
+  const storage = cx.reader({ id: row.id, owner: namespace.slug, name: row.name });
+  try {
+    const { headOid } = await storage.init({
+      defaultBranch: input.defaultBranch,
+      initialize: input.initialize
+        ? {
+            readme: input.initialize.readme,
+            gitignore: input.initialize.gitignore,
+            license: input.initialize.license,
+            author: await identityOf(cx),
+            title: row.name,
+            description: input.readme ?? row.description,
+          }
+        : undefined,
+    });
+    if (headOid !== null) {
+      // The first commit is made by the storage and sends no push event: its sizes are read here.
+      const stats = await storage.stats();
+      await recordPush(row.id, {
+        at: new Date(),
+        sizeBytes: stats.sizeBytes,
+        branchesCount: stats.branchCount,
+        tagsCount: stats.tagCount,
+        isEmpty: stats.isEmpty,
+      });
+    }
+  } catch (error) {
+    // A record without storage is a repository nobody can push to.
+    await deleteRepository(row.id);
+    throw error;
+  }
+  return { row, storage };
+};
+
 export const RepositoryListsHandlers = HttpApiBuilder.group(GitApi, "repositoryLists", (handlers) =>
   handlers
     .handle(
       "create",
       op(async (cx, { payload }) => {
         const namespace = await targetNamespace(cx, payload.owner, "write");
-        checkName(payload.name);
         const defaultBranch = payload.defaultBranch ?? "main";
-        if (!isValidRefName(defaultBranch)) {
-          throw badRequest("That is not a valid branch name", "name_invalid");
-        }
-        if (payload.visibility === "private") await checkPrivateAllowed(namespace);
-        const row = await createRepository({
-          namespaceId: namespace.id,
+        await checkNewRepository(namespace, payload, defaultBranch);
+        const { row } = await makeRepository(cx, namespace, {
           name: payload.name,
           description: payload.description ?? null,
           visibility: payload.visibility,
           defaultBranch,
-          createdByUserId: cx.userId,
+          initialize: payload.initialize,
         });
-        if (!row) throw conflict("A repository with that name exists there", "name_taken");
-        try {
-          const storage = cx.reader({ id: row.id, owner: namespace.slug, name: row.name });
-          const { headOid } = await storage.init({
-            defaultBranch,
-            initialize: payload.initialize
-              ? {
-                  readme: payload.initialize.readme,
-                  gitignore: payload.initialize.gitignore,
-                  license: payload.initialize.license,
-                  author: await identityOf(cx),
-                  title: row.name,
-                  description: row.description,
-                }
-              : undefined,
-          });
-          if (headOid !== null) {
-            // The first commit is made by the storage and sends no push event: its sizes are read here.
-            const stats = await storage.stats();
-            await recordPush(row.id, {
-              at: new Date(),
-              sizeBytes: stats.sizeBytes,
-              branchesCount: stats.branchCount,
-              tagsCount: stats.tagCount,
-              isEmpty: stats.isEmpty,
-            });
+        return reload(cx, row.id);
+      }),
+    )
+    .handle(
+      "bootstrap",
+      op(async (cx, { payload }) => {
+        const namespace = await targetNamespace(cx, payload.owner, "write");
+        const defaultBranch = "main";
+        await checkNewRepository(namespace, payload, defaultBranch);
+        const settings = bootstrapSettings(payload);
+        if (settings.brief === "") throw badRequest("Say what to build");
+        if (payload.t3Model !== undefined && payload.t3EnvironmentId === undefined) {
+          throw badRequest("`t3Model` needs `t3EnvironmentId`");
+        }
+        // Everything that can refuse the chat is asked before the repository
+        // exists: a refusal here leaves nothing behind.
+        const userId = personOf(cx.principal);
+        if (userId === null) throw unprocessable(CHAT_NEEDS_SIGN_IN, "chat_unavailable");
+        const payer = await chatPayerIn(namespace);
+        if (!payer.ok) throw unprocessable(payer.reason, "chat_unavailable");
+        if (settings.t3EnvironmentId !== null) {
+          const environment = await getEnvironment(userId, settings.t3EnvironmentId);
+          if (!environment) throw unprocessable("That is not one of your T3 Code environments");
+          if (environment.status !== "connected") {
+            throw unprocessable(
+              `Sign in to ${environment.label} in Settings > T3 Code before starting work on it`,
+            );
           }
+        }
+
+        const description = payload.description?.trim() ?? "";
+        const { row, storage } = await makeRepository(cx, namespace, {
+          name: payload.name,
+          description: description === "" ? descriptionFromBrief(settings.brief) : description,
+          visibility: payload.visibility,
+          defaultBranch,
+          initialize: { readme: true, license: settings.license ?? undefined },
+          readme: settings.brief,
+        });
+        let chat: ChatRow;
+        try {
+          chat = await createChat(
+            {
+              repositoryId: row.id,
+              userId,
+              title: titleFrom(settings.brief),
+              ref: defaultBranch,
+              autonomy: payload.autonomy ?? "full",
+              bootstrap: settings,
+            },
+            CHAT_LIMITS.chatsPerRepository,
+          );
         } catch (error) {
-          // A record without storage is a repository nobody can push to.
+          // The repository was asked for with its chat: one without it is not what was asked.
+          await storage.destroy().catch(() => undefined);
           await deleteRepository(row.id);
           throw error;
         }
-        return reload(cx, row.id);
+        return {
+          repository: await reload(cx, row.id),
+          chat: chatSummary(chat, false),
+          message: bootstrapFirstMessage(`${namespace.slug}/${row.name}`, settings),
+        };
       }),
     )
     .handle(

@@ -30,6 +30,7 @@ import {
   SortDirection,
   Visibility,
 } from "../schemas/common";
+import { RepositoryBootstrap, RepositoryBootstrapped } from "../schemas/chats";
 import { UserRef } from "../schemas/people";
 import {
   Repository,
@@ -64,6 +65,18 @@ export class RepositoryListsGroup extends HttpApiGroup.make("repositoryLists")
         "In the caller's own namespace, or an organisation's where they hold `git:write`. 409 `name_taken`; 402 `plan_required` for a private repository the owner's plan does not allow.",
       )
       .annotate(SuccessDescription, "The repository"),
+    HttpApiEndpoint.post("bootstrap", "/repos/with-agent", {
+      payload: RepositoryBootstrap,
+      success: RepositoryBootstrapped,
+      error: [BadRequest, NotFound, Conflict, PaymentRequired, UnprocessableEntity],
+    })
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "Create a repository and a chat that builds it")
+      .annotate(
+        OpenApi.Description,
+        "Creates the repository as `create` does, with a README made from `brief` and the licence, and a chat on it that holds the brief, the stack, the deploy targets, the T3 Code environment and model for its threads, and its autonomy. The chat has not answered yet: send `message` as its first turn. 422 `chat_unavailable` when a chat cannot run in that namespace, and 422 for a T3 Code environment that is not the caller's or is not signed in to: nothing is created then. `create`'s refusals otherwise.",
+      )
+      .annotate(SuccessDescription, "The repository, its chat and the chat's first message"),
     HttpApiEndpoint.get("nameAvailability", "/namespaces/:namespace/repository-name-availability", {
       params: { namespace: NamespaceSlug },
       query: { name: Schema.String },

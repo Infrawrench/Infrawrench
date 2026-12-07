@@ -14,7 +14,15 @@
  * report from the forge, and starts a turn of it when nobody is there.
  */
 import { Schema } from "effect";
-import { IsoDateTime } from "./common";
+import {
+  BOOTSTRAP_BRIEF_MAX_CHARS,
+  BOOTSTRAP_STACK_MAX_CHARS,
+  DEPLOY_TARGET_IDS,
+  REPOSITORY_LICENSE_IDS,
+} from "../bootstrap";
+import { IsoDateTime, Visibility } from "./common";
+import { Repository } from "./repository";
+import { T3ModelChoice } from "./review";
 
 export const CHAT_STATUSES = ["idle", "running", "awaiting_approval"] as const;
 export type ChatStatus = (typeof CHAT_STATUSES)[number];
@@ -224,6 +232,70 @@ export const ChatCreate = Schema.Struct({
   title: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))),
 }).annotate({ identifier: "ChatCreate" });
 export type ChatCreate = typeof ChatCreate.Type;
+
+/**
+ * Starts a repository with an agent: the repository's fields, then what the
+ * chat that builds it is given. `brief` is the one thing it cannot do
+ * without.
+ */
+export const RepositoryBootstrap = Schema.Struct({
+  owner: Schema.String.annotate({
+    description:
+      "The namespace to create it in: the caller's own, or an organisation's they hold `git:write` in.",
+  }),
+  name: Schema.String,
+  description: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(350)).annotate({
+      description: "The repository's description. The brief's first line when omitted.",
+    }),
+  ),
+  visibility: Visibility,
+  brief: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(BOOTSTRAP_BRIEF_MAX_CHARS),
+  ).annotate({
+    description: "What to build, in the person's words. It is the README's first text too.",
+  }),
+  stack: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(BOOTSTRAP_STACK_MAX_CHARS)).annotate({
+      description:
+        "A language or stack (`Go`, `Rust + Axum`). When given it is what the project is built with; omitted, the chat picks.",
+    }),
+  ),
+  license: Schema.optionalKey(
+    Schema.Literals(REPOSITORY_LICENSE_IDS).annotate({ description: "An SPDX id." }),
+  ),
+  targets: Schema.optionalKey(
+    Schema.Array(Schema.Literals(DEPLOY_TARGET_IDS))
+      .check(Schema.isMaxLength(DEPLOY_TARGET_IDS.length))
+      .annotate({ description: "Where it is to be deployed (`DEPLOY_TARGETS`)." }),
+  ),
+  autonomy: Schema.optionalKey(
+    Schema.Literals(CHAT_AUTONOMIES).annotate({
+      description:
+        "`full` (the default here): the chat opens pages, instructs agents and merges without asking. `ask`: each of those waits for the person.",
+    }),
+  ),
+  t3EnvironmentId: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)).annotate({
+      description: "One of the caller's connected T3 Code environments: its threads run there.",
+    }),
+  ),
+  t3Model: Schema.optionalKey(
+    T3ModelChoice.annotate({ description: "With `t3EnvironmentId`: the model its threads run." }),
+  ),
+}).annotate({ identifier: "RepositoryBootstrap" });
+export type RepositoryBootstrap = typeof RepositoryBootstrap.Type;
+
+export const RepositoryBootstrapped = Schema.Struct({
+  repository: Repository,
+  chat: ChatSummary,
+  message: Schema.String.annotate({
+    description:
+      "The chat's first message, made from the request: send it as the chat's first turn (`chatTurnPath`).",
+  }),
+}).annotate({ identifier: "RepositoryBootstrapped" });
+export type RepositoryBootstrapped = typeof RepositoryBootstrapped.Type;
 
 export const ChatUpdate = Schema.Struct({
   title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
