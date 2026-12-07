@@ -8,7 +8,7 @@ import type { Chat, ChatItem, ChatSummary } from "@infrawrench/git-contract";
 import type { GitChatPendingAction } from "@infrawrench/server-core/db/schema";
 import { DECLINED, NOT_RUN } from "./agent";
 import type { ChatRow } from "./store";
-import { chatTools, describeInput } from "./tools";
+import { APPROVAL_INPUT_CHARS, chatTools, describeInput } from "./tools";
 
 const TOOL_INFO = new Map(chatTools(true).map((tool) => [tool.name, tool]));
 
@@ -39,9 +39,17 @@ const summaryFor = (name: string, state: string, text: string): string => {
 
 type Block = { readonly type?: unknown } & Record<string, unknown>;
 
+/**
+ * `pending` is the chat's stored call and what ran before it; `waiting` says
+ * the chat waits on the person for it (it is `awaiting_approval`). Only that
+ * call is `pending`: the page offers it for approval and the turn takes an
+ * answer to no other, so the two cannot disagree on which call is asked
+ * about. Every other call without a result is `queued`.
+ */
 export const chatItems = (
   messages: ReadonlyArray<{ readonly role: string; readonly content: unknown[] }>,
   pending: GitChatPendingAction | null,
+  waiting: boolean = pending !== null,
 ): ChatItem[] => {
   const items: ChatItem[] = [];
   const tools = new Map<string, number>();
@@ -67,7 +75,7 @@ export const chatItems = (
           name,
           title: info?.title ?? name,
           input: describeInput(block["input"]),
-          state: "pending",
+          state: "queued",
           summary: null,
           acts: info?.acts ?? false,
         });
@@ -95,6 +103,16 @@ export const chatItems = (
       summary: summaryFor(item.name, state, textOf(block["content"])),
     };
   }
+  const asked = waiting && pending ? tools.get(pending.toolUseId) : undefined;
+  const item = asked === undefined ? undefined : items[asked];
+  if (item?.kind === "tool" && item.state === "queued") {
+    // The input that runs on approval, and enough of it to decide on.
+    items[asked!] = {
+      ...item,
+      state: "pending",
+      input: describeInput(pending!.input, APPROVAL_INPUT_CHARS),
+    };
+  }
   return items;
 };
 
@@ -115,7 +133,7 @@ export const chatView = (
   messages: ReadonlyArray<{ readonly role: string; readonly content: unknown[] }>,
 ): Chat => ({
   ...chatSummary(row, containerLive),
-  items: chatItems(messages, row.pendingAction ?? null),
+  items: chatItems(messages, row.pendingAction ?? null, row.status === "awaiting_approval"),
 });
 
 /** A chat's title from the first thing said in it. */

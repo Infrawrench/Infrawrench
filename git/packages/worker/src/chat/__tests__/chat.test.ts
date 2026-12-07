@@ -242,6 +242,86 @@ describe("runTurn", () => {
     ]);
   });
 
+  it("tells the page each call a decline leaves unrun, so none is left looking as if it waits", async () => {
+    const pending: GitChatPendingAction = {
+      toolUseId: "t1",
+      name: "merge_branch",
+      input: {},
+      done: [],
+      rest: [
+        { toolUseId: "t2", name: "merge_branch", input: {} },
+        { toolUseId: "t3", name: "list_files", input: {} },
+      ],
+    };
+    const h = harness([answer([text("Understood.")])], { pending });
+    await runTurn({ kind: "decline", toolUseId: "t1", reason: null }, h.deps);
+    expect(h.events.filter((event) => event.type === "tool_result")).toEqual([
+      { type: "tool_result", id: "t1", state: "declined", summary: DECLINED },
+      { type: "tool_result", id: "t2", state: "declined", summary: NOT_RUN },
+      { type: "tool_result", id: "t3", state: "declined", summary: NOT_RUN },
+    ]);
+  });
+
+  it("asks about an answer's calls that act one at a time, in the order the model made them", async () => {
+    const calls = [
+      call("t1", "merge_branch", { branch: "a" }),
+      call("t2", "merge_branch", { branch: "b" }),
+      call("t3", "merge_branch", { branch: "c" }),
+    ];
+    const first = harness([answer(calls, "tool_use")]);
+    const asked = await runTurn({ kind: "message", text: "Merge all three" }, first.deps);
+    expect(asked.status).toBe("awaiting_approval");
+    expect(asked.pending?.toolUseId).toBe("t1");
+    expect(asked.pending?.rest?.map((next) => next.toolUseId)).toEqual(["t2", "t3"]);
+    expect(first.ran).toEqual([]);
+    // What the page is shown says which call that is: it offers that one and no other.
+    const waiting = (items: ReturnType<typeof chatItems>) =>
+      items.flatMap((item) => (item.kind === "tool" ? [`${item.id}:${item.state}`] : []));
+    expect(waiting(chatItems(first.stored, asked.pending))).toEqual([
+      "t1:pending",
+      "t2:queued",
+      "t3:queued",
+    ]);
+
+    // Approving the last of them, as the page once offered, is refused and runs nothing.
+    const wrong = harness([], { history: first.stored, pending: asked.pending });
+    const refused = await runTurn({ kind: "approve", toolUseId: "t3" }, wrong.deps);
+    expect(refused.status).toBe("awaiting_approval");
+    expect(refused.pending).toEqual(asked.pending);
+    expect(refused.note).toBe("That is not the call waiting for an answer.");
+    expect(wrong.ran).toEqual([]);
+
+    // Approving the one that waits runs it and stops at the next.
+    const second = harness([], { history: first.stored, pending: asked.pending });
+    const next = await runTurn({ kind: "approve", toolUseId: "t1" }, second.deps);
+    expect(second.ran).toEqual(['merge_branch:{"branch":"a"}']);
+    expect(next.status).toBe("awaiting_approval");
+    expect(next.pending?.toolUseId).toBe("t2");
+    expect(next.pending?.rest?.map((each) => each.toolUseId)).toEqual(["t3"]);
+    expect(second.events.at(-1)).toMatchObject({ type: "approval", id: "t2" });
+    expect(waiting(chatItems(first.stored, next.pending))).toEqual([
+      "t1:ok",
+      "t2:pending",
+      "t3:queued",
+    ]);
+
+    const third = harness([], { history: first.stored, pending: next.pending });
+    const last = await runTurn({ kind: "approve", toolUseId: "t2" }, third.deps);
+    expect(last.pending?.toolUseId).toBe("t3");
+    const fourth = harness([answer([text("All three are merged.")])], {
+      history: first.stored,
+      pending: last.pending,
+    });
+    const done = await runTurn({ kind: "approve", toolUseId: "t3" }, fourth.deps);
+    expect(done.status).toBe("idle");
+    expect(fourth.ran).toEqual(['merge_branch:{"branch":"c"}']);
+    expect(
+      (fourth.stored[0]?.content as Array<{ tool_use_id: string }>).map(
+        (block) => block.tool_use_id,
+      ),
+    ).toEqual(["t1", "t2", "t3"]);
+  });
+
   it("takes a message while a call waits as declining it, with the message after", async () => {
     const pending: GitChatPendingAction = { toolUseId: "t2", name: "merge_branch", input: {} };
     const h = harness([answer([text("Sure.")])], { pending });
@@ -410,6 +490,41 @@ describe("chatTools", () => {
 });
 
 describe("chatItems", () => {
+  const twoCalls = [
+    { role: "user", content: [{ type: "text", text: "Start both" }] },
+    {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "t1", name: "start_work", input: { ask: "x".repeat(3000) } },
+        { type: "tool_use", id: "t2", name: "start_work", input: { ask: "second" } },
+      ],
+    },
+  ];
+
+  it("marks only the call the chat waits on as pending, with enough of its input to decide on", () => {
+    const items = chatItems(twoCalls, {
+      toolUseId: "t1",
+      name: "start_work",
+      input: { ask: "x".repeat(3000) },
+      rest: [{ toolUseId: "t2", name: "start_work", input: { ask: "second" } }],
+    });
+    expect(items[1]).toMatchObject({ id: "t1", state: "pending", acts: true });
+    expect(items[2]).toMatchObject({ id: "t2", state: "queued", acts: true, summary: null });
+    // A row shows the start of an input; the call being approved shows it whole.
+    expect((items[1] as { input: string }).input).toBe(JSON.stringify({ ask: "x".repeat(3000) }));
+    expect((items[2] as { input: string }).input.length).toBeLessThan(700);
+  });
+
+  it("offers nothing for approval in a chat that is not waiting on the person", () => {
+    // A turn that died left calls without results, or another window runs the approved one.
+    expect(chatItems(twoCalls, null).slice(1)).toMatchObject([
+      { state: "queued" },
+      { state: "queued" },
+    ]);
+    const running = chatItems(twoCalls, { toolUseId: "t1", name: "start_work", input: {} }, false);
+    expect(running.slice(1)).toMatchObject([{ state: "queued" }, { state: "queued" }]);
+  });
+
   it("shows text and tool calls, never thinking or a tool's whole answer", () => {
     const items = chatItems(
       [

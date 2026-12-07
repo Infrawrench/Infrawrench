@@ -113,13 +113,17 @@ export function applyEvent(items: ReadonlyArray<ViewItem>, event: ChatTurnEvent)
   }
 }
 
-/** The call the chat waits on the person for: the last pending one that changes something. */
+/**
+ * The call the chat waits on the person for. The server marks it: of an
+ * answer's calls that each need the person, only the one it will take an
+ * answer to is `pending`, and those after it are `queued` until it is their
+ * turn. Naming any other call is refused, so nothing is guessed here.
+ */
 export function pendingApproval(items: ReadonlyArray<ViewItem>): ToolView | null {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index]!;
-    if (isTool(item) && item.state === "pending" && item.acts) return item;
-  }
-  return null;
+  return (
+    items.find((item): item is ToolView => isTool(item) && item.state === "pending" && item.acts) ??
+    null
+  );
 }
 
 /** A tool's input for reading: indented when it is JSON, as it came otherwise. */

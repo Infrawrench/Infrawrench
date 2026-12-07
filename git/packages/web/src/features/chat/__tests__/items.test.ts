@@ -100,6 +100,46 @@ describe("a turn's items", () => {
   it("does not offer a read-only call for approval", () => {
     expect(pendingApproval([{ ...pending, acts: false }])).toBeNull();
   });
+
+  it("offers the call the server waits on, not one queued behind it in the same answer", () => {
+    const queued = (id: string): ViewItem => ({ ...pending, id, state: "queued" });
+    const stored = [pending, queued("toolu_10"), queued("toolu_11")];
+    expect(pendingApproval(stored)?.id).toBe("toolu_9");
+
+    // Approved: it runs, and the server asks about the next one. The last stays queued.
+    const next = run(itemsForRequest(stored, { approve: "toolu_9" }), [
+      {
+        type: "tool",
+        id: "toolu_9",
+        name: "start_work",
+        title: "Start a branch",
+        input: "{}",
+        acts: true,
+      },
+      { type: "tool_result", id: "toolu_9", state: "ok", summary: "Opened" },
+      {
+        type: "approval",
+        id: "toolu_10",
+        name: "start_work",
+        title: "Start a branch",
+        input: "{}",
+      },
+    ]);
+    expect(next.map((item) => (item.kind === "tool" ? item.state : null))).toEqual([
+      "ok",
+      "pending",
+      "queued",
+    ]);
+    expect(pendingApproval(next)?.id).toBe("toolu_10");
+
+    // Declined: the server says the queued ones do not run either, so nothing is offered.
+    const declined = run(itemsForRequest(stored, { decline: "toolu_9" }), [
+      { type: "tool_result", id: "toolu_9", state: "declined", summary: "Declined" },
+      { type: "tool_result", id: "toolu_10", state: "declined", summary: "Not run" },
+      { type: "tool_result", id: "toolu_11", state: "declined", summary: "Not run" },
+    ]);
+    expect(pendingApproval(declined)).toBeNull();
+  });
 });
 
 describe("a command's live output", () => {
