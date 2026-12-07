@@ -46,6 +46,12 @@ export interface ToolContext {
   readonly origin: string;
   /** What the MCP client calls itself, when it said. */
   readonly clientName: string | null;
+  /**
+   * Told the page (its id, from the API's own answer) that the caller just
+   * opened or handed to an agent. A chat gives one, to hear what happens to
+   * the page from then on (`chat/events.ts`); an MCP client gives none.
+   */
+  readonly watch?: (pullRequestId: string) => Promise<void>;
 }
 
 export interface ToolDefinition {
@@ -1325,6 +1331,7 @@ const startWork: ToolDefinition = {
       ),
     );
     const page = record(started["page"]);
+    if (typeof page["id"] === "string") await cx.watch?.(page["id"]);
     const branch = String(started["branch"] ?? "");
     const key = typeof page["key"] === "string" ? page["key"] : branch;
     return {
@@ -3053,6 +3060,7 @@ const setBranchAgent: ToolDefinition = {
         "Naming the branch's agent",
       ),
     );
+    if (typeof found.page["id"] === "string") await cx.watch?.(found.page["id"]);
     return {
       url: pageUrl(cx.origin, repo, found.key),
       agent: record(set["agent"]),

@@ -13,14 +13,11 @@
  *
  * The database scope lives as long as the turn: the response is handed back
  * from inside `withDb` and the scope closes when the stream does.
+ *
+ * The turn itself is `run.ts`, which a turn the forge starts shares
+ * (`wake.ts`).
  */
-import {
-  AiSpendCapExceededError,
-  recordWorkflowAiUsage,
-  releaseAiSpendReservation,
-  reserveAiSpend,
-  touchAiSpendReservation,
-} from "@infrawrench/server-core/billing/ai-usage";
+import { AiSpendCapExceededError, reserveAiSpend } from "@infrawrench/server-core/billing/ai-usage";
 import {
   CHAT_MESSAGE_MAX_CHARS,
   type ChatEffort,
@@ -33,43 +30,23 @@ import {
 import { type Authenticated, authenticateRequest } from "../auth/authenticate";
 import { repoAccess } from "../auth/repo-access";
 import { withDb } from "../db/client";
-import { getNamespaceForUser } from "../db/namespaces";
 import { getRepository, toRepoForAccess } from "../db/repositories";
-import { type Env, siteOrigin } from "../env";
+import type { Env } from "../env";
 import { admissionFor } from "../http/admission";
 import { describeError } from "../http/log";
 import type { Ctx } from "../http/router";
 import type { RepoReaderFactory } from "../repo/select";
-import { actingApi } from "./acting-api";
-import { type ChatModel, type TurnInput, anthropicChatModel, runTurn } from "./agent";
-import { chatAutonomy } from "./autonomy";
+import { type ChatModel, anthropicChatModel } from "./agent";
 import {
   CHAT_LIMITS,
   CHAT_MODEL,
   type ChatLimits,
   SPEND_CAP_REACHED,
   chatAvailability,
-  chatUsageSource,
   personOf,
 } from "./policy";
-import { chatSystemPrompt } from "./prompts";
-import { sandboxFor } from "./sandbox";
-import {
-  type ChatKey,
-  addChatUsage,
-  appendMessages,
-  claimTurn,
-  finishTurn,
-  getChat,
-  loadMessages,
-  openAgentPages,
-  renameChat,
-  setChatAutonomy,
-  touchTurn,
-  turnsSince,
-} from "./store";
-import { chatTools } from "./tools";
-import { titleFrom } from "./views";
+import { type PersonInput, runClaimedTurn } from "./run";
+import { type ChatKey, claimTurn, finishTurn, getChat, loadMessages, turnsSince } from "./store";
 
 export interface ChatTurnRoute {
   readonly owner: string;
@@ -100,7 +77,7 @@ const json = (status: number, error: string, code?: string, headers: Record<stri
   });
 
 /** The request's body as a turn's input, or why it is not one. */
-export const parseTurnInput = (body: unknown): TurnInput | string => {
+export const parseTurnInput = (body: unknown): PersonInput | string => {
   if (typeof body !== "object" || body === null) return "The body must be a JSON object";
   const value = body as Record<string, unknown>;
   if (typeof value["message"] === "string") {
@@ -210,7 +187,7 @@ const serveTurn = async (
 
   const claimed = await claimTurn(key, limits.leaseMs);
   if (!claimed) return answer(json(409, "This chat is answering in another window", "chat_busy"));
-  let held = claimed.runningSince!;
+  const held = claimed.runningSince!;
   const history = await loadMessages(chat.id);
   if (input.kind === "message" && history.length >= limits.maxMessages) {
     await finishTurn(key, held, {
@@ -257,111 +234,26 @@ const serveTurn = async (
   for (const cookie of authed.setCookies) headers.append("set-cookie", cookie);
   answer(new Response(stream.readable as unknown as BodyInit, { status: 200, headers }));
 
-  let seq = history.length === 0 ? 0 : history[history.length - 1]!.seq;
-  let current = claimed;
-  const sandbox = availability.container.ok ? sandboxFor({ env, limits: limits.container }) : null;
-  const owner = found.owner.slug;
-  const name = found.repository.name;
-  const username = (await getNamespaceForUser(userId))?.slug ?? null;
-  const canWrite = access === "write" || access === "admin";
-  // Autonomy is for what the person may change: without write access the chat asks, whatever it is set to.
-  const autonomous = canWrite && claimed.autonomy === "full";
-  const tools = chatTools(sandbox !== null);
-  try {
-    if (input.kind === "message" && history.length === 0 && chat.title === "New chat") {
-      current = (await renameChat(key, titleFrom(input.text))) ?? current;
-    }
-    const outcome = await runTurn(input, {
-      model: (deps.model ?? (() => anthropicChatModel(limits.stepTimeoutMs)))(),
-      modelId: options.model,
-      effort: options.effort,
-      system: chatSystemPrompt({
-        repository: `${owner}/${name}`,
-        defaultBranch: found.repository.defaultBranch,
-        ref: chat.ref,
-        username,
-        canWrite,
-        autonomous: autonomous
-          ? {
-              agentPages: limits.autonomousAgentPages,
-              budgetMicros: limits.autonomousBudgetMicros,
-            }
-          : null,
-        container: sandbox !== null,
-        containerReason: availability.container.ok ? null : availability.container.reason,
-        site: siteOrigin(env),
-      }),
-      tools,
-      autonomy: chatAutonomy({
-        limits,
-        repository: { owner, name },
-        origin: siteOrigin(env),
-        tools,
-        atStart: autonomous ? "full" : "ask",
-        // Read for each call: switching to `ask` stops this turn at its next change.
-        mode: async () => (canWrite ? ((await getChat(key))?.autonomy ?? "ask") : "ask"),
-        agentPages: (branches) => openAgentPages(found.repository.id, branches),
-        drop: async (reason) => {
-          await setChatAutonomy(key, "ask", reason);
-          emit({ type: "autonomy", autonomy: "ask", reason });
-        },
-      }),
-      toolContext: {
-        api: actingApi(env, ctx, authed.principal, siteOrigin(env), deps.readers),
-        principal: authed.principal,
-        origin: siteOrigin(env),
-        repository: { owner, name },
-        chat: () => current,
-        refreshChat: async () => (current = (await getChat(key)) ?? current),
-        sandbox,
-        limits,
-        containerChanged: (running) => emit({ type: "container", running }),
-      },
-      limits,
-      history: history.map((row) => ({ role: row.role, content: row.content })),
-      pending: chat.status === "awaiting_approval" ? (chat.pendingAction ?? null) : null,
-      spentMicros: chat.costMicros,
-      append: async (messages) => {
-        seq = await appendMessages(chat.id, seq, messages);
-      },
-      bill: async (usage) => {
-        const costMicros = await recordWorkflowAiUsage({
-          organizationId,
-          workflowId: chatUsageSource(found.repository.id),
-          runId: chat.id,
-          model: options.model,
-          usage,
-        });
-        await addChatUsage(chat.id, {
-          inputTokens: usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens,
-          outputTokens: usage.outputTokens,
-          costMicros,
-        });
-        return costMicros;
-      },
-      heartbeat: async () => {
-        const at = new Date();
-        if (!(await touchTurn(key, held, at))) return false;
-        held = at;
-        await touchAiSpendReservation(reservation).catch(() => undefined);
-        return true;
-      },
-      emit,
-      signal: stop.signal,
-    });
-    await finishTurn(key, held, { status: outcome.status, pendingAction: outcome.pending });
-    if (outcome.note) emit({ type: "error", message: outcome.note });
-    emit({ type: "done", status: outcome.status, costMicros: outcome.costMicros });
-  } catch (error) {
-    console.error(`[git] chat turn ${chat.id} failed: ${describeError(error)}`);
-    await finishTurn(key, held, { status: "idle", pendingAction: null }).catch(() => undefined);
-    emit({
-      type: "error",
-      message: "The chat failed to answer. What it said so far is kept; try again.",
-    });
-    emit({ type: "done", status: "idle", costMicros: 0 });
-  } finally {
-    await releaseAiSpendReservation(reservation).catch(() => undefined);
-    if (open) await writer.close().catch(() => undefined);
-  }
+  await runClaimedTurn({
+    env,
+    ctx,
+    principal: authed.principal,
+    found,
+    access,
+    availability,
+    organizationId,
+    key,
+    chat,
+    claimed,
+    history,
+    input,
+    options,
+    limits,
+    reservation,
+    model: (deps.model ?? (() => anthropicChatModel(limits.stepTimeoutMs)))(),
+    readers: deps.readers,
+    emit,
+    signal: stop.signal,
+  });
+  if (open) await writer.close().catch(() => undefined);
 };

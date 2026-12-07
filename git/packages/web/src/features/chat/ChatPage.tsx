@@ -159,6 +159,7 @@ function NewChat({ repo, availability }: { repo: RepoRef; availability: ChatAvai
     queryClient.setQueryData(queries.chats.get({ params: { ...repo, chatId: chat.id } }).queryKey, {
       ...chat,
       items: [],
+      watching: 0,
     });
     void invalidate("chats", "list");
     void startTurn(repo, chat.id, { ...options, message }, []);

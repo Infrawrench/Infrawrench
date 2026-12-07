@@ -10,6 +10,12 @@
  * dies leaves everything up to its last step, and the next turn carries on
  * from there (`repairTail`).
  *
+ * A turn can also start with no person: the forge reports what happened to
+ * the branch pages the chat watches (`events.ts`), and the model goes on
+ * from that. The report is a block of the opening message that code wrote,
+ * marked as the forge's. Events that were waiting when the person's own turn
+ * starts go with it the same way, after what the person said.
+ *
  * **A prompt and an answer are never logged.** They hold a repository's code.
  * What is kept of a failed model call is its class and status
  * (`describeModelError`).
@@ -18,13 +24,15 @@ import Anthropic from "@anthropic-ai/sdk";
 import { anthropicClient } from "@infrawrench/server-core/anthropic-client";
 import { type TokenUsage, computeCostMicros } from "@infrawrench/server-core/billing/ai-pricing";
 import type {
+  GitChatMessageEvents,
   GitChatPendingAction,
   GitChatStatus,
   GitChatToolCall,
 } from "@infrawrench/server-core/db/schema";
-import type { ChatEffort, ChatTurnEvent } from "@infrawrench/git-contract";
+import type { ChatEffort, ChatEvent, ChatTurnEvent } from "@infrawrench/git-contract";
 import { describeModelError } from "../review/model";
 import type { Autonomy } from "./autonomy";
+import { forgeEventsText } from "./events";
 import type { ChatLimits } from "./policy";
 import {
   APPROVAL_INPUT_CHARS,
@@ -63,13 +71,17 @@ export const NOT_RUN = "Not run: the person declined an earlier call in the same
 export type TurnInput =
   | { readonly kind: "message"; readonly text: string }
   | { readonly kind: "approve"; readonly toolUseId: string }
-  | { readonly kind: "decline"; readonly toolUseId: string; readonly reason: string | null };
+  | { readonly kind: "decline"; readonly toolUseId: string; readonly reason: string | null }
+  /** Nobody spoke: the forge reports what happened to the pages the chat watches. */
+  | { readonly kind: "event"; readonly events: readonly ChatEvent[] };
 
 export interface StoredMessage {
   readonly role: "user" | "assistant";
   readonly content: unknown[];
   /** The ids of this message's tool results whose calls ran with nobody asked. */
   readonly autoRan?: readonly string[];
+  /** Set on the message that tells the model the forge's events. */
+  readonly forgeEvents?: GitChatMessageEvents;
 }
 
 export interface TurnDeps {
@@ -90,6 +102,11 @@ export interface TurnDeps {
   readonly history: readonly StoredMessage[];
   /** What the chat waits on, when it waits on the person. */
   readonly pending: GitChatPendingAction | null;
+  /**
+   * What the forge has queued for the chat, which goes with a turn the
+   * person starts. A turn the forge starts carries its own (`TurnInput`).
+   */
+  readonly events?: readonly ChatEvent[];
   /** What the chat has cost before this turn. */
   readonly spentMicros: number;
   /** Writes messages after the ones already stored. */
@@ -252,15 +269,20 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
     return { results: done };
   };
 
-  // ---- What the person said ------------------------------------------------
+  // ---- What the person said, or the forge reports ----------------------------
   let opening: Anthropic.ContentBlockParam[];
   const pending = deps.pending;
   // What ran by itself before the call the chat waited on, and what does after it.
   const openingAuto = [...(pending?.auto ?? [])];
-  if (pending && input.kind !== "message" && input.toolUseId !== pending.toolUseId) {
+  const events = input.kind === "event" ? input.events : (deps.events ?? []);
+  if (input.kind === "event") {
+    // The person's answer comes first: what is queued goes with it.
+    if (pending) return outcome("awaiting_approval", pending);
+    if (events.length === 0) return outcome("idle");
+    opening = repairTail(deps.history);
+  } else if (pending && input.kind !== "message" && input.toolUseId !== pending.toolUseId) {
     return outcome("awaiting_approval", pending, "That is not the call waiting for an answer.");
-  }
-  if (pending && input.kind === "approve" && input.toolUseId === pending.toolUseId) {
+  } else if (pending && input.kind === "approve") {
     const tool = byName.get(pending.name);
     const done = [...((pending.done ?? []) as ToolResult[])];
     if (tool) {
@@ -302,7 +324,16 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
   } else {
     return outcome("idle", null, "There is nothing waiting for an answer.");
   }
-  await push(results(opening, openingAuto));
+  if (events.length === 0) {
+    await push(results(opening, openingAuto));
+  } else {
+    // Last in the message: a tool's results have to come first, and the person's words do.
+    await push({
+      ...results([...opening, { type: "text", text: forgeEventsText(events) }], openingAuto),
+      forgeEvents: { woke: input.kind === "event", block: opening.length, events },
+    });
+    deps.emit({ type: "events", events });
+  }
 
   // ---- The model and its tools ----------------------------------------------
   const tools = modelTools(deps.tools, deps.autonomy?.atStart === "full");

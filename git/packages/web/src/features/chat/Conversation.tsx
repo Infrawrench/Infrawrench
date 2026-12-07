@@ -9,14 +9,17 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   CHAT_AUTONOMOUS_AGENT_PAGES,
   CHAT_AUTONOMOUS_BUDGET_MICROS,
+  branchPagePath,
+  chatEventSummary,
   type Chat,
   type ChatAutonomy,
   type ChatAvailability,
+  type ChatEvent,
   type ChatSummary,
 } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
 import { invalidate, queries, queryClient } from "../../api/queries";
-import { useGo } from "../../components/AppLink";
+import { AppLink, useGo } from "../../components/AppLink";
 import { Badge } from "../../components/Badge";
 import { Button } from "../../components/Button";
 import { ConfirmDialog, Segmented } from "../../components/controls";
@@ -24,6 +27,7 @@ import { Input } from "../../components/forms";
 import { Icon, type IconName, Spinner } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { Menu } from "../../components/Menu";
+import { RelativeTime } from "../../components/people";
 import { InlineError, QueryView } from "../../components/states";
 import { useRepository } from "../../layout/RepoLayout";
 import { paths, type RepoRef } from "../../lib/paths";
@@ -31,6 +35,7 @@ import { usePageTitle } from "../../lib/title";
 import { Composer, FILL_PAGE } from "./Composer";
 import {
   commandOf,
+  followedItems,
   formatCost,
   formatElapsed,
   lastLines,
@@ -39,8 +44,9 @@ import {
   terminalText,
   type ToolView,
   type ViewItem,
+  wokenByForge,
 } from "./items";
-import { chatRequest, forgetTurn, startTurn, stopTurn, useLiveTurn } from "./live";
+import { chatRequest, followEvery, forgetTurn, startTurn, stopTurn, useLiveTurn } from "./live";
 import { useChatChoice } from "./ModelPicker";
 
 export function Conversation({
@@ -55,9 +61,8 @@ export function Conversation({
   const live = useLiveTurn(chatId);
   const chat = useQuery({
     ...queries.chats.get(chatRequest(repo, chatId)),
-    // Answering in another window: look again until it is done.
-    refetchInterval: (query) =>
-      query.state.data?.status === "running" && !live.running ? 3000 : false,
+    // A turn this page did not send (the forge's, or another window's) is followed by reading again.
+    refetchInterval: (query) => followEvery(query.state.data, live.running),
   });
   return (
     <QueryView query={chat} shape="text">
@@ -76,8 +81,10 @@ function ChatView({
   availability: ChatAvailability;
 }) {
   const live = useLiveTurn(chat.id);
-  const items: ReadonlyArray<ViewItem> = live.items ?? chat.items;
   const elsewhere = chat.status === "running" && !live.running;
+  const items: ReadonlyArray<ViewItem> =
+    live.items ?? (elsewhere ? followedItems(chat.items) : chat.items);
+  const woken = elsewhere && wokenByForge(items);
   const pending = live.running || elsewhere ? null : pendingApproval(items);
   const container = live.container ?? chat.container;
   const costMicros = live.costMicros ?? chat.costMicros;
@@ -142,7 +149,7 @@ function ChatView({
         {elsewhere ? (
           <p role="status" className="flex items-center gap-2 text-xs text-on-surface-muted">
             <Spinner size={12} />
-            Answering in another window
+            {woken ? "Answering forge events" : "Answering in another window"}
           </p>
         ) : null}
         {live.error === null ? null : (
@@ -442,7 +449,67 @@ function ItemView({ item, repo }: { item: ViewItem; repo: RepoRef }) {
       return <Markdown source={item.text} references={repo} className="text-sm" />;
     case "tool":
       return <ToolRow tool={item} />;
+    case "events":
+      return <ForgeEvents events={item.events} />;
   }
+}
+
+const EVENT_ICON: Record<ChatEvent["kind"], IconName> = {
+  version_pushed: "upload",
+  checks_finished: "listChecks",
+  review_done: "eye",
+  ready_for_review: "circleDot",
+  merged: "gitMerge",
+  closed: "circleSlash",
+};
+
+/** The colour of an event's mark: how its checks went, a merge, or nothing to say. */
+const eventTone = (event: ChatEvent): string => {
+  if (event.kind === "checks_finished")
+    return event.passed === true ? "text-success" : "text-danger";
+  if (event.kind === "review_done" && (event.mustFix ?? 0) > 0) return "text-danger";
+  if (event.kind === "merged") return "text-success";
+  return "text-on-surface-muted";
+};
+
+/**
+ * What the forge told the chat about the pages it watches: a quiet row of
+ * the conversation, never drawn as the person speaking. Each line is a page
+ * and what happened to it.
+ */
+function ForgeEvents({ events }: { events: ReadonlyArray<ChatEvent> }) {
+  return (
+    <div className="rounded-lg border border-dashed border-border px-2.5 py-1.5 text-xs text-on-surface-muted">
+      <p className="flex items-center gap-1.5 text-[11px] font-medium">
+        <Icon name="zap" size={11} />
+        Forge events
+      </p>
+      <ul className="mt-1 space-y-0.5">
+        {events.map((event, index) => {
+          const [owner = "", name = ""] = event.page.repository.split("/");
+          return (
+            <li key={`${event.kind}-${event.page.key}-${index}`} className="flex min-w-0 gap-1.5">
+              <Icon
+                name={EVENT_ICON[event.kind]}
+                size={12}
+                className={`mt-0.5 shrink-0 ${eventTone(event)}`}
+              />
+              <span className="min-w-0 flex-1">
+                <AppLink
+                  href={branchPagePath(owner, name, event.page.key)}
+                  className="font-medium text-on-surface-secondary hover:underline"
+                >
+                  #{event.page.number} {event.page.title}
+                </AppLink>{" "}
+                {chatEventSummary(event)}
+              </span>
+              <RelativeTime iso={event.at} className="shrink-0 tabular-nums" />
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
 }
 
 /**

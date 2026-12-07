@@ -102,16 +102,40 @@ While a command runs, its row in the chat shows how long it has been running and
 
 The chat shows when its container runs, with **Stop** beside it. Removing a chat stops its container.
 
+## When a page changes
+
+A chat keeps an eye on the branch pages it opened and the ones it handed to an agent. When something happens to one of them, the chat is told and answers by itself, without you sending a message, so a chat that started three agents is called back as each of them gets somewhere.
+
+| What happened                  | The chat is told                                         |
+| ------------------------------ | -------------------------------------------------------- |
+| A push to the page's branch    | The new version's number                                 |
+| The checks on its head settled | Whether they passed, and how many failed                 |
+| A review of it finished        | How many must-fix, should-fix and note findings are open |
+| It was marked ready for review | That it left draft                                       |
+| It was merged, or closed       | Which of the two                                         |
+
+The chat waits about thirty seconds after the first of these, so a push, its checks and its review arrive together as one turn. In the conversation they show as a **Forge events** row, each line a page and what happened to it, apart from what you said. Claude is told what happened and to which page, never what the page or the repository says, and reads the page with its tools before it does anything about it.
+
+<insert [A chat with a Forge events row between two of Claude's answers: two lines, each with a small icon, a link reading #12 Peer with the shared services VPC, and what happened (version 5 was pushed, its checks passed), with the time on the right] here>
+
+A turn started this way is yours in every respect: it acts as you, with what you can do on the site now, and is billed where a message of yours would be, with the model and effort of your last message. Anything that changes the forge follows the chat's mode: it [waits for your approval](#approving-what-changes-the-forge) in **Ask first**, or runs within [autonomous mode](#autonomous-mode)'s bounds in **Autonomous**. While a chat is waiting for you to approve or decline a call, what happens to its pages is kept and told with your answer.
+
+Keep the chat open and it shows the turn as it goes, a step at a time. Close it and the answer is there when you come back.
+
+A chat stops answering by itself when it can no longer run a turn: you lost access to the repository, your namespace is no longer connected to an organisation, or the chat reached its spend or its length. What happened in the meantime is told with your next message.
+
 ## Limits
 
-| Limit                        | Value                |
-| ---------------------------- | -------------------- |
-| Messages per person, per day | 200                  |
-| Spend per message            | $3                   |
-| Spend per chat               | $25                  |
-| Model steps per message      | 40                   |
-| Spend per autonomous chat    | $10, then it asks    |
-| Chats kept per repository    | 50 (the oldest goes) |
+| Limit                                         | Value                |
+| --------------------------------------------- | -------------------- |
+| Messages per person, per day                  | 200                  |
+| Turns started by page changes, per person/day | 300                  |
+| Spend per message                             | $3                   |
+| Spend per chat                                | $25                  |
+| Spend per autonomous chat                     | $10, then it asks    |
+| Model steps per message                       | 40                   |
+| Longest turn started by a page change         | 10 minutes           |
+| Chats kept per repository                     | 50 (the oldest goes) |
 
 When one is reached the chat says which, and you can go on in a new chat.
 
@@ -120,4 +144,4 @@ When one is reached the chat says which, and you can go on in a new chat.
 1. Ask about the code and discuss the change.
 2. When you agree, ask Claude to open a branch page. It writes the ask for whoever does the work: the goal, what you decided and why, the files involved and how to check it.
 3. Tell it which T3 Code environment and model to use, or let it list them for you. Approve the call.
-4. The page opens as a draft and the thread starts on that machine. Follow it from the page, or ask Claude in the chat how it is going.
+4. The page opens as a draft and the thread starts on that machine. Follow it from the page, or leave the chat open: it is told [when the page changes](#when-a-page-changes) and reports back.

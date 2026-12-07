@@ -21,6 +21,7 @@ import {
   renameChat,
   setChatAutonomy,
 } from "../../chat/store";
+import { watchedOpenPages } from "../../chat/events";
 import { chatSummary, chatView } from "../../chat/views";
 import { type RepoCx, repoOp } from "../context";
 
@@ -79,7 +80,12 @@ export const ChatsHandlers = HttpApiBuilder.group(GitApi, "chats", (handlers) =>
       repoOp(async (cx, { params }) => {
         const row = await getChat(keyOf(cx, params.chatId));
         if (!row) throw notFound("No such chat");
-        return chatView(row, live(cx, row), await loadMessages(row.id));
+        return chatView(
+          row,
+          live(cx, row),
+          await loadMessages(row.id),
+          await watchedOpenPages(row.id),
+        );
       }),
     )
     .handle(

@@ -327,7 +327,9 @@ describe.skipIf(!configured || !hasBackend)("push mirrors, against a real Postgr
       expect(firstWait).toBeGreaterThan(30_000);
       // Not due yet, so the sweep leaves it; a push tries at once all the same.
       expect(await mirrorsDue()).not.toContain(mirrorId);
-      expect((await sweepJobs(world.env, { reconcile: false })).sent).toBe(0);
+      expect(
+        (await sweepJobs(world.env, { reconcile: false }, { waitUntil: () => undefined })).sent,
+      ).toBe(0);
       expect(await runMirrorJob(world.env, mirrorId, deps())).toEqual({});
       row = await rowOf(mirrorId);
       expect(row.attempts).toBe(2);

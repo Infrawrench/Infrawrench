@@ -229,7 +229,7 @@ export default {
       const { sweepStatic } = await import("./static-checks/queue");
       await withDb(env, ctx, async () => {
         await sweepInstructions(env);
-        await sweepJobs(env, { reconcile: false });
+        await sweepJobs(env, { reconcile: false }, ctx);
         await sweepStatic(env);
       });
       return;
@@ -242,7 +242,7 @@ export default {
       await pruneVersions(env);
       await sweepReviewRuns(env);
       await pruneStaleTraces();
-      await (await import("./jobs/sweep")).sweepJobs(env, { reconcile: true });
+      await (await import("./jobs/sweep")).sweepJobs(env, { reconcile: true }, ctx);
     });
   },
 

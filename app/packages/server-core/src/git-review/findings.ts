@@ -34,6 +34,7 @@
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 
 import { db } from "../db/client.js";
+import { queueReviewDoneQuietly } from "../git/chat-events.js";
 import {
   type GitDiffSide,
   type GitFindingEvidence,
@@ -495,5 +496,16 @@ export const recordFindings = async (
     written.push(await upsertFinding(target, await prepareFinding(reviewerKind, input)));
   }
   await sendMustFixToAgent(target, written);
+  // The chats that watch the page hear of a new must-fix. Findings of a run
+  // are told when the run ends, by whoever ends it, as one event.
+  if (
+    target.runId === null &&
+    written.some(
+      ({ row, outcome }) =>
+        row.severity === "must_fix" && (outcome === "raised" || outcome === "reopened"),
+    )
+  ) {
+    await queueReviewDoneQuietly(target.pullRequestId);
+  }
   return written;
 };

@@ -25,6 +25,7 @@ import type { CiEvent } from "@infrawrench/client-core";
 import { orgAppUrl } from "../app-url.js";
 import { db } from "../db/client.js";
 import { ciRuns, gitCommitStatuses } from "../db/schema.js";
+import { queueChecksFinishedQuietly } from "../git/chat-events.js";
 import { sendFailedChecksToAgentsQuietly } from "../git/ci-failures-to-agent.js";
 import { markReadyWhereChecksPassQuietly } from "../git/ready-when-checks-pass.js";
 import { checkName, type CheckUpdate } from "./checks.js";
@@ -77,7 +78,8 @@ export type GitStatusWriter = (status: GitCommitStatus) => Promise<void>;
  * the drafts that asked to be (`git/ready-when-checks-pass.ts`).
  * A finished check can be the last one of a head that failed, so it then
  * queues the failures for the agent of the head's page
- * (`git/ci-failures-to-agent.ts`).
+ * (`git/ci-failures-to-agent.ts`), and tells the chats that watch the page
+ * how its checks went (`git/chat-events.ts`).
  */
 export const writeGitCommitStatus: GitStatusWriter = async (status) => {
   const { repositoryId, sha, context, state, description, targetUrl } = status;
@@ -107,6 +109,9 @@ export const writeGitCommitStatus: GitStatusWriter = async (status) => {
   // The last check of a failing head to settle hands the failures to the
   // page's agent (`git/ci-failures-to-agent.ts`); the forge's sweep delivers it.
   if (state !== "pending") await sendFailedChecksToAgentsQuietly(repositoryId, sha);
+  // And, once they have all settled, is what a chat watching the page waits to
+  // hear (`git/chat-events.ts`); the forge's sweep starts the chat's turn.
+  if (state !== "pending") await queueChecksFinishedQuietly(repositoryId, sha);
 };
 
 let writer: GitStatusWriter = writeGitCommitStatus;

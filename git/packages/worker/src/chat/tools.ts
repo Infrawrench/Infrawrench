@@ -13,6 +13,10 @@
  * - **The container** (`sandbox.ts`) is offered only where the person may
  *   have one.
  *
+ * A page the chat opens (`start_work`) or hands to an agent
+ * (`set_branch_agent`) is one it watches from then on (`events.ts`): the
+ * forge tells the chat what happens to it.
+ *
  * A tool that changes something on the forge (`acts`) is not run when the
  * model asks: the turn stops, the person sees what it wants to do and
  * approves or declines it, and only then does it run, with the input the
@@ -30,6 +34,7 @@ import type { Principal } from "../auth/principal";
 import { describeError } from "../http/log";
 import { type ApiCall, ToolFailure, expectOk } from "../mcp/api";
 import { TOOLS, type ToolDefinition } from "../mcp/tools";
+import { watchPage } from "./events";
 import type { ChatLimits } from "./policy";
 import { type Sandbox, SandboxRefusal, workspacePath } from "./sandbox";
 import type { ChatRow } from "./store";
@@ -514,6 +519,15 @@ const fromMcp = (tool: ToolDefinition): ChatTool => ({
       principal: cx.principal,
       origin: cx.origin,
       clientName: "Infrawrench chat",
+      // A page the chat opened or handed to an agent: it hears what happens to it.
+      watch: async (pullRequestId) => {
+        try {
+          await watchPage(cx.chat().id, pullRequestId);
+        } catch (error) {
+          // The call itself worked: the chat is only not told about this page.
+          console.error(`[git] a chat could not watch a page: ${describeError(error)}`);
+        }
+      },
     });
     return json(result);
   },

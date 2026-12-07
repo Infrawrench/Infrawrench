@@ -24,6 +24,7 @@
  * and `applyState` each record a page's end once.
  */
 import { applyState, closeIssuesClosedBy } from "../api/thread-edits";
+import { tellChats } from "../chat/events";
 import { locatorOf } from "../api/context";
 import { mayProposeTo } from "../api/repos";
 import { db } from "../db/client";
@@ -76,6 +77,8 @@ const recordMerged = async (
   ) {
     return false;
   }
+  // The chats that watch the page hear it landed (`chat/events.ts`).
+  await tellChats(cx.env, { pullRequestId: pull.issueId, kind: "merged", once: "once" });
   await addTimelineEvent(db, {
     issueId: thread.id,
     repositoryId: thread.repositoryId,
@@ -231,5 +234,7 @@ export const settleDeletedHead = async (
     }
   }
   await noteDeleted(stepOf(cx, 0));
-  await applyState(thread, "closed", { userId: cx.userId, at: stepOf(cx, 1) });
+  if (await applyState(thread, "closed", { userId: cx.userId, at: stepOf(cx, 1) })) {
+    await tellChats(cx.env, { pullRequestId: pull.issueId, kind: "closed" });
+  }
 };

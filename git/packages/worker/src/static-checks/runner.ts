@@ -23,6 +23,7 @@
  */
 import { staticReviewerName } from "@infrawrench/git-contract";
 import { markUnreportedFixed, recordFindings } from "@infrawrench/server-core/git-review/findings";
+import { wakeWatchers } from "../chat/events";
 import { locatorOf } from "../api/context";
 import { mayProposeTo } from "../api/repos";
 import { getPullRequestByIssueId } from "../db/pulls";
@@ -184,5 +185,7 @@ export const runStaticRun = async (runId: string, deps: StaticDeps): Promise<Sta
     throw error;
   }
   await finishStaticRun(runId, ended, new Date(now()));
+  // A must-fix a check wrote was queued for the chats that watch the page (`recordFindings`).
+  if (run.pullRequestId !== null) await wakeWatchers(deps.env, [run.pullRequestId]);
   return ended.status;
 };

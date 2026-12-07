@@ -45,6 +45,8 @@ import type { Env, GitEvent, GitPushEvent } from "../env";
 import { type RepoReader, RepoReaderError } from "../repo/reader";
 import { type RepoReaderFactory, repoReaderFor } from "../repo/select";
 import { announcePullRequest, announcePush } from "./ci";
+import { tellChats, tellChecksFinished, wakeWatchers } from "../chat/events";
+import { latestVersionOf } from "../db/review";
 import { watchFailedChecks } from "../review/ci-failures";
 import { watchBaseConflicts, watchConflicts } from "../review/conflicts";
 import { queueReviewForVersion } from "./reviews";
@@ -296,9 +298,26 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
   // before on another branch) marks ready the drafts that asked to be. The
   // statuses are the base repository's, which a fork's page is in.
   for (const repositoryId of new Set(heads.map(({ pull }) => pull.repositoryId))) {
-    await markReadyWhereChecksPassQuietly(repositoryId, update.newOid);
+    const ready = await markReadyWhereChecksPassQuietly(repositoryId, update.newOid);
     // Or whose checks have already failed: the page's agent is told (`review/ci-failures.ts`).
     await watchFailedChecks(cx.env, repositoryId, update.newOid);
+    // And the chats that watch the page hear how they went (`chat/events.ts`).
+    await tellChecksFinished(cx.env, repositoryId, update.newOid);
+    await wakeWatchers(cx.env, ready);
+  }
+  // The chats that watch the page hear of its new version. Told by the
+  // version's own number, so a push delivered twice is told once.
+  const version = heads.length === 0 ? null : await latestVersionOf(repository.id, branch);
+  if (version && version.tipOid === update.newOid) {
+    for (const { pull } of heads) {
+      await tellChats(cx.env, {
+        pullRequestId: pull.issueId,
+        kind: "version_pushed",
+        detail: { version: version.number },
+        once: `${version.lineage}.${version.number}`,
+        at: version.createdAt,
+      });
+    }
   }
   // The review agents read the new version, where the repository has them on.
   for (const found of opened ? [opened] : heads) {

@@ -12,6 +12,12 @@
  * all, so a turn can be replayed whole; they hold the repository's code the
  * model read, which is why they are as private as the chat.
  *
+ * A chat that opens a branch page, or hands one to an agent, is linked to it
+ * (`git_chat_pages`), and what then happens to the page (a version pushed,
+ * its checks finished, a review done, marked ready, merged, closed) is
+ * queued for the chat (`git_chat_events`, `git/chat-events.ts`) and starts a
+ * turn of it by itself: the worker's `chat/wake.ts`.
+ *
  * Lives in its own module and is re-exported from `schema.ts`, the
  * satellite-schema convention.
  */
@@ -24,10 +30,11 @@ import {
   primaryKey,
   text,
   timestamp,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 import { users } from "./core-schema.js";
-import { gitRepositories } from "./git-schema.js";
+import { gitPullRequests, gitRepositories } from "./git-schema.js";
 
 /** `idle` between turns, `running` while a turn holds the lease, `awaiting_approval` while a tool waits for the person. */
 export type GitChatStatus = "idle" | "running" | "awaiting_approval";
@@ -85,6 +92,15 @@ export const gitChats = pgTable(
      * person sets the mode again.
      */
     autonomyNote: text("autonomy_note"),
+    /**
+     * When the chat is owed a turn the forge starts by itself, for the events
+     * queued for it (`git_chat_events`). Null when it is owed none: nothing
+     * is queued, or what is queued waits for the person's next turn.
+     */
+    wakeAt: timestamp("wake_at"),
+    /** The model and effort of the person's last turn, which a turn the forge starts answers with. */
+    model: text("model"),
+    effort: text("effort"),
     /** The commit the chat's container was filled from, while it has one. */
     sandboxCommit: text("sandbox_commit"),
     sandboxStartedAt: timestamp("sandbox_started_at"),
@@ -104,8 +120,55 @@ export const gitChats = pgTable(
       t.updatedAt,
     ),
     sandboxIdx: index("git_chats_sandbox_idx").on(t.userId, t.sandboxStartedAt),
+    // The sweep: the chats owed a turn.
+    wakeIdx: index("git_chats_wake_idx").on(t.wakeAt),
   }),
 );
+
+/**
+ * What the forge reported to the chat with a message, as the page draws it:
+ * the events themselves, which of the message's content blocks says them to
+ * the model, and whether they started the turn (`woke`) or went with one the
+ * person started.
+ */
+export interface GitChatMessageEvents {
+  readonly woke: boolean;
+  /** The index, in `content`, of the text block made from `events`. */
+  readonly block: number;
+  readonly events: readonly GitChatReportedEvent[];
+}
+
+/** What happened to a page. */
+export type GitChatEventKind =
+  "version_pushed" | "checks_finished" | "review_done" | "ready_for_review" | "merged" | "closed";
+
+/** What an event says beyond its kind. Numbers and flags only: nothing a person wrote. */
+export interface GitChatEventDetail {
+  /** `version_pushed`: the version's number. */
+  readonly version?: number;
+  /** `checks_finished`: whether every check passed, and how many failed or did not finish. */
+  readonly passed?: boolean;
+  readonly failed?: number;
+  readonly errored?: number;
+  /** `review_done`: the page's open findings. */
+  readonly mustFix?: number;
+  readonly shouldFix?: number;
+  readonly notes?: number;
+}
+
+/** An event as a message keeps it: with the page as it was named when the chat was told. */
+export interface GitChatReportedEvent extends GitChatEventDetail {
+  readonly kind: GitChatEventKind;
+  readonly at: string;
+  readonly page: {
+    /** `owner/name`. */
+    readonly repository: string;
+    readonly key: string;
+    readonly number: number;
+    /** For the person only: the model is never shown a title. */
+    readonly title: string;
+  };
+}
 
 export const gitChatMessages = pgTable(
   "git_chat_messages",
@@ -124,9 +187,65 @@ export const gitChatMessages = pgTable(
      * the content is what the model is sent.
      */
     autoRan: jsonb("auto_ran").$type<string[]>(),
+    /** Set on a message that carries the forge's events to the model. */
+    forgeEvents: jsonb("forge_events").$type<GitChatMessageEvents>(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => ({
     pk: primaryKey({ columns: [t.chatId, t.seq] }),
+  }),
+);
+
+/**
+ * The branch pages a chat watches: the ones it opened (`start_work`) or
+ * handed to an agent (`set_branch_agent`). What happens to a page here is
+ * queued for the chat.
+ */
+export const gitChatPages = pgTable(
+  "git_chat_pages",
+  {
+    chatId: text("chat_id")
+      .notNull()
+      .references(() => gitChats.id, { onDelete: "cascade" }),
+    pullRequestId: text("pull_request_id")
+      .notNull()
+      .references(() => gitPullRequests.issueId, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.chatId, t.pullRequestId] }),
+    // An event on a page: the chats that watch it.
+    pullRequestIdx: index("git_chat_pages_pull_request_idx").on(t.pullRequestId),
+  }),
+);
+
+/**
+ * Something that happened to a page a chat watches, waiting to be told to
+ * the chat (`delivered_at` null) or told (`git/chat-events.ts`). A row is
+ * kept after it is told: `dedupe_key` is what stops a second delivery of
+ * the same push, status or run from telling the chat twice.
+ */
+export const gitChatEvents = pgTable(
+  "git_chat_events",
+  {
+    id: text("id").primaryKey(),
+    chatId: text("chat_id")
+      .notNull()
+      .references(() => gitChats.id, { onDelete: "cascade" }),
+    pullRequestId: text("pull_request_id")
+      .notNull()
+      .references(() => gitPullRequests.issueId, { onDelete: "cascade" }),
+    kind: text("kind").$type<GitChatEventKind>().notNull(),
+    detail: jsonb("detail").$type<GitChatEventDetail>().notNull().default({}),
+    /** What happened, once: the page, the kind and what tells two of a kind apart. */
+    dedupeKey: text("dedupe_key").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    /** When a turn of the chat was told it. */
+    deliveredAt: timestamp("delivered_at"),
+  },
+  (t) => ({
+    onceIdx: uniqueIndex("git_chat_events_once_idx").on(t.chatId, t.dedupeKey),
+    // A turn: what waits for this chat.
+    waitingIdx: index("git_chat_events_waiting_idx").on(t.chatId, t.deliveredAt),
   }),
 );

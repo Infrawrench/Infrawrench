@@ -112,9 +112,38 @@ export function applyEvent(items: ReadonlyArray<ViewItem>, event: ChatTurnEvent)
       };
       return updateTool(items, event.id, () => waiting) ?? [...items, waiting];
     }
+    case "events":
+      // What waited for the chat goes with the turn the person sent.
+      return [...items, { kind: "events", events: [...event.events], woke: false }];
     default:
       return [...items];
   }
+}
+
+/**
+ * The conversation of a chat whose turn runs where this page cannot hear it
+ * (the forge started it, or another window sent it), as the chat was last
+ * read: the calls at its end that have no answer yet are the ones running,
+ * not ones "not run yet".
+ */
+export function followedItems(items: ReadonlyArray<ViewItem>): ViewItem[] {
+  const next = [...items];
+  for (let index = next.length - 1; index >= 0; index--) {
+    const item = next[index]!;
+    if (!isTool(item) || item.state !== "queued") break;
+    next[index] = { ...item, state: "running" };
+  }
+  return next;
+}
+
+/** Whether the turn being answered is one the forge started, for what happened to a page. */
+export function wokenByForge(items: ReadonlyArray<ViewItem>): boolean {
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = items[index]!;
+    if (item.kind === "events") return item.woke;
+    if (item.kind === "user") return false;
+  }
+  return false;
 }
 
 /**

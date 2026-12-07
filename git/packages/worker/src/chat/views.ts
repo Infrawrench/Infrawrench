@@ -2,10 +2,15 @@
  * A chat as the person sees it: the stored conversation turned into
  * `ChatItem`s. The model's thinking stays out, and a tool call is shown by
  * what it was asked and the first lines of what it answered, never the whole
- * answer (a file it read, a command's output).
+ * answer (a file it read, a command's output). What the forge told the chat
+ * about its pages is a row of its own (`events`), never the person speaking:
+ * the text the model read is left out and the events it was made from shown.
  */
 import type { Chat, ChatItem, ChatSummary } from "@infrawrench/git-contract";
-import type { GitChatPendingAction } from "@infrawrench/server-core/db/schema";
+import type {
+  GitChatMessageEvents,
+  GitChatPendingAction,
+} from "@infrawrench/server-core/db/schema";
 import { DECLINED, NOT_RUN } from "./agent";
 import type { ChatRow } from "./store";
 import { APPROVAL_INPUT_CHARS, chatTools, describeInput } from "./tools";
@@ -39,6 +44,16 @@ const summaryFor = (name: string, state: string, text: string): string => {
 
 type Block = { readonly type?: unknown } & Record<string, unknown>;
 
+/** A stored message, as much of it as the page is made from. */
+export interface ViewedMessage {
+  readonly role: string;
+  readonly content: unknown[];
+  /** The ids of this message's tool results whose calls ran with nobody asked. */
+  readonly autoRan?: readonly string[] | null;
+  /** Set on the message that told the chat what happened to its pages. */
+  readonly forgeEvents?: GitChatMessageEvents | null;
+}
+
 /**
  * `pending` is the chat's stored call and what ran before it; `waiting` says
  * the chat waits on the person for it (it is `awaiting_approval`). Only that
@@ -47,11 +62,7 @@ type Block = { readonly type?: unknown } & Record<string, unknown>;
  * about. Every other call without a result is `queued`.
  */
 export const chatItems = (
-  messages: ReadonlyArray<{
-    readonly role: string;
-    readonly content: unknown[];
-    readonly autoRan?: readonly string[] | null;
-  }>,
+  messages: readonly ViewedMessage[],
   pending: GitChatPendingAction | null,
   waiting: boolean = pending !== null,
 ): ChatItem[] => {
@@ -61,9 +72,16 @@ export const chatItems = (
   const auto = new Set<string>(pending?.auto ?? []);
   for (const message of messages) for (const id of message.autoRan ?? []) auto.add(id);
   for (const message of messages) {
-    for (const raw of message.content) {
+    for (const [index, raw] of message.content.entries()) {
       const block = raw as Block;
-      if (block.type === "text") {
+      if (message.forgeEvents && index === message.forgeEvents.block) {
+        // The block code wrote for the model: shown as the events it says.
+        items.push({
+          kind: "events",
+          events: [...message.forgeEvents.events],
+          woke: message.forgeEvents.woke,
+        });
+      } else if (block.type === "text") {
         const text = String(block["text"] ?? "");
         if (text.trim() === "") continue;
         const last = items[items.length - 1];
@@ -137,18 +155,18 @@ export const chatSummary = (row: ChatRow, containerLive: boolean): ChatSummary =
   costMicros: row.costMicros,
   createdAt: row.createdAt.toISOString(),
   updatedAt: row.updatedAt.toISOString(),
+  wakeAt: row.wakeAt?.toISOString() ?? null,
 });
 
+/** `watching` is how many open pages the chat watches (`events.ts` `watchedOpenPages`). */
 export const chatView = (
   row: ChatRow,
   containerLive: boolean,
-  messages: ReadonlyArray<{
-    readonly role: string;
-    readonly content: unknown[];
-    readonly autoRan?: readonly string[] | null;
-  }>,
+  messages: readonly ViewedMessage[],
+  watching: number,
 ): Chat => ({
   ...chatSummary(row, containerLive),
+  watching,
   items: chatItems(messages, row.pendingAction ?? null, row.status === "awaiting_approval"),
 });
 

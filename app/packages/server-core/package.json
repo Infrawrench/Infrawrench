@@ -417,6 +417,7 @@
     "./git/agent-work": "./src/git/agent-work.ts",
     "./git/billing": "./src/git/billing.ts",
     "./git/branch-rules": "./src/git/branch-rules.ts",
+    "./git/chat-events": "./src/git/chat-events.ts",
     "./git/ci-failures-to-agent": "./src/git/ci-failures-to-agent.ts",
     "./git/secret-ci-lends": "./src/git/secret-ci-lends.ts",
     "./git/commit-emails": "./src/git/commit-emails.ts",

@@ -8,7 +8,9 @@
  * the first waits on the person (`pending`), the others are `queued` behind
  * it, and an answer that names any other call is refused. Another was in
  * `full` until it reached its budget: one call ran by itself, and the next
- * waits with the reason.
+ * waits with the reason. A fifth was woken by the forge: it opened a page,
+ * and heard of the page's push, its checks and its review in rows of their
+ * own.
  */
 import type {
   Chat,
@@ -36,12 +38,16 @@ interface ChatRecord {
   createdAt: string;
   updatedAt: string;
   items: ChatItem[];
+  /** When the forge starts the chat's next turn. Left out: none is owed. */
+  wakeAt?: string | null;
+  /** The open pages the chat watches. Left out: none. */
+  watching?: number;
 }
 
 const minutesAgo = (minutes: number): string =>
   new Date(Date.now() - minutes * 60_000).toISOString();
 
-let nextId = 5;
+let nextId = 6;
 export const newChatId = (): string => `chat_${String(nextId++).padStart(4, "0")}`;
 
 const MARA = "user_mara";
@@ -232,6 +238,103 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
 const chats: ChatRecord[] = [];
 let seeded = false;
 
+const PEERING = {
+  repository: "acme/infra",
+  key: "feature/vpc-peering",
+  number: 12,
+  title: "Peer with the shared services VPC",
+};
+
+seeds.push({
+  id: "chat_0005",
+  repo: { owner: "acme", repo: "infra" },
+  userId: MARA,
+  title: "Finish the peering branch",
+  ref: "main",
+  status: "idle",
+  container: false,
+  autonomy: "ask",
+  autonomyNote: null,
+  costMicros: 212_400,
+  createdAt: minutesAgo(95),
+  updatedAt: minutesAgo(4),
+  watching: 1,
+  items: [
+    {
+      kind: "user",
+      text: "Hand the peering branch to an agent and tell me when it is ready to merge.",
+    },
+    {
+      kind: "tool",
+      id: "toolu_seed_5a",
+      name: "set_branch_agent",
+      title: "Hand a branch to an agent",
+      input: '{"branch":"feature/vpc-peering","agent_name":"Peering agent"}',
+      state: "ok",
+      summary: "The branch's agent is Peering agent",
+      acts: true,
+      auto: false,
+      reason: null,
+    },
+    {
+      kind: "assistant",
+      text: "The branch has an agent now. I will look at the page again when something happens to it.",
+    },
+    {
+      kind: "events",
+      woke: true,
+      events: [
+        { kind: "version_pushed", at: minutesAgo(31), page: PEERING, version: 4 },
+        {
+          kind: "checks_finished",
+          at: minutesAgo(27),
+          page: PEERING,
+          passed: false,
+          failed: 1,
+          errored: 0,
+        },
+      ],
+    },
+    {
+      kind: "tool",
+      id: "toolu_seed_5b",
+      name: "get_branch",
+      title: "Read a branch page",
+      input: '{"branch":"feature/vpc-peering"}',
+      state: "ok",
+      summary: "Version 4, draft, 1 failing check: terraform validate",
+      acts: false,
+      auto: false,
+      reason: null,
+    },
+    {
+      kind: "assistant",
+      text: "Version 4 fails `terraform validate`: the new route names a route table that is not declared. The agent has been sent the failure and is on it.",
+    },
+    {
+      kind: "events",
+      woke: true,
+      events: [
+        { kind: "version_pushed", at: minutesAgo(9), page: PEERING, version: 5 },
+        { kind: "checks_finished", at: minutesAgo(6), page: PEERING, passed: true },
+        {
+          kind: "review_done",
+          at: minutesAgo(5),
+          page: PEERING,
+          mustFix: 0,
+          shouldFix: 1,
+          notes: 2,
+        },
+        { kind: "ready_for_review", at: minutesAgo(5), page: PEERING },
+      ],
+    },
+    {
+      kind: "assistant",
+      text: "Version 5 is green and ready for review. The review left one should-fix (the route key is repeated in two modules) and nothing that blocks a merge.",
+    },
+  ],
+});
+
 function all(): ChatRecord[] {
   if (!seeded) {
     seeded = true;
@@ -256,11 +359,13 @@ export const toChatSummary = (chat: ChatRecord): ChatSummary => ({
   costMicros: chat.costMicros,
   createdAt: chat.createdAt,
   updatedAt: chat.updatedAt,
+  wakeAt: chat.wakeAt ?? null,
 });
 
 export const toChat = (chat: ChatRecord): Chat => ({
   ...toChatSummary(chat),
   items: chat.items.map((item) => ({ ...item })),
+  watching: chat.watching ?? 0,
 });
 
 export function availabilityFor(repo: RepositoryRecord): ChatAvailability {

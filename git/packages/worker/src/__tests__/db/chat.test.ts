@@ -522,7 +522,10 @@ describe.skipIf(!configured)("chats, against a real Postgres", () => {
       { message: "And a third" },
       { ...CHAT_LIMITS, autonomousAgentPages: 2 },
     );
-    expect(third.events[0]).toMatchObject({ id: "t-cap-3", auto: true });
+    expect(third.events.find((event) => event.type === "tool")).toMatchObject({
+      id: "t-cap-3",
+      auto: true,
+    });
     expect(await pagesOf("chat/cap-3")).toHaveLength(1);
     expect(await chatOf(id)).toMatchObject({ autonomy: "full" });
   });

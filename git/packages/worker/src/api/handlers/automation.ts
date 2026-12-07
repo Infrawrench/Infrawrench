@@ -68,6 +68,7 @@ import {
   upsertCommitStatus,
 } from "../../db/policy";
 import { markReadyWhereChecksPassQuietly } from "@infrawrench/server-core/git/ready-when-checks-pass";
+import { tellChecksFinished, wakeWatchers } from "../../chat/events";
 import { watchFailedChecks } from "../../review/ci-failures";
 import { runsInOrganization } from "../../db/repositories";
 import { userByUsername } from "../../db/users";
@@ -132,10 +133,17 @@ export const StatusesHandlers = HttpApiBuilder.group(GitApi, "statuses", (handle
         });
         // A success (or a skip) can be the last check a draft that asked to be marked ready waited on.
         if (statusPasses(row.state)) {
-          await markReadyWhereChecksPassQuietly(cx.repo.repository.id, sha);
+          await wakeWatchers(
+            cx.env,
+            await markReadyWhereChecksPassQuietly(cx.repo.repository.id, sha),
+          );
         }
         // A finished check can be the last of a head that failed: its page's agent is told.
-        if (row.state !== "pending") await watchFailedChecks(cx.env, cx.repo.repository.id, sha);
+        if (row.state !== "pending") {
+          await watchFailedChecks(cx.env, cx.repo.repository.id, sha);
+          // And the last of a head a chat watches: it hears how they went.
+          await tellChecksFinished(cx.env, cx.repo.repository.id, sha);
+        }
         const [view] = await statusViews([row]);
         return view!;
       }),

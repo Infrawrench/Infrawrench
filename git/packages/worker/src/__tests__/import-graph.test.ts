@@ -85,6 +85,10 @@ const GATEWAY_ONLY = fileURLToPath(
  * and `git-ops`'s `commit-index.ts` binary codecs and snapshot materialiser)
  * added about 153 kB of the forge's own code (measured at 7 791 869), and the
  * bound moved to 7 900 000.
+ * Chats woken by what happens to their pages added three new modules of about
+ * 14 kB together by the metafile (`chat/events.ts`, `chat/wake.ts` and
+ * server-core's `git/chat-events.ts`) and the calls to them from the push
+ * consumer, the status, findings and branch handlers, staying within 7 900 000.
  */
 const MAX_BUNDLE_BYTES = 7_900_000;
 

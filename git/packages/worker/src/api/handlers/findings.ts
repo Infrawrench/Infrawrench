@@ -59,6 +59,7 @@ import {
   versionsForPull,
 } from "../../db/review";
 import { describeError } from "../../http/log";
+import { tellReviewDone, wakeWatchers } from "../../chat/events";
 import { isCiReviewer, isForgeReviewer, recordFindings } from "../../review/findings";
 import { maskOptional } from "../../review/masking";
 import { reviewAvailability } from "../../review/policy";
@@ -178,6 +179,8 @@ export const FindingsHandlers = HttpApiBuilder.group(GitApi, "findings", (handle
         if (payload.complete) {
           await markUnseenFixed(pull.issueId, payload.reviewerKind, version.number);
         }
+        // A new must-fix with no run to end was queued for the chats that watch the page.
+        if (payload.runId === undefined) await wakeWatchers(cx.env, [pull.issueId]);
         return {
           findings: await findingViews(
             cx,
@@ -349,6 +352,10 @@ export const FindingsHandlers = HttpApiBuilder.group(GitApi, "findings", (handle
             payload.costUsd === undefined ? undefined : Math.round(payload.costUsd * 1_000_000),
           error: payload.error === undefined ? undefined : maskOptional(payload.error),
         });
+        // An outside reviewer's run ended well: the chats that watch the page hear.
+        if (!ended && payload.status === "done") {
+          await tellReviewDone(cx.env, found.pull.issueId, run.id);
+        }
         return reviewRunView(updated ?? run);
       }),
     ),

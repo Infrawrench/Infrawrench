@@ -54,6 +54,15 @@ export interface ChatLimits {
   readonly autonomousAgentPages: number;
   /** Turns one person may start in a day, across every repository. */
   readonly turnsPerDay: number;
+  /**
+   * Turns the forge may start in a day in one person's chats, for what
+   * happened to the pages they watch (`wake.ts`). Counted apart from the
+   * person's own, so their agents never use up their messages. Past it a
+   * chat waits an hour and tries again.
+   */
+  readonly wakesPerDay: number;
+  /** How long a turn the forge started may run: it runs in a queue consumer, which is not given forever. */
+  readonly wakeDeadlineMs: number;
   /** Characters of one tool result the model is shown. More is cut, and it is told. */
   readonly toolResultChars: number;
   /** Messages kept in a chat. Past it the chat is full and a new one is started. */
@@ -94,6 +103,8 @@ export const CHAT_LIMITS: ChatLimits = {
   autonomousBudgetMicros: CHAT_AUTONOMOUS_BUDGET_MICROS,
   autonomousAgentPages: CHAT_AUTONOMOUS_AGENT_PAGES,
   turnsPerDay: 200,
+  wakesPerDay: 300,
+  wakeDeadlineMs: 10 * 60_000,
   toolResultChars: 30_000,
   maxMessages: 400,
   chatsPerRepository: 50,

@@ -26,6 +26,7 @@ import {
   gitReviews,
 } from "@infrawrench/server-core/db/schema";
 import { markReadyWhereChecksPass } from "@infrawrench/server-core/git/ready-when-checks-pass";
+import { tellChats, wakeWatchers } from "../../chat/events";
 import { principalActor } from "../../auth/principal";
 import { db } from "../../db/client";
 import { pageSize } from "../../db/cursor";
@@ -452,7 +453,14 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           throw forbidden("Only its author or a maintainer can close this");
         }
         if (pull.mergedAt) throw unprocessable("This branch has been merged", "already_merged");
-        await applyState(thread, "closed", { userId: cx.userId });
+        if (await applyState(thread, "closed", { userId: cx.userId })) {
+          // The chats that watch the page hear, but not one whose own call this is.
+          await tellChats(cx.env, {
+            pullRequestId: pull.issueId,
+            kind: "closed",
+            byUserId: cx.userId,
+          });
+        }
         return detail(cx, found);
       }),
     )
@@ -510,6 +518,13 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
             actorUserId: cx.userId,
             type: payload.draft ? "converted_to_draft" : "ready_for_review",
           });
+          if (!payload.draft) {
+            await tellChats(cx.env, {
+              pullRequestId: pull.issueId,
+              kind: "ready_for_review",
+              byUserId: cx.userId,
+            });
+          }
         }
         return detail(cx, found);
       }),
@@ -527,7 +542,12 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
           await updatePullRequest(pull.issueId, { readyWhenChecksPass: enabled });
         }
         // Checks that have already passed mark it now.
-        if (enabled) await markReadyWhereChecksPass(cx.repo.repository.id, pull.headOid);
+        if (enabled) {
+          await wakeWatchers(
+            cx.env,
+            await markReadyWhereChecksPass(cx.repo.repository.id, pull.headOid),
+          );
+        }
         return detail(cx, found);
       }),
     )
@@ -635,6 +655,13 @@ export const BranchesHandlers = HttpApiBuilder.group(GitApi, "branches", (handle
             byUserId: cx.userId,
           })
         ) {
+          // The chats that watch the page hear, but not one whose own call this is.
+          await tellChats(cx.env, {
+            pullRequestId: pull.issueId,
+            kind: "merged",
+            once: "once",
+            byUserId: cx.userId,
+          });
           await addTimelineEvent(db, {
             issueId: thread.id,
             repositoryId: thread.repositoryId,

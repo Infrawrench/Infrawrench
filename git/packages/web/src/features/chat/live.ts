@@ -6,6 +6,12 @@
  * While a turn streams, `items` is the whole conversation as it grows. Once
  * it ends the chat is read again, and `items` goes back to null so the stored
  * conversation shows.
+ *
+ * A turn this page did not send has no stream to read: one the forge starts
+ * for what happened to a page the chat watches runs in a queue consumer, and
+ * one sent from another window streams there. The page follows those by
+ * reading the chat again, as often as {@link followEvery} says, and shows
+ * the conversation as it is stored, a step at a time.
  */
 import { useSyncExternalStore } from "react";
 import type { Chat, ChatStatus, ChatTurnRequest, RepoRef } from "@infrawrench/git-contract";
@@ -57,6 +63,29 @@ export function useLiveTurn(chatId: string | undefined): LiveTurn {
     () => (chatId === undefined ? IDLE : read(chatId)),
     () => IDLE,
   );
+}
+
+/** How often a chat whose turn runs elsewhere is read again. */
+export const FOLLOW_RUNNING_MS = 2000;
+/** How often a chat that is owed a turn of the forge's is read again: it starts within the burst's wait. */
+export const FOLLOW_OWED_MS = 3000;
+/** How often an idle chat that watches open pages is read again, to see a turn the forge starts. */
+export const FOLLOW_WATCHING_MS = 15_000;
+
+/**
+ * How long until the chat is read again, or false when nothing can change
+ * it but this page: while it streams a turn of its own (`sending`), and for
+ * a chat that is idle and watches nothing.
+ */
+export function followEvery(
+  chat: Pick<Chat, "status" | "wakeAt" | "watching"> | undefined,
+  sending: boolean,
+): number | false {
+  if (chat === undefined || sending) return false;
+  if (chat.status === "running") return FOLLOW_RUNNING_MS;
+  if (chat.status === "awaiting_approval") return false;
+  if (chat.wakeAt !== null) return FOLLOW_OWED_MS;
+  return chat.watching > 0 ? FOLLOW_WATCHING_MS : false;
 }
 
 /** The request the page reads a chat with, so the turn refreshes the same query. */

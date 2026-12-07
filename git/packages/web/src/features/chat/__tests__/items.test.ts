@@ -1,10 +1,11 @@
 // @vitest-environment node
-import type { ChatTurnEvent } from "@infrawrench/git-contract";
+import type { ChatEvent, ChatTurnEvent } from "@infrawrench/git-contract";
 import { describe, expect, it } from "vitest";
 import {
   LIVE_OUTPUT_CHARS,
   applyEvent,
   commandOf,
+  followedItems,
   formatCost,
   formatElapsed,
   lastLines,
@@ -13,7 +14,9 @@ import {
   pendingApproval,
   prettyInput,
   type ViewItem,
+  wokenByForge,
 } from "../items";
+import { FOLLOW_OWED_MS, FOLLOW_RUNNING_MS, FOLLOW_WATCHING_MS, followEvery } from "../live";
 
 const run = (items: ReadonlyArray<ViewItem>, events: ReadonlyArray<ChatTurnEvent>) =>
   events.reduce<ViewItem[]>((acc, event) => applyEvent(acc, event), [...items]);
@@ -257,5 +260,76 @@ describe("formatting", () => {
     expect(formatCost(4_000)).toBe("<$0.01");
     expect(formatCost(41_200)).toBe("$0.04");
     expect(formatCost(12_345_678)).toBe("$12.35");
+  });
+});
+
+describe("what the forge told the chat", () => {
+  const pushed: ChatEvent = {
+    kind: "version_pushed",
+    at: "2026-12-07T10:00:00.000Z",
+    page: { repository: "acme/infra", key: "feat/retry", number: 12, title: "Retry uploads" },
+    version: 3,
+  };
+  const queued: ViewItem = { ...pending, id: "toolu_q", state: "queued" };
+
+  it("is a row of its own in a turn the person sent, never their words", () => {
+    const items = run(itemsForRequest([], { message: "Anything new?" }), [
+      { type: "events", events: [pushed] },
+      { type: "text", delta: "Yes." },
+    ]);
+    expect(items).toEqual([
+      { kind: "user", text: "Anything new?" },
+      { kind: "events", events: [pushed], woke: false },
+      { kind: "assistant", text: "Yes." },
+    ]);
+  });
+
+  it("knows a turn the forge started from one the person sent", () => {
+    const woke: ViewItem = { kind: "events", events: [pushed], woke: true };
+    expect(wokenByForge([{ kind: "assistant", text: "Done." }, woke])).toBe(true);
+    expect(wokenByForge([woke, { kind: "assistant", text: "Reading it." }, queued])).toBe(true);
+    // Events that went with the person's own message are their turn.
+    expect(
+      wokenByForge([
+        { kind: "user", text: "Anything new?" },
+        { kind: "events", events: [pushed], woke: false },
+      ]),
+    ).toBe(false);
+    // And so is a message sent after a turn the forge started.
+    expect(wokenByForge([woke, { kind: "user", text: "Thanks" }])).toBe(false);
+    expect(wokenByForge([])).toBe(false);
+  });
+
+  it("shows the calls at the end of a turn followed from afar as running", () => {
+    const done: ViewItem = { ...pending, id: "toolu_d", state: "ok", summary: "ok" };
+    const followed = followedItems([done, { kind: "assistant", text: "Next." }, queued, queued]);
+    expect(followed.map((item) => (item.kind === "tool" ? item.state : item.kind))).toEqual([
+      "ok",
+      "assistant",
+      "running",
+      "running",
+    ]);
+    // A call before the last thing said stays as it was read.
+    expect(followedItems([queued, { kind: "assistant", text: "Then." }])[0]).toEqual(queued);
+  });
+
+  it("reads a chat again while a turn it did not send may run", () => {
+    const idle = { status: "idle", wakeAt: null, watching: 0 } as const;
+    expect(followEvery(undefined, false)).toBe(false);
+    expect(followEvery(idle, false)).toBe(false);
+    expect(followEvery({ ...idle, watching: 2 }, false)).toBe(FOLLOW_WATCHING_MS);
+    expect(followEvery({ ...idle, wakeAt: "2026-12-07T10:00:30.000Z" }, false)).toBe(
+      FOLLOW_OWED_MS,
+    );
+    expect(followEvery({ ...idle, status: "running" }, false)).toBe(FOLLOW_RUNNING_MS);
+    // What is queued waits for the person's answer: nothing starts by itself.
+    expect(
+      followEvery(
+        { status: "awaiting_approval", wakeAt: "2026-12-07T10:00:30.000Z", watching: 1 },
+        false,
+      ),
+    ).toBe(false);
+    // This page streams the turn itself.
+    expect(followEvery({ ...idle, status: "running" }, true)).toBe(false);
   });
 });

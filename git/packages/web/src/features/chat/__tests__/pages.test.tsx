@@ -115,6 +115,23 @@ describe("the Chat tab", () => {
     );
   });
 
+  it("shows what the forge told a chat as a row of its own, not as the reader speaking", async () => {
+    open("/acme/infra/chat/chat_0005");
+    const log = await screen.findByRole("log", { name: "Messages" }, wait);
+    await within(log).findAllByText("Forge events", {}, wait);
+    expect(within(log).getAllByText("Forge events")).toHaveLength(2);
+    // Each event names its page, as a link to it, and says what happened in words.
+    const pages = within(log).getAllByRole("link", {
+      name: /#12 Peer with the shared services VPC/,
+    });
+    expect(pages[0]!.getAttribute("href")).toBe("/acme/infra/branches/feature/vpc-peering");
+    expect(within(log).getByText(/version 4 was pushed/)).toBeTruthy();
+    expect(within(log).getByText(/its checks failed \(1 failed\)/)).toBeTruthy();
+    expect(within(log).getByText(/it was marked ready for review/)).toBeTruthy();
+    // The reader said one thing in this chat; the events are not theirs.
+    expect(within(log).getAllByText("You:")).toHaveLength(1);
+  });
+
   it("asks about an answer's three calls one at a time, starting with the first", async () => {
     open("/acme/infra/chat/chat_0003");
     const name = { name: "Approve Start work from an ask" };

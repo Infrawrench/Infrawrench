@@ -34,6 +34,7 @@ import {
   statusPasses,
   type ProtectedBranchRule,
 } from "./branch-rules.js";
+import { queueChatEventQuietly } from "./chat-events.js";
 
 /** One status on a commit, as the rule reads it. */
 export interface ReportedStatus {
@@ -58,7 +59,8 @@ export const checksPassed = (
  * Marks ready for review every open draft in the repository whose head is
  * `sha`, that asked to be, and whose checks on `sha` have passed. Returns
  * the thread ids it marked. Each page is flipped by a conditional update, so
- * two writers racing mark it (and write its timeline event) once.
+ * two writers racing mark it (and write its timeline event, and tell the
+ * chats that watch it) once.
  */
 export const markReadyWhereChecksPass = async (
   repositoryId: string,
@@ -124,23 +126,27 @@ export const markReadyWhereChecksPass = async (
       });
       return true;
     });
-    if (flipped) marked.push(page.issueId);
+    if (!flipped) continue;
+    marked.push(page.issueId);
+    // The chats that watch the page hear it left draft (`chat-events.ts`).
+    await queueChatEventQuietly({ pullRequestId: page.issueId, kind: "ready_for_review" });
   }
   return marked;
 };
 
 /**
  * {@link markReadyWhereChecksPass} for a writer that must not fail because
- * of it (a status is written either way): logs and moves on.
+ * of it (a status is written either way): logs and moves on, answering none.
  */
 export const markReadyWhereChecksPassQuietly = async (
   repositoryId: string,
   sha: string,
-): Promise<void> => {
+): Promise<string[]> => {
   try {
-    await markReadyWhereChecksPass(repositoryId, sha);
+    return await markReadyWhereChecksPass(repositoryId, sha);
   } catch (err) {
     const reason = err instanceof Error ? err.name : "unknown";
     console.warn(`[git] could not mark drafts ready on ${repositoryId}@${sha}: ${reason}`);
+    return [];
   }
 };

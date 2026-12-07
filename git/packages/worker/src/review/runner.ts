@@ -57,6 +57,7 @@ import {
 import type { Env } from "../env";
 import type { RepoReaderFactory } from "../repo/select";
 import { isForgeReviewer } from "./findings";
+import { tellReviewDone } from "../chat/events";
 import type { ReviewModel } from "./model";
 import { REVIEW_POINTS, reviewPointOptionsOf } from "./points";
 import { REVIEW_LIMITS, type ReviewLimits, reviewAvailability } from "./policy";
@@ -313,6 +314,10 @@ export const runReview = async (runId: string, deps: ReviewDeps): Promise<Review
     await releaseReviewRun(runId).catch(() => {});
     throw error;
   }
-  await finishReviewRun(runId, outcome, new Date(now()));
+  const finished = await finishReviewRun(runId, outcome, new Date(now()));
+  // The chats that watch the page hear the review is done, with what is open on it.
+  if (finished && outcome.status === "done") {
+    await tellReviewDone(deps.env, run.pullRequestId, run.id);
+  }
   return outcome.status;
 };

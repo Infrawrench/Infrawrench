@@ -76,8 +76,9 @@ export type GitReviewMessage =
  * What waits on `infrawrench-git-jobs`: work that talks to another host and
  * can take minutes, one message an invocation (`jobs/consumer.ts`). A push
  * mirror's run (`mirror/job.ts`), a linked GitHub repository's run
- * (`github/job.ts`), a step of an issue import (`import/job.ts`) and a T3 Code thread's launch (`t3/launch-job.ts`, the
- * branch page's agent link by its pull request). A message names a row and
+ * (`github/job.ts`), a step of an issue import (`import/job.ts`), a T3 Code thread's launch (`t3/launch-job.ts`, the
+ * branch page's agent link by its pull request) and a chat's turn for what
+ * happened to the pages it watches (`chat/wake.ts`). A message names a row and
  * nothing else: the row says what there is to do, so a message delivered
  * twice does the work once.
  */
@@ -86,7 +87,8 @@ export type GitJobMessage =
   | { readonly type: "github-sync"; readonly linkId: string }
   | { readonly type: "issue-import"; readonly importId: string }
   | { readonly type: "t3-launch"; readonly pullRequestId: string }
-  | { readonly type: "t3-settle"; readonly pullRequestId: string };
+  | { readonly type: "t3-settle"; readonly pullRequestId: string }
+  | { readonly type: "chat-wake"; readonly chatId: string };
 
 /**
  * What waits on `infrawrench-git-static` (`static-checks/queue.ts`): a

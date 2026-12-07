@@ -8,6 +8,10 @@
  * conversation: the model's thinking and the tools' full answers stay on
  * the server, and a tool call is shown by its name, a short summary of
  * what it was asked and how it went.
+ *
+ * A chat that opens a branch page, or hands one to an agent, watches it:
+ * what then happens to the page (a {@link ChatEvent}) reaches the chat as a
+ * report from the forge, and starts a turn of it when nobody is there.
  */
 import { Schema } from "effect";
 import { IsoDateTime } from "./common";
@@ -41,6 +45,93 @@ export const CHAT_AUTONOMOUS_AGENT_PAGES = 4;
 export const CHAT_TOOL_STATES = ["ok", "error", "pending", "queued", "declined"] as const;
 export type ChatToolState = (typeof CHAT_TOOL_STATES)[number];
 
+/** What can happen to a branch page a chat watches. */
+export const CHAT_EVENT_KINDS = [
+  "version_pushed",
+  "checks_finished",
+  "review_done",
+  "ready_for_review",
+  "merged",
+  "closed",
+] as const;
+export type ChatEventKind = (typeof CHAT_EVENT_KINDS)[number];
+
+/**
+ * Something that happened to a branch page a chat watches, as the forge
+ * reported it to the chat. Beyond the page's name it holds numbers and flags
+ * only, and the chat's model is told it in words code made
+ * ({@link chatEventSummary}): the title is for the person reading the chat.
+ */
+export const ChatEvent = Schema.Struct({
+  kind: Schema.Literals(CHAT_EVENT_KINDS),
+  at: IsoDateTime,
+  page: Schema.Struct({
+    repository: Schema.String.annotate({ description: "`owner/name`." }),
+    key: Schema.String.annotate({
+      description: "The page's key: what the branch endpoints take as `branch`.",
+    }),
+    number: Schema.Int,
+    title: Schema.String,
+  }),
+  version: Schema.optionalKey(
+    Schema.Int.annotate({ description: "`version_pushed`: the version's number." }),
+  ),
+  passed: Schema.optionalKey(
+    Schema.Boolean.annotate({ description: "`checks_finished`: every check on the head passed." }),
+  ),
+  failed: Schema.optionalKey(
+    Schema.Int.annotate({ description: "`checks_finished`: the checks that failed." }),
+  ),
+  errored: Schema.optionalKey(
+    Schema.Int.annotate({
+      description: "`checks_finished`: the checks that did not finish (cancelled, not run).",
+    }),
+  ),
+  mustFix: Schema.optionalKey(
+    Schema.Int.annotate({ description: "`review_done`: the page's open must-fix findings." }),
+  ),
+  shouldFix: Schema.optionalKey(Schema.Int),
+  notes: Schema.optionalKey(Schema.Int),
+}).annotate({ identifier: "ChatEvent" });
+export type ChatEvent = typeof ChatEvent.Type;
+
+const counted = (count: number, one: string, many = `${one}s`): string =>
+  `${count} ${count === 1 ? one : many}`;
+
+/**
+ * What an event says happened, in words: `version 3 was pushed`, `its checks
+ * failed (2 failed)`. Made from the event's kind and numbers alone, so it is
+ * the same sentence for the person and for the model.
+ */
+export const chatEventSummary = (event: ChatEvent): string => {
+  switch (event.kind) {
+    case "version_pushed":
+      return event.version === undefined
+        ? "a new version was pushed"
+        : `version ${event.version} was pushed`;
+    case "checks_finished": {
+      if (event.passed === true) return "its checks passed";
+      const parts = [
+        ...((event.failed ?? 0) > 0 ? [`${event.failed} failed`] : []),
+        ...((event.errored ?? 0) > 0 ? [`${event.errored} did not finish`] : []),
+      ];
+      return parts.length === 0 ? "its checks failed" : `its checks failed (${parts.join(", ")})`;
+    }
+    case "review_done":
+      return `a review of it finished: ${[
+        `${event.mustFix ?? 0} must-fix`,
+        `${event.shouldFix ?? 0} should-fix`,
+        counted(event.notes ?? 0, "note"),
+      ].join(", ")} open`;
+    case "ready_for_review":
+      return "it was marked ready for review";
+    case "merged":
+      return "it was merged";
+    case "closed":
+      return "it was closed without merging";
+  }
+};
+
 export const ChatItem = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("user"), text: Schema.String }),
   Schema.Struct({ kind: Schema.Literal("assistant"), text: Schema.String }),
@@ -60,6 +151,17 @@ export const ChatItem = Schema.Union([
     auto: Schema.Boolean,
     /** Why a `pending` call waits for the person although the chat is autonomous. Null otherwise. */
     reason: Schema.NullOr(Schema.String),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("events").annotate({
+      description:
+        "What the forge reported to the chat about the pages it watches: not the person speaking.",
+    }),
+    events: Schema.Array(ChatEvent),
+    woke: Schema.Boolean.annotate({
+      description:
+        "True when the forge started the turn itself for these events; false when they went with a turn the person sent.",
+    }),
   }),
 ]).annotate({ identifier: "ChatItem" });
 export type ChatItem = typeof ChatItem.Type;
@@ -96,12 +198,20 @@ export const ChatSummary = Schema.Struct({
   }),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
+  wakeAt: Schema.NullOr(IsoDateTime).annotate({
+    description:
+      "When the chat's next turn starts by itself, for what happened to a page it watches. Null when none is owed.",
+  }),
 }).annotate({ identifier: "ChatSummary" });
 export type ChatSummary = typeof ChatSummary.Type;
 
 export const Chat = Schema.Struct({
   ...ChatSummary.fields,
   items: Schema.Array(ChatItem),
+  watching: Schema.Int.annotate({
+    description:
+      "The open branch pages the chat watches: the ones it opened or handed to an agent. What happens to one starts a turn of the chat by itself.",
+  }),
 }).annotate({ identifier: "Chat" });
 export type Chat = typeof Chat.Type;
 
@@ -226,6 +336,11 @@ export type ChatTurnEvent =
       readonly type: "autonomy";
       readonly autonomy: ChatAutonomy;
       readonly reason: string | null;
+    }
+  | {
+      /** What the forge had queued for the chat, told to the model with this turn. */
+      readonly type: "events";
+      readonly events: ReadonlyArray<ChatEvent>;
     }
   | { readonly type: "container"; readonly running: boolean }
   | { readonly type: "done"; readonly status: ChatStatus; readonly costMicros: number }
