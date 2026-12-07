@@ -421,6 +421,7 @@
     "./git/secret-ci-lends": "./src/git/secret-ci-lends.ts",
     "./git/commit-emails": "./src/git/commit-emails.ts",
     "./git/forge": "./src/git/forge.ts",
+    "./git/notifications": "./src/git/notifications.ts",
     "./git/quota": "./src/git/quota.ts",
     "./git/ready-when-checks-pass": "./src/git/ready-when-checks-pass.ts",
     "./git/short-usernames": "./src/git/short-usernames.ts",

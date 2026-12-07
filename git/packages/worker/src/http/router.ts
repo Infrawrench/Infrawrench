@@ -22,6 +22,7 @@
  * | `/-/og/:version[/...]`                       | `og-image`        |
  * | `/-/ci/secret-files[/list]`                  | `ci-secret-files` |
  * | `/-/github/webhook`                          | `github-webhook`  |
+ * | `/-/notifications/unsubscribe`               | `unsubscribe`     |
  * | `/mcp`                                       | `mcp`             |
  * | `/oauth/authorize`, `/token`, `/register`, `/revoke` | `oauth`   |
  * | `/.well-known/...`                           | `well-known`      |
@@ -46,6 +47,7 @@ import {
   UPLOADS_SEGMENT,
   UPLOAD_FILE_PATH,
   HTML_PREVIEW_PATH,
+  NOTIFICATIONS_UNSUBSCRIBE_PATH,
 } from "@infrawrench/git-contract/urls";
 import type { Env } from "../env";
 import { requestIdOf, withSecurityHeaders } from "./security-headers";
@@ -89,6 +91,7 @@ export type Route =
   | { readonly kind: "og-image" }
   | { readonly kind: "ci-secret-files"; readonly action: "read" | "list" }
   | { readonly kind: "github-webhook" }
+  | { readonly kind: "unsubscribe" }
   | { readonly kind: "mcp" }
   | { readonly kind: "oauth"; readonly action: "authorize" | "token" | "register" | "revoke" }
   | { readonly kind: "well-known" }
@@ -136,6 +139,7 @@ export const routeOf = (pathname: string): Route => {
       return { kind: "ci-secret-files", action: "list" };
     }
     if (pathname === GITHUB_WEBHOOK_PATH) return { kind: "github-webhook" };
+    if (pathname === NOTIFICATIONS_UNSUBSCRIBE_PATH) return { kind: "unsubscribe" };
     return { kind: "not-found" };
   }
   if (first === "auth") {
@@ -254,6 +258,8 @@ export interface Routes {
   readonly ciSecretFiles?: Handler<Extract<Route, { kind: "ci-secret-files" }>>;
   /** `/-/github/webhook`: the forge's GitHub App's webhooks (`github/webhook.ts`). */
   readonly githubWebhook?: Handler<Extract<Route, { kind: "github-webhook" }>>;
+  /** `/-/notifications/unsubscribe`: a mail client's unsubscribe button (`notifications/unsubscribe.ts`). */
+  readonly unsubscribe?: Handler<Extract<Route, { kind: "unsubscribe" }>>;
   /**
    * A page of the UI: its shell as the asset layer answered it, given back
    * with the page's link preview tags (`og/mount.ts`). Only a `GET` the shell
@@ -367,6 +373,10 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
       return routes.githubWebhook
         ? routes.githubWebhook(request, env, ctx, route)
         : Promise.resolve(text("Not Found\n", 404));
+    case "unsubscribe":
+      return routes.unsubscribe
+        ? routes.unsubscribe(request, env, ctx, route)
+        : Promise.resolve(notReady("Unsubscribing"));
     case "mcp":
       return routes.mcp
         ? routes.mcp(request, env, ctx, route)

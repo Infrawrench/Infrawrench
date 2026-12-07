@@ -1,10 +1,45 @@
-/** Small controls: copy, link tabs, segmented choice, breadcrumbs, a modal dialog. */
+/** Small controls: copy, an on/off switch, link tabs, segmented choice, breadcrumbs, a modal dialog. */
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "@tanstack/react-router";
 import { AppLink } from "./AppLink";
+import { Badge } from "./Badge";
 import { Button, type ButtonVariant } from "./Button";
 import { Icon } from "./icons";
 import { showBidi } from "../lib/bidi";
+
+/** A setting that is on or off, saved as it is switched: what it is now, and the button that changes it. */
+export function Switch({
+  on,
+  busy,
+  disabled,
+  label,
+  onChange,
+}: {
+  on: boolean;
+  busy: boolean;
+  disabled: boolean;
+  /** What is switched, for the button's accessible name. */
+  label: string;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <span className="flex flex-wrap items-center gap-2">
+      <Badge tone={on ? "success" : "neutral"}>
+        <span role="status">{on ? "On" : "Off"}</span>
+      </Badge>
+      {disabled ? null : (
+        <Button
+          size="sm"
+          busy={busy}
+          aria-label={`${on ? "Switch off" : "Switch on"}: ${label}`}
+          onClick={() => onChange(!on)}
+        >
+          {on ? "Switch off" : "Switch on"}
+        </Button>
+      )}
+    </span>
+  );
+}
 
 /** Copies `text`; the icon turns to a tick for a moment and the change is announced. */
 export function CopyButton({

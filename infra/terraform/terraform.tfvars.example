@@ -196,9 +196,14 @@ app_env = {
 
   # Optional: transactional email via Mailgun — the weekly digest's email
   # recipients, scheduled report deliveries, sending a managed account's
-  # invoice to the customer with its CSV attached, and the code that verifies
+  # invoice to the customer with its CSV attached, the code that verifies
   # a commit email on git.infrawrench.com (the poller sends it; without these
-  # keys a commit email still counts but cannot be verified). The first three are required
+  # keys a commit email still counts but cannot be verified), and
+  # git.infrawrench.com's email notifications (mentions, assignments, reviews,
+  # comments: the poller's git-notifications pass sends them; without these
+  # keys they are queued, never sent, and dropped after an hour). Their
+  # unsubscribe link is signed with GIT_JOB_TOKEN_KEY, below, and is left out
+  # of the mail without it. The first three are required
   # together — with any missing, email delivery is a logged no-op: the digest
   # still reaches Slack and Teams, and sending an invoice still records who
   # released it but reports a failed delivery rather than claiming the customer

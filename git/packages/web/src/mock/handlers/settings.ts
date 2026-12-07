@@ -9,6 +9,7 @@ import {
   fingerprintOf,
   keyInUse,
   newId,
+  notificationSettings,
   parsePublicKey,
   tokens,
   userKeys,
@@ -142,6 +143,16 @@ export default defineMockHandlers({
       if (index < 0) throw notFound("Key not found");
       userKeys.splice(index, 1);
       return ok;
+    },
+    getNotifications: () => {
+      requireUser();
+      return notificationSettings;
+    },
+    setNotifications: ({ payload }) => {
+      requireUser();
+      if (payload.email !== undefined) notificationSettings.email = payload.email;
+      Object.assign(notificationSettings.kinds, payload.kinds);
+      return notificationSettings;
     },
     listTokens: () => {
       requireUser();

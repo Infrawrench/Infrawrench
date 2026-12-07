@@ -129,6 +129,9 @@ export default defineConfig({
       // The forge's GitHub App's webhooks (contract `urls.ts` `GITHUB_WEBHOOK_PATH`,
       // worker `github/webhook.ts`). Its OAuth redirect is under `/auth`, above.
       "^/-/github/webhook$": WORKER,
+      // A notification email's unsubscribe link (contract `urls.ts`
+      // `NOTIFICATIONS_UNSUBSCRIBE_PATH`, worker `notifications/unsubscribe.ts`), with its token in the query.
+      "^/-/notifications/unsubscribe(\\?|$)": WORKER,
       // Terraform writes and unlocks with a query (`state?ID=<lock>`), and Vite matches the URL with it.
       "^/[^/]+/[^/]+/terraform/[^/]+/state(/|\\?|$)": WORKER,
       // The MCP server, the authorization server its clients sign in through, and where

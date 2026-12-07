@@ -32,6 +32,7 @@ import {
 } from "../db/threads";
 import { userByUsername } from "../db/users";
 import { describeError } from "../http/log";
+import { tellThread } from "../notifications/notify";
 import type { RepoCx } from "./context";
 
 export const isAuthor = (cx: RepoCx, thread: IssueRow): boolean =>
@@ -124,6 +125,7 @@ export const applyTriage = async (
     for (const assigneeUserId of removed) {
       await addTimelineEvent(db, { ...event, type: "unassigned", payload: { assigneeUserId } });
     }
+    if (added.length > 0) tellThread(cx, thread, { action: "assigned", assignedUserIds: added });
   }
 
   if (edit.milestone !== undefined) {

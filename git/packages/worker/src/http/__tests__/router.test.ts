@@ -64,6 +64,9 @@ describe("routeOf", () => {
     expect(routeOf("/-/github/webhook/x")).toEqual({ kind: "not-found" });
     expect(routeOf("/-/github")).toEqual({ kind: "not-found" });
     expect(routeOf("/-/ci")).toEqual({ kind: "not-found" });
+    expect(routeOf("/-/notifications/unsubscribe")).toEqual({ kind: "unsubscribe" });
+    expect(routeOf("/-/notifications/unsubscribe/x")).toEqual({ kind: "not-found" });
+    expect(routeOf("/-/notifications")).toEqual({ kind: "not-found" });
     expect(routeOf("/-/anything")).toEqual({ kind: "not-found" });
   });
 
@@ -162,6 +165,7 @@ describe("serve", () => {
       "/acme/infra/archive/main.zip",
       "/acme/infra/terraform/prod/state",
       "/-/ci/secret-files",
+      "/-/notifications/unsubscribe?token=x",
     ]) {
       const response = await serve(request(path), withAssets, ctx, routes);
       expect(response.status, path).toBe(503);

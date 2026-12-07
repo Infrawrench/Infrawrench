@@ -7,7 +7,7 @@ import { EmptyState, Loading } from "../../components/states";
 import { paths } from "../../lib/paths";
 import { signInHref, useSession } from "../../lib/session";
 
-/** Personal settings: the signed-in person's profile and their credentials for Git. */
+/** Personal settings: the signed-in person's profile, their credentials for Git and what they are mailed. */
 export function SettingsLayout({ children }: { children: ReactNode }) {
   const session = useSession();
   if (session.data === undefined) return <Loading shape="page" />;
@@ -58,6 +58,11 @@ export function SettingsLayout({ children }: { children: ReactNode }) {
                 label: "Access tokens",
                 href: paths.settings("tokens"),
                 icon: <Icon name="lock" size={13} />,
+              },
+              {
+                label: "Notifications",
+                href: paths.settings("notifications"),
+                icon: <Icon name="bell" size={13} />,
               },
               {
                 label: "GitHub",

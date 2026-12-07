@@ -1,8 +1,10 @@
 /**
  * Repository settings (collaborators, protected branches, deploy keys) and
- * personal settings (SSH keys, access tokens).
+ * personal settings (SSH keys, access tokens, commit emails, email
+ * notifications).
  */
 import { Schema } from "effect";
+import { GIT_NOTIFICATION_KINDS } from "@infrawrench/client-core";
 import { IsoDateTime } from "./common";
 import { UserRef } from "./people";
 import { CollaboratorRole } from "./repository";
@@ -238,3 +240,51 @@ export const CommitEmailVerify = Schema.Struct({
   }),
 }).annotate({ identifier: "CommitEmailVerify" });
 export type CommitEmailVerify = typeof CommitEmailVerify.Type;
+
+/** The reasons a person can be mailed for (client-core `git-notifications.ts`). */
+export const NOTIFICATION_KINDS = GIT_NOTIFICATION_KINDS;
+export const NotificationKind = Schema.Literals(NOTIFICATION_KINDS).annotate({
+  identifier: "NotificationKind",
+  description:
+    "`mention`: a description or a comment names the person. `assigned`: someone assigned them an issue or a branch. `review`: someone reviewed a branch they proposed. `state`: an issue or a branch of theirs was closed, reopened or merged by someone else. `comment`: a comment on an issue or a branch they opened, are assigned to or commented on.",
+});
+export type NotificationKind = typeof NotificationKind.Type;
+
+const notificationKindFlags = {
+  mention: Schema.Boolean,
+  assigned: Schema.Boolean,
+  review: Schema.Boolean,
+  state: Schema.Boolean,
+  comment: Schema.Boolean,
+} as const satisfies Record<NotificationKind, typeof Schema.Boolean>;
+
+/** A person's email notifications: whether any are sent, and for which reasons. */
+export const NotificationSettings = Schema.Struct({
+  email: Schema.Boolean.annotate({
+    description:
+      "Whether anything is mailed. False stops every kind, and is what the unsubscribe link in a message sets.",
+  }),
+  address: Schema.String.annotate({
+    description:
+      "Where the mail goes: the address on the caller's Infrawrench account. Changed there, never here.",
+  }),
+  kinds: Schema.Struct(notificationKindFlags).annotate({
+    description:
+      "Which reasons the caller is mailed for. A change that gives someone several reasons sends one message, under the first they have on.",
+  }),
+}).annotate({ identifier: "NotificationSettings" });
+export type NotificationSettings = typeof NotificationSettings.Type;
+
+export const NotificationSettingsUpdate = Schema.Struct({
+  email: Schema.optionalKey(Schema.Boolean),
+  kinds: Schema.optionalKey(
+    Schema.Struct({
+      mention: Schema.optionalKey(Schema.Boolean),
+      assigned: Schema.optionalKey(Schema.Boolean),
+      review: Schema.optionalKey(Schema.Boolean),
+      state: Schema.optionalKey(Schema.Boolean),
+      comment: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+}).annotate({ identifier: "NotificationSettingsUpdate" });
+export type NotificationSettingsUpdate = typeof NotificationSettingsUpdate.Type;

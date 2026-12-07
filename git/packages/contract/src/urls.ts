@@ -20,6 +20,7 @@
  * | `/-/uploads/:repositoryId/:name`             | An uploaded image or video, for its repository's readers. |
  * | `/-/previews/:repositoryId/:name`            | An HTML preview, into a sandboxed frame on a branch page. |
  * | `/-/og/:version[/page path]`                 | A page's link preview image (Open Graph), 1200x630 PNG. |
+ * | `POST /-/notifications/unsubscribe?token=`   | A mail client's unsubscribe button: turns a person's notification mail off. |
  * | `/mcp`                                       | The MCP server (Streamable HTTP): what an agent's client is given. |
  * | `/oauth/authorize`, `/token`, `/register`, `/revoke` | The authorization server an MCP client signs in through. |
  * | `/.well-known/oauth-protected-resource[/mcp]`, `/.well-known/oauth-authorization-server` | Where a client finds the two above. |
@@ -181,6 +182,18 @@ export const CI_SECRET_FILES_PATH = "/-/ci/secret-files";
  * Set as the app's webhook URL on GitHub; no page links to it.
  */
 export const GITHUB_WEBHOOK_PATH = "/-/github/webhook";
+
+/**
+ * What the `List-Unsubscribe` header of a notification email names: a mail
+ * client's unsubscribe button posts here with the person's token in the
+ * query, and their notification mail stops
+ * (`worker/src/notifications/unsubscribe.ts`). The app's poller writes the
+ * address (server-core `git/notifications.ts`) from client-core's
+ * `GIT_NOTIFICATION_UNSUBSCRIBE_PATH`, which a test holds equal to this
+ * one: this file imports nothing, since the Worker's router reads it before
+ * its first request. No page links to it.
+ */
+export const NOTIFICATIONS_UNSUBSCRIBE_PATH = "/-/notifications/unsubscribe";
 
 export const IMAGE_PROXY_PATH = "/-/image";
 

@@ -1,12 +1,13 @@
 /**
  * Who and what may reach a repository (collaborators, protected branches,
- * deploy keys), and a person's own credentials for Git (SSH keys, access
- * tokens).
+ * deploy keys), and a person's own settings: their credentials for Git (SSH
+ * keys, access tokens), their commit emails and their email notifications.
  */
 import { eq } from "drizzle-orm";
 import { HttpApiBuilder } from "effect/http-api";
 import {
   type CommitEmail,
+  type NotificationSettings,
   type ProtectedBranch,
   type ProtectedBranchCreate,
   type ProtectedBranchUpdate,
@@ -20,6 +21,7 @@ import {
   ok,
   unprocessable,
 } from "@infrawrench/git-contract";
+import type { GitNotificationSettings } from "@infrawrench/client-core";
 import { organizationMembers, roles } from "@infrawrench/server-core/db/schema";
 import {
   type GitCommitEmail,
@@ -30,6 +32,10 @@ import {
   resendGitCommitEmail,
   verifyGitCommitEmail,
 } from "@infrawrench/server-core/git/commit-emails";
+import {
+  getGitNotificationSettings,
+  setGitNotificationSettings,
+} from "@infrawrench/server-core/git/notifications";
 import { accessFromPermissions } from "../../auth/access";
 import { parsePublicKey, publicKeyProblemMessage } from "../../auth/ssh-keys";
 import { mintAccessToken, normalizeScopes } from "../../auth/tokens";
@@ -69,9 +75,9 @@ import {
   listAccessTokens,
   revokeAccessToken,
 } from "../../db/tokens";
-import { userByUsername } from "../../db/users";
+import { getUser, userByUsername } from "../../db/users";
 import { RepoReaderError } from "../../repo/reader";
-import { type RepoCx, op, repoOp } from "../context";
+import { type Cx, type RepoCx, op, repoOp } from "../context";
 import { userIdsFor } from "../thread-edits";
 import { iso, isoOrNull, peopleById } from "../views/repositories";
 
@@ -445,6 +451,16 @@ const tokenView = (row: AccessTokenRow) => ({
   lastUsedAt: isoOrNull(row.lastUsedAt),
 });
 
+/** A person's settings with where the mail goes: the address on their account, which only the app changes. */
+const notificationsView = async (
+  cx: Cx,
+  settings: GitNotificationSettings,
+): Promise<NotificationSettings> => {
+  const person = await getUser(cx.userId!);
+  if (!person) throw notFound("No such person");
+  return { email: settings.email, address: person.email, kinds: settings.kinds };
+};
+
 const commitEmailView = (row: GitCommitEmail): CommitEmail => ({
   id: row.id,
   organizationId: row.organizationId,
@@ -575,6 +591,23 @@ export const AccountHandlers = HttpApiBuilder.group(GitApi, "account", (handlers
           throw notFound("No such address");
         }
         return ok;
+      }),
+    )
+    .handle(
+      "getNotifications",
+      op(async (cx) => notificationsView(cx, await getGitNotificationSettings(cx.userId!))),
+    )
+    .handle(
+      "setNotifications",
+      op(async (cx, { payload }) => {
+        const current = await getGitNotificationSettings(cx.userId!);
+        return notificationsView(
+          cx,
+          await setGitNotificationSettings(cx.userId!, {
+            email: payload.email ?? current.email,
+            kinds: { ...current.kinds, ...payload.kinds },
+          }),
+        );
       }),
     ),
 );

@@ -1625,6 +1625,13 @@
       "when": 1796593084392,
       "tag": "0231_git_username_reservations",
       "breakpoints": true
+    },
+    {
+      "idx": 232,
+      "version": "7",
+      "when": 1796628942570,
+      "tag": "0232_git_notifications",
+      "breakpoints": true
     }
   ]
 }
