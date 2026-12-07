@@ -891,6 +891,8 @@ export interface components {
             ended_at?: string | null;
             error_message?: string | null;
             goal_state: components["schemas"]["ServiceGoalStates"];
+            /** @default false */
+            has_verified_submitter?: boolean;
             hostname: string;
             id: string;
             is_multi_version: boolean;
@@ -978,6 +980,8 @@ export interface components {
             ended_at?: string | null;
             error_message?: string | null;
             goal_state: components["schemas"]["ServiceGoalStates"];
+            /** @default false */
+            has_verified_submitter?: boolean;
             hostname: string;
             id: string;
             is_multi_version: boolean;
