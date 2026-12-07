@@ -44,13 +44,41 @@ It acts as you and can do no more than you could on the site.
 
 ### Approving what changes the forge
 
-Anything that changes the forge waits for you. When Claude wants to open a page, comment, send an instruction, merge or start a T3 Code thread, the chat stops and shows the call with exactly what it will send. **Approve** runs it as shown; **Decline** (with a reason if you like) tells Claude not to, and it asks what you want instead. Writing a message instead of answering declines it too.
+Anything that changes the forge waits for you, unless you turned on [autonomous mode](#autonomous-mode) for the chat. When Claude wants to open a page, comment, send an instruction, merge or start a T3 Code thread, the chat stops and shows the call with exactly what it will send. **Approve** runs it as shown; **Decline** (with a reason if you like) tells Claude not to, and it asks what you want instead. Writing a message instead of answering declines it too.
 
 When one answer holds several such calls, three T3 Code threads started at once for instance, you are asked about them one at a time, in the order Claude made them. The others wait under the card until it is their turn. Declining one leaves the ones after it unrun.
 
 This is deliberate. Claude reads what is in the repository, and a README, an issue or a comment can say anything; nothing it reads can make it act with your account without you seeing it first.
 
 ![A chat waiting for approval: Claude's message proposing the branch page, then a card titled Start work from an ask showing the ask, title, branch, T3 Code environment and model as JSON, with Approve and Decline buttons](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/chat/chat-approval-card.png)
+
+## Autonomous mode
+
+A chat asks before each change until you tell it not to. Under the chat's title, **Changes to the repository** switches between **Ask first** and **Autonomous**. Turning **Autonomous** on asks you to confirm, and you can switch back at any time, in the middle of an answer too: the chat asks again from its next change.
+
+In an autonomous chat a change runs the moment Claude makes it, merging included, so it can open branch pages, start agents on them, follow their reviews and merge what passes while you are away. Each change it made by itself is in the conversation, marked **Ran automatically**, with what it sent and what came back.
+
+<insert [The header of a chat with the Changes to the repository control set to Autonomous, and below it a conversation where a Start work from an ask row is tagged Ran automatically] here>
+
+<insert [The Turn on autonomous mode confirmation dialog over a chat, listing what the chat will do without asking and its limits, with Turn on and Cancel buttons] here>
+
+It is bounded, and the bounds are enforced on the server whatever Claude or the repository's text says:
+
+- **This repository only.** A change that names another repository, or a fork's branch, waits for you as usual.
+- **Some things always ask**: deleting a branch, merging past blocking findings, dismissing a finding, and dismissing a review.
+- **Your access.** Claude still acts as you. Autonomous mode changes who is asked, never what is allowed: protected branches, required checks and required approvals hold as they do for you.
+- **Write access.** The switch is there for people who can write to the repository.
+
+Two limits put the chat back to **Ask first**. The chat says which was reached, and the change that met it waits for your approval:
+
+| Limit                                           | Value |
+| ----------------------------------------------- | ----- |
+| Spend per chat while autonomous                 | $10   |
+| Open branch pages with an agent at work at once | 4     |
+
+A page stops counting when it is merged or closed. After the page limit you can turn autonomous mode on again, and it starts another agent once a page has landed. After the spend limit, go on in a new chat or approve each change yourself.
+
+<insert [A chat that left autonomous mode: the notice under the title saying the chat has cost $10 and asks before each change from here, and an approval card for Merge a branch showing the same reason above its Approve and Decline buttons] here>
 
 ## The container
 
@@ -82,6 +110,7 @@ The chat shows when its container runs, with **Stop** beside it. Removing a chat
 | Spend per message            | $3                   |
 | Spend per chat               | $25                  |
 | Model steps per message      | 40                   |
+| Spend per autonomous chat    | $10, then it asks    |
 | Chats kept per repository    | 50 (the oldest goes) |
 
 When one is reached the chat says which, and you can go on in a new chat.

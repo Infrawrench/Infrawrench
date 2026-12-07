@@ -75,6 +75,8 @@ export function applyEvent(items: ReadonlyArray<ViewItem>, event: ChatTurnEvent)
         title: event.title,
         input: event.input,
         acts: event.acts,
+        auto: event.auto === true,
+        reason: null,
         state: "running",
         summary: null,
       };
@@ -103,6 +105,8 @@ export function applyEvent(items: ReadonlyArray<ViewItem>, event: ChatTurnEvent)
         title: event.title,
         input: event.input,
         acts: true,
+        auto: false,
+        reason: event.reason ?? null,
         state: "pending",
         summary: null,
       };

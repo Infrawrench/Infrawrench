@@ -1,8 +1,9 @@
 /**
  * The Chat tab against the dev mock through the real router: the tab and the
  * reader's chats, a call waiting for approval and approving it, a new chat
- * whose first message streams into its own page, and the line a signed-out
- * reader gets.
+ * whose first message streams into its own page, autonomous mode (turned on
+ * only after a confirmation, a call then running by itself and saying so,
+ * and the mode put back by a limit), and the line a signed-out reader gets.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -51,6 +52,13 @@ beforeAll(() => {
   }
   vi.stubGlobal("ResizeObserver", NoLayoutObserver);
   vi.stubGlobal("IntersectionObserver", NoLayoutObserver);
+  // jsdom has no modal dialogs: the confirmation opens as an ordinary one.
+  HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+    this.setAttribute("open", "");
+  };
+  HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+    this.removeAttribute("open");
+  };
   setTransport(mockTransport());
   setChatTurnTransport(mockChatTurn);
 });
@@ -226,6 +234,86 @@ describe("the Chat tab", () => {
       setChatTurnTransport(mockChatTurn);
       window.localStorage.clear();
     }
+  });
+
+  it("turns autonomous mode on only after a confirmation, and then runs a change by itself", async () => {
+    const sent: unknown[] = [];
+    const transport = mockTransport();
+    setTransport(async (call) => {
+      if (call.endpoint === "setAutonomy") sent.push(call.request);
+      return transport(call);
+    });
+    try {
+      open("/acme/infra/chat/chat_0001");
+      const mode = await screen.findByRole("group", { name: "Changes to the repository" }, wait);
+      const ask = within(mode).getByRole("button", { name: "Ask first" });
+      const autonomous = within(mode).getByRole("button", { name: "Autonomous" });
+      expect(ask.getAttribute("aria-pressed")).toBe("true");
+
+      // Cancelled: nothing is sent, and the chat still asks.
+      fireEvent.click(autonomous);
+      const asked = within(await screen.findByRole("dialog", undefined, wait));
+      expect(asked.getByText(/without asking first/)).toBeTruthy();
+      expect(asked.getByText(/It still asks before deleting a branch/)).toBeTruthy();
+      expect(asked.getByText(/once it has cost \$10\.00/)).toBeTruthy();
+      fireEvent.click(asked.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), wait);
+      expect(sent).toHaveLength(0);
+      expect(ask.getAttribute("aria-pressed")).toBe("true");
+
+      // Confirmed: the mode is set on the server, and the page follows it.
+      fireEvent.click(autonomous);
+      fireEvent.click(
+        within(await screen.findByRole("dialog", undefined, wait)).getByRole("button", {
+          name: "Turn on",
+        }),
+      );
+      await waitFor(() => expect(autonomous.getAttribute("aria-pressed")).toBe("true"), wait);
+      expect(sent).toEqual([
+        {
+          params: { owner: "acme", repo: "infra", chatId: "chat_0001" },
+          payload: { autonomy: "full" },
+        },
+      ]);
+
+      // A change now runs with nobody asked, and its row says so.
+      const field = screen.getByRole("textbox", { name: "Message" });
+      fireEvent.change(field, { target: { value: "Open a branch for flow logs" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      const log = screen.getByRole("log", { name: "Messages" });
+      expect(await within(log).findByText("Ran automatically", {}, wait)).toBeTruthy();
+      expect(await within(log).findByText(/The branch has its page now/, {}, wait)).toBeTruthy();
+      expect(screen.queryByRole("region", { name: "Approve Start a branch" })).toBeNull();
+      // It is still marked once the stored conversation is what shows.
+      await waitFor(() => expect(screen.queryByText("Answering")).toBeNull(), wait);
+      expect(within(log).getByText("Ran automatically")).toBeTruthy();
+
+      // Back to asking is one click, with nothing to confirm.
+      fireEvent.click(ask);
+      await waitFor(() => expect(ask.getAttribute("aria-pressed")).toBe("true"), wait);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toMatchObject({ payload: { autonomy: "ask" } });
+    } finally {
+      setTransport(mockTransport());
+    }
+  });
+
+  it("says why a chat left autonomous mode, and why a call waits in one that is in it", async () => {
+    open("/acme/infra/chat/chat_0004");
+    // Over the conversation, and again on the call that waits because of it.
+    expect(
+      await screen.findAllByText(/Autonomous mode is off: this chat has cost \$10/, {}, wait),
+    ).toHaveLength(2);
+    const mode = screen.getByRole("group", { name: "Changes to the repository" });
+    expect(
+      within(mode).getByRole("button", { name: "Ask first" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    const log = screen.getByRole("log", { name: "Messages" });
+    // What ran by itself before the limit stays marked.
+    expect(within(log).getAllByText("Ran automatically")).toHaveLength(1);
+    const card = screen.getByRole("region", { name: "Approve Merge a branch" });
+    expect(within(card).getByText(/Autonomous mode is off/)).toBeTruthy();
   });
 
   it("asks a signed-out reader to sign in", async () => {

@@ -1,5 +1,5 @@
 import { defineMockHandlers, notFound, unprocessable } from "../define";
-import { findRepository, gitOf, requireUser } from "../db";
+import { accessTo, findRepository, gitOf, requireUser } from "../db";
 import {
   addChat,
   availabilityFor,
@@ -47,6 +47,8 @@ export default defineMockHandlers({
         ref,
         status: "idle",
         container: false,
+        autonomy: "ask",
+        autonomyNote: null,
         costMicros: 0,
         createdAt: now,
         updatedAt: now,
@@ -59,6 +61,21 @@ export default defineMockHandlers({
       const chat = chatOf(params);
       chat.title = payload.title;
       chat.updatedAt = new Date().toISOString();
+      return toChatSummary(chat);
+    },
+    setAutonomy: ({ params, payload }) => {
+      const chat = chatOf(params);
+      if (payload.autonomy === "full") {
+        const repo = findRepository(params.owner, params.repo);
+        if (!["write", "admin"].includes(accessTo(repo))) {
+          throw unprocessable(
+            "Autonomous mode needs write access to this repository",
+            "autonomy_needs_write",
+          );
+        }
+      }
+      chat.autonomy = payload.autonomy;
+      chat.autonomyNote = null;
       return toChatSummary(chat);
     },
     remove: ({ params }) => {

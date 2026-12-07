@@ -6,7 +6,9 @@
  */
 import { HttpApiBuilder } from "effect/http-api";
 import { GitApi, notFound, unprocessable } from "@infrawrench/git-contract";
-import { CHAT_LIMITS, chatAvailability } from "../../chat/policy";
+import { hasAccess } from "../../auth/access";
+import { budgetReached } from "../../chat/autonomy";
+import { AUTONOMY_NEEDS_WRITE, CHAT_LIMITS, chatAvailability } from "../../chat/policy";
 import { sandboxFor } from "../../chat/sandbox";
 import {
   type ChatKey,
@@ -17,6 +19,7 @@ import {
   listChats,
   loadMessages,
   renameChat,
+  setChatAutonomy,
 } from "../../chat/store";
 import { chatSummary, chatView } from "../../chat/views";
 import { type RepoCx, repoOp } from "../context";
@@ -85,6 +88,26 @@ export const ChatsHandlers = HttpApiBuilder.group(GitApi, "chats", (handlers) =>
         const row = await renameChat(keyOf(cx, params.chatId), payload.title.trim());
         if (!row) throw notFound("No such chat");
         return chatSummary(row, live(cx, row));
+      }),
+    )
+    .handle(
+      "setAutonomy",
+      repoOp(async (cx, { params, payload }) => {
+        const key = keyOf(cx, params.chatId);
+        const row = await getChat(key);
+        if (!row) throw notFound("No such chat");
+        if (payload.autonomy === "full") {
+          if (!hasAccess(cx.access, "write")) {
+            throw unprocessable(AUTONOMY_NEEDS_WRITE, "autonomy_needs_write");
+          }
+          // A chat past the limit would go back to `ask` at its first change.
+          if (row.costMicros >= CHAT_LIMITS.autonomousBudgetMicros) {
+            throw unprocessable(budgetReached(CHAT_LIMITS), "autonomy_budget_reached");
+          }
+        }
+        const after = await setChatAutonomy(key, payload.autonomy, null);
+        if (!after) throw notFound("No such chat");
+        return chatSummary(after, live(cx, after));
       }),
     )
     .handle(

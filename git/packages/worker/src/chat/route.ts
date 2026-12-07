@@ -42,6 +42,7 @@ import type { Ctx } from "../http/router";
 import type { RepoReaderFactory } from "../repo/select";
 import { actingApi } from "./acting-api";
 import { type ChatModel, type TurnInput, anthropicChatModel, runTurn } from "./agent";
+import { chatAutonomy } from "./autonomy";
 import {
   CHAT_LIMITS,
   CHAT_MODEL,
@@ -61,7 +62,9 @@ import {
   finishTurn,
   getChat,
   loadMessages,
+  openAgentPages,
   renameChat,
+  setChatAutonomy,
   touchTurn,
   turnsSince,
 } from "./store";
@@ -260,6 +263,10 @@ const serveTurn = async (
   const owner = found.owner.slug;
   const name = found.repository.name;
   const username = (await getNamespaceForUser(userId))?.slug ?? null;
+  const canWrite = access === "write" || access === "admin";
+  // Autonomy is for what the person may change: without write access the chat asks, whatever it is set to.
+  const autonomous = canWrite && claimed.autonomy === "full";
+  const tools = chatTools(sandbox !== null);
   try {
     if (input.kind === "message" && history.length === 0 && chat.title === "New chat") {
       current = (await renameChat(key, titleFrom(input.text))) ?? current;
@@ -273,12 +280,32 @@ const serveTurn = async (
         defaultBranch: found.repository.defaultBranch,
         ref: chat.ref,
         username,
-        canWrite: access === "write" || access === "admin",
+        canWrite,
+        autonomous: autonomous
+          ? {
+              agentPages: limits.autonomousAgentPages,
+              budgetMicros: limits.autonomousBudgetMicros,
+            }
+          : null,
         container: sandbox !== null,
         containerReason: availability.container.ok ? null : availability.container.reason,
         site: siteOrigin(env),
       }),
-      tools: chatTools(sandbox !== null),
+      tools,
+      autonomy: chatAutonomy({
+        limits,
+        repository: { owner, name },
+        origin: siteOrigin(env),
+        tools,
+        atStart: autonomous ? "full" : "ask",
+        // Read for each call: switching to `ask` stops this turn at its next change.
+        mode: async () => (canWrite ? ((await getChat(key))?.autonomy ?? "ask") : "ask"),
+        agentPages: (branches) => openAgentPages(found.repository.id, branches),
+        drop: async (reason) => {
+          await setChatAutonomy(key, "ask", reason);
+          emit({ type: "autonomy", autonomy: "ask", reason });
+        },
+      }),
       toolContext: {
         api: actingApi(env, ctx, authed.principal, siteOrigin(env), deps.readers),
         principal: authed.principal,

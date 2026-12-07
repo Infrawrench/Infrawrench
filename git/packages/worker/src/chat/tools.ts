@@ -13,12 +13,17 @@
  * - **The container** (`sandbox.ts`) is offered only where the person may
  *   have one.
  *
- * A tool that changes something on the forge (`acts`) is never run when
- * the model asks: the turn stops, the person sees what it wants to do and
+ * A tool that changes something on the forge (`acts`) is not run when the
+ * model asks: the turn stops, the person sees what it wants to do and
  * approves or declines it, and only then does it run, with the input the
  * model gave (stored with the chat, never taken back from the browser).
  * A repository's own text (a README, an issue, a comment) can say anything,
  * and this is what keeps it from acting through the person's credential.
+ *
+ * The one exception is a chat its person put in autonomous mode
+ * (`autonomy.ts`): there a tool that acts runs when the model asks, on the
+ * chat's own repository and within its limits. A tool marked `asksAlways`
+ * waits for the person even then.
  */
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Principal } from "../auth/principal";
@@ -51,8 +56,12 @@ export interface ChatTool {
   readonly title: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
-  /** Changes something on the forge: the person approves it first. */
+  /** Changes something on the forge: the person approves it first, unless the chat is autonomous. */
   readonly acts: boolean;
+  /** Waits for the person even in an autonomous chat: what it does cannot be put back, or sets a check aside. */
+  readonly asksAlways?: boolean;
+  /** Puts an agent to work on a branch page: an autonomous chat may have only so many at once. */
+  readonly startsAgent?: boolean;
   run(input: Readonly<Record<string, unknown>>, cx: ChatToolContext): Promise<string>;
   /** What the person is shown of an answer, when its first lines are not the point. */
   summarize?(content: string): string;
@@ -68,6 +77,25 @@ const AGENT_ONLY = new Set([
   "report_finding",
   "upload_media",
 ]);
+
+/**
+ * What an autonomous chat never does by itself: deleting a branch, merging
+ * past findings that block, and throwing out someone's review. Dismissing a
+ * finding is with them because a dismissed must-fix finding no longer holds
+ * the merge: left out, it would be the override under another name. A new
+ * tool that deletes, or that sets a check or a person's decision aside, goes
+ * here (a test lists every tool that runs by itself, so adding one is a
+ * decision).
+ */
+const ASKS_ALWAYS = new Set([
+  "delete_branch",
+  "override_findings",
+  "dismiss_finding",
+  "dismiss_review",
+]);
+
+/** The tools that hand a branch page to an agent. */
+const STARTS_AGENT = new Set(["start_work", "set_branch_agent"]);
 
 const object = (properties: Record<string, unknown>, required: readonly string[] = []) => ({
   type: "object",
@@ -477,6 +505,8 @@ const fromMcp = (tool: ToolDefinition): ChatTool => ({
   description: tool.description,
   inputSchema: tool.inputSchema as Record<string, unknown>,
   acts: !tool.readOnly,
+  ...(ASKS_ALWAYS.has(tool.name) ? { asksAlways: true } : {}),
+  ...(STARTS_AGENT.has(tool.name) ? { startsAgent: true } : {}),
   async run(input, cx) {
     const result = await tool.run(input, {
       api: cx.api,
@@ -509,17 +539,26 @@ export const chatTools = (withContainer: boolean): readonly ChatTool[] => [
   ...(withContainer ? CONTAINER : []),
 ];
 
-/** The tools as the model is told them. */
-export const modelTools = (tools: readonly ChatTool[]): Anthropic.Tool[] =>
+const ASKS_NOTE =
+  "This changes something on the forge: the person is shown the call and approves or declines it before it runs.";
+const RUNS_NOTE =
+  "This changes something on the forge. The chat is autonomous: on this chat's repository it runs when you call it, with nobody asked first, and the person is shown that it ran.";
+const ASKS_ALWAYS_NOTE =
+  "This changes something on the forge, and waits for the person even though the chat is autonomous: they are shown the call and approve or decline it before it runs.";
+
+/**
+ * The tools as the model is told them. `autonomous` is the chat's mode when
+ * the turn began: what a tool that acts says of itself follows it.
+ */
+export const modelTools = (tools: readonly ChatTool[], autonomous = false): Anthropic.Tool[] =>
   tools.map((tool) => ({
     name: tool.name,
     description: tool.acts
-      ? `${tool.description}\n\nThis changes something on the forge: the person is shown the call and approves or declines it before it runs.`
+      ? `${tool.description}\n\n${!autonomous ? ASKS_NOTE : tool.asksAlways ? ASKS_ALWAYS_NOTE : RUNS_NOTE}`
       : tool.description,
     input_schema: tool.inputSchema as Anthropic.Tool.InputSchema,
   }));
 
-/** A short line of what a call asked for, for the person to read. */
 /**
  * How much of a call's input the person is shown when they are asked to
  * approve it: more than a row's, since it is what they decide on.

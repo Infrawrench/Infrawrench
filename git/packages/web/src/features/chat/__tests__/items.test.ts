@@ -27,6 +27,8 @@ const pending: ViewItem = {
   state: "pending",
   summary: null,
   acts: true,
+  auto: false,
+  reason: null,
 };
 
 describe("a turn's items", () => {
@@ -50,6 +52,8 @@ describe("a turn's items", () => {
         title: "Read",
         input: "{}",
         acts: false,
+        auto: false,
+        reason: null,
         state: "ok",
         summary: "line 1",
       },
@@ -89,6 +93,42 @@ describe("a turn's items", () => {
     ]);
     expect(started).toHaveLength(1);
     expect(started[0]).toMatchObject({ state: "ok", summary: "Opened" });
+  });
+
+  it("marks a call an autonomous chat ran by itself, and says why another still waits", () => {
+    const items = run(
+      [],
+      [
+        {
+          type: "tool",
+          id: "t1",
+          name: "merge_branch",
+          title: "Merge a branch",
+          input: "{}",
+          acts: true,
+          auto: true,
+        },
+        { type: "tool_result", id: "t1", state: "ok", summary: "Merged" },
+        {
+          type: "approval",
+          id: "t2",
+          name: "delete_branch",
+          title: "Delete a page's branch",
+          input: "{}",
+          reason: "Autonomous mode never does this without you",
+        },
+        // The mode changing is not an item.
+        { type: "autonomy", autonomy: "ask", reason: "It reached its limit" },
+      ],
+    );
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({ id: "t1", state: "ok", auto: true, reason: null });
+    // It ran: there is nothing to approve about it.
+    expect(pendingApproval(items)).toMatchObject({
+      id: "t2",
+      auto: false,
+      reason: "Autonomous mode never does this without you",
+    });
   });
 
   it("marks a declined call at once", () => {

@@ -32,6 +32,12 @@ import { gitRepositories } from "./git-schema.js";
 /** `idle` between turns, `running` while a turn holds the lease, `awaiting_approval` while a tool waits for the person. */
 export type GitChatStatus = "idle" | "running" | "awaiting_approval";
 export type GitChatRole = "user" | "assistant";
+/**
+ * Who decides on a call that changes the forge. `ask`: the person, each time.
+ * `full`: nobody, it runs at once, on the chat's own repository and within
+ * its limits (the worker's `chat/autonomy.ts`). The person picks it per chat.
+ */
+export type GitChatAutonomy = "ask" | "full";
 
 /** One tool call of the model's, as it asked for it. */
 export interface GitChatToolCall {
@@ -50,6 +56,10 @@ export interface GitChatPendingAction extends GitChatToolCall {
   /** `tool_result` blocks of the calls before it. */
   readonly done?: readonly unknown[];
   readonly rest?: readonly GitChatToolCall[];
+  /** The ids of the calls in `done` that ran with nobody asked: the chat was in `full`. */
+  readonly auto?: readonly string[];
+  /** Why this call waits for the person in a chat that is in `full`. */
+  readonly reason?: string;
 }
 
 export const gitChats = pgTable(
@@ -69,6 +79,12 @@ export const gitChats = pgTable(
     /** When the running turn took the lease. A lease this old is taken to be dead. */
     runningSince: timestamp("running_since"),
     pendingAction: jsonb("pending_action").$type<GitChatPendingAction>(),
+    autonomy: text("autonomy").$type<GitChatAutonomy>().notNull().default("ask"),
+    /**
+     * Why the chat was put back to `ask` by one of its limits, until the
+     * person sets the mode again.
+     */
+    autonomyNote: text("autonomy_note"),
     /** The commit the chat's container was filled from, while it has one. */
     sandboxCommit: text("sandbox_commit"),
     sandboxStartedAt: timestamp("sandbox_started_at"),
@@ -102,6 +118,12 @@ export const gitChatMessages = pgTable(
     role: text("role").$type<GitChatRole>().notNull(),
     /** The message's content blocks, as sent to the model. */
     content: jsonb("content").$type<unknown[]>().notNull(),
+    /**
+     * The ids of the tool results in this message whose calls ran with nobody
+     * asked (the chat was in `full`). Kept beside the content, never in it:
+     * the content is what the model is sent.
+     */
+    autoRan: jsonb("auto_ran").$type<string[]>(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => ({

@@ -83,6 +83,11 @@ describe("reading a turn", () => {
       type: "container",
       running: true,
     });
+    expect(parseTurnEvent('{"type":"autonomy","autonomy":"ask","reason":"Over"}')).toEqual({
+      type: "autonomy",
+      autonomy: "ask",
+      reason: "Over",
+    });
   });
 
   it("splits text into lines as the pieces complete them", () => {

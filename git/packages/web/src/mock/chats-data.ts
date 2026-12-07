@@ -2,10 +2,13 @@
  * The dev mock's chats: each person's conversations with a repository, and
  * a turn that streams NDJSON the way the worker's `chat/route.ts` does. The
  * model is a script: some text, one read-only tool call, and for a message
- * that mentions a branch, a `start_work` call waiting for approval. One
+ * that mentions a branch, a `start_work` call waiting for approval (in a chat
+ * set to `full` it runs at once, marked as run automatically). One
  * seeded chat has an answer with three such calls: as on the worker, only
  * the first waits on the person (`pending`), the others are `queued` behind
- * it, and an answer that names any other call is refused.
+ * it, and an answer that names any other call is refused. Another was in
+ * `full` until it reached its budget: one call ran by itself, and the next
+ * waits with the reason.
  */
 import type {
   Chat,
@@ -27,6 +30,8 @@ interface ChatRecord {
   ref: string;
   status: Chat["status"];
   container: boolean;
+  autonomy: Chat["autonomy"];
+  autonomyNote: string | null;
   costMicros: number;
   createdAt: string;
   updatedAt: string;
@@ -36,10 +41,14 @@ interface ChatRecord {
 const minutesAgo = (minutes: number): string =>
   new Date(Date.now() - minutes * 60_000).toISOString();
 
-let nextId = 4;
+let nextId = 5;
 export const newChatId = (): string => `chat_${String(nextId++).padStart(4, "0")}`;
 
 const MARA = "user_mara";
+
+/** What the worker says when a chat in `full` reaches its budget (`chat/autonomy.ts`). */
+const BUDGET_NOTE =
+  "Autonomous mode is off: this chat has cost $10, the most it may before it asks. It asks before each change from here.";
 
 /** Chats seeded for `mara` on `acme/infra`, by repository name. */
 const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
@@ -51,6 +60,8 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
     ref: "main",
     status: "idle",
     container: false,
+    autonomy: "ask",
+    autonomyNote: null,
     costMicros: 41_200,
     createdAt: minutesAgo(180),
     updatedAt: minutesAgo(170),
@@ -65,6 +76,8 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
         state: "ok",
         summary: "modules/network/main.tf:41\nmodules/network/main.tf:58",
         acts: false,
+        auto: false,
+        reason: null,
       },
       {
         kind: "assistant",
@@ -80,6 +93,8 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
     ref: "main",
     status: "awaiting_approval",
     container: true,
+    autonomy: "ask",
+    autonomyNote: null,
     costMicros: 96_800,
     createdAt: minutesAgo(40),
     updatedAt: minutesAgo(35),
@@ -99,6 +114,8 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
         state: "pending",
         summary: null,
         acts: true,
+        auto: false,
+        reason: null,
       },
     ],
   },
@@ -110,6 +127,8 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
     ref: "main",
     status: "awaiting_approval",
     container: false,
+    autonomy: "ask",
+    autonomyNote: null,
     costMicros: 141_300,
     createdAt: minutesAgo(12),
     updatedAt: minutesAgo(9),
@@ -132,6 +151,8 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
         state: "pending",
         summary: null,
         acts: true,
+        auto: false,
+        reason: null,
       },
       {
         kind: "tool",
@@ -143,6 +164,8 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
         state: "queued",
         summary: null,
         acts: true,
+        auto: false,
+        reason: null,
       },
       {
         kind: "tool",
@@ -154,6 +177,53 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
         state: "queued",
         summary: null,
         acts: true,
+        auto: false,
+        reason: null,
+      },
+    ],
+  },
+  {
+    id: "chat_0004",
+    repo: { owner: "acme", repo: "infra" },
+    userId: MARA,
+    title: "Land the flow logs work",
+    ref: "main",
+    status: "awaiting_approval",
+    container: false,
+    autonomy: "ask",
+    autonomyNote: BUDGET_NOTE,
+    costMicros: 10_020_000,
+    createdAt: minutesAgo(300),
+    updatedAt: minutesAgo(4),
+    items: [
+      { kind: "user", text: "Review the flow logs branch and merge it when it is ready." },
+      {
+        kind: "tool",
+        id: "toolu_seed_4a",
+        name: "submit_review",
+        title: "Submit a review",
+        input: '{"repository":"acme/infra","branch":"chat/flow-logs","event":"approve"}',
+        state: "ok",
+        summary: "Approved version 3",
+        acts: true,
+        auto: true,
+        reason: null,
+      },
+      {
+        kind: "assistant",
+        text: "Its checks pass and the review found nothing that blocks, so I am merging it.",
+      },
+      {
+        kind: "tool",
+        id: "toolu_seed_4b",
+        name: "merge_branch",
+        title: "Merge a branch",
+        input: '{"repository":"acme/infra","branch":"chat/flow-logs"}',
+        state: "pending",
+        summary: null,
+        acts: true,
+        auto: false,
+        reason: BUDGET_NOTE,
       },
     ],
   },
@@ -181,6 +251,8 @@ export const toChatSummary = (chat: ChatRecord): ChatSummary => ({
   ref: chat.ref,
   status: chat.status,
   container: chat.container,
+  autonomy: chat.autonomy,
+  autonomyNote: chat.autonomyNote,
   costMicros: chat.costMicros,
   createdAt: chat.createdAt,
   updatedAt: chat.updatedAt,
@@ -359,14 +431,26 @@ function script(chat: ChatRecord, request: ChatTurnRequest): ChatTurnEvent[] {
     `\n\nThe network module defines **one VPC** with public and private subnets per zone. You asked:\n\n> ${message.split("\n")[0]}\n\n`,
   );
   if (/branch/i.test(message)) {
-    say("That needs a branch, so I will start one. It waits for your approval.");
-    events.push({
-      type: "approval",
-      id: `toolu_${Math.random().toString(36).slice(2, 10)}`,
-      name: "start_work",
-      title: "Start a branch",
-      input: JSON.stringify({ branch: "chat/network-change", ask: message.slice(0, 200) }),
-    });
+    const id = `toolu_${Math.random().toString(36).slice(2, 10)}`;
+    const input = JSON.stringify({ branch: "chat/network-change", ask: message.slice(0, 200) });
+    if (chat.autonomy === "full") {
+      // An autonomous chat does not ask: the call runs, and says that it ran by itself.
+      say("That needs a branch, so I am starting one.");
+      events.push({
+        type: "tool",
+        id,
+        name: "start_work",
+        title: "Start a branch",
+        input,
+        acts: true,
+        auto: true,
+      });
+      events.push({ type: "tool_result", id, state: "ok", summary: "Opened the branch's page" });
+      say("\n\nThe branch has its page now; an agent picks the ask up from there.");
+    } else {
+      say("That needs a branch, so I will start one. It waits for your approval.");
+      events.push({ type: "approval", id, name: "start_work", title: "Start a branch", input });
+    }
   } else {
     say("Ask me to open a branch when you want the change made.");
   }
@@ -395,6 +479,8 @@ function store(chat: ChatRecord, event: ChatTurnEvent): void {
         state: event.type === "approval" ? "pending" : "ok",
         summary: null,
         acts: event.type === "approval" ? true : event.acts,
+        auto: event.type === "tool" && event.auto === true,
+        reason: event.type === "approval" ? (event.reason ?? null) : null,
       };
       const index = items.findIndex((each) => each.kind === "tool" && each.id === event.id);
       if (index === -1) items.push(item);

@@ -10,12 +10,16 @@
  */
 import { and, asc, count, desc, eq, gt, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import {
+  type GitChatAutonomy,
   type GitChatPendingAction,
   type GitChatRole,
   type GitChatStatus,
+  gitAgentLinks,
   gitChatMessages,
   gitChats,
+  gitIssues,
   gitNamespaces,
+  gitPullRequests,
 } from "@infrawrench/server-core/db/schema";
 import { liveGitWorkspaceId } from "@infrawrench/server-core/git/workspace";
 import { db } from "../db/client";
@@ -55,6 +59,8 @@ export const createChat = async (
     readonly userId: string;
     readonly title: string;
     readonly ref: string;
+    /** `ask` when omitted. */
+    readonly autonomy?: GitChatAutonomy;
   },
   keep: number,
 ): Promise<ChatRow> => {
@@ -105,6 +111,50 @@ export const renameChat = async (key: ChatKey, title: string): Promise<ChatRow |
   return row ?? null;
 };
 
+/**
+ * Sets who decides on the chat's changes. `note` is why, when a limit put it
+ * back to `ask`; the person setting the mode clears it.
+ */
+export const setChatAutonomy = async (
+  key: ChatKey,
+  autonomy: GitChatAutonomy,
+  note: string | null,
+): Promise<ChatRow | null> => {
+  const [row] = await db
+    .update(gitChats)
+    .set({ autonomy, autonomyNote: note })
+    .where(byKey(key))
+    .returning();
+  return row ?? null;
+};
+
+/**
+ * Which of these branches of a repository have an open branch page with an
+ * agent named on it now: what an autonomous chat's limit counts
+ * (`autonomy.ts`). A fork's branch of the same name is not one of them.
+ */
+export const openAgentPages = async (
+  repositoryId: string,
+  branches: readonly string[],
+): Promise<string[]> => {
+  if (branches.length === 0) return [];
+  const rows = await db
+    .select({ branch: gitPullRequests.headRef })
+    .from(gitPullRequests)
+    .innerJoin(gitIssues, eq(gitIssues.id, gitPullRequests.issueId))
+    .innerJoin(gitAgentLinks, eq(gitAgentLinks.pullRequestId, gitPullRequests.issueId))
+    .where(
+      and(
+        eq(gitPullRequests.repositoryId, repositoryId),
+        eq(gitPullRequests.headRepositoryId, repositoryId),
+        inArray(gitPullRequests.headRef, [...branches]),
+        eq(gitIssues.state, "open"),
+      ),
+    )
+    .orderBy(asc(gitPullRequests.headRef));
+  return [...new Set(rows.map((row) => row.branch))];
+};
+
 export const deleteChat = async (key: ChatKey): Promise<boolean> =>
   (await db.delete(gitChats).where(byKey(key)).returning({ id: gitChats.id })).length > 0;
 
@@ -119,7 +169,11 @@ export const loadMessages = (chatId: string): Promise<ChatMessageRow[]> =>
 export const appendMessages = async (
   chatId: string,
   afterSeq: number,
-  messages: ReadonlyArray<{ readonly role: GitChatRole; readonly content: unknown[] }>,
+  messages: ReadonlyArray<{
+    readonly role: GitChatRole;
+    readonly content: unknown[];
+    readonly autoRan?: readonly string[];
+  }>,
 ): Promise<number> => {
   if (messages.length === 0) return afterSeq;
   await db.insert(gitChatMessages).values(
@@ -128,6 +182,7 @@ export const appendMessages = async (
       seq: afterSeq + index + 1,
       role: message.role,
       content: message.content,
+      ...(message.autoRan && message.autoRan.length > 0 ? { autoRan: [...message.autoRan] } : {}),
     })),
   );
   return afterSeq + messages.length;

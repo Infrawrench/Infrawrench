@@ -21,6 +21,23 @@ export type ChatStatus = (typeof CHAT_STATUSES)[number];
  * has not run yet (it comes after the call that waits, in the same answer);
  * `declined` is a call they turned down.
  */
+/**
+ * Who decides on a call that changes the forge. `ask`: the person, each time
+ * (what a chat starts in). `full`: nobody; it runs at once, on the chat's own
+ * repository and within the chat's limits.
+ */
+export const CHAT_AUTONOMIES = ["ask", "full"] as const;
+export type ChatAutonomy = (typeof CHAT_AUTONOMIES)[number];
+
+/**
+ * What bounds a chat in `full`, here so the page can say them where the
+ * person turns the mode on: what the chat may have cost (in millionths of a
+ * dollar) and how many branch pages it may have an agent at work on at once.
+ * At either, the chat goes back to `ask`.
+ */
+export const CHAT_AUTONOMOUS_BUDGET_MICROS = 10_000_000;
+export const CHAT_AUTONOMOUS_AGENT_PAGES = 4;
+
 export const CHAT_TOOL_STATES = ["ok", "error", "pending", "queued", "declined"] as const;
 export type ChatToolState = (typeof CHAT_TOOL_STATES)[number];
 
@@ -37,8 +54,12 @@ export const ChatItem = Schema.Union([
     state: Schema.Literals(CHAT_TOOL_STATES),
     /** The answer's first lines, or why it failed. Null until the call has run. */
     summary: Schema.NullOr(Schema.String),
-    /** A tool that changes something on the forge, which the person approves first. */
+    /** A tool that changes something on the forge, which the person approves first unless the chat is autonomous. */
     acts: Schema.Boolean,
+    /** The call changed something and ran with nobody asked: the chat was autonomous. */
+    auto: Schema.Boolean,
+    /** Why a `pending` call waits for the person although the chat is autonomous. Null otherwise. */
+    reason: Schema.NullOr(Schema.String),
   }),
 ]).annotate({ identifier: "ChatItem" });
 export type ChatItem = typeof ChatItem.Type;
@@ -62,6 +83,14 @@ export const ChatSummary = Schema.Struct({
   ref: Schema.String.annotate({ description: "The branch the chat reads by default." }),
   status: Schema.Literals(CHAT_STATUSES),
   container: Schema.Boolean.annotate({ description: "The chat has a container running." }),
+  autonomy: Schema.Literals(CHAT_AUTONOMIES).annotate({
+    description:
+      "`ask`: every call that changes the forge waits for the person. `full`: it runs at once, on this repository and within the chat's limits.",
+  }),
+  autonomyNote: Schema.NullOr(Schema.String).annotate({
+    description:
+      "Why the chat went back to `ask` by itself (a limit was reached), until the person sets the mode again.",
+  }),
   costMicros: Schema.Int.annotate({
     description: "What the chat has cost, in millionths of a dollar.",
   }),
@@ -90,6 +119,11 @@ export const ChatUpdate = Schema.Struct({
   title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
 }).annotate({ identifier: "ChatUpdate" });
 export type ChatUpdate = typeof ChatUpdate.Type;
+
+export const ChatAutonomySet = Schema.Struct({
+  autonomy: Schema.Literals(CHAT_AUTONOMIES),
+}).annotate({ identifier: "ChatAutonomySet" });
+export type ChatAutonomySet = typeof ChatAutonomySet.Type;
 
 /** The most a message to the chat may be, in characters. */
 export const CHAT_MESSAGE_MAX_CHARS = 20_000;
@@ -163,6 +197,8 @@ export type ChatTurnEvent =
       readonly title: string;
       readonly input: string;
       readonly acts: boolean;
+      /** The call changes something and runs with nobody asked: the chat is autonomous. */
+      readonly auto?: boolean;
     }
   | {
       /** What a running call printed since the last piece (a command's output), for watching it. */
@@ -182,6 +218,14 @@ export type ChatTurnEvent =
       readonly name: string;
       readonly title: string;
       readonly input: string;
+      /** Why it waits for the person although the chat is autonomous. */
+      readonly reason?: string;
+    }
+  | {
+      /** The chat's mode changed under the turn: a limit put it back to `ask`. */
+      readonly type: "autonomy";
+      readonly autonomy: ChatAutonomy;
+      readonly reason: string | null;
     }
   | { readonly type: "container"; readonly running: boolean }
   | { readonly type: "done"; readonly status: ChatStatus; readonly costMicros: number }

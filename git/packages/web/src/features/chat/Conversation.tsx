@@ -1,21 +1,31 @@
 /**
- * One chat: its title and what it costs, its container, the conversation as
- * a log, the call it waits on the person for, and the composer.
+ * One chat: its title and what it costs, its container, who decides on its
+ * changes (the person each time, or nobody: autonomous mode), the
+ * conversation as a log, the call it waits on the person for, and the
+ * composer.
  */
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import type { Chat, ChatAvailability, ChatSummary } from "@infrawrench/git-contract";
+import {
+  CHAT_AUTONOMOUS_AGENT_PAGES,
+  CHAT_AUTONOMOUS_BUDGET_MICROS,
+  type Chat,
+  type ChatAutonomy,
+  type ChatAvailability,
+  type ChatSummary,
+} from "@infrawrench/git-contract";
 import { api } from "../../api/client";
 import { invalidate, queries, queryClient } from "../../api/queries";
 import { useGo } from "../../components/AppLink";
 import { Badge } from "../../components/Badge";
 import { Button } from "../../components/Button";
-import { ConfirmDialog } from "../../components/controls";
+import { ConfirmDialog, Segmented } from "../../components/controls";
 import { Input } from "../../components/forms";
 import { Icon, type IconName, Spinner } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { Menu } from "../../components/Menu";
 import { InlineError, QueryView } from "../../components/states";
+import { useRepository } from "../../layout/RepoLayout";
 import { paths, type RepoRef } from "../../lib/paths";
 import { usePageTitle } from "../../lib/title";
 import { Composer, FILL_PAGE } from "./Composer";
@@ -314,7 +324,17 @@ function ChatHeader({
             </Button>
           </span>
         ) : null}
+        <AutonomyControl repo={repo} chat={chat} onChanged={updateSummary} />
       </div>
+      {chat.autonomyNote === null ? null : (
+        <p
+          role="status"
+          className="flex items-start gap-2 rounded-md bg-warning/10 px-2.5 py-1.5 text-xs text-on-surface"
+        >
+          <Icon name="shield" size={13} className="mt-px shrink-0 text-warning" />
+          {chat.autonomyNote}
+        </p>
+      )}
       <InlineError error={stopContainer.error} />
       <ConfirmDialog
         open={removing}
@@ -330,6 +350,82 @@ function ChatHeader({
         <InlineError error={remove.error} />
       </ConfirmDialog>
     </header>
+  );
+}
+
+/**
+ * Who decides on the chat's changes. Turning autonomous mode on is confirmed
+ * first, with what it does and where it stops; turning it off is one click,
+ * and holds for a turn that is running. Offered to those who can write to
+ * the repository, and to anyone whose chat has it on, so it can be put off.
+ */
+function AutonomyControl({
+  repo,
+  chat,
+  onChanged,
+}: {
+  repo: RepoRef;
+  chat: Chat;
+  onChanged: (summary: ChatSummary) => void;
+}) {
+  const repository = useRepository();
+  const [confirming, setConfirming] = useState(false);
+  const set = useMutation({
+    mutationFn: (autonomy: ChatAutonomy) =>
+      api.chats.setAutonomy({ ...chatRequest(repo, chat.id), payload: { autonomy } }),
+    onSuccess: (summary) => {
+      onChanged(summary);
+      setConfirming(false);
+    },
+  });
+  if (!repository.viewer.canPush && chat.autonomy === "ask") return null;
+  return (
+    <>
+      <Segmented<ChatAutonomy>
+        label="Changes to the repository"
+        value={chat.autonomy}
+        onChange={(next) => {
+          if (next === chat.autonomy || set.isPending) return;
+          set.reset();
+          if (next === "full") setConfirming(true);
+          else set.mutate("ask");
+        }}
+        options={[
+          { value: "ask", label: "Ask first" },
+          { value: "full", label: "Autonomous" },
+        ]}
+      />
+      {confirming ? null : <InlineError error={set.error} />}
+      <ConfirmDialog
+        open={confirming}
+        onClose={() => setConfirming(false)}
+        onConfirm={() => set.mutate("full")}
+        title="Turn on autonomous mode"
+        confirmLabel="Turn on"
+        busy={set.isPending}
+      >
+        <p>
+          This chat will change{" "}
+          <span className="font-medium">
+            {repo.owner}/{repo.repo}
+          </span>{" "}
+          as you without asking first: open branch pages, start agents, comment, review and merge.
+          Each change is shown in the conversation as run automatically.
+        </p>
+        <ul className="list-disc space-y-1 pl-5">
+          <li>
+            It still asks before deleting a branch, overriding or dismissing a finding, or
+            dismissing a review, and for anything in another repository.
+          </li>
+          <li>
+            It goes back to asking once it has cost {formatCost(CHAT_AUTONOMOUS_BUDGET_MICROS)}, or
+            has an agent at work on {CHAT_AUTONOMOUS_AGENT_PAGES} open branch pages and wants
+            another.
+          </li>
+        </ul>
+        <InlineError error={set.error} />
+      </ConfirmDialog>
+    </>
   );
 }
 
@@ -416,6 +512,11 @@ function ToolRow({ tool }: { tool: ToolView }) {
         </span>
         <span className="sr-only">{STATE_LABEL[tool.state]}:</span>
         <span className="shrink-0 font-medium text-on-surface">{tool.title}</span>
+        {tool.auto ? (
+          <span className="shrink-0 rounded bg-surface-sunken px-1.5 py-px text-[11px] text-on-surface-secondary">
+            {running ? "Running automatically" : "Ran automatically"}
+          </span>
+        ) : null}
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-on-surface-muted">
           {command ?? inputLine(tool.input)}
         </span>
@@ -594,6 +695,9 @@ function ApprovalCard({
           Wants to <span className="font-medium">{tool.title.toLowerCase()}</span>
         </span>
       </div>
+      {tool.reason === null ? null : (
+        <p className="px-2.5 pb-2 text-on-surface-secondary">{tool.reason}</p>
+      )}
       <pre className="code-surface mx-2.5 mb-2 max-h-80 overflow-auto rounded bg-surface-sunken p-2 font-mono text-[11px] whitespace-pre-wrap text-on-surface">
         {prettyInput(tool.input)}
       </pre>

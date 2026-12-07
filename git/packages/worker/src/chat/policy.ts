@@ -17,7 +17,11 @@
  * organisation is who answers for that.
  */
 import { isAnthropicConfigured } from "@infrawrench/server-core/anthropic-client";
-import { DEFAULT_CHAT_MODEL } from "@infrawrench/git-contract";
+import {
+  CHAT_AUTONOMOUS_AGENT_PAGES,
+  CHAT_AUTONOMOUS_BUDGET_MICROS,
+  DEFAULT_CHAT_MODEL,
+} from "@infrawrench/git-contract";
 import type { Principal } from "../auth/principal";
 import { type RepoAccess, hasAccess } from "../auth/access";
 import { type RepositoryWithOwner, runsInOrganization } from "../db/repositories";
@@ -41,6 +45,13 @@ export interface ChatLimits {
   readonly reserveMicros: number;
   /** What one chat may cost in all. */
   readonly chatBudgetMicros: number;
+  /**
+   * What a chat may have cost and still act with nobody asked (`full`,
+   * `autonomy.ts`). At it, the chat goes back to asking before each change.
+   */
+  readonly autonomousBudgetMicros: number;
+  /** Branch pages with an agent at work that a `full` chat may have open at once. */
+  readonly autonomousAgentPages: number;
   /** Turns one person may start in a day, across every repository. */
   readonly turnsPerDay: number;
   /** Characters of one tool result the model is shown. More is cut, and it is told. */
@@ -80,6 +91,8 @@ export const CHAT_LIMITS: ChatLimits = {
   turnBudgetMicros: 3_000_000,
   reserveMicros: 500_000,
   chatBudgetMicros: 25_000_000,
+  autonomousBudgetMicros: CHAT_AUTONOMOUS_BUDGET_MICROS,
+  autonomousAgentPages: CHAT_AUTONOMOUS_AGENT_PAGES,
   turnsPerDay: 200,
   toolResultChars: 30_000,
   maxMessages: 400,
@@ -108,6 +121,7 @@ export const CHAT_REPO_NEEDS_ORGANISATION =
   "Chat runs on an organisation's AI allowance. Choose one for this repository's owner in Settings > Profile";
 export const CONTAINER_NEEDS_WRITE = "A container needs write access to this repository";
 export const CONTAINER_NOT_CONFIGURED = "Containers are not set up on this server";
+export const AUTONOMY_NEEDS_WRITE = "Autonomous mode needs write access to this repository";
 export const SPEND_CAP_REACHED =
   "The organisation has reached its monthly AI spend cap. An administrator can raise it under Settings > AI Chat in the Infrawrench app, or it resets when the month starts";
 

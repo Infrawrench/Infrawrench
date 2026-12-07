@@ -47,12 +47,19 @@ type Block = { readonly type?: unknown } & Record<string, unknown>;
  * about. Every other call without a result is `queued`.
  */
 export const chatItems = (
-  messages: ReadonlyArray<{ readonly role: string; readonly content: unknown[] }>,
+  messages: ReadonlyArray<{
+    readonly role: string;
+    readonly content: unknown[];
+    readonly autoRan?: readonly string[] | null;
+  }>,
   pending: GitChatPendingAction | null,
   waiting: boolean = pending !== null,
 ): ChatItem[] => {
   const items: ChatItem[] = [];
   const tools = new Map<string, number>();
+  // The calls that ran with nobody asked: stored beside their results.
+  const auto = new Set<string>(pending?.auto ?? []);
+  for (const message of messages) for (const id of message.autoRan ?? []) auto.add(id);
   for (const message of messages) {
     for (const raw of message.content) {
       const block = raw as Block;
@@ -78,6 +85,8 @@ export const chatItems = (
           state: "queued",
           summary: null,
           acts: info?.acts ?? false,
+          auto: auto.has(String(block["id"])),
+          reason: null,
         });
       } else if (block.type === "tool_result" && message.role === "user") {
         const at = tools.get(String(block["tool_use_id"]));
@@ -111,6 +120,7 @@ export const chatItems = (
       ...item,
       state: "pending",
       input: describeInput(pending!.input, APPROVAL_INPUT_CHARS),
+      reason: pending!.reason ?? null,
     };
   }
   return items;
@@ -122,6 +132,8 @@ export const chatSummary = (row: ChatRow, containerLive: boolean): ChatSummary =
   ref: row.ref,
   status: row.status,
   container: containerLive,
+  autonomy: row.autonomy,
+  autonomyNote: row.autonomyNote,
   costMicros: row.costMicros,
   createdAt: row.createdAt.toISOString(),
   updatedAt: row.updatedAt.toISOString(),
@@ -130,7 +142,11 @@ export const chatSummary = (row: ChatRow, containerLive: boolean): ChatSummary =
 export const chatView = (
   row: ChatRow,
   containerLive: boolean,
-  messages: ReadonlyArray<{ readonly role: string; readonly content: unknown[] }>,
+  messages: ReadonlyArray<{
+    readonly role: string;
+    readonly content: unknown[];
+    readonly autoRan?: readonly string[] | null;
+  }>,
 ): Chat => ({
   ...chatSummary(row, containerLive),
   items: chatItems(messages, row.pendingAction ?? null, row.status === "awaiting_approval"),

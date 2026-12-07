@@ -8,7 +8,7 @@
  * conversation shows.
  */
 import { useSyncExternalStore } from "react";
-import type { ChatStatus, ChatTurnRequest, RepoRef } from "@infrawrench/git-contract";
+import type { Chat, ChatStatus, ChatTurnRequest, RepoRef } from "@infrawrench/git-contract";
 import { invalidate, queries, queryClient } from "../../api/queries";
 import { applyEvent, itemsForRequest, type ViewItem } from "./items";
 import { ChatTurnError, readTurnStream, sendTurn } from "./turn";
@@ -119,6 +119,16 @@ export async function startTurn(
         write(chatId, (turn) => {
           const items = applyEvent(turn.items ?? stored, event);
           switch (event.type) {
+            case "autonomy":
+              // A limit put the chat back to asking: the header shows it at once.
+              queryClient.setQueryData<Chat>(
+                queries.chats.get(chatRequest(repo, chatId)).queryKey,
+                (current) =>
+                  current === undefined
+                    ? current
+                    : { ...current, autonomy: event.autonomy, autonomyNote: event.reason },
+              );
+              return { ...turn, items };
             case "container":
               return { ...turn, items, container: event.running };
             case "done":

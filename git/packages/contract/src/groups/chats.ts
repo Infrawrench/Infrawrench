@@ -11,7 +11,14 @@ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
 import { RequiredAccess, RequiresUser, SuccessDescription } from "../http/annotations";
 import { Authentication, RepositoryAccess } from "../http/auth";
 import { NotFound, UnprocessableEntity } from "../http/errors";
-import { Chat, ChatAvailability, ChatCreate, ChatSummary, ChatUpdate } from "../schemas/chats";
+import {
+  Chat,
+  ChatAutonomySet,
+  ChatAvailability,
+  ChatCreate,
+  ChatSummary,
+  ChatUpdate,
+} from "../schemas/chats";
 import { RepoParams } from "../schemas/common";
 
 const ChatParams = { ...RepoParams, chatId: Schema.String } as const;
@@ -65,6 +72,20 @@ export class ChatsGroup extends HttpApiGroup.make("chats")
       .annotate(RequiredAccess, "read")
       .annotate(RequiresUser, true)
       .annotate(OpenApi.Summary, "Rename a chat")
+      .annotate(SuccessDescription, "The chat"),
+    HttpApiEndpoint.put("setAutonomy", "/chats/:chatId/autonomy", {
+      params: ChatParams,
+      payload: ChatAutonomySet,
+      success: ChatSummary,
+      error: [NotFound, UnprocessableEntity],
+    })
+      .annotate(RequiredAccess, "read")
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "Set who decides on a chat's changes")
+      .annotate(
+        OpenApi.Description,
+        "`full` lets the chat run a call that changes the forge with nobody asked: on this repository only, as the caller and with no more than their access, never for deleting a branch, overriding or dismissing findings or dismissing a review, and until the chat has cost its limit or has its limit of branch pages with an agent at work, when it goes back to `ask` and says why in `autonomyNote`. `ask` takes effect at the next call, in a turn that is running too. 422 `autonomy_needs_write` without write access, `autonomy_budget_reached` for a chat that has already cost its limit.",
+      )
       .annotate(SuccessDescription, "The chat"),
     HttpApiEndpoint.delete("remove", "/chats/:chatId", {
       params: ChatParams,

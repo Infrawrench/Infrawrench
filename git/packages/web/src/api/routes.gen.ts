@@ -243,6 +243,7 @@ export const API_ROUTES = {
     create: ["POST", "/api/repos/:owner/:repo/chats"],
     get: ["GET", "/api/repos/:owner/:repo/chats/:chatId"],
     update: ["PATCH", "/api/repos/:owner/:repo/chats/:chatId"],
+    setAutonomy: ["PUT", "/api/repos/:owner/:repo/chats/:chatId/autonomy"],
     remove: ["DELETE", "/api/repos/:owner/:repo/chats/:chatId"],
     stopContainer: ["POST", "/api/repos/:owner/:repo/chats/:chatId/container/stop"],
   },

@@ -125,6 +125,8 @@ export const ERROR_CODES = [
   "terraform_unavailable",
   "ci_unavailable",
   "chat_unavailable",
+  "autonomy_needs_write",
+  "autonomy_budget_reached",
   "must_fix_findings",
   "blocked",
   "blocks_cycle",

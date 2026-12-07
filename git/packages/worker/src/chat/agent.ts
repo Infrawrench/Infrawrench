@@ -1,7 +1,8 @@
 /**
  * One turn of a chat: the person's message (or their answer to a call that
  * waits on them), then the model and its tools in a loop until the model has
- * answered, a call needs the person, or a limit stops it.
+ * answered, a call needs the person, or a limit stops it. Whether a call
+ * that changes the forge needs the person is `autonomy.ts`'s to say.
  *
  * The conversation is the model's own, stored as it was sent (thinking
  * blocks and all) and replayed whole each step, with the system prompt and
@@ -23,6 +24,7 @@ import type {
 } from "@infrawrench/server-core/db/schema";
 import type { ChatEffort, ChatTurnEvent } from "@infrawrench/git-contract";
 import { describeModelError } from "../review/model";
+import type { Autonomy } from "./autonomy";
 import type { ChatLimits } from "./policy";
 import {
   APPROVAL_INPUT_CHARS,
@@ -66,6 +68,8 @@ export type TurnInput =
 export interface StoredMessage {
   readonly role: "user" | "assistant";
   readonly content: unknown[];
+  /** The ids of this message's tool results whose calls ran with nobody asked. */
+  readonly autoRan?: readonly string[];
 }
 
 export interface TurnDeps {
@@ -77,6 +81,11 @@ export interface TurnDeps {
   readonly tools: readonly ChatTool[];
   readonly toolContext: ChatToolContext;
   readonly limits: ChatLimits;
+  /**
+   * What decides whether a call that acts runs with nobody asked. Without
+   * it every such call waits for the person.
+   */
+  readonly autonomy?: Autonomy;
   /** The conversation so far, oldest first. */
   readonly history: readonly StoredMessage[];
   /** What the chat waits on, when it waits on the person. */
@@ -147,6 +156,12 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
     messages.push({ role: message.role, content: message.content } as Anthropic.MessageParam);
     await deps.append([message]);
   };
+  /** A message of tool results, with which of them ran by themselves beside it. */
+  const results = (content: unknown[], auto: readonly string[]): StoredMessage => ({
+    role: "user",
+    content,
+    ...(auto.length > 0 ? { autoRan: [...auto] } : {}),
+  });
 
   /**
    * Runs a call, passing what it prints to the browser while it runs and
@@ -155,9 +170,10 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
   const runWatched = async (
     tool: ChatTool,
     call: GitChatToolCall,
+    auto = false,
   ): Promise<[content: string, isError: boolean]> => {
     const answer = await runChatTool(tool, call.input, {
-      ...deps.toolContext,
+      ...(auto && deps.autonomy ? deps.autonomy.confine(deps.toolContext) : deps.toolContext),
       progress: (chunk) => deps.emit({ type: "tool_output", id: call.toolUseId, chunk }),
     });
     deps.emit({
@@ -171,8 +187,11 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
     return [answer.content, answer.isError];
   };
 
-  /** Runs one call the model made, telling the browser as it goes. */
-  const runCall = async (call: GitChatToolCall): Promise<ToolResult> => {
+  /**
+   * Runs one call the model made, telling the browser as it goes. `auto` is
+   * a call that acts, run with nobody asked.
+   */
+  const runCall = async (call: GitChatToolCall, auto = false): Promise<ToolResult> => {
     const tool = byName.get(call.name);
     if (!tool) return result(call.toolUseId, `There is no tool called ${call.name}.`, true);
     deps.emit({
@@ -182,32 +201,53 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
       title: tool.title,
       input: describeInput(call.input),
       acts: tool.acts,
+      ...(auto ? { auto: true } : {}),
     });
-    return result(call.toolUseId, ...(await runWatched(tool, call)));
+    return result(call.toolUseId, ...(await runWatched(tool, call, auto)));
   };
 
   /**
-   * Works through an answer's calls in order. A call that acts stops it:
+   * Works through an answer's calls in order. A call that acts stops it,
+   * unless the chat is autonomous and the call is one it may run by itself:
    * what ran so far and what is still to run are kept with the chat until
-   * the person decides.
+   * the person decides. `auto` collects the calls that ran by themselves.
    */
   const runCalls = async (
     calls: readonly GitChatToolCall[],
     done: ToolResult[],
+    auto: string[],
   ): Promise<{ readonly results: ToolResult[] } | { readonly paused: GitChatPendingAction }> => {
     for (const [index, call] of calls.entries()) {
       const tool = byName.get(call.name);
+      let alone = false;
       if (tool?.acts) {
-        deps.emit({
-          type: "approval",
-          id: call.toolUseId,
-          name: tool.name,
-          title: tool.title,
-          input: describeInput(call.input, APPROVAL_INPUT_CHARS),
-        });
-        return { paused: { ...call, done: [...done], rest: calls.slice(index + 1) } };
+        const decision = (await deps.autonomy?.decide(tool, call, {
+          spentMicros: deps.spentMicros + spent,
+          conversation: () => [...messages, { role: "user", content: done }],
+        })) ?? { run: false as const, reason: null };
+        if (!decision.run) {
+          deps.emit({
+            type: "approval",
+            id: call.toolUseId,
+            name: tool.name,
+            title: tool.title,
+            input: describeInput(call.input, APPROVAL_INPUT_CHARS),
+            ...(decision.reason === null ? {} : { reason: decision.reason }),
+          });
+          return {
+            paused: {
+              ...call,
+              done: [...done],
+              rest: calls.slice(index + 1),
+              ...(auto.length > 0 ? { auto: [...auto] } : {}),
+              ...(decision.reason === null ? {} : { reason: decision.reason }),
+            },
+          };
+        }
+        alone = true;
+        auto.push(call.toolUseId);
       }
-      done.push(await runCall(call));
+      done.push(await runCall(call, alone));
     }
     return { results: done };
   };
@@ -215,6 +255,8 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
   // ---- What the person said ------------------------------------------------
   let opening: Anthropic.ContentBlockParam[];
   const pending = deps.pending;
+  // What ran by itself before the call the chat waited on, and what does after it.
+  const openingAuto = [...(pending?.auto ?? [])];
   if (pending && input.kind !== "message" && input.toolUseId !== pending.toolUseId) {
     return outcome("awaiting_approval", pending, "That is not the call waiting for an answer.");
   }
@@ -234,7 +276,7 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
     } else {
       done.push(result(pending.toolUseId, `There is no tool called ${pending.name}.`, true));
     }
-    const next = await runCalls(pending.rest ?? [], done);
+    const next = await runCalls(pending.rest ?? [], done, openingAuto);
     if ("paused" in next) return outcome("awaiting_approval", next.paused);
     opening = next.results;
   } else if (pending) {
@@ -260,10 +302,10 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
   } else {
     return outcome("idle", null, "There is nothing waiting for an answer.");
   }
-  await push({ role: "user", content: opening });
+  await push(results(opening, openingAuto));
 
   // ---- The model and its tools ----------------------------------------------
-  const tools = modelTools(deps.tools);
+  const tools = modelTools(deps.tools, deps.autonomy?.atStart === "full");
   for (let step = 0; ; step++) {
     if (deps.signal.aborted) return outcome("idle", null, "The turn was stopped.");
     if (step >= deps.limits.maxStepsPerTurn) {
@@ -334,9 +376,10 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
       return outcome("idle", null, "Its answer was cut off. Ask it to go on.");
     }
     if (calls.length === 0) return outcome("idle");
-    const next = await runCalls(calls, []);
+    const auto: string[] = [];
+    const next = await runCalls(calls, [], auto);
     if ("paused" in next) return outcome("awaiting_approval", next.paused);
-    await push({ role: "user", content: next.results });
+    await push(results(next.results, auto));
   }
 };
 

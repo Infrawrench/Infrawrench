@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ChatTurnEvent } from "@infrawrench/git-contract";
-import type { GitChatPendingAction } from "@infrawrench/server-core/db/schema";
+import type { GitChatAutonomy, GitChatPendingAction } from "@infrawrench/server-core/db/schema";
 import { describe, expect, it, vi } from "vitest";
 import type { Principal } from "../../auth/principal";
 import type { RepositoryWithOwner } from "../../db/repositories";
@@ -15,15 +15,26 @@ import {
   runTurn,
 } from "../agent";
 import {
+  ASKS_ALWAYS_REASON,
+  OTHER_REPOSITORY_REASON,
+  OUTSIDE_REPOSITORY,
+  agentBranches,
+  agentPagesReached,
+  budgetReached,
+  chatAutonomy,
+  ownBranch,
+} from "../autonomy";
+import {
   CHAT_LIMITS,
   CHAT_NEEDS_ORGANISATION,
   CHAT_NEEDS_SIGN_IN,
   CONTAINER_NEEDS_WRITE,
   chatAvailability,
 } from "../policy";
+import { chatSystemPrompt } from "../prompts";
 import { parseTurnInput, parseTurnOptions } from "../route";
 import { workspacePath } from "../sandbox";
-import { COMMAND_SUMMARY_LINES, type ChatTool, TOOL_BROKE, chatTools } from "../tools";
+import { COMMAND_SUMMARY_LINES, type ChatTool, TOOL_BROKE, chatTools, modelTools } from "../tools";
 import { chatItems, titleFrom } from "../views";
 
 // ---------------------------------------------------------------------------
@@ -415,6 +426,559 @@ describe("runTurn", () => {
 // The rest
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Autonomous mode
+// ---------------------------------------------------------------------------
+
+const OWN = "acme/infra";
+
+/** A conversation in which `count` start_work calls went well, on `chat/w1`, `chat/w2`... */
+const started = (count: number): StoredMessage[] => {
+  const ids = Array.from({ length: count }, (_, index) => index + 1);
+  return [
+    { role: "user", content: [{ type: "text", text: "Split it up" }] },
+    {
+      role: "assistant",
+      content: ids.map((n) => ({
+        type: "tool_use",
+        id: `s${n}`,
+        name: "start_work",
+        input: { repository: OWN, ask: `part ${n}` },
+      })),
+    },
+    {
+      role: "user",
+      content: ids.map((n) => ({
+        type: "tool_result",
+        tool_use_id: `s${n}`,
+        content: JSON.stringify({ branch: `chat/w${n}`, key: `chat/w${n}` }),
+      })),
+    },
+    { role: "assistant", content: [{ type: "text", text: "Started." }] },
+  ];
+};
+
+interface AutonomousHarness extends Harness {
+  /** Why the chat was put back to `ask`, each time it was. */
+  readonly dropped: string[];
+  /** The branches the limit asked about, each time it counted. */
+  readonly counted: string[][];
+  /** Every request a tool made of the API. */
+  readonly requests: string[];
+}
+
+/**
+ * A turn of a chat in `full`, with the real decision (`chatAutonomy`) over
+ * fakes: `open` are the branches with an open page and an agent, and a drop
+ * puts the mode back to `ask` as the route's does.
+ */
+const autonomous = (
+  script: Anthropic.Message[],
+  options: {
+    history?: StoredMessage[];
+    pending?: GitChatPendingAction | null;
+    mode?: () => GitChatAutonomy;
+    open?: readonly string[];
+    spentMicros?: number;
+    extra?: (ran: string[]) => ChatTool[];
+  } = {},
+): AutonomousHarness => {
+  const h = harness(script, options);
+  const dropped: string[] = [];
+  const counted: string[][] = [];
+  const requests: string[] = [];
+  let mode: GitChatAutonomy = "full";
+  const tools: ChatTool[] = [
+    ...h.deps.tools,
+    { ...tool("start_work", true, h.ran), startsAgent: true },
+    { ...tool("set_branch_agent", true, h.ran), startsAgent: true },
+    { ...tool("delete_branch", true, h.ran), asksAlways: true },
+    { ...tool("override_findings", true, h.ran), asksAlways: true },
+    { ...tool("dismiss_review", true, h.ran), asksAlways: true },
+    { ...tool("dismiss_finding", true, h.ran), asksAlways: true },
+    ...(options.extra?.(h.ran) ?? []),
+  ];
+  const deps: TurnDeps = {
+    ...h.deps,
+    tools,
+    spentMicros: options.spentMicros ?? 0,
+    toolContext: {
+      limits: CHAT_LIMITS,
+      api: async (method: string, path: string) => {
+        requests.push(`${method} ${path}`);
+        return { status: 200, body: {}, retryAfter: null };
+      },
+    } as never,
+    autonomy: chatAutonomy({
+      limits: CHAT_LIMITS,
+      repository: { owner: "acme", name: "infra" },
+      origin: "https://git.example.test",
+      tools,
+      atStart: "full",
+      mode: async () => (options.mode ? options.mode() : mode),
+      agentPages: async (branches) => {
+        counted.push([...branches]);
+        return branches.filter((branch) => (options.open ?? []).includes(branch));
+      },
+      drop: async (reason) => {
+        dropped.push(reason);
+        mode = "ask";
+      },
+    }),
+  };
+  return { ...h, deps, dropped, counted, requests };
+};
+
+const approvals = (events: ChatTurnEvent[]) =>
+  events.filter((event) => event.type === "approval") as Array<
+    Extract<ChatTurnEvent, { type: "approval" }>
+  >;
+
+describe("runTurn in an autonomous chat", () => {
+  it("still waits for the person in a chat set to ask, as without the mode", async () => {
+    const h = autonomous(
+      [answer([call("t1", "merge_branch", { repository: OWN, branch: "x" })], "tool_use")],
+      { mode: () => "ask" },
+    );
+    const out = await runTurn({ kind: "message", text: "Merge x" }, h.deps);
+    expect(out.status).toBe("awaiting_approval");
+    expect(out.pending).toEqual({
+      toolUseId: "t1",
+      name: "merge_branch",
+      input: { repository: OWN, branch: "x" },
+      done: [],
+      rest: [],
+    });
+    expect(h.ran).toEqual([]);
+    expect(approvals(h.events)).toEqual([
+      {
+        type: "approval",
+        id: "t1",
+        name: "merge_branch",
+        title: "merge_branch",
+        input: expect.any(String),
+      },
+    ]);
+    expect(h.dropped).toEqual([]);
+  });
+
+  it("runs a call that acts at once, a merge included, and records that nobody was asked", async () => {
+    const h = autonomous([
+      answer(
+        [
+          call("t1", "read_file", { path: "a.ts" }),
+          call("t2", "merge_branch", { repository: OWN, branch: "x" }),
+        ],
+        "tool_use",
+      ),
+      answer([text("Merged.")]),
+    ]);
+    const out = await runTurn({ kind: "message", text: "Merge x when it is ready" }, h.deps);
+    expect(out).toMatchObject({ status: "idle", pending: null });
+    expect(h.ran).toEqual([
+      'read_file:{"path":"a.ts"}',
+      `merge_branch:{"repository":"${OWN}","branch":"x"}`,
+    ]);
+    expect(approvals(h.events)).toEqual([]);
+    // The page is told which call ran by itself, and which only read.
+    const shown = h.events.filter((event) => event.type === "tool");
+    expect(shown).toMatchObject([
+      { id: "t1", acts: false },
+      { id: "t2", acts: true, auto: true },
+    ]);
+    expect(shown[0]).not.toHaveProperty("auto");
+    // The conversation keeps it beside the results, not in what the model is sent.
+    expect(h.stored[2]).toMatchObject({ role: "user", autoRan: ["t2"] });
+    expect(JSON.stringify(h.asked[1]!.messages)).not.toContain("autoRan");
+    expect(chatItems(h.stored, null).filter((item) => item.kind === "tool")).toMatchObject([
+      { id: "t1", state: "ok", auto: false },
+      { id: "t2", state: "ok", auto: true, acts: true },
+    ]);
+    expect(h.dropped).toEqual([]);
+  });
+
+  it("asks about a call that names another repository, having run the ones before it", async () => {
+    const h = autonomous([
+      answer(
+        [
+          call("t1", "merge_branch", { repository: OWN, branch: "x" }),
+          call("t2", "merge_branch", { repository: "acme/other", branch: "x" }),
+          call("t3", "merge_branch", { repository: OWN, branch: "y" }),
+        ],
+        "tool_use",
+      ),
+    ]);
+    const out = await runTurn({ kind: "message", text: "Merge them" }, h.deps);
+    expect(out.status).toBe("awaiting_approval");
+    expect(out.pending).toMatchObject({
+      toolUseId: "t2",
+      auto: ["t1"],
+      reason: OTHER_REPOSITORY_REASON,
+      rest: [{ toolUseId: "t3" }],
+    });
+    expect(h.ran).toEqual([`merge_branch:{"repository":"${OWN}","branch":"x"}`]);
+    expect(approvals(h.events)).toMatchObject([{ id: "t2", reason: OTHER_REPOSITORY_REASON }]);
+    // The chat stays autonomous: one call asking is not a limit.
+    expect(h.dropped).toEqual([]);
+    // What ran by itself is marked while the chat waits, and the call that waits says why.
+    expect(
+      chatItems(h.stored, out.pending, true).filter((item) => item.kind === "tool"),
+    ).toMatchObject([
+      { id: "t1", state: "ok", auto: true },
+      { id: "t2", state: "pending", auto: false, reason: OTHER_REPOSITORY_REASON },
+      { id: "t3", state: "queued", auto: false, reason: null },
+    ]);
+  });
+
+  it("takes the person's approval for that call, runs the rest by itself and keeps who ran what", async () => {
+    const h = autonomous([answer([text("All three are merged.")])], {
+      history: [
+        { role: "user", content: [{ type: "text", text: "Merge them" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "t1", name: "merge_branch", input: {} },
+            { type: "tool_use", id: "t2", name: "merge_branch", input: {} },
+            { type: "tool_use", id: "t3", name: "merge_branch", input: {} },
+          ],
+        },
+      ],
+      pending: {
+        toolUseId: "t2",
+        name: "merge_branch",
+        input: { repository: "acme/other", branch: "x" },
+        done: [{ type: "tool_result", tool_use_id: "t1", content: "merge_branch done" }],
+        rest: [{ toolUseId: "t3", name: "merge_branch", input: { repository: OWN, branch: "y" } }],
+        auto: ["t1"],
+        reason: OTHER_REPOSITORY_REASON,
+      },
+    });
+    const out = await runTurn({ kind: "approve", toolUseId: "t2" }, h.deps);
+    expect(out.status).toBe("idle");
+    expect(h.ran).toEqual([
+      'merge_branch:{"repository":"acme/other","branch":"x"}',
+      `merge_branch:{"repository":"${OWN}","branch":"y"}`,
+    ]);
+    // The approved call is the person's; the ones around it ran by themselves.
+    expect(h.stored[0]).toMatchObject({ role: "user", autoRan: ["t1", "t3"] });
+    expect(h.events.filter((event) => event.type === "tool")).toMatchObject([
+      { id: "t2", acts: true },
+      { id: "t3", acts: true, auto: true },
+    ]);
+  });
+
+  it.each(["https://git.example.test/acme/other", "git@git.infrawrench.com:acme/other.git", 7])(
+    "asks when the repository is given as %s",
+    async (repository) => {
+      const h = autonomous([answer([call("t1", "merge_branch", { repository })], "tool_use")]);
+      const out = await runTurn({ kind: "message", text: "Go" }, h.deps);
+      expect(out.pending).toMatchObject({ toolUseId: "t1", reason: OTHER_REPOSITORY_REASON });
+      expect(h.ran).toEqual([]);
+    },
+  );
+
+  it("asks for a second repository a call names, and for a fork's branch", async () => {
+    for (const input of [
+      { repository: OWN, issue: 4, blocker_repository: "acme/other", blocker_issue: 9 },
+      { repository: OWN, head: "fix", head_repository: "mallory/infra" },
+      { repository: OWN, branch: "mallory/infra:fix" },
+    ]) {
+      const h = autonomous([answer([call("t1", "merge_branch", input)], "tool_use")]);
+      const out = await runTurn({ kind: "message", text: "Go" }, h.deps);
+      expect(out.pending).toMatchObject({ reason: OTHER_REPOSITORY_REASON });
+      expect(h.ran).toEqual([]);
+    }
+  });
+
+  it("takes the chat's own repository however it is spelled", async () => {
+    for (const repository of [
+      "Acme/Infra",
+      "https://git.example.test/acme/infra",
+      "git@git.infrawrench.com:acme/infra.git",
+    ]) {
+      const h = autonomous([
+        answer([call("t1", "merge_branch", { repository, branch: "x~2" })], "tool_use"),
+        answer([text("Done.")]),
+      ]);
+      expect((await runTurn({ kind: "message", text: "Go" }, h.deps)).status).toBe("idle");
+      expect(h.ran).toHaveLength(1);
+    }
+  });
+
+  it.each(["delete_branch", "override_findings", "dismiss_review", "dismiss_finding"])(
+    "always asks before %s",
+    async (name) => {
+      const h = autonomous([
+        answer([call("t1", name, { repository: OWN, branch: "x" })], "tool_use"),
+      ]);
+      const out = await runTurn({ kind: "message", text: "Go" }, h.deps);
+      expect(out.status).toBe("awaiting_approval");
+      expect(out.pending).toMatchObject({ toolUseId: "t1", reason: ASKS_ALWAYS_REASON });
+      expect(h.ran).toEqual([]);
+      // The chat is still autonomous for everything else.
+      expect(h.dropped).toEqual([]);
+    },
+  );
+
+  it("starts agents up to the limit, then goes back to asking and says why", async () => {
+    const limit = CHAT_LIMITS.autonomousAgentPages;
+    const branches = Array.from({ length: limit }, (_, index) => `chat/w${index + 1}`);
+    const h = autonomous(
+      [
+        answer(
+          [
+            call("t1", "start_work", { repository: OWN, ask: "one more" }),
+            call("t2", "merge_branch", { repository: OWN, branch: "chat/w1" }),
+          ],
+          "tool_use",
+        ),
+      ],
+      { history: started(limit), open: branches },
+    );
+    const out = await runTurn({ kind: "message", text: "Start another" }, h.deps);
+    const reason = agentPagesReached(CHAT_LIMITS, branches);
+    expect(out.status).toBe("awaiting_approval");
+    expect(out.pending).toMatchObject({ toolUseId: "t1", reason, rest: [{ toolUseId: "t2" }] });
+    expect(h.ran).toEqual([]);
+    expect(h.dropped).toEqual([reason]);
+    expect(reason).toContain(`${limit} open branch pages (chat/w1, chat/w2`);
+    // It counted the branches this conversation put an agent on, and no others.
+    expect(h.counted).toEqual([branches]);
+  });
+
+  it("counts only the pages that are still open with an agent", async () => {
+    const limit = CHAT_LIMITS.autonomousAgentPages;
+    const h = autonomous(
+      [
+        answer([call("t1", "start_work", { repository: OWN, ask: "one more" })], "tool_use"),
+        answer([text("Started.")]),
+      ],
+      // Two of the four it started have merged since.
+      { history: started(limit), open: ["chat/w1", "chat/w2"] },
+    );
+    expect((await runTurn({ kind: "message", text: "Start another" }, h.deps)).status).toBe("idle");
+    expect(h.ran).toHaveLength(1);
+    expect(h.dropped).toEqual([]);
+  });
+
+  it("counts the agents one answer starts as it goes through them", async () => {
+    const limit = CHAT_LIMITS.autonomousAgentPages;
+    const open: string[] = [];
+    const h = autonomous(
+      [
+        answer(
+          Array.from({ length: limit + 1 }, (_, index) =>
+            call(`t${index + 1}`, "start_work", { repository: OWN, ask: `part ${index + 1}` }),
+          ),
+          "tool_use",
+        ),
+      ],
+      {
+        open,
+        extra: () => [],
+      },
+    );
+    // Each start answers its branch and leaves its page open with an agent.
+    const startWork = h.deps.tools.find((each) => each.name === "start_work")!;
+    (startWork as { run: ChatTool["run"] }).run = async () => {
+      const branch = `chat/w${open.length + 1}`;
+      open.push(branch);
+      return JSON.stringify({ branch, key: branch });
+    };
+    const out = await runTurn({ kind: "message", text: "Split it five ways" }, h.deps);
+    expect(open).toHaveLength(limit);
+    expect(out.status).toBe("awaiting_approval");
+    expect(out.pending).toMatchObject({
+      toolUseId: `t${limit + 1}`,
+      auto: Array.from({ length: limit }, (_, index) => `t${index + 1}`),
+    });
+    expect(h.dropped).toHaveLength(1);
+  });
+
+  it("lets a page that has an agent be handed to another at the limit", async () => {
+    const limit = CHAT_LIMITS.autonomousAgentPages;
+    const branches = Array.from({ length: limit }, (_, index) => `chat/w${index + 1}`);
+    const h = autonomous(
+      [
+        answer(
+          [call("t1", "set_branch_agent", { repository: OWN, branch: "refs/heads/chat/w2" })],
+          "tool_use",
+        ),
+        answer([text("Handed over.")]),
+      ],
+      { history: started(limit), open: branches },
+    );
+    expect((await runTurn({ kind: "message", text: "Restart w2" }, h.deps)).status).toBe("idle");
+    expect(h.ran).toHaveLength(1);
+    expect(h.dropped).toEqual([]);
+  });
+
+  it("goes back to asking once the chat has cost its limit, and says why", async () => {
+    const h = autonomous(
+      [
+        answer(
+          [
+            call("t1", "read_file", { path: "a.ts" }),
+            call("t2", "merge_branch", { repository: OWN, branch: "x" }),
+          ],
+          "tool_use",
+        ),
+      ],
+      // The model call's own cost (7) takes it to the limit.
+      { spentMicros: CHAT_LIMITS.autonomousBudgetMicros - 7 },
+    );
+    const out = await runTurn({ kind: "message", text: "Merge x" }, h.deps);
+    const reason = budgetReached(CHAT_LIMITS);
+    expect(reason).toContain("$10");
+    expect(out.status).toBe("awaiting_approval");
+    expect(out.pending).toMatchObject({ toolUseId: "t2", reason });
+    // Reading costs nothing to allow: only the change waits.
+    expect(h.ran).toEqual(['read_file:{"path":"a.ts"}']);
+    expect(h.dropped).toEqual([reason]);
+    expect(approvals(h.events)).toMatchObject([{ id: "t2", reason }]);
+  });
+
+  it("runs a change just under that limit", async () => {
+    const h = autonomous(
+      [
+        answer([call("t1", "merge_branch", { repository: OWN, branch: "x" })], "tool_use"),
+        answer([text("Merged.")]),
+      ],
+      { spentMicros: CHAT_LIMITS.autonomousBudgetMicros - 8 },
+    );
+    expect((await runTurn({ kind: "message", text: "Merge x" }, h.deps)).status).toBe("idle");
+    expect(h.dropped).toEqual([]);
+  });
+
+  it("stops at its next change when the person switches the chat to ask during the turn", async () => {
+    let mode: GitChatAutonomy = "full";
+    const h = autonomous(
+      [
+        answer([call("t1", "merge_branch", { repository: OWN, branch: "x" })], "tool_use"),
+        answer([call("t2", "merge_branch", { repository: OWN, branch: "y" })], "tool_use"),
+      ],
+      { mode: () => mode },
+    );
+    const merge = h.deps.tools.find((each) => each.name === "merge_branch")!;
+    const run = merge.run.bind(merge);
+    (merge as { run: ChatTool["run"] }).run = async (input, cx) => {
+      // The person presses Ask first while the first merge runs.
+      mode = "ask";
+      return run(input, cx);
+    };
+    const out = await runTurn({ kind: "message", text: "Merge both" }, h.deps);
+    expect(out.status).toBe("awaiting_approval");
+    expect(out.pending).toMatchObject({ toolUseId: "t2" });
+    expect(out.pending).not.toHaveProperty("reason");
+    expect(h.ran).toEqual([`merge_branch:{"repository":"${OWN}","branch":"x"}`]);
+  });
+
+  it("refuses a write outside the chat's repository from a call that runs by itself", async () => {
+    const reaching = (ran: string[]): ChatTool[] => [
+      {
+        ...tool("update_branch_page", true, ran),
+        async run(input, cx) {
+          // Reads anywhere, as the person can; writes where its input does not say.
+          await cx.api("GET", "/api/repos/acme/other/branches/x");
+          await cx.api("POST", String(input["path"]));
+          return "written";
+        },
+      },
+    ];
+    for (const [path, refused] of [
+      ["/api/repos/acme/other/branches/x/merge", true],
+      ["/api/repos/acme/infra/../other/work", true],
+      ["/api/repos/acme/infrastructure/work", true],
+      ["/api/t3/environments", true],
+      ["/api/repos/Acme/Infra/branches/x/merge", false],
+    ] as const) {
+      const h = autonomous(
+        [
+          answer([call("t1", "update_branch_page", { repository: OWN, path })], "tool_use"),
+          answer([text("Tried.")]),
+        ],
+        { extra: reaching },
+      );
+      await runTurn({ kind: "message", text: "Go" }, h.deps);
+      const result = (h.stored[2]!.content as Array<{ content: string; is_error?: boolean }>)[0]!;
+      expect(h.requests.filter((request) => request.startsWith("POST"))).toHaveLength(
+        refused ? 0 : 1,
+      );
+      expect(result.is_error === true).toBe(refused);
+      if (refused) expect(result.content).toBe(OUTSIDE_REPOSITORY);
+    }
+  });
+
+  it("leaves a call the person approved as free as it was", async () => {
+    const h = autonomous([answer([text("Done.")])], {
+      extra: (ran) => [
+        {
+          ...tool("update_branch_page", true, ran),
+          async run(_input, cx) {
+            await cx.api("POST", "/api/repos/acme/other/work");
+            return "written";
+          },
+        },
+      ],
+      history: [
+        { role: "user", content: [{ type: "text", text: "Go" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "t1", name: "update_branch_page", input: {} }],
+        },
+      ],
+      pending: {
+        toolUseId: "t1",
+        name: "update_branch_page",
+        input: { repository: "acme/other" },
+        reason: OTHER_REPOSITORY_REASON,
+      },
+    });
+    await runTurn({ kind: "approve", toolUseId: "t1" }, h.deps);
+    expect(h.requests).toEqual(["POST /api/repos/acme/other/work"]);
+    expect(h.stored[0]).not.toHaveProperty("autoRan");
+  });
+});
+
+describe("agentBranches", () => {
+  const names = new Set(["start_work", "set_branch_agent"]);
+
+  it("reads the branch a start answered, or the one a hand-over was asked for", () => {
+    const conversation = [
+      ...started(2),
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "a", name: "set_branch_agent", input: { branch: "old/one" } },
+          // Failed, declined, a fork's, and a tool that starts nothing: none counts.
+          { type: "tool_use", id: "b", name: "start_work", input: { branch: "chat/failed" } },
+          { type: "tool_use", id: "c", name: "set_branch_agent", input: { branch: "m/i:fix" } },
+          { type: "tool_use", id: "d", name: "merge_branch", input: { branch: "chat/w9" } },
+          { type: "tool_use", id: "e", name: "start_work", input: { branch: "chat/pending" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "a", content: JSON.stringify({ agent: {} }) },
+          { type: "tool_result", tool_use_id: "b", content: "Refused", is_error: true },
+          { type: "tool_result", tool_use_id: "c", content: "{}" },
+          { type: "tool_result", tool_use_id: "d", content: JSON.stringify({ branch: "chat/w9" }) },
+        ],
+      },
+    ];
+    expect(agentBranches(conversation, names)).toEqual(["chat/w1", "chat/w2", "old/one"]);
+  });
+
+  it("names a branch as its page does", () => {
+    expect(ownBranch("refs/heads/feature/x")).toBe("feature/x");
+    expect(ownBranch("feature/x~2")).toBe("feature/x");
+    expect(ownBranch("acme/infra:feature/x")).toBeNull();
+    expect(ownBranch("")).toBeNull();
+    expect(ownBranch(undefined)).toBeNull();
+  });
+});
+
 describe("parseTurnInput", () => {
   it("takes a message, an approval or a decline", () => {
     expect(parseTurnInput({ message: " hi " })).toEqual({ kind: "message", text: "hi" });
@@ -478,6 +1042,88 @@ describe("chatTools", () => {
     expect(names).not.toContain("upload_media");
     expect(names).not.toContain("run_command");
     expect(chatTools(true).map((t) => t.name)).toContain("run_command");
+  });
+
+  it("lists every tool an autonomous chat runs by itself, and the ones it never does", () => {
+    const acting = chatTools(true).filter((t) => t.acts);
+    expect(
+      acting
+        .filter((t) => t.asksAlways)
+        .map((t) => t.name)
+        .sort(),
+    ).toEqual(["delete_branch", "dismiss_finding", "dismiss_review", "override_findings"]);
+    expect(acting.filter((t) => t.startsAgent).map((t) => t.name)).toEqual([
+      "start_work",
+      "set_branch_agent",
+    ]);
+    // A new tool that changes the forge fails here until someone decides which list it is on.
+    expect(
+      acting
+        .filter((t) => !t.asksAlways)
+        .map((t) => t.name)
+        .sort(),
+    ).toEqual([
+      "add_blocker",
+      "add_deploy_steps",
+      "add_preview",
+      "close_branch_page",
+      "comment_on_branch",
+      "discard_pending_review",
+      "disconnect_branch_agent",
+      "mark_ready_when_checks_pass",
+      "mark_version_reviewed",
+      "merge_branch",
+      "propose_branch",
+      "remove_blocker",
+      "remove_deploy_step",
+      "reopen_branch_page",
+      "reopen_finding",
+      "reply_to_thread",
+      "request_review_run",
+      "resolve_thread",
+      "restore_branch",
+      "send_instruction",
+      "set_branch_agent",
+      "set_draft",
+      "start_work",
+      "submit_review",
+      "update_branch_from_base",
+      "update_branch_page",
+      "update_deploy_step",
+      "withdraw_instruction",
+    ]);
+    // Every one of them says which repository it is about, which is what keeps it to the chat's.
+    for (const t of acting) {
+      expect((t.inputSchema["required"] as string[]) ?? []).toContain("repository");
+    }
+  });
+
+  it("tells the model what a call that acts does in the chat's mode", () => {
+    const tools = chatTools(false);
+    const described = (autonomous: boolean, name: string) =>
+      modelTools(tools, autonomous).find((t) => t.name === name)!.description!;
+    expect(described(false, "merge_branch")).toMatch(/approves or declines it before it runs\.$/);
+    expect(described(true, "merge_branch")).toMatch(/with nobody asked first/);
+    expect(described(true, "delete_branch")).toMatch(/waits for the person even though/);
+    expect(described(true, "read_file")).toBe(described(false, "read_file"));
+    const prompt = (autonomous: boolean) =>
+      chatSystemPrompt({
+        repository: OWN,
+        defaultBranch: "main",
+        ref: "main",
+        username: "mara",
+        canWrite: true,
+        container: false,
+        containerReason: null,
+        site: "https://git.example.test",
+        autonomous: autonomous ? { agentPages: 4, budgetMicros: 10_000_000 } : null,
+      });
+    expect(prompt(false)).toContain("is not run when you call it");
+    expect(prompt(false)).not.toContain("autonomous");
+    expect(prompt(true)).toContain("This chat is autonomous");
+    expect(prompt(true)).toContain("at most 4 open branch pages");
+    expect(prompt(true)).toContain("has cost $10,");
+    expect(prompt(true)).not.toContain("is not run when you call it");
   });
 
   it("asks the person before anything that changes the forge", () => {
