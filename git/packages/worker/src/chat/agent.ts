@@ -25,6 +25,7 @@ import type { ChatEffort, ChatTurnEvent } from "@infrawrench/git-contract";
 import { describeModelError } from "../review/model";
 import type { ChatLimits } from "./policy";
 import {
+  APPROVAL_INPUT_CHARS,
   type ChatTool,
   type ChatToolContext,
   describeInput,
@@ -202,7 +203,7 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
           id: call.toolUseId,
           name: tool.name,
           title: tool.title,
-          input: describeInput(call.input, 4000),
+          input: describeInput(call.input, APPROVAL_INPUT_CHARS),
         });
         return { paused: { ...call, done: [...done], rest: calls.slice(index + 1) } };
       }
@@ -245,6 +246,9 @@ export const runTurn = async (input: TurnInput, deps: TurnDeps): Promise<TurnOut
           ? " They wrote a message instead."
           : "";
     deps.emit({ type: "tool_result", id: pending.toolUseId, state: "declined", summary: DECLINED });
+    for (const call of pending.rest ?? []) {
+      deps.emit({ type: "tool_result", id: call.toolUseId, state: "declined", summary: NOT_RUN });
+    }
     opening = [
       ...((pending.done ?? []) as ToolResult[]),
       result(pending.toolUseId, `${DECLINED}${reason}`, true),

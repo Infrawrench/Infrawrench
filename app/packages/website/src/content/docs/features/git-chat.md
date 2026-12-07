@@ -46,6 +46,8 @@ It acts as you and can do no more than you could on the site.
 
 Anything that changes the forge waits for you. When Claude wants to open a page, comment, send an instruction, merge or start a T3 Code thread, the chat stops and shows the call with exactly what it will send. **Approve** runs it as shown; **Decline** (with a reason if you like) tells Claude not to, and it asks what you want instead. Writing a message instead of answering declines it too.
 
+When one answer holds several such calls, three T3 Code threads started at once for instance, you are asked about them one at a time, in the order Claude made them. The others wait under the card until it is their turn. Declining one leaves the ones after it unrun.
+
 This is deliberate. Claude reads what is in the repository, and a README, an issue or a comment can say anything; nothing it reads can make it act with your account without you seeing it first.
 
 <insert [A chat waiting for approval: Claude's message proposing the branch page, then a card titled Start work from an ask showing the ask, title, branch, T3 Code environment and model as JSON, with Approve and Decline buttons] here>

@@ -107,6 +107,46 @@ describe("the Chat tab", () => {
     );
   });
 
+  it("asks about an answer's three calls one at a time, starting with the first", async () => {
+    open("/acme/infra/chat/chat_0003");
+    const name = { name: "Approve Start work from an ask" };
+    const first = await screen.findByRole("region", name, wait);
+    // The one card is the first call's; the two after it are rows that have not run.
+    expect(screen.getAllByRole("region", name)).toHaveLength(1);
+    expect(within(first).getByText(/"branch": "chat\/peering-routes"/)).toBeTruthy();
+    const log = screen.getByRole("log", { name: "Messages" });
+    expect(within(log).getAllByText(/^Not run yet/)).toHaveLength(2);
+
+    fireEvent.click(within(first).getByRole("button", { name: "Approve" }));
+    // It ran, and the card is now the second call's.
+    await waitFor(
+      () =>
+        expect(
+          within(screen.getByRole("region", name)).getByText(/"branch": "chat\/flow-logs"/),
+        ).toBeTruthy(),
+      wait,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(within(log).queryByText(/not the call waiting/)).toBeNull();
+    await waitFor(() => expect(within(log).getAllByText(/^Not run yet/)).toHaveLength(1), wait);
+
+    fireEvent.click(
+      within(screen.getByRole("region", name)).getByRole("button", { name: "Approve" }),
+    );
+    await waitFor(
+      () =>
+        expect(
+          within(screen.getByRole("region", name)).getByText(/"branch": "chat\/nat-per-zone"/),
+        ).toBeTruthy(),
+      wait,
+    );
+    fireEvent.click(
+      within(screen.getByRole("region", name)).getByRole("button", { name: "Approve" }),
+    );
+    expect(await screen.findByText(/The branch has its page now/, {}, wait)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("region", name)).toBeNull(), wait);
+  });
+
   it("creates a chat from its first message and streams the answer into its page", async () => {
     const router = open("/acme/infra/chat");
     const field = await screen.findByRole("textbox", { name: "Message" }, wait);

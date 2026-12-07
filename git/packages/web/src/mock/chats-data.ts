@@ -2,7 +2,10 @@
  * The dev mock's chats: each person's conversations with a repository, and
  * a turn that streams NDJSON the way the worker's `chat/route.ts` does. The
  * model is a script: some text, one read-only tool call, and for a message
- * that mentions a branch, a `start_work` call waiting for approval.
+ * that mentions a branch, a `start_work` call waiting for approval. One
+ * seeded chat has an answer with three such calls: as on the worker, only
+ * the first waits on the person (`pending`), the others are `queued` behind
+ * it, and an answer that names any other call is refused.
  */
 import type {
   Chat,
@@ -33,7 +36,7 @@ interface ChatRecord {
 const minutesAgo = (minutes: number): string =>
   new Date(Date.now() - minutes * 60_000).toISOString();
 
-let nextId = 3;
+let nextId = 4;
 export const newChatId = (): string => `chat_${String(nextId++).padStart(4, "0")}`;
 
 const MARA = "user_mara";
@@ -94,6 +97,61 @@ const seeds: Array<Omit<ChatRecord, "repositoryId"> & { repo: RepoRef }> = [
         input:
           '{"branch":"chat/backup-retention","ask":"Raise the database backup retention to 14 days"}',
         state: "pending",
+        summary: null,
+        acts: true,
+      },
+    ],
+  },
+  {
+    id: "chat_0003",
+    repo: { owner: "acme", repo: "infra" },
+    userId: MARA,
+    title: "Split the network change into three branches",
+    ref: "main",
+    status: "awaiting_approval",
+    container: false,
+    costMicros: 141_300,
+    createdAt: minutesAgo(12),
+    updatedAt: minutesAgo(9),
+    items: [
+      {
+        kind: "user",
+        text: "Split the network change into three branches and start an agent on each.",
+      },
+      {
+        kind: "assistant",
+        text: "The change falls into three parts that do not touch the same files, so I will start one branch for each. Each start waits for your approval.",
+      },
+      {
+        kind: "tool",
+        id: "toolu_seed_3a",
+        name: "start_work",
+        title: "Start work from an ask",
+        input:
+          '{"branch":"chat/peering-routes","ask":"Add the routes for the peering connection to both private route tables"}',
+        state: "pending",
+        summary: null,
+        acts: true,
+      },
+      {
+        kind: "tool",
+        id: "toolu_seed_3b",
+        name: "start_work",
+        title: "Start work from an ask",
+        input:
+          '{"branch":"chat/flow-logs","ask":"Turn on VPC flow logs and send them to the audit bucket"}',
+        state: "queued",
+        summary: null,
+        acts: true,
+      },
+      {
+        kind: "tool",
+        id: "toolu_seed_3c",
+        name: "start_work",
+        title: "Start work from an ask",
+        input:
+          '{"branch":"chat/nat-per-zone","ask":"Give each availability zone its own NAT gateway"}',
+        state: "queued",
         summary: null,
         acts: true,
       },
@@ -178,8 +236,35 @@ function script(chat: ChatRecord, request: ChatTurnRequest): ChatTurnEvent[] {
   const say = (text: string) => {
     for (const delta of words(text)) events.push({ type: "text", delta });
   };
+  // What the chat waits on, and the calls of the same answer still to run.
+  const waiting = chat.items.find((item) => item.kind === "tool" && item.state === "pending");
+  const queued = chat.items.filter((item) => item.kind === "tool" && item.state === "queued");
+  const turnedDown = (summary: string) => {
+    for (const item of waiting === undefined ? [] : [waiting, ...queued]) {
+      if (item.kind !== "tool") continue;
+      events.push({
+        type: "tool_result",
+        id: item.id,
+        state: "declined",
+        summary: item === waiting ? summary : "Not run",
+      });
+    }
+  };
+  if (!("message" in request)) {
+    const named = "approve" in request ? request.approve : request.decline;
+    if (waiting?.kind !== "tool" || waiting.id !== named) {
+      events.push({
+        type: "error",
+        message:
+          waiting === undefined
+            ? "There is nothing waiting for an answer."
+            : "That is not the call waiting for an answer.",
+      });
+      return events;
+    }
+  }
   if ("approve" in request) {
-    const tool = chat.items.find((item) => item.kind === "tool" && item.id === request.approve);
+    const tool = waiting;
     const title = tool?.kind === "tool" ? tool.title : "Start a branch";
     const input = tool?.kind === "tool" ? tool.input : "{}";
     events.push({
@@ -196,19 +281,28 @@ function script(chat: ChatRecord, request: ChatTurnRequest): ChatTurnEvent[] {
       state: "ok",
       summary: "Opened the branch's page",
     });
+    // The next call of the same answer that needs the person stops the turn again.
+    const next = queued[0];
+    if (next?.kind === "tool") {
+      events.push({
+        type: "approval",
+        id: next.id,
+        name: next.name,
+        title: next.title,
+        input: next.input,
+      });
+      return events;
+    }
     say("Done. The branch has its page now; an agent picks the ask up from there.");
     return events;
   }
   if ("decline" in request) {
-    events.push({
-      type: "tool_result",
-      id: request.decline,
-      state: "declined",
-      summary: request.reason ?? "Declined",
-    });
+    turnedDown(request.reason ?? "Declined");
     say("Understood, I left the repository as it was.");
     return events;
   }
+  // A message while a call waits declines it, and those after it do not run.
+  turnedDown("Declined");
   const message = request.message;
   say("Let me look at the repository first.");
   const readId = `toolu_${Math.random().toString(36).slice(2, 10)}`;
@@ -370,7 +464,7 @@ export const mockChatTurn: ChatTurnTransport = async (repo, chatId, request, sig
       }
       const event = events[index++];
       if (event === undefined) {
-        const status = events.some((each) => each.type === "approval")
+        const status = chat.items.some((item) => item.kind === "tool" && item.state === "pending")
           ? "awaiting_approval"
           : "idle";
         finish(status);

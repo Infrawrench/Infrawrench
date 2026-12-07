@@ -364,6 +364,7 @@ const STATE_LABEL: Record<ToolView["state"], string> = {
   error: "Failed",
   declined: "Declined",
   pending: "Waiting for approval",
+  queued: "Not run yet",
 };
 
 function ToolStateIcon({ state }: { state: ToolView["state"] }) {
@@ -378,6 +379,8 @@ function ToolStateIcon({ state }: { state: ToolView["state"] }) {
       return <Icon name="ban" size={12} className="text-on-surface-muted" />;
     case "pending":
       return <Icon name="clock" size={12} className="text-warning" />;
+    case "queued":
+      return <Icon name="clock" size={12} className="text-on-surface-muted" />;
   }
 }
 

@@ -15,8 +15,13 @@ import { IsoDateTime } from "./common";
 export const CHAT_STATUSES = ["idle", "running", "awaiting_approval"] as const;
 export type ChatStatus = (typeof CHAT_STATUSES)[number];
 
-/** How a tool call went. `pending` waits for the person; `declined` is a call they turned down. */
-export const CHAT_TOOL_STATES = ["ok", "error", "pending", "declined"] as const;
+/**
+ * How a tool call went. `pending` is the one call the chat waits on the
+ * person for, and the only one an approval or a decline may name; `queued`
+ * has not run yet (it comes after the call that waits, in the same answer);
+ * `declined` is a call they turned down.
+ */
+export const CHAT_TOOL_STATES = ["ok", "error", "pending", "queued", "declined"] as const;
 export type ChatToolState = (typeof CHAT_TOOL_STATES)[number];
 
 export const ChatItem = Schema.Union([
@@ -30,7 +35,7 @@ export const ChatItem = Schema.Union([
     /** What the model asked for, as JSON, shortened. */
     input: Schema.String,
     state: Schema.Literals(CHAT_TOOL_STATES),
-    /** The answer's first lines, or why it failed. Null while pending. */
+    /** The answer's first lines, or why it failed. Null until the call has run. */
     summary: Schema.NullOr(Schema.String),
     /** A tool that changes something on the forge, which the person approves first. */
     acts: Schema.Boolean,

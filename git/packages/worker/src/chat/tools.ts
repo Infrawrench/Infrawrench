@@ -520,6 +520,12 @@ export const modelTools = (tools: readonly ChatTool[]): Anthropic.Tool[] =>
   }));
 
 /** A short line of what a call asked for, for the person to read. */
+/**
+ * How much of a call's input the person is shown when they are asked to
+ * approve it: more than a row's, since it is what they decide on.
+ */
+export const APPROVAL_INPUT_CHARS = 4000;
+
 export const describeInput = (input: unknown, max = 600): string => {
   const text = JSON.stringify(input ?? {});
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
