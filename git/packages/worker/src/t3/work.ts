@@ -38,7 +38,7 @@ import type { T3ModelChoice, T3Models, T3Thread } from "@infrawrench/git-contrac
 import { branchPagePath, httpCloneUrl } from "@infrawrench/git-contract";
 import { pageKey } from "../db/branch-pages";
 import { getAgentLink, noteAgentLinkRef } from "../db/review";
-import { type Env } from "../env";
+import { type Env, LEGACY_SITE_HOSTS, LEGACY_SSH_HOSTS } from "../env";
 import type { InstructionSender } from "../review/instructions";
 import {
   type EnvironmentRow,
@@ -221,8 +221,21 @@ export interface WorkRepository {
   readonly name: string;
 }
 
-const repositoryKey = (repository: WorkRepository, siteOrigin: string): string =>
-  remoteKey(httpCloneUrl({ owner: repository.owner, repo: repository.name }, siteOrigin))!;
+export const repositoryKeys = (repository: WorkRepository, siteOrigin: string): Set<string> => {
+  const canonical = new URL(siteOrigin).hostname.toLowerCase();
+  const path = `${repository.owner}/${repository.name}`.toLowerCase();
+  const hosts = [
+    canonical,
+    `www.${canonical}`,
+    `ssh.${canonical}`,
+    ...LEGACY_SITE_HOSTS,
+    ...LEGACY_SSH_HOSTS,
+  ];
+  return new Set(hosts.map((host) => `${host.toLowerCase()}/${path}`));
+};
+
+const matchesRepository = (project: T3Project, keys: ReadonlySet<string>): boolean =>
+  project.remotes.some((remote) => keys.has(remote));
 
 /**
  * The providers and models the environment can run a thread with, and the
@@ -240,11 +253,11 @@ export const modelsOf = async (
     repository === null ? [] : listProjects(client).catch(() => [] as T3Project[]),
   ]);
   const providers = providersOf(capabilities);
-  const key = repository === null ? null : repositoryKey(repository, siteOrigin);
+  const keys = repository === null ? null : repositoryKeys(repository, siteOrigin);
   const preset =
-    key === null
+    keys === null
       ? null
-      : (projects.find((project) => project.remotes.includes(key))?.defaultModel ?? null);
+      : (projects.find((project) => matchesRepository(project, keys))?.defaultModel ?? null);
   const provider = providers.find((each) => each.id === preset?.providerId);
   if (preset === null || provider === undefined) return { providers, default: null };
   const model = provider.models.find((each) => each.id === preset.model);
@@ -304,8 +317,8 @@ export const projectFor = (
       { owner: repository.owner, repo: repository.name },
       deps.siteOrigin,
     );
-    const key = repositoryKey(repository, deps.siteOrigin);
-    const known = (await listProjects(client)).find((project) => project.remotes.includes(key));
+    const keys = repositoryKeys(repository, deps.siteOrigin);
+    const known = (await listProjects(client)).find((project) => matchesRepository(project, keys));
     if (known) return { projectId: known.id };
 
     const cloned = rec(

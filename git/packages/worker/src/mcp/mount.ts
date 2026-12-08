@@ -26,7 +26,7 @@ import type { GitApiHandler } from "../api/server";
 import { authenticateRequest } from "../auth/authenticate";
 import { withDb } from "../db/client";
 import { getNamespaceForUser } from "../db/namespaces";
-import { type Env, siteOrigin } from "../env";
+import { type Env, siteHosts, siteOrigin } from "../env";
 import { admissionFor } from "../http/admission";
 import { type Ctx, routeOf } from "../http/router";
 import { uploadFromScope } from "../uploads/mount";
@@ -39,9 +39,7 @@ import { dbGrantStore } from "./oauth/grants";
 export type OAuthAction = "authorize" | "token" | "register" | "revoke";
 
 /** This site's hosts: never where an OAuth client is sent back to, or fetched from. */
-const siteHostsOf = (request: Request, env: Env): string[] => [
-  ...new Set([new URL(siteOrigin(env)).hostname, new URL(request.url).hostname]),
-];
+const siteHostsOf = (request: Request, env: Env): string[] => siteHosts(env, request);
 
 /** `/mcp`, for a caller already inside a database scope. */
 export const serveMcp = (

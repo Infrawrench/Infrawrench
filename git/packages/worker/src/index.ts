@@ -19,7 +19,7 @@ import {
   type GitJobMessage,
   type GitReviewMessage,
   type GitStaticMessage,
-  siteOrigin,
+  siteHosts,
   sshEnabled,
 } from "./env";
 import { type Ctx, type Routes, serve } from "./http/router";
@@ -137,7 +137,7 @@ const routes: Routes = {
     const { proxyImage } = await import("./images/proxy");
     return proxyImage(request, {
       fetch: (input, init) => fetch(input, init),
-      siteHosts: [new URL(request.url).hostname, new URL(siteOrigin(env)).hostname],
+      siteHosts: siteHosts(env, request),
     });
   },
 

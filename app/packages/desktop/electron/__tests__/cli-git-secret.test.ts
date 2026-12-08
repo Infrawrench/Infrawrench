@@ -5,15 +5,26 @@ import { FLUSH, pktContent, pktReader, pktText } from "../cli/git-secret/pkt-lin
 describe("git secret helpers", () => {
   it("finds the forge repository in any remote URL", () => {
     const want = {
-      origin: "https://git.infrawrench.com",
-      host: "git.infrawrench.com",
+      origin: "https://ombud.io",
+      host: "ombud.io",
       owner: "Acme",
       name: "infra",
     };
+    expect(forgeOf("https://ombud.io/Acme/infra.git")).toEqual(want);
+    expect(forgeOf("https://www.ombud.io/Acme/infra.git")).toEqual(want);
+    expect(forgeOf("git@ssh.ombud.io:Acme/infra.git")).toEqual(want);
+    expect(forgeOf("ssh://git@ssh.ombud.io:22/Acme/infra")).toEqual(want);
     expect(forgeOf("https://git.infrawrench.com/Acme/infra.git")).toEqual(want);
     expect(forgeOf("git@git.infrawrench.com:Acme/infra.git")).toEqual(want);
-    expect(forgeOf("ssh://git@git.infrawrench.com:22/Acme/infra")).toEqual(want);
-    expect(forgeOf("https://git.infrawrench.com/Acme")).toBeNull();
+    expect(forgeOf("git@ssh.git.infrawrench.com:Acme/infra.git")).toEqual(want);
+    expect(forgeOf("ssh://git@ssh.git.infrawrench.com:22/Acme/infra")).toEqual(want);
+    expect(forgeOf("http://localhost:8787/Acme/infra.git")).toEqual({
+      origin: "http://localhost:8787",
+      host: "localhost:8787",
+      owner: "Acme",
+      name: "infra",
+    });
+    expect(forgeOf("https://ombud.io/Acme")).toBeNull();
     expect(forgeOf("/local/path/repo.git")).toBeNull();
   });
 

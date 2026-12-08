@@ -214,38 +214,79 @@ describe("serve", () => {
     expect(await head.text()).toBe("<!doctype html>");
   });
 
-  it("redirects www.ombud.io to the apex domain with path and query preserved", async () => {
-    const get = await serve(
-      new Request("https://www.ombud.io/acme/infra?tab=branches"),
+  it("redirects www.ombud.io and git.infrawrench.com to the apex domain with path and query preserved", async () => {
+    for (const host of ["www.ombud.io", "git.infrawrench.com", "GIT.INFRAWRENCH.COM"]) {
+      const get = await serve(
+        new Request(`https://${host}/Infrawrench/Infrawrench?tab=branches`),
+        env,
+        ctx,
+        routes,
+      );
+      expect(get.status, host).toBe(301);
+      expect(get.headers.get("location"), host).toBe(
+        "https://ombud.io/Infrawrench/Infrawrench?tab=branches",
+      );
+      expect(get.headers.get("cache-control"), host).toBe("public, max-age=3600");
+      expect(get.headers.get("x-frame-options"), host).toBe("DENY");
+
+      const head = await serve(
+        new Request(`https://${host}/`, { method: "HEAD" }),
+        env,
+        ctx,
+        routes,
+      );
+      expect(head.status, host).toBe(301);
+      expect(head.headers.get("location"), host).toBe("https://ombud.io/");
+
+      const post = await serve(
+        new Request(`https://${host}/Infrawrench/Infrawrench.git/git-upload-pack`, {
+          method: "POST",
+        }),
+        env,
+        ctx,
+        routes,
+      );
+      expect(post.status, host).toBe(308);
+      expect(post.headers.get("location"), host).toBe(
+        "https://ombud.io/Infrawrench/Infrawrench.git/git-upload-pack",
+      );
+    }
+
+    // Requests carrying a credential or query token are not marked publicly cacheable.
+    const withToken = await serve(
+      new Request("https://git.infrawrench.com/acme/infra/archive/main.tar.gz?token=iwj_secret"),
       env,
       ctx,
       routes,
     );
-    expect(get.status).toBe(301);
-    expect(get.headers.get("location")).toBe("https://ombud.io/acme/infra?tab=branches");
-    expect(get.headers.get("x-frame-options")).toBe("DENY");
+    expect(withToken.status).toBe(301);
+    expect(withToken.headers.get("location")).toBe(
+      "https://ombud.io/acme/infra/archive/main.tar.gz?token=iwj_secret",
+    );
+    expect(withToken.headers.get("cache-control")).toBe("no-store");
 
-    const head = await serve(
-      new Request("https://www.ombud.io/", { method: "HEAD" }),
+    const withAuth = await serve(
+      new Request("https://git.infrawrench.com/Infrawrench/Infrawrench.git/info/refs", {
+        headers: { authorization: "Basic dXNlcjp0b2tlbg==" },
+      }),
       env,
       ctx,
       routes,
     );
-    expect(head.status).toBe(301);
-    expect(head.headers.get("location")).toBe("https://ombud.io/");
+    expect(withAuth.status).toBe(301);
+    expect(withAuth.headers.get("cache-control")).toBe("no-store");
 
-    const post = await serve(
-      new Request("https://www.ombud.io/acme/infra.git/git-upload-pack", { method: "POST" }),
-      env,
-      ctx,
-      routes,
-    );
-    expect(post.status).toBe(308);
-    expect(post.headers.get("location")).toBe("https://ombud.io/acme/infra.git/git-upload-pack");
-
-    // The apex host itself is not redirected.
+    // The canonical host itself is never redirected (even when SITE_ORIGIN is a legacy host).
     const apex = await serve(new Request("https://ombud.io/api/session"), env, ctx, routes);
     expect(apex.status).toBe(200);
+
+    const legacyCanonical = await serve(
+      new Request("https://git.infrawrench.com/api/session"),
+      { ...env, SITE_ORIGIN: "https://git.infrawrench.com" },
+      ctx,
+      routes,
+    );
+    expect(legacyCanonical.status).toBe(200);
   });
 
   it("answers a route that throws with a 500 that says nothing", async () => {

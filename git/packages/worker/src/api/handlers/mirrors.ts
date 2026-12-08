@@ -9,7 +9,7 @@
  */
 import { HttpApiBuilder } from "effect/http-api";
 import { GitApi, type Mirror, conflict, notFound, unprocessable } from "@infrawrench/git-contract";
-import { siteOrigin } from "../../env";
+import { siteHosts } from "../../env";
 import { enqueueJob } from "../../jobs/consumer";
 import { DEFAULT_MIRROR_USERNAME, mirrorAddress } from "../../mirror/address";
 import { patternProblem } from "../../mirror/refs";
@@ -59,7 +59,7 @@ const view = async (row: MirrorRow): Promise<Mirror> => (await mirrorViews([row]
 
 /** The address as a mirror may have it, or a 422 that says what is wrong with it. */
 const addressOf = (cx: RepoCx, value: string): string => {
-  const checked = mirrorAddress(value, { siteHosts: [new URL(siteOrigin(cx.env)).hostname] });
+  const checked = mirrorAddress(value, { siteHosts: siteHosts(cx.env) });
   if (!checked.ok) throw unprocessable(checked.problem);
   return checked.url;
 };

@@ -34,11 +34,13 @@
   // the origin checks, so both are off.
   "workers_dev": false,
   "preview_urls": false,
-  // `www.ombud.io` is attached only so the Worker redirects it to `ombud.io`
-  // (`src/http/router.ts` `wwwRedirect`); the site itself has one origin.
+  // `www.ombud.io` and `git.infrawrench.com` (the previous host) are attached
+  // only so the Worker redirects them to `ombud.io` (`src/http/router.ts`
+  // `hostRedirect`); the site itself has one origin.
   "routes": [
     { "pattern": "ombud.io", "custom_domain": true },
     { "pattern": "www.ombud.io", "custom_domain": true },
+    { "pattern": "git.infrawrench.com", "custom_domain": true },
   ],
   // Workers Logs record each request's URL. The archive route takes a job
   // token in its query (`?token=`), so query strings are left out of logs

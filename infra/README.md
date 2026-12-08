@@ -227,7 +227,7 @@ node infra/git/setup.mjs --dry-run
 It needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the
 environment. The token: Workers Scripts, Workers R2 Storage and Queues (edit)
 and Hyperdrive (read) on the account; Zone (read) and Zone Settings (edit) on
-`ombud.io`, which is what Spectrum's API asks for.
+`ombud.io` and `infrawrench.com`, which is what Spectrum's API asks for.
 
 ### Provisioning (once)
 
@@ -282,8 +282,8 @@ put` and deleted from disk. Both are made only when absent and never
    Lambda gateway's repository variables to read the edge-env secret, as
    `deploy-edge` does, and the `CLOUDFLARE_API_TOKEN` secret must cover this
    Worker (the workflow's header lists the permissions). The deploy attaches
-   the custom domains `ombud.io` and `www.ombud.io` (which redirects to
-   `ombud.io`), creates the Durable Object class
+   the custom domains `ombud.io`, `www.ombud.io`, and `git.infrawrench.com`
+   (the last two redirect to `ombud.io`), creates the Durable Object class
    and attaches the queue consumer.
 5. **Check HTTPS** before opening SSH: sign in at `https://ombud.io`,
    create a repository, push to it with a personal access token.
@@ -293,19 +293,24 @@ put` and deleted from disk. Both are made only when absent and never
    node infra/git/setup.mjs --only spectrum
    ```
 
-   It creates one application: `dns` `{ "type": "CNAME", "name": <SSH_HOST> }`,
-   `protocol` `tcp/22`, `traffic_type` `worker`, `origin_worker_id` the
-   Worker's 32-character tag (from `GET /accounts/$ACCOUNT_ID/workers/scripts`).
-   Worker origins are a public beta, on one TCP port, without Proxy
-   Protocol. A Pro or Business zone gets one such application; an Enterprise
-   zone gets them only with Spectrum Enterprise, which is an add-on to the
-   zone's plan. `infrawrench.com` is an Enterprise zone with it, and the
-   application (`eaa192f792a146c9b4108640ecc2d0e0`) was made on 2026-11-30.
+   It ensures a Spectrum application per SSH host (`dns`
+   `{ "type": "CNAME", "name": <host> }`, `protocol` `tcp/22`,
+   `traffic_type` `worker`, `origin_worker_id` the Worker's 32-character tag
+   from `GET /accounts/$ACCOUNT_ID/workers/scripts`): `ssh.ombud.io` on the
+   `ombud.io` zone, and the legacy `ssh.git.infrawrench.com` on the
+   `infrawrench.com` zone so existing SSH remotes keep working against the
+   same Worker and host key. Worker origins are a public beta, on one TCP
+   port, without Proxy Protocol. A Pro or Business zone gets one such
+   application; an Enterprise zone gets them only with Spectrum Enterprise,
+   which is an add-on to the zone's plan. `infrawrench.com` is an Enterprise
+   zone with it, and its application (`eaa192f792a146c9b4108640ecc2d0e0`) was
+   made on 2026-11-30.
 
-   The name is `ssh.ombud.io`, not the site's: Cloudflare refuses
+   The primary name is `ssh.ombud.io`, not the site's: Cloudflare refuses
    a Spectrum application on a name that already has a proxied record, and
    the site's name is the Worker's custom domain. Clone URLs follow
-   `SSH_HOST`, so the two cannot disagree.
+   `SSH_HOST`, so the two cannot disagree; `ssh.git.infrawrench.com` stays
+   attached alongside it.
 
    The script finds the tag by listing the account's Workers, so its token
    needs Workers Scripts (read) as well; one that cannot see them gets "not

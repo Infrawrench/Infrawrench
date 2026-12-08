@@ -159,10 +159,16 @@ export const repositoryPath = (value: unknown, origin: string): string => {
   for (const prefix of [
     `${origin}/`,
     "https://ombud.io/",
+    "https://www.ombud.io/",
     "git@ombud.io:",
     "git@ssh.ombud.io:",
+    "ssh://git@ombud.io/",
+    "ssh://git@ssh.ombud.io/",
     "https://git.infrawrench.com/",
     "git@git.infrawrench.com:",
+    "git@ssh.git.infrawrench.com:",
+    "ssh://git@git.infrawrench.com/",
+    "ssh://git@ssh.git.infrawrench.com/",
   ]) {
     if (text.startsWith(prefix)) text = text.slice(prefix.length);
   }

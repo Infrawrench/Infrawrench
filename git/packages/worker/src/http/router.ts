@@ -47,7 +47,7 @@ import {
   UPLOAD_FILE_PATH,
   HTML_PREVIEW_PATH,
 } from "@infrawrench/git-contract/urls";
-import { siteOrigin, type Env } from "../env";
+import { LEGACY_SITE_HOSTS, siteOrigin, type Env } from "../env";
 import { requestIdOf, withSecurityHeaders } from "./security-headers";
 import { admissionFor } from "./admission";
 import { describeError, redact } from "./log";
@@ -388,19 +388,27 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
 };
 
 /**
- * Redirect `www.<siteHost>` to the root domain (`siteOrigin`), preserving path
- * and query string. `301` for GET/HEAD, `308` otherwise so request methods are
- * preserved. Runs before routing or auth so `www.` never serves the app.
+ * Redirect `www.<siteHost>` and previous hosts (`git.infrawrench.com`) to the
+ * canonical root domain (`siteOrigin`), preserving path and query string.
+ * `301` for GET/HEAD, `308` otherwise so request methods are preserved.
+ * Runs before routing or auth so alternate hosts never serve the app.
  */
-export const wwwRedirect = (request: Request, env: Pick<Env, "SITE_ORIGIN">): Response | null => {
+export const hostRedirect = (request: Request, env: Pick<Env, "SITE_ORIGIN">): Response | null => {
   const url = new URL(request.url);
   const canonical = new URL(siteOrigin(env));
-  if (url.hostname.toLowerCase() !== `www.${canonical.hostname.toLowerCase()}`) return null;
+  const host = url.hostname.toLowerCase();
+  const canonicalHost = canonical.hostname.toLowerCase();
+  if (host === canonicalHost) return null;
+  if (host !== `www.${canonicalHost}` && !LEGACY_SITE_HOSTS.includes(host)) return null;
   const location = `${canonical.origin}${url.pathname}${url.search}`;
   const status = request.method === "GET" || request.method === "HEAD" ? 301 : 308;
+  const sensitive = url.searchParams.has("token") || request.headers.has("authorization");
   return new Response(null, {
     status,
-    headers: { location, "cache-control": "public, max-age=3600" },
+    headers: {
+      location,
+      "cache-control": sensitive ? "no-store" : "public, max-age=3600",
+    },
   });
 };
 
@@ -412,7 +420,7 @@ export const serve = async (
   routes: Routes,
 ): Promise<Response> => {
   const requestId = requestIdOf(request);
-  const redirect = wwwRedirect(request, env);
+  const redirect = hostRedirect(request, env);
   if (redirect) return withSecurityHeaders(redirect, request, env, requestId);
   // The UI's own files are not counted; everything that reaches code is.
   const counted = routeOf(new URL(request.url).pathname).kind !== "assets";

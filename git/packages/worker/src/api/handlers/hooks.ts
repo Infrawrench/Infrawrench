@@ -23,7 +23,7 @@ import {
   unprocessable,
 } from "@infrawrench/git-contract";
 import type { Env } from "../../env";
-import { siteOrigin } from "../../env";
+import { siteHosts } from "../../env";
 import { BUILT_IN_CHECKS, type HookEnv } from "../../hooks/checks";
 import { RUNNABLE_BUILTIN_ABIS } from "../../hooks/checks/tool";
 import { pathPatternProblem } from "../../hooks/patterns";
@@ -94,7 +94,7 @@ const keepUrlModule = async (cx: RepoCx, tool: HookTool, url: string, sha256: st
     address.username !== "" ||
     address.password !== "" ||
     blockedHost(host) ||
-    host === new URL(siteOrigin(cx.env)).hostname
+    siteHosts(cx.env).includes(host)
   ) {
     throw unprocessable(`${tool.name}: the module's address must be a public https:// address`);
   }

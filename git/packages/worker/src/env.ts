@@ -247,8 +247,28 @@ export interface Env {
 export const DEFAULT_SITE_ORIGIN = "https://ombud.io";
 export const DEFAULT_APP_ORIGIN = "https://app.infrawrench.com";
 
+/** Previous hosts attached to this Worker only so they redirect to {@link siteOrigin}. */
+export const LEGACY_SITE_HOSTS: readonly string[] = ["git.infrawrench.com"];
+/** Previous SSH hosts kept pointing at this Worker via Spectrum so existing SSH remotes keep working. */
+export const LEGACY_SSH_HOSTS: readonly string[] = ["ssh.git.infrawrench.com"];
+
 export const siteOrigin = (env: Pick<Env, "SITE_ORIGIN">): string =>
   env.SITE_ORIGIN ?? DEFAULT_SITE_ORIGIN;
+
+/**
+ * Every hostname that belongs to this site: the canonical host, its `www.`
+ * alias, previous hosts that redirect here, and optionally the incoming
+ * request's host. Used to refuse self-fetches and open redirects.
+ */
+export const siteHosts = (
+  env: Pick<Env, "SITE_ORIGIN">,
+  request?: { readonly url: string },
+): string[] => {
+  const canonical = new URL(siteOrigin(env)).hostname.toLowerCase();
+  const hosts = [canonical, `www.${canonical}`, ...LEGACY_SITE_HOSTS];
+  if (request) hosts.push(new URL(request.url).hostname.toLowerCase());
+  return [...new Set(hosts)];
+};
 
 /** The host (and port, when not 22) of SSH clone URLs: `SSH_HOST`, or the site's host. */
 export const sshHost = (env: Pick<Env, "SSH_HOST" | "SITE_ORIGIN">): string =>

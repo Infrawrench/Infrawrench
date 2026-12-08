@@ -27,7 +27,7 @@ import {
   registerClient,
   revokeToken,
 } from "../oauth";
-import { instructionMessage, remoteKey, workPrompt } from "../work";
+import { instructionMessage, remoteKey, repositoryKeys, workPrompt } from "../work";
 
 const SITE = ["git.example.test"];
 const REDIRECT = "https://git.example.test/auth/t3/callback";
@@ -526,6 +526,18 @@ describe("what a T3 Code thread is told", () => {
     }
     expect(remoteKey("/Users/someone/code/infra")).toBeNull();
     expect(remoteKey("")).toBeNull();
+
+    const keys = repositoryKeys({ owner: "Infrawrench", name: "Infrawrench" }, "https://ombud.io");
+    for (const remote of [
+      "https://ombud.io/Infrawrench/Infrawrench.git",
+      "https://www.ombud.io/Infrawrench/Infrawrench.git",
+      "git@ssh.ombud.io:Infrawrench/Infrawrench.git",
+      "https://git.infrawrench.com/Infrawrench/Infrawrench.git",
+      "git@ssh.git.infrawrench.com:Infrawrench/Infrawrench.git",
+      "ssh://git@ssh.git.infrawrench.com/Infrawrench/Infrawrench.git",
+    ]) {
+      expect(keys.has(remoteKey(remote)!), remote).toBe(true);
+    }
   });
 
   it("writes the ask, the branch to push to and how to report, and no credential", () => {

@@ -20,7 +20,7 @@
  * address, the credential, a ref or anything the target said.
  */
 import type { Env } from "../env";
-import { siteOrigin } from "../env";
+import { siteHosts } from "../env";
 import type { JobOutcome } from "../jobs/consumer";
 import { repoClient } from "../repo/do/client";
 import { basicAuthorization, mirrorAddress } from "./address";
@@ -122,7 +122,7 @@ export const runMirrorJob = async (
 /** The row's address, checked again: a rule added since it was saved applies to it too. */
 const addressOf = (env: Env, row: MirrorRow, allowLocal: boolean): string | null => {
   const checked = mirrorAddress(row.url, {
-    siteHosts: [new URL(siteOrigin(env)).hostname],
+    siteHosts: siteHosts(env),
     allowLocal,
   });
   return checked.ok ? checked.url : null;

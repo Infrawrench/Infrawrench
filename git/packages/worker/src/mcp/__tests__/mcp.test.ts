@@ -1809,8 +1809,14 @@ describe("the tools", () => {
       "acme/infra.git",
       `${ORIGIN}/acme/infra`,
       `${ORIGIN}/acme/infra.git`,
+      "https://ombud.io/acme/infra",
+      "https://www.ombud.io/acme/infra",
+      "git@ssh.ombud.io:acme/infra.git",
+      "ssh://git@ssh.ombud.io/acme/infra.git",
       "https://git.infrawrench.com/acme/infra/branches/feature",
       "git@git.infrawrench.com:acme/infra.git",
+      "git@ssh.git.infrawrench.com:acme/infra.git",
+      "ssh://git@ssh.git.infrawrench.com/acme/infra.git",
     ]) {
       expect([value, repositoryPath(value, ORIGIN)]).toEqual([value, REPO]);
     }

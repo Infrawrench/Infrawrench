@@ -22,7 +22,7 @@ import { AUTH_PATHS } from "@infrawrench/git-contract";
 import { gitT3Environments } from "@infrawrench/server-core/db/schema";
 import { buildAad, decrypt, encrypt } from "@infrawrench/server-core/encryption";
 import { db, isUniqueViolation, newId } from "../db/client";
-import { type Env, siteOrigin } from "../env";
+import { type Env, siteHosts, siteOrigin } from "../env";
 import { T3Error, type T3Http, makeT3Http } from "./http";
 import {
   type OAuthEndpoints,
@@ -69,12 +69,12 @@ export interface T3Deps {
 
 export const t3Deps = (env: Env, request?: Request): T3Deps => {
   const origin = siteOrigin(env);
-  const siteHosts = [new URL(origin).hostname, ...(request ? [new URL(request.url).hostname] : [])];
+  const hosts = siteHosts(env, request);
   return {
     // The global `fetch`, looked up at call time.
-    http: makeT3Http({ fetch: (input, init) => fetch(input, init), siteHosts }),
+    http: makeT3Http({ fetch: (input, init) => fetch(input, init), siteHosts: hosts }),
     siteOrigin: origin,
-    siteHosts,
+    siteHosts: hosts,
     now: () => new Date(),
   };
 };

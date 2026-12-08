@@ -18,7 +18,7 @@ import { OG_IMAGE_PATH } from "@infrawrench/git-contract";
 import type { Ctx } from "../http/router";
 import { admissionFor } from "../http/admission";
 import { describeError } from "../http/log";
-import { type Env, siteOrigin } from "../env";
+import { type Env, siteHosts, siteOrigin } from "../env";
 import { withDb } from "../db/client";
 import { repoReaderFor } from "../repo/select";
 import { cardImageUrls, cardNode } from "./card";
@@ -237,7 +237,7 @@ const draw: NonNullable<ImageRouteOptions["draw"]> = async (card, env) => {
   const urls = cardImageUrls(card);
   const images = await cardImages(urls, {
     fetch: (input, init) => fetch(input, init),
-    siteHosts: [new URL(origin).hostname],
+    siteHosts: siteHosts(env),
     assets: env.ASSETS,
     avatars: async (path) => {
       const { readStoredAvatar } = await import("../images/avatar");

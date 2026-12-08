@@ -80,7 +80,7 @@ export async function configSet(cwd: string, key: string, value: string): Promis
 
 /** A repository on the forge: where its API is. */
 export interface ForgeRepo {
-  /** `https://git.infrawrench.com` */
+  /** `https://ombud.io` */
   readonly origin: string;
   readonly host: string;
   readonly owner: string;
@@ -88,9 +88,22 @@ export interface ForgeRepo {
 }
 
 /**
+ * SSH and legacy hosts that belong to `ombud.io`. The SSH hosts listen on TCP
+ * port 22 only (no HTTPS API), and `git.infrawrench.com` redirects cross-origin
+ * (which strips Authorization headers on `fetch`), so API calls go straight to
+ * `ombud.io`.
+ */
+const FORGE_HOST_ALIASES: Readonly<Record<string, string>> = {
+  "www.ombud.io": "ombud.io",
+  "ssh.ombud.io": "ombud.io",
+  "git.infrawrench.com": "ombud.io",
+  "ssh.git.infrawrench.com": "ombud.io",
+};
+
+/**
  * The forge repository a remote URL names: HTTPS (`https://host/owner/repo.git`)
  * or SSH (`git@host:owner/repo.git`, `ssh://git@host[:port]/owner/repo.git`).
- * The API is always HTTPS on the same host (with SSH's port dropped).
+ * The API is always HTTPS on the canonical host (with SSH's port dropped).
  */
 export function forgeOf(remote: string): ForgeRepo | null {
   let host: string;
@@ -114,13 +127,19 @@ export function forgeOf(remote: string): ForgeRepo | null {
     } else return null;
     path = url.pathname;
   }
+  const canonicalHost = FORGE_HOST_ALIASES[host.toLowerCase()] ?? host;
   const parts = path
     .replace(/^\/+/, "")
     .replace(/\.git$/, "")
     .split("/")
     .filter(Boolean);
   if (parts.length !== 2) return null;
-  return { origin: `${scheme}//${host}`, host, owner: parts[0]!, name: parts[1]! };
+  return {
+    origin: `${scheme}//${canonicalHost}`,
+    host: canonicalHost,
+    owner: parts[0]!,
+    name: parts[1]!,
+  };
 }
 
 /** The repository this checkout's secrets are on: `iwsecret.remote` or `origin`. */
@@ -140,14 +159,20 @@ export async function forgeRepo(cwd: string): Promise<ForgeRepo | null> {
 export async function forgeCredential(cwd: string, forge: ForgeRepo): Promise<string | null> {
   const fromEnv = process.env["INFRAWRENCH_GIT_TOKEN"];
   const protocol = forge.origin.startsWith("http:") ? "http" : "https";
-  const run = await runGit(["credential", "fill"], {
-    cwd,
-    input: `protocol=${protocol}\nhost=${forge.host}\n\n`,
-    env: { GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "" },
-  });
-  if (run.code === 0) {
-    const password = /^password=(.*)$/m.exec(run.stdout.toString("utf8"))?.[1];
-    if (password) return password;
+  // Check the canonical host first, then the previous hostname so tokens saved
+  // before the move to ombud.io still authenticate without re-entering them.
+  const credentialHosts =
+    forge.host.toLowerCase() === "ombud.io" ? [forge.host, "git.infrawrench.com"] : [forge.host];
+  for (const host of credentialHosts) {
+    const run = await runGit(["credential", "fill"], {
+      cwd,
+      input: `protocol=${protocol}\nhost=${host}\n\n`,
+      env: { GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "" },
+    });
+    if (run.code === 0) {
+      const password = /^password=(.*)$/m.exec(run.stdout.toString("utf8"))?.[1];
+      if (password) return password;
+    }
   }
   return fromEnv && fromEnv.trim() !== "" ? fromEnv.trim() : null;
 }

@@ -7,7 +7,7 @@
 //
 //   node infra/git/setup.mjs --dry-run            print every request, send none
 //   node infra/git/setup.mjs                      everything a first deploy needs
-//   node infra/git/setup.mjs --only spectrum      one step (after the first deploy)
+//   node infra/git/setup.mjs --only spectrum      ensure ssh.ombud.io and ssh.git.infrawrench.com
 //   node infra/git/setup.mjs --ssh-host ssh.ombud.io --only spectrum
 //
 // Steps, in order: bucket, queues, hyperdrive, secrets, domain, workos,
@@ -44,6 +44,8 @@ const WORKER_DIR = join(ROOT, "git/packages/worker");
 const STEPS = ["bucket", "queues", "hyperdrive", "secrets", "domain", "workos", "spectrum"];
 /** The Worker's own secrets. The rest are the app's, uploaded by each deploy. */
 const OWN_SECRETS = ["WORKOS_COOKIE_PASSWORD", "SSH_HOST_KEY"];
+/** Previous SSH hosts kept pointing at the same Worker so existing SSH remotes keep working. */
+const LEGACY_SSH_TARGETS = [{ host: "ssh.git.infrawrench.com", zone: "infrawrench.com" }];
 
 // ---------------------------------------------------------------------------
 // Arguments and configuration
@@ -71,6 +73,7 @@ const options = {
   only: null,
   sshHost: null,
   zone: "ombud.io",
+  zoneExplicit: false,
   location: "enam",
 };
 for (let args = process.argv.slice(2); args.length > 0;) {
@@ -79,8 +82,10 @@ for (let args = process.argv.slice(2); args.length > 0;) {
   if (arg === "--dry-run") options.dryRun = true;
   else if (arg === "--only") options.only = value().split(",");
   else if (arg === "--ssh-host") options.sshHost = value();
-  else if (arg === "--zone") options.zone = value();
-  else if (arg === "--location") options.location = value();
+  else if (arg === "--zone") {
+    options.zone = value();
+    options.zoneExplicit = true;
+  } else if (arg === "--location") options.location = value();
   else if (arg === "--help" || arg === "-h") usage();
   else usage(`unknown argument ${arg}`);
 }
@@ -238,16 +243,19 @@ async function list(path) {
   return all;
 }
 
-let zoneId;
-async function zone() {
-  if (zoneId !== undefined) return zoneId;
+const zoneIds = new Map();
+async function zone(name = options.zone) {
+  if (zoneIds.has(name)) return zoneIds.get(name);
   if (options.dryRun) {
-    await api("GET", `/zones?name=${encodeURIComponent(options.zone)}`);
-    return (zoneId = "$ZONE_ID");
+    await api("GET", `/zones?name=${encodeURIComponent(name)}`);
+    const placeholder = `$ZONE_ID(${name})`;
+    zoneIds.set(name, placeholder);
+    return placeholder;
   }
-  const zones = await api("GET", `/zones?name=${encodeURIComponent(options.zone)}`);
-  if (!zones?.[0]?.id) throw new Error(`No zone named ${options.zone} is visible to this token.`);
-  return (zoneId = zones[0].id);
+  const zones = await api("GET", `/zones?name=${encodeURIComponent(name)}`);
+  if (!zones?.[0]?.id) throw new Error(`No zone named ${name} is visible to this token.`);
+  zoneIds.set(name, zones[0].id);
+  return zones[0].id;
 }
 
 // ---------------------------------------------------------------------------
@@ -382,43 +390,54 @@ const steps = {
       );
     }
     const tag = script?.tag ?? "<the Worker's 32-character tag>";
-    const path = `/zones/${await zone()}/spectrum/apps`;
-    const body = {
-      dns: { type: "CNAME", name: config.sshHost },
-      protocol: "tcp/22",
-      traffic_type: "worker",
-      origin_worker_id: tag,
-    };
-    const apps = await list(path);
-    const existing = apps.find(
-      (app) => app.dns?.name === config.sshHost && app.protocol === "tcp/22",
-    );
-    if (existing && existing.traffic_type === "worker" && existing.origin_worker_id === tag) {
-      return note(
-        `Spectrum application for ${config.sshHost}:22 exists and points at ${config.worker}`,
+    const explicit = options.sshHost !== null || options.zoneExplicit;
+    const targets = [{ host: config.sshHost, zone: options.zone, primary: true }];
+    if (!explicit) {
+      for (const legacy of LEGACY_SSH_TARGETS) {
+        if (legacy.host.toLowerCase() !== config.sshHost.toLowerCase()) {
+          targets.push({ ...legacy, primary: false });
+        }
+      }
+    }
+    for (const target of targets) {
+      const path = `/zones/${await zone(target.zone)}/spectrum/apps`;
+      const body = {
+        dns: { type: "CNAME", name: target.host },
+        protocol: "tcp/22",
+        traffic_type: "worker",
+        origin_worker_id: tag,
+      };
+      const apps = await list(path);
+      const existing = apps.find(
+        (app) => app.dns?.name === target.host && app.protocol === "tcp/22",
       );
-    }
-    if (existing) {
-      await api("PUT", `${path}/${existing.id}`, body);
-      return note(`Spectrum application for ${config.sshHost}:22 now points at ${config.worker}`);
-    }
-    const other = apps.find((app) => app.traffic_type === "worker");
-    if (other) {
-      throw new Error(
-        `The zone already has a Worker-origin Spectrum application (${other.dns?.name} ${other.protocol}). Pro and Business zones get one: remove it or move this one to it.`,
-      );
-    }
-    try {
-      await api("POST", path, body);
-    } catch (error) {
-      if (config.sshHost === config.siteHost) {
-        console.error(
-          `\n${config.sshHost} also carries the Worker's custom domain, and Cloudflare refuses a Spectrum application on a name with a proxied record. Set "SSH_HOST": "ssh.${config.siteHost}" in git/packages/worker/wrangler.jsonc, deploy, and run this step again.`,
+      if (existing && existing.traffic_type === "worker" && existing.origin_worker_id === tag) {
+        note(`Spectrum application for ${target.host}:22 exists and points at ${config.worker}`);
+        continue;
+      }
+      if (existing) {
+        await api("PUT", `${path}/${existing.id}`, body);
+        note(`Spectrum application for ${target.host}:22 now points at ${config.worker}`);
+        continue;
+      }
+      const other = apps.find((app) => app.traffic_type === "worker");
+      if (other) {
+        throw new Error(
+          `The zone ${target.zone} already has a Worker-origin Spectrum application (${other.dns?.name} ${other.protocol}). Pro and Business zones get one: remove it or move this one to it.`,
         );
       }
-      throw error;
+      try {
+        await api("POST", path, body);
+      } catch (error) {
+        if (target.primary && target.host === config.siteHost) {
+          console.error(
+            `\n${target.host} also carries the Worker's custom domain, and Cloudflare refuses a Spectrum application on a name with a proxied record. Set "SSH_HOST": "ssh.${config.siteHost}" in git/packages/worker/wrangler.jsonc, deploy, and run this step again.`,
+          );
+        }
+        throw error;
+      }
+      note(`Spectrum application for ${target.host}:22 ${did("created")}`);
     }
-    note(`Spectrum application for ${config.sshHost}:22 ${did("created")}`);
     if (config.sshHost !== wrangler.vars.SSH_HOST) {
       note(
         `wrangler.jsonc says SSH_HOST is ${wrangler.vars.SSH_HOST}: change it to ${config.sshHost} and deploy, or clone URLs name the wrong host`,
