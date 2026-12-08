@@ -5,7 +5,7 @@ description: Keep Terraform state on ombud.io, plan every branch and apply on me
 
 A repository on ombud.io that holds Terraform (or OpenTofu) gets an **Infrastructure** tab. It lists every Terraform configuration in the repository with an estimate of what it costs a month, before you set anything up. From there the forge can be your state backend, run your plans and applies on [Infrawrench CI](https://infrawrench.com/docs/features/ci) with the accounts you have already connected, and tell the app which repository and directory manage each of your resources.
 
-<insert [The Infrastructure tab of a repository with two workspaces, prod and staging: each row shows its root directory, the last run's status, the resource count and the monthly cost] here>
+![The Infrastructure tab of a repository with two workspaces, prod and staging: each row shows its root directory, the last run's status, the resource count and the monthly cost](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/infra-tab-workspaces.png)
 
 ## Detected configurations
 
@@ -22,7 +22,7 @@ Nothing is run to do this. The forge reads `.tf`, `.tf.json`, `.tofu` and `.tfva
 
 Everyone who can read the repository sees the list. A root that already has a workspace links to it.
 
-<insert [The Infrastructure tab's Configurations panel listing infra/terraform and infra/ci-runners: path, Local state, the aws, google and oci providers, 74 resources, and the estimated monthly cost of each, with infra/terraform expanded to show its providers, top resource types, the priced lines and what could not be priced] here>
+![The Infrastructure tab's Configurations panel listing infra/terraform and infra/ci-runners: path, Local state, the aws, google and oci providers, 74 resources, and the estimated monthly cost of each, with infra/terraform expanded to show its providers, top resource types, the priced lines and what could not be priced](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/infra-tab-configurations.png)
 
 The scan is cached by the commit's tree, so opening the tab again costs nothing until a push changes a file. A very large repository is read up to a limit (20,000 directories, 3,000 Terraform files, 8 MiB of text, 1 MiB per file); past it the tab says the list may be incomplete. A file that cannot be parsed is named, and the rest of its directory is still read.
 
@@ -51,7 +51,7 @@ Each workspace has:
 | **Plan on branches** | Plan every branch that merges into the workspace's branch and touches this workspace.                               |
 | **Apply on merge**   | With **Apply requires approval** off, a merge applies at once. Otherwise the apply waits for someone to approve it. |
 
-<insert [The Add workspace dialog: the directory picker listing detected Terraform roots, the name field, and the connected accounts picker with two accounts ticked] here>
+![The Add workspace dialog: the directory picker listing detected Terraform roots, the name field, and the connected accounts picker with two accounts ticked](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/infra-add-workspace-dialog.png)
 
 Linking an account is what lends it: a workspace's runs get short-lived credentials for the accounts linked here, and only those. That includes the plan of every branch of the repository, which runs that branch's Terraform code, so link accounts with the people who can push to the repository in mind. Linking takes admin access to the repository and `accounts:read` in the organization, and every lend is in the [audit log](https://infrawrench.com/docs/team-and-billing/audit-log).
 
@@ -86,7 +86,7 @@ terraform {
 - **Every version is kept.** The workspace page lists them with who or which run wrote each one. **Restore** makes an old version current again by writing it as a new version, so nothing in the history is rewritten, and **Download** gives you the document. Both take admin access.
 - **Force unlock** releases a lock left behind by a run that died. It takes admin access.
 
-<insert [A workspace's State tab: the list of state versions with serial, size, resource count and the run that wrote each, the current version marked, and the Restore and Download actions on an older row] here>
+![A workspace's State tab: the list of state versions with serial, size, resource count and the run that wrote each, the current version marked, and the Restore and Download actions on an older row](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/infra-workspace-state-tab.png)
 
 ### Access
 
@@ -113,7 +113,7 @@ Plan: 2 to add, 1 to change, 0 to destroy.
 
 The run's page lists the resources that change and which attributes differ. **Values are never stored**: the plan is read once for its summary and thrown away, so nothing sensitive in it ends up on the branch's page.
 
-<insert [A branch page's Infrastructure box showing the prod workspace's plan: 2 to add, 1 to change, 0 to destroy, the list of changed resources, and the estimated monthly cost change of +$48.20] here>
+![A branch page's Infrastructure box showing the staging workspace's plan expanded with its changed resources and estimated monthly cost change, alongside production (No changes) and bootstrap](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/branch-infra-plan-box.png)
 
 The **monthly cost change** is priced from the plan itself, through the accounts the workspace links, with the same estimator the app's create forms use. A change that cannot be priced is counted as unpriced and never as zero. You need `costs:read` in the organization to see it.
 
@@ -123,7 +123,7 @@ To require a plan before merging, add `Infrawrench Terraform / <workspace>` to t
 
 A branch that changes the Terraform files of a configuration with no plan for its head still gets a cost change on its page: the forge estimates the configuration at the branch's head and at the commit it branched from (see [estimates from configuration](#estimates-from-configuration)) and shows the monthly difference with the resources that changed it. When a workspace's plan of that head exists, the plan's cost card is shown instead, so a configuration never has two numbers on one page.
 
-<insert [A branch page's Infrastructure box with an estimate from configuration for infra/terraform: +$24.53 a month, the line aws_instance.session going from 2 to 3 t4g.medium instances, and one resource that could not be priced] here>
+![A branch page's Infrastructure box with an estimate from configuration for infra/terraform expanded, showing the estimated monthly cost change and unpriced resources](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/branch-infra-config-estimate.png)
 
 **Branches proposed from forks are never planned.** A plan runs the branch's code with your cloud credentials, so the run is recorded as skipped with that reason instead.
 
@@ -135,7 +135,7 @@ A merge into the workspace's branch records an apply. The apply plans again at t
 - Otherwise it waits. An admin of the repository, or anyone with `ci:approve` in the organization, approves it from the run's page.
 - A newer merge replaces an apply that is still waiting for approval.
 
-<insert [An apply run waiting for approval: the merge commit, the workspace name, the Approve and Discard buttons, and the note that it applies the plan it makes at this commit] here>
+![An apply run waiting for approval: the merge commit, the workspace name, the Approve and Discard buttons, and the note that it applies the plan it makes at this commit](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/infra-apply-waiting-approval.png)
 
 You can also start a plan or an apply by hand from the workspace page. An apply started by someone who may approve it needs no second approval.
 
@@ -145,7 +145,7 @@ Runs appear in the organization's CI tab and count toward CI usage like any othe
 
 After each apply, the resources in the workspace's state are matched to the resources Infrawrench has synced from your accounts. The Infrastructure tab then lists what each workspace manages, links each resource to its page in the app, and shows what it cost over the last thirty days.
 
-<insert [A workspace's Resources tab: Terraform addresses in the first column, the matched Infrawrench resource with its provider icon in the second, and the monthly cost in the third, with two unmatched addresses at the bottom] here>
+![A workspace's Resources tab: Terraform addresses in the first column, the matched Infrawrench resource with its provider icon in the second, and the monthly cost in the third, with two unmatched addresses at the bottom](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/infra-workspace-resources-tab.png)
 
 In the app, a resource's **Ownership** tab says where it is managed:
 
@@ -153,7 +153,7 @@ In the app, a resource's **Ownership** tab says where it is managed:
 
 The link opens the workspace on ombud.io. A workspace of a private repository is named only to people who can read the organization's repositories there (`git:read` or more).
 
-<insert [A resource page in the app, Ownership tab, with the line "Managed by acme/infra (network/prod)" above the owner picker] here>
+![A resource page in the app, Ownership tab, with the line "Managed by acme/infra (network/prod)" above the owner picker](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/terraform/app-resource-ownership-managed-by.png)
 
 Costs follow the same rules as everywhere else in Infrawrench: you need `costs:read`, and if your view of costs is limited to some accounts or cost centers, a workspace's total is the part you may see.
 

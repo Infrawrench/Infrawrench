@@ -17,11 +17,11 @@ Usernames use letters, digits, dots, dashes and underscores, are at most 39 char
 
 A username of 6 characters or fewer costs $50, paid once. Longer usernames are free. When you type a short one the page shows the price and the button becomes **Continue to payment ($50)**. The name is kept for you for 30 minutes while you pay by card, and you come back to ombud.io with the username yours. If someone else gets the name before your payment goes through, the payment is refunded automatically.
 
-<insert [The Choose a username page with a four-letter username typed: "Available" and "$50, paid once" under the field, and the button reading "Continue to payment ($50)"] here>
+![The Choose a username page with a four-letter username typed: "Available" and "$50, paid once" under the field, and the button reading "Continue to payment ($50)"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/choose-username-short.png)
 
 You can change your username later under **Settings > Profile**. Addresses of your repositories change with it and the old ones stop working, so update your remotes afterwards. Changing to a username of 6 characters or fewer costs $50 as well; keeping the one you have, or changing only its capitalization, costs nothing. Organization names are never charged for, whatever their length.
 
-<insert [The Choose a username page on ombud.io after the first sign-in: the Username field filled in with "Available" under it, the "Run CI and review agents in" menu set to an organisation, and the Continue button] here>
+![The Choose a username page on ombud.io after the first sign-in: the Username field filled in with "Available" under it, the "Run CI and review agents in" menu set to an organisation, and the Continue button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/choose-username-org.png)
 
 ### Usernames given by an operator
 
@@ -37,7 +37,7 @@ When an operator gives you a username it is yours at once: as your first usernam
 
 Usernames that were given stay listed under **Given**, with who received each and who gave it. Reserving and giving work only from a signed-in browser, never with an access token.
 
-<insert [Settings > Usernames on the forge as a platform admin: the Username and "Kept for" fields with the Reserve button, the Reserved usernames table with "Give to a person" and "Release" on each row, and the Given table below it] here>
+![Settings > Usernames on the forge as a platform admin: the Username and "Kept for" fields with the Reserve button, the Reserved usernames table with "Give to a person" and "Release" on each row, and the Given table below it](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/settings-usernames-admin.png)
 
 ### Set up a workspace
 
@@ -51,11 +51,11 @@ Nothing is created until the payment goes through. If you leave the payment page
 
 The organization is an ordinary Infrawrench organization: sign in to the app with the same account to invite people, connect cloud accounts or [manage billing](https://infrawrench.com/docs/team-and-billing/billing-and-plans). If you also chose a username of 6 characters or fewer, you pay for the workspace first and for the username when you come back.
 
-<insert [The Choose a username page for someone in no organization: the Username field with "Available" under it, the "Set up a workspace" section with the line "CI and review agents run in it. Pro, $20 a month." and the Organisation name field filled in, and the buttons "Continue to payment ($20 a month)" and "Not now"] here>
+![The Choose a username page for someone in no organization: the Username field with "Available" under it, the "Set up a workspace" section with the line "CI and review agents run in it. Pro, $20 a month." and the Organisation name field filled in, and the buttons "Continue to payment ($20 a month)" and "Not now"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/choose-username-solo.png)
 
 If you skipped it, the same offer is under **Settings > Organisations** for as long as you are in no organization. Paying there creates the organization and connects your own repositories to it.
 
-<insert [Settings > Organisations on ombud.io for someone in no organization: "You are not in an organisation", the "Set up a workspace" section with the Organisation name field and the "Continue to payment ($20 a month)" button] here>
+![Settings > Organisations on ombud.io for someone in no organization: "You are not in an organisation", the "Set up a workspace" section with the Organisation name field and the "Continue to payment ($20 a month)" button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/settings-organisations-solo.png)
 
 ### Where your own repositories run
 
@@ -70,7 +70,7 @@ Nothing else changes: the repositories stay yours, members of the organization g
 
 Change it at any time under **Settings > Profile**, in the **Infrawrench account** section: pick another organization, or **None** to stop. If you leave the organization, or are removed from it, your repositories stop running there at once.
 
-<insert [Settings > Profile on ombud.io: the Infrawrench account section with the "Run CI and review agents in" row and its menu open, listing the person's organisations and None] here>
+![Settings > Profile on ombud.io: the Infrawrench account section with the "Run CI and review agents in" row (a native dropdown, shown closed)](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/settings-profile-runs-in.png)
 
 ## Namespaces
 
@@ -94,9 +94,9 @@ A bio is plain text of up to 280 characters. Web addresses in it become links; n
 
 Profiles are edited in a signed-in browser. An access token cannot change one.
 
-<insert [An organisation's page on ombud.io with the Edit profile dialog open: the Picture row with Upload a picture and Remove, then the Name, Bio (with its "101 of 280 characters" count), Website and Location fields and the Save profile button] here>
+![An organisation's page on ombud.io with the Edit profile dialog open: the Picture row with Upload a picture and Remove, then the Name, Bio (with its "101 of 280 characters" count), Website and Location fields and the Save profile button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/org-edit-profile-dialog.png)
 
-<insert [A person's page on ombud.io: their picture, name and username, a bio with a linked web address, then location, website and the date they joined, beside their repositories] here>
+![A person's page on ombud.io: their picture, name and username, a bio with a linked web address, then location, website and the date they joined, beside their repositories](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/person-profile-page.png)
 
 ## Create a repository
 
@@ -107,7 +107,7 @@ Profiles are edited in a signed-in browser. An access token cannot change one.
    - **Private**: only people with access can see it. To everyone else it does not exist: its pages, its API and its clone address all answer as a repository that is not there.
 4. Leave **Initialise with a README** ticked to start with a first commit, or untick it to push an existing repository. An empty repository's page shows the commands to push to it.
 
-<insert [The New repository page: Owner set to an organization, a name typed in, Private selected, and Initialise with a README ticked] here>
+![The New repository page: Owner set to an organization, a name typed in, Private selected, and Initialise with a README ticked](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/new-repository.png)
 
 Public repositories are free and unlimited. Private repositories and private storage count against the owner's plan; the numbers are in [Usage and plan limits](https://infrawrench.com/docs/features/git#usage-and-plan-limits). A personal namespace includes 5 private repositories and 1 GiB of private storage.
 
@@ -130,7 +130,7 @@ ssh -T git@ssh.ombud.io
 
 The first time, SSH asks you to accept the server's host key. Its fingerprint is `SHA256:2Qaip542IpnBTMuc8X7ez7CSY3Uw5x8RzjIvH/1qy0Q` (Ed25519); if SSH shows anything else, do not connect. It then answers with your username and says that there is no shell access.
 
-<insert [Settings > SSH keys with one key listed: its title, SHA256 fingerprint, key type, when it was added and last used, and the Delete button] here>
+![Settings > SSH keys with one key listed: its title, SHA256 fingerprint, key type, when it was added and last used, and the Delete button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/settings-ssh-keys.png)
 
 ### Create an access token
 
@@ -157,7 +157,7 @@ curl -X POST https://ombud.io/oauth/revoke --data-urlencode "token=<the token>"
 
 This takes an access token (`iwg_`), a connected application's refresh token, or an Infrawrench [API key](https://infrawrench.com/docs/team-and-billing/api-keys#revoke-a-key-you-found) (`iwk_`). The answer is `200` whatever it was given, so it does not say whether the token existed.
 
-<insert [Settings > Access tokens right after creating a token: the new token shown once with a copy button and the note that it is the only time it is shown, above the list of tokens with scopes, expiry and last use] here>
+![Settings > Access tokens right after creating a token: the new token shown once with a copy button and the note that it is the only time it is shown, above the list of tokens with scopes, expiry and last use](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/settings-access-tokens-created.png)
 
 An organization's Infrawrench [API key](https://infrawrench.com/docs/team-and-billing/api-keys) (`iwk_`) is also accepted as the password, for that organization's repositories and with the key's own role.
 
@@ -230,7 +230,7 @@ git push -u origin main
 
 ## Browse a repository
 
-<insert [A repository's Code tab: the branch picker, the file table with each entry's last commit, the README rendered below, and the About panel with stars, forks and size] here>
+![A repository's Code tab: the branch picker, the file table with each entry's last commit, the README rendered below, and the About panel with stars, forks and size](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/repo-code-tab.png)
 
 - **Code** lists files with the last commit that touched each one, and renders the README. Open a file for syntax highlighting, **Raw**, **Blame** and its **History**.
 - The branch picker switches between branches and tags. **Branches** lists each branch by its [page](../collaboration/branches#branches), and **Tags** lists the tags.
@@ -239,7 +239,7 @@ git push -u origin main
 - **Clone > Download ZIP** or **TAR.GZ** downloads the files at the branch or tag you are looking at.
 - **Star** keeps a repository in your stars, under your name at the foot of the sidebar. **Explore** and the sidebar's search find public repositories and the private ones you can read.
 
-<insert [A file's page on the Code tab: the path, the last commit, line numbers with syntax highlighting, and the Raw, Blame and History buttons] here>
+![A file's page on the Code tab: the path, the last commit, line numbers with syntax highlighting, and the Raw, Blame and History buttons](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/repo-file-view.png)
 
 ### Checks on a commit
 
@@ -249,7 +249,7 @@ You see it on the line above the file list and above a file, on each row of **Co
 
 Click the icon to list the checks: each one's name, its state, what it said, and **Details**, which opens the run's page under the repository's **CI** tab. Failed checks are listed first. The list on the page you are reading updates on its own while a check is still running.
 
-<insert [A repository's Code tab on ombud.io with the checks icon beside the last commit pressed: a box under it headed "3 checks" with "1 failed, 2 passed", then one row per check with its icon, name, "Failed" or "Passed" and a Details link] here>
+![A repository's Code tab on ombud.io with the checks icon beside the last commit pressed: a box under it headed "3 checks" with "1 failed, 2 passed", then one row per check with its icon, name, "Failed" or "Passed" and a Details link](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/repo-code-checks-popover.png)
 
 ## Who a commit is by
 
@@ -271,9 +271,9 @@ An address is matched in this order:
 
 An address that matches none of these is shown with the name the commit wrote.
 
-<insert [A repository's Commits tab on ombud.io: one commit by a person with Claude as co-author showing both pictures and "jonas and Claude", one by Cursor alone, and one with two co-authors reading "mara and 2 others"] here>
+![A repository's Commits tab on ombud.io: one commit by a person with Claude as co-author showing both pictures and "jonas and Claude", one by Cursor alone, and one with two co-authors reading "mara and 2 others"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/repo-commits-coauthors.png)
 
-<insert [The Claude bot account's page on ombud.io: the Claude icon, the name with a Bot badge, the username under it, and the line "Commits made with Claude are attributed to this account."] here>
+![The Claude bot account's page on ombud.io: the Claude icon, the name with a Bot badge, the username under it, and the line "Commits made with Claude are attributed to this account."](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/bot-claude-page.png)
 
 ### Commit emails in an organization
 
@@ -291,7 +291,7 @@ That is all. Commits with that address are shown as yours in that organization's
 
 Commit emails in an organization need an organization with a [namespace](#namespaces). They are set from a signed-in browser, not with an access token.
 
-<insert [Settings > Organisations on ombud.io: an organisation's row with its "Commit emails" panel under the name, one address with the green Verified check, one with the Verify action, a bin icon on each row, and the field to add another address at the bottom] here>
+![Settings > Organisations on ombud.io: an organisation's row with its "Commit emails" panel under the name, one address with the green Verified check, one with the Verify action, a bin icon on each row, and the field to add another address at the bottom](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/settings-organisations-commit-emails.png)
 
 #### Verifying an address
 
@@ -323,7 +323,7 @@ Commits with that address are shown as yours in the repositories of your own nam
 - **It is separate from every organization.** An address here does not stop a member adding or verifying it in an organization, and an address in an organization can still be added here.
 - **Verifying only marks it.** Nobody else adds addresses for your repositories, so there is nothing to take over: a verified address shows **Verified** and applies exactly as it did.
 
-<insert [Settings > Profile on ombud.io: the Commit emails section under the profile form, a panel headed "Your own repositories" with one address showing the green Verified check, one with the Verify action, a bin icon on each row, and the field to add another address at the bottom] here>
+![Settings > Profile on ombud.io: the Commit emails section under the profile form, a panel headed "Your own repositories" with one address showing the green Verified check, one with the Verify action, a bin icon on each row, and the field to add another address at the bottom](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/settings-profile-commit-emails.png)
 
 ## Repository settings
 
@@ -344,7 +344,7 @@ Administrators of a repository get a **Settings** tab:
 
 Renaming or transferring a repository changes its address. Archiving makes it read-only for everyone until it is unarchived.
 
-<insert [A repository's Settings > General page: the name and description fields, the default branch picker, the merge method checkboxes, and the danger zone with Make private, Archive, Transfer and Delete] here>
+![A repository's Settings > General page: the name and description fields, the default branch picker, the merge method checkboxes, and the danger zone with Make private, Archive, Transfer and Delete](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/repo-settings-general.png)
 
 ## Skills for your coding agent
 

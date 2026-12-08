@@ -22,7 +22,7 @@ The repository's administrators are always readers. Add other people under **Set
 
 Raw files, archive downloads and link previews always serve what is committed, the pointer or the skeleton, even to readers, because those addresses get shared.
 
-<insert [Settings > Secret files on a repository: the list of readers with one person added, and the administrators listed below] here>
+![Settings > Secret files on a repository: the list of readers with one person added, and the administrators listed below](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/secret-files/repo-settings-secret-files-readers.png)
 
 ## Set up a checkout
 
@@ -91,7 +91,7 @@ An administrator can purge a version of a secret file from its history (**Purge 
 
 Purging a structured version purges every value it names, including values it shares with other versions of the file.
 
-<insert [A secret file's history on the forge with one version marked Purged and the Purge this version action on another] here>
+![A secret file's history on the forge with one version marked Purged and the Purge this version action on another](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/secret-files/secret-file-history-purged.png)
 
 ## When someone stops being a reader
 
@@ -126,7 +126,7 @@ The pipeline decides nothing, because anyone who can push can edit it. Two thing
 - **The repository lends secret files to CI.** An administrator adds branch patterns under **Settings > Secret files > Lend secret files to CI** (`main`, `release/*`, `deploy/**`; `*` stops at `/` and `**` does not). With no pattern it is off, and a job that names a secret file on a branch no pattern covers fails before it starts, naming the file and the setting. Nothing is read.
 - **The run is trusted.** A branch proposed from a fork never gets secret files, whatever the patterns say: its jobs that name one fail before they start.
 
-<insert [The Lend secret files to CI section of a repository's Settings > Secret files, with the main and release/* patterns listed and the Add pattern field] here>
+![The Lend secret files to CI section of a repository's Settings > Secret files, with the main and release/* patterns listed and the Add pattern field](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/secret-files/repo-settings-secret-files-ci-lend.png)
 
 Every value of a lent file is masked with `***` wherever the job's text goes: its log, its output, its errors, its `$IWCI_OUTPUT` and its text downloads. A file is never part of what a job commits back, its artifacts or a cache, and a job that names one is never task-cached. Each run that is lent files is recorded in the repository's record of reveals and in the organisation's audit log, by path and commit.
 

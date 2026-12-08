@@ -12,7 +12,7 @@ A mirror only pushes. Nothing is ever fetched from the target, so work pushed th
 
 An administrator of the repository opens **Settings > Mirrors** and clicks **Add mirror**.
 
-<insert [A repository's Settings > Mirrors page with the Add mirror form open: the Address field filled with "https://github.com/acme/widgets.git", User name "x-access-token", a masked Token field, an Exclude box holding "dependabot/**", and the checked box "Overwrite and delete branches and tags on the target"] here>
+![A repository's Settings > Mirrors page with the Add mirror form open: the Address field filled with "https://github.com/acme/widgets.git", User name "x-access-token", a masked Token field, an Exclude box holding "dependabot/**", and the checked box "Overwrite and delete branches and tags on the target"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/integrations/mirrors/repo-settings-mirrors-add-form.png)
 
 | Field                    | What to enter                                                                                                                                         |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -72,7 +72,7 @@ When the repository here runs [Infrawrench CI](https://infrawrench.com/docs/feat
 
 Each mirror shows its state and what its last run did.
 
-<insert [Settings > Mirrors listing two mirrors: one marked In sync with "In sync 2 minutes ago · 1 ref updated" and its exclude patterns, and one marked Failed with the message "The remote refused the credential" and "next try in 4 minutes", each with Sync now, Edit, Turn off and Remove buttons] here>
+![Settings > Mirrors listing a mirror marked In sync with its last sync summary, exclude pattern, and Sync now, Edit, Turn off and Remove buttons](https://agent-assets.infrawrench.com/docs-screenshots/ombud/integrations/mirrors/repo-settings-mirrors-list.png)
 
 | State       | Meaning                                                                         |
 | ----------- | ------------------------------------------------------------------------------- |

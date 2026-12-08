@@ -18,7 +18,7 @@ The sidebar has a **Git** entry under **Delivery**. It opens your organization's
 
 You sign in on ombud.io with the same account as the app, and your [role](../team-and-billing/roles-and-permissions.md) decides what you can do there: `git:read` reads every repository of the organization, `git:write` pushes and creates, `git:admin` changes repository settings and the namespace.
 
-<insert [Web sidebar with the Delivery app expanded, showing the Git entry between CI and Delivery] here>
+![Web sidebar with the Delivery app expanded, showing the Git entry between CI and Delivery](https://agent-assets.infrawrench.com/docs-screenshots/features/git/sidebar-delivery-git.png)
 
 ## Claim a namespace
 
@@ -35,9 +35,9 @@ You need the `git:admin` permission. Admins and owners have it by default.
 
 An organization's namespace needs a [paid plan](../team-and-billing/billing-and-plans.md#git). On the free plan, **Settings > Git** and the forge's **Settings > Organisations** show **Organisations on ombud.io need a paid plan** with a button to billing where the name field would be. An organization on [Infrawrench for Open Source](../team-and-billing/open-source.md) has the paid plan for free, and its page on ombud.io shows an **Open source** badge. Your own username on ombud.io needs no plan. A namespace your organization already has stays, and you can still rename it, if the plan later ends.
 
-<insert [Settings > Organisations on ombud.io: one organization with its ombud.io link and a Create a repository button, one with the Name field filled in, "Available" under it and the Claim button, one that says to ask an administrator, and one on the free plan with the paid plan sentence and Open billing] here>
+![Settings > Organisations on ombud.io: one organization with its ombud.io link and a Create a repository button, one with the Name field filled in, "Available" under it and the Claim button, one that says to ask an administrator, and one on the free plan with the paid plan sentence and Open billing](https://agent-assets.infrawrench.com/docs-screenshots/features/git/settings-organisations-ombud.png)
 
-<insert [Settings > Git before a namespace is claimed: the Name field with ombud.io/ in front, a reserved name typed in and the "That name is reserved" message under it] here>
+![Settings > Git before a namespace is claimed: the Name field with ombud.io/ in front, a reserved name typed in and the "That name is reserved" message under it](https://agent-assets.infrawrench.com/docs-screenshots/features/git/settings-git-reserved-name.png)
 
 ### Rename it
 
@@ -72,7 +72,7 @@ When you reach a limit:
 
 Nothing is ever deleted or hidden when you go over, including after a plan ends.
 
-<insert [Settings > Git on the free plan: the Usage card showing 3 of 3 private repositories with a full red bar, 622 MiB of 1 GiB private storage, and the Upgrade button] here>
+![Settings > Git on the free plan: the Usage card showing 3 of 3 private repositories with a full red bar, 622 MiB of 1 GiB private storage, and the Upgrade button](https://agent-assets.infrawrench.com/docs-screenshots/features/git/settings-git-free-plan.png)
 
 A personal namespace (your own username on ombud.io) is not part of any organization's plan. It includes 5 private repositories and 1 GiB of private storage. A member can [connect their own namespace to your organization](https://docs.ombud.io/getting-started/get-started#where-your-own-repositories-run) so their repositories run CI and review agents here: that uses your organization's CI and AI usage, and changes nothing about these limits or about who can read their repositories.
 
@@ -82,7 +82,7 @@ The table lists your organization's repositories, most recently pushed first: vi
 
 Creating, renaming, transferring and deleting repositories, collaborators and protected branches are all on the forge, in each repository's settings.
 
-<insert [Settings > Git on a paid plan: the Namespace, New repositories and Usage cards, and the Repositories table with CI status, open branches, last push and size columns] here>
+![Settings > Git on a paid plan: the Namespace, New repositories and Usage cards, and the Repositories table with CI status, open branches, last push and size columns](https://agent-assets.infrawrench.com/docs-screenshots/features/git/settings-git-paid-plan.png)
 
 ## Other places
 

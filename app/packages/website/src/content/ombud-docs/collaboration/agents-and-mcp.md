@@ -77,7 +77,7 @@ The first time a client connects, it opens your browser on ombud.io. Sign in if 
 
 Click **Allow** to connect it, or **Deny**.
 
-<insert [The authorization page on ombud.io for an MCP client: the application's name in the heading, the two things it will be able to do, "Signed in as" and "Sends you back to" with a 127.0.0.1 address, the warning about a program on this computer, and the Deny and Allow buttons] here>
+![The authorization page on ombud.io for an MCP client: the application's name in the heading, the two things it will be able to do, "Signed in as" and "Sends you back to" with a 127.0.0.1 address, the warning about a program on this computer, and the Deny and Allow buttons](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents-and-mcp/mcp-oauth-authorize.png)
 
 A desktop application is sent back to an address on your own computer, and the name it shows is the one it gave itself. Allow it only when you started the sign-in yourself, just now.
 

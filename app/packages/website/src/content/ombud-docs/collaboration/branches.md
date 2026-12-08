@@ -12,7 +12,7 @@ Click **New issue**, give it a title and describe it in Markdown (**Preview** sh
 
 The sidebar of an issue sets its **Assignees**, **Labels** and **Milestone**. Labels and milestones are created under the **Labels** and **Milestones** links at the top of the list. The list filters by author, label, milestone and assignee, and its search box takes the same filters as text, such as `is:closed`.
 
-<insert [A repository's Issues tab: the Open and Closed counts, the Author, Label, Milestone, Assignee and Sort filters, and two open issues with their numbers and comment counts] here>
+![A repository's Issues tab: the Open and Closed counts, the Author, Label, Milestone, Assignee and Sort filters, and two open issues with their numbers and comment counts](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/issues-tab.png)
 
 ### Close an issue from a commit
 
@@ -32,7 +32,7 @@ Fixes #12
 
 The issue shows each branch linked to it above its description, with the branch's state, its name, where it merges into and, while it is open, its checks. While one linked branch is open, the issue's **Start work** button becomes **View branch**. The branch page names the issues it closes beside its branch, in the line above its title.
 
-<insert [An issue on ombud.io with the Branch panel above its description: the open branch page "Peer with the shared services VPC", feature/vpc-peering → main, updated 2 days ago, a green check, and the View branch button beside the issue's title] here>
+![An issue on ombud.io with the Branch panel above its description: the open branch page "Peer with the shared services VPC", feature/vpc-peering → main, updated 2 days ago, a green check, and the View branch button beside the issue's title](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/issue-with-branch-panel.png)
 
 ### Mention an issue or a branch
 
@@ -40,7 +40,7 @@ The issue shows each branch linked to it above its description, with the branch'
 
 Type `#` in any of those boxes to pick an issue or a branch without knowing its number: keep typing a number, words of a title or part of a branch's name, then use the arrow keys and **Enter** or **Tab** to pick one, or **Escape** to close the list. Picking a branch is how you mention a branch.
 
-<insert [The comment box of an issue on ombud.io with "This is being done on #peer" typed, and the list under the caret offering the branch "Peer with the shared services VPC" (feature/vpc-peering) and the issue "Document how the peering routes are laid out" #3] here>
+![The comment box of an issue on ombud.io with "This is being done on #peer" typed, and the list under the caret offering the branch "Peer with the shared services VPC" (feature/vpc-peering) and the issue "Document how the peering routes are laid out" #3](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/issue-comment-mention-autocomplete.png)
 
 ### Blocked by another thread
 
@@ -60,13 +60,13 @@ An issue or a branch page can wait on other issues and branch pages, in the same
 
 Agents do the same through the [MCP server](../collaboration/agents-and-mcp) with `list_blockers`, `add_blocker` and `remove_blocker`.
 
-<insert [The column beside a branch page on ombud.io: the Blocked by section listing the open branch page "Add the schema version header" with acme/api under it and an x to remove it, a second row reading "An open thread you cannot see" with a lock, and the Blocking section below listing issue #7] here>
+![The column beside a branch page on ombud.io: the Blocked by section listing the open branch page "Add the schema version header" with acme/api under it and an x to remove it, a second row reading "An open thread you cannot see" with a lock, and the Blocking section below listing issue #7](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-blocked-by-sidebar.png)
 
 ### Import issues from GitHub
 
 An administrator of a repository can bring in the issues of a GitHub repository under **Settings > Import**. Enter the GitHub repository as `owner/name`, paste a token and click **Start**. The import runs in the background, and the page shows what it is reading and how much it has written. **Cancel** stops it and keeps what it has written so far.
 
-<insert [A repository's Settings > Import page: the GitHub repository field filled with "acme/widgets", the masked Token field with its hint, the Start button, and below it one import marked Running with "Reading comments" and its counts of issues, comments, labels and milestones, with a Cancel button] here>
+![A repository's Settings > Import page: the GitHub repository field filled with "acme/widgets", the masked Token field with its hint, the Start button, and below it one import marked Running with "Reading comments" and its counts of issues, comments, labels and milestones, with a Cancel button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/repo-settings-import.png)
 
 **The token** only has to read. Create a fine-grained personal access token on GitHub with access to that one repository and the repository permissions **Issues: Read-only** and **Metadata: Read-only**. It is kept encrypted while the import runs, removed when the import ends (finished, failed or cancelled), and never shown again.
 
@@ -95,7 +95,7 @@ If GitHub's rate limit is reached, the import waits until the limit resets and c
 
 Every box you write Markdown in takes images and videos: an issue and its comments, a branch's ask and its conversation, and review comments. Click the paperclip above the box, paste a screenshot, or drop files onto it. Each file shows as `Uploading…` while it goes up, then as the Markdown that shows it, which you can move or delete like any other text. A video plays where it is.
 
-<insert [A comment box on a branch page with a screenshot just pasted: the paperclip button above the box, the Markdown line for the uploaded image, and the Preview tab showing the image] here>
+![A comment box on a branch page with a screenshot just attached: the paperclip button above the box, the Markdown line for the uploaded image, and the Preview tab beside Write](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/comment-box-pasted-screenshot.png)
 
 - **Images**: PNG, JPEG, GIF, WebP and AVIF, up to 10 MB each.
 - **Videos**: MP4, WebM and QuickTime (`.mov`, what a Mac's screen recording makes), up to 90 MB each.
@@ -112,7 +112,7 @@ To hand a draft over only once its tests are green, click **Ready when checks pa
 
 The **Branches** tab lists the pages of the repository, open, merged and closed, one line each: where its review stands, its title, its branch, its labels, the people on it and when it last moved. The search box and the filters work as they do for issues. The same tab is where the repository's branches themselves are managed.
 
-<insert [A repository's Branches tab on ombud.io: the top bar reading "acme / infra" with a lock and Branches current, the open, merged and closed filter, two one-line rows of open branches with their state icons, and one row marked "from fork"] here>
+![A repository's Branches tab on ombud.io: the top bar reading "acme / infra" with a lock and Branches current, the open, merged and closed filter, two one-line rows of open branches with their state icons, and one row marked "from fork"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/repo-branches-tab.png)
 
 A branch's page is at its name: `ombud.io/acme/infra/branches/feature/rate-limits`. From the top it shows the title, what the branch needs next, the ask it was started from, what has to be done by hand before merging, its versions (one for each push), a preview of what the change looks like, the notes on the picked version, and its changed files with a tree of them beside. Findings, the merge box and the conversation follow, with the agent, instructions, reviewers and labels beside them. The page has three tabs:
 
@@ -122,7 +122,7 @@ A branch's page is at its name: `ombud.io/acme/infra/branches/feature/rate-limit
 | **Commits** | The commits it would merge.                                                                    |
 | **Checks**  | [CI](https://infrawrench.com/docs/features/ci) runs and commit statuses for its latest commit. |
 
-<insert [A branch's page on ombud.io: the title and the line under it with the branch and its base, the version strip with three versions, the notes with "Doubts and decisions" first, the list of files all closed with the file tree beside it, and below it the merge box showing "1 of 1 required approval" and "No conflicts with main"] here>
+![A branch's page on ombud.io: the title and the line under it with the branch and its base, the version strip with three versions, the notes with "Doubts and decisions" first, the list of files all closed with the file tree beside it, and below it the merge box showing "1 of 1 required approval" and "No conflicts with main"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-page-overview.png)
 
 Each push to the branch makes a new version and updates the page: its commits, its diff and whether it still merges cleanly. The diff can show the whole change, what one version changed, or everything since the version you last marked as reviewed.
 
@@ -136,7 +136,7 @@ Some changes need a person to do something the branch cannot do by itself: run a
 
 A step belongs to the page, not to one version: it stays through later pushes until someone removes it. Steps are masked like the rest of an agent's record, so a secret's value never shows in one.
 
-<insert [The top of a branch page: the ask, then a "Before merging" box with "1 of 2 done", the first step ticked and struck through with "done by mara", the second unticked, each marked with the agent that added it, and an "Add a step" link under them] here>
+![The top of a branch page: the ask, then a "Before merging" box with "1 of 2 done", the first step ticked and struck through with "done by mara", the second unticked, each marked with the agent that added it, and an "Add a step" link under them](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-before-merging.png)
 
 ### Previews
 
@@ -147,11 +147,11 @@ When a change can be seen (a page, a component, a chart, a terminal's output), t
 - **An HTML document** is drawn in a frame of its own, with this site's theme in front of it: one written with the theme's variables follows your light or dark scheme like the page around it. As it opens, nothing in it runs. **Run scripts** loads it again with its own scripts allowed, for a document that needs them (a chart that draws itself, a component you can click), and pressing it again turns them off.
 - **Which version**: the label beside the heading says where the previews are from. A version with none shows those of the nearest earlier version that has any (`from v2`), so a push that changes nothing visible keeps them. What the agent has recorded since the last push shows as **Not pushed yet** while you read the newest version.
 
-<insert [The Preview carousel on a branch page: the heading "Preview" with "v3" beside it and "2 / 4" at the right, a screenshot of a settings page as the current slide with round arrows on either side, a row of four thumbnails under it with the second outlined, then the caption, the alt text and the agent's name] here>
+![The Preview carousel on a branch page: the heading "Preview" with "v3" beside it and "2 / 4" at the right, a screenshot of a settings page as the current slide with round arrows on either side, a row of four thumbnails under it with the second outlined, then the caption, the alt text and the agent's name](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-preview-carousel.png)
 
 A branch that has an agent and shows nothing says **No preview**, with **Ask for a preview** for anyone who can write to the repository: it sends the agent an [instruction](../collaboration/agents) to add screenshots, a recording or an HTML preview. An agent is also reminded on its own: when it asks for the page to be marked ready and the branch changes files that look like a user interface, the answer tells it that nothing shows the change yet.
 
-<insert [A branch page with no preview: under the version strip, an image icon, the words "No preview" and an "Ask for a preview" button] here>
+![A branch page with no preview: under the version strip, an image icon, the words "No preview" and an "Ask for a preview" button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-no-preview.png)
 
 **What an HTML document can do.** It is someone else's page, so it is shut in. It is one self-contained file of up to 1 MB: its stylesheets, scripts, images and fonts are inline, and it loads nothing from the network, this site included. It has no access to the page around it, to your session or to anything stored for this site, and it cannot open a window, send a form, or take the page somewhere else. Its address shows the document only inside the branch's page: opened directly, it is the document's source as plain text. Like an uploaded file it is as private as its repository. A document is masked like the rest of an agent's record before it is kept, for the values of the branch's [secret files](../security-and-automation/secret-files) and for anything shaped like a credential; a screenshot is not, so an agent is told never to show a secret in one.
 
@@ -174,7 +174,7 @@ A note a CI job printed is in the same groups, marked **CI** with the job's name
 
 A note shows the lines it is about under its text when the code is needed to follow it. An agent says so when it records the note; when it does not say, a note on a line shows its code and a note on a whole file or on nothing does not. Review comments always show their lines.
 
-<insert [The notes on a version of a branch page: under "Doubts and decisions" a doubt with only its text and the label "modules/network/main.tf:108-118", a doubt with three lines of code under it, and a decision marked in another colour with the lines 120 to 125 it is about] here>
+![The notes on a version of a branch page: under "Doubts and decisions" a doubt with only its text and the label "modules/network/main.tf:108-118", a doubt with three lines of code under it, and a decision marked in another colour with the lines 120 to 125 it is about](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-notes-doubts-decisions.png)
 
 ### Files
 
@@ -190,7 +190,7 @@ A file with notes opens on the lines they are about, with three lines around eac
 
 A file with no notes opens whole. Commenting on a line never closes what you had open around it.
 
-<insert [A file opened on a branch page: the bar reading "Showing 52 of 77 changed lines" with the "Show full diff" button, an agent's step above line 131, a row reading "25 more changed lines" with "Show" between two parts of the diff, a finding marked CI under line 174, a doubt above line 181, and four more files closed below with their note counts] here>
+![A file opened on a branch page: the bar reading "Showing 52 of 77 changed lines" with the "Show full diff" button, an agent's step above line 131, a row reading "25 more changed lines" with "Show" between two parts of the diff, a finding marked CI under line 174, a doubt above line 181, and four more files closed below with their note counts](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-file-opened-diff.png)
 
 ### Review
 
@@ -267,7 +267,7 @@ A job in [Infrawrench CI](https://infrawrench.com/docs/features/ci) can put note
 
 `file`, `line`, `end_line`, `title` and `needs_code` say where a note goes and how it is shown. [Notes on a branch page](https://infrawrench.com/docs/features/ci#notes-on-a-branch-page) in the CI guide has the parameters, the escapes for line breaks, commas and colons, the limits, and a job that turns a linter's report into notes.
 
-<insert [The notes on a version of a branch page with two notes from CI: under "Doubts and decisions" a doubt marked "CI terraform/lint" beside the label "modules/network/main.tf:176", and under "Findings" a Should fix finding titled "DNS is allowed over UDP only" marked "CI terraform/lint" where a reviewer's name would be, with the label "modules/network/main.tf:165-174"] here>
+![The notes on a version of a branch page with two notes from CI: under "Doubts and decisions" a doubt marked "CI terraform/lint" beside the label "modules/network/main.tf:176", and under "Findings" a Should fix finding titled "DNS is allowed over UDP only" marked "CI terraform/lint" where a reviewer's name would be, with the label "modules/network/main.tf:165-174"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-notes-ci.png)
 
 - **Where it came from.** A note from CI shows **CI** and `<pipeline>/<job>`. Click it to open the run's log at the line that printed the note.
 - **Fixed by a passing job.** When the job passes without printing a finding it reported before, the finding is marked fixed in that version. A job that fails, is skipped or is cancelled leaves its findings open.
@@ -296,7 +296,7 @@ When a push to a branch or to the branch its page is against leaves the page con
 
 Next to the conflicting files in the merge box, **Send to agent** sends them by hand, with a note if you want to add one. A repository's administrator can stop the automatic ones with **Send merge conflicts to the agent** under **Settings > Review**. It is on by default.
 
-<insert [The merge box of a branch page that conflicts with main: the row "This branch has conflicts" listing two files, with the Send to agent button on its right, and the Instructions section beside it showing a queued instruction that starts "Merge conflicts: feature/rate-limits no longer merges cleanly into main"] here>
+![The merge box of a branch page that conflicts with main: the row "This branch has conflicts" listing two files, with the Send to agent button on its right, and the Instructions section beside it showing a queued instruction that starts "Merge conflicts: feature/rate-limits no longer merges cleanly into main"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-merge-box-conflicts.png)
 
 ### Failing checks
 
@@ -309,7 +309,7 @@ It is sent once for each commit. A check that was cancelled or did not run is no
 
 Next to the checks in the merge box, **Send to agent** sends the failures by hand, with a note if you want to add one. A repository's administrator can stop the automatic ones with **Send failing checks to the agent** under **Settings > Review**. It is on by default.
 
-<insert [The merge box of a branch page whose checks failed: the row "Some checks failed" with the Send to agent button on its right, and the Instructions section beside it showing a queued instruction that starts "Checks failed: 2 checks on feature/rate-limits"] here>
+![The merge box of a branch page whose checks failed: the row "Some checks failed" with the Send to agent button on its right, and the Instructions section beside it showing a queued instruction that starts "Checks failed: 2 checks on feature/rate-limits"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/branch-merge-box-checks-failed.png)
 
 ### Merged without the merge box
 
@@ -337,7 +337,7 @@ The same record is on the default branch, where the code is:
 | **Blame**             | A dot beside the lines a merged branch's findings were about. Hover it for the severity and how the finding was settled; click it to open the finding. |
 | **A file**            | **Review history**: the findings merged branches left on that file, the most recent merge first.                                                       |
 
-<insert [A merged commit's page on ombud.io: the commit header, then the Review section with "2 versions", the ask, and findings grouped under Must fix, Should fix and Note, one marked "Fixed in v2", one "Merged past it" with the administrator's reason, one "Dismissed" with its reason] here>
+![A merged commit's page on ombud.io: the commit header, then the Review section with "2 versions", the ask, and findings grouped under Must fix, Should fix and Note, one marked "Fixed in v2", one "Merged past it" with the administrator's reason, one "Dismissed" with its reason](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/merged-commit-review.png)
 
 Blame marks a line only when it can tell the line is the one the finding was about. A finding whose lines have changed since is counted in the file's header instead, and listed under **Review history**.
 
@@ -386,7 +386,7 @@ A refused push says why, for example:
 
 Administrators are exempt unless **Administrators are bound by this rule too** is ticked: they see **Merge without waiting for the requirements** in the merge box and can push over SSH. An [access token](../getting-started/get-started#access-tokens) never administers, so a push over HTTPS with a token is bound by the rule even when the token is an administrator's.
 
-<insert [Settings > Branches with the Add rule form open: the pattern "main", Changes arrive through a branch page only ticked, Required approvals set to 1, and the Required checks picker] here>
+![Settings > Branches with the Add rule form open: the pattern "main", Changes arrive through a branch page only ticked, Required approvals set to 1, and the Required checks picker](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/repo-settings-branches-add-rule.png)
 
 ## Forks
 
@@ -399,7 +399,7 @@ A fork's branches get no page of their own when they are pushed. To propose a ch
 
 The branch's page then lives in the original repository, among its branches with a "from fork" marker, and is reviewed and merged like any other. Its address names the fork: `ombud.io/acme/infra/branches/you/infra:feature/a`.
 
-<insert [A branch of a fork on ombud.io with the Propose to acme/infra button, and the branch's page in acme/infra afterwards with the "from fork" marker beside the branch name] here>
+![A branch of a fork (mara/infra) on ombud.io with the Propose to acme/infra button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/branches/fork-propose-branch.png)
 
 A fork of a private repository stays private and within the reach of the same owner. A fork made under the same owner starts with the original's collaborators and their roles; after that, each repository's list changes on its own. A branch proposed from a fork never gets the original repository's CI secrets, and its Terraform changes are [never planned](../security-and-automation/terraform#plans-on-branches).
 
