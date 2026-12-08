@@ -25,7 +25,7 @@ const gitRun = {
   repoFullName: "Acme/web",
   gitRepositoryId: "repo-1",
   sha: A,
-  ownerKey: "git.infrawrench.com-acme",
+  ownerKey: "ombud.io-acme",
   repoKey: "web",
   defaultBranch: "main",
   baseSha: B,
@@ -49,19 +49,19 @@ describe("a run's source", () => {
   });
 
   it("clones from the forge, at the configured base URL, without a credential", () => {
-    expect(source.cloneUrl(gitRun)).toBe("https://git.infrawrench.com/Acme/web.git");
+    expect(source.cloneUrl(gitRun)).toBe("https://ombud.io/Acme/web.git");
     process.env["GIT_BASE_URL"] = "https://git.example.test/";
     expect(source.cloneUrl(gitRun)).toBe("https://git.example.test/Acme/web.git");
     expect(source.cloneUrl({ repoFullName: "acme/web" })).toBe("https://github.com/acme/web.git");
   });
 
   it("links to the commit, the pull request and the branch page on the right forge", () => {
-    expect(source.commitUrl(gitRun, A)).toBe(`https://git.infrawrench.com/Acme/web/commit/${A}`);
+    expect(source.commitUrl(gitRun, A)).toBe(`https://ombud.io/Acme/web/commit/${A}`);
     // The forge's numbered address of a page, which it redirects to the page.
-    expect(source.pullUrl(gitRun, 7)).toBe("https://git.infrawrench.com/Acme/web/pulls/7");
+    expect(source.pullUrl(gitRun, 7)).toBe("https://ombud.io/Acme/web/pulls/7");
     expect(source.pullUrl({ repoFullName: "a/b" }, 7)).toBe("https://github.com/a/b/pull/7");
     expect(source.gitBranchPageUrl("Acme/web", "feature/a~2")).toBe(
-      "https://git.infrawrench.com/Acme/web/branches/feature/a~2",
+      "https://ombud.io/Acme/web/branches/feature/a~2",
     );
     expect(
       source.gitRunPageKey({ headRef: "feature/a", headRepoFullName: "Acme/web", fromFork: false }),
@@ -78,8 +78,8 @@ describe("a run's source", () => {
   });
 
   it("names the runner's owner the way the runner reads it from the clone URL", () => {
-    expect(source.gitOwnerKey("Acme")).toBe("git.infrawrench.com-acme");
-    expect(source.sourceOwnerKey(gitRun)).toBe("git.infrawrench.com-acme");
+    expect(source.gitOwnerKey("Acme")).toBe("ombud.io-acme");
+    expect(source.sourceOwnerKey(gitRun)).toBe("ombud.io-acme");
     expect(source.sourceOwnerKey({ repoFullName: "Acme/web" })).toBe("github.com-acme");
     process.env["GIT_BASE_URL"] = "https://Git.Example.test:8443";
     // Host only, lowercased: the runner drops the port too.
@@ -136,18 +136,18 @@ describe("cloneToken", () => {
   });
 });
 
-describe("dispatchBody for a repository on git.infrawrench.com", () => {
+describe("dispatchBody for a repository on ombud.io", () => {
   it("sends a push with the forge's clone URL, owner and base", () => {
     const body = dispatchBody(
       { ...gitRun, event: "push", branch: "main", pullNumber: null, fromFork: false },
       TOKEN,
     );
     expect(body).toEqual({
-      repo: "https://git.infrawrench.com/Acme/web.git",
+      repo: "https://ombud.io/Acme/web.git",
       sha: A,
       branch: "main",
       event: "push",
-      owner: "git.infrawrench.com-acme",
+      owner: "ombud.io-acme",
       "repo-id": "web",
       "default-branch": "main",
       token: TOKEN,
@@ -161,7 +161,7 @@ describe("dispatchBody for a repository on git.infrawrench.com", () => {
       TOKEN,
     );
     expect(body).toMatchObject({
-      repo: "https://git.infrawrench.com/Acme/web.git",
+      repo: "https://ombud.io/Acme/web.git",
       ref: "refs/pull/7/head",
       branch: "pull/7",
       base: B,
@@ -230,7 +230,7 @@ describe("toWire", () => {
 
   it("links a forge run to its commit there, under both names", () => {
     const wire = toWire(row);
-    const url = `https://git.infrawrench.com/Acme/web/commit/${A}`;
+    const url = `https://ombud.io/Acme/web/commit/${A}`;
     expect(wire.source).toBe("git");
     expect(wire.sourceUrl).toBe(url);
     // What a client from before `sourceUrl` opens.
@@ -239,7 +239,7 @@ describe("toWire", () => {
 
   it("links a forge branch page's run to the branch page", () => {
     const wire = toWire({ ...row, pullNumber: 7, headRef: "feature/login" });
-    expect(wire.sourceUrl).toBe("https://git.infrawrench.com/Acme/web/branches/feature/login");
+    expect(wire.sourceUrl).toBe("https://ombud.io/Acme/web/branches/feature/login");
     const forked = toWire({
       ...row,
       pullNumber: 8,
@@ -247,7 +247,7 @@ describe("toWire", () => {
       fromFork: true,
       headRepoFullName: "bob/web",
     });
-    expect(forked.sourceUrl).toBe("https://git.infrawrench.com/Acme/web/branches/bob/web%3Amain");
+    expect(forked.sourceUrl).toBe("https://ombud.io/Acme/web/branches/bob/web%3Amain");
   });
 
   it("answers a GitHub run as before, and says it is GitHub's", () => {
@@ -279,7 +279,7 @@ describe("what is lent to a repository by name", () => {
   });
 
   it("reaches the forge's repository by its qualified name, and not GitHub's by it", () => {
-    const scope = { repos: ["git.infrawrench.com/acme/web"], branchPattern: null };
+    const scope = { repos: ["ombud.io/acme/web"], branchPattern: null };
     expect(scopeRefusal("Production", forge, scope)).toBeNull();
     expect(scopeRefusal("Production", github, scope)).not.toBeNull();
   });
@@ -296,29 +296,29 @@ describe("what is lent to a repository by name", () => {
     const mine = { ...personal, personal: true };
     const everywhere = { repos: null, branchPattern: null };
     expect(scopeRefusal("Production", mine, everywhere)).toBe(
-      "Production is lent to the organization's own repositories; a person's repository is lent it by name (git.infrawrench.com/mara/dotfiles)",
+      "Production is lent to the organization's own repositories; a person's repository is lent it by name (ombud.io/mara/dotfiles)",
     );
     expect(source.grantCoversRepo(null, mine)).toBe(false);
     expect(source.grantCoversRepo(undefined, mine)).toBe(false);
     // Named, it is lent like any other, within the branch pattern.
-    const named = { repos: ["git.infrawrench.com/mara/dotfiles"], branchPattern: "main" };
+    const named = { repos: ["ombud.io/mara/dotfiles"], branchPattern: "main" };
     expect(scopeRefusal("Production", mine, named)).toBeNull();
     expect(scopeRefusal("Production", { ...mine, headRef: "wip" }, named)).toMatch(
       /not lent to CI for mara\/dotfiles on wip/,
     );
     // Another list does not reach it, and the same repository of an
     // organization's namespace is still covered by "every repository".
-    expect(source.grantCoversRepo(["git.infrawrench.com/acme/web"], mine)).toBe(false);
+    expect(source.grantCoversRepo(["ombud.io/acme/web"], mine)).toBe(false);
     expect(scopeRefusal("Production", personal, everywhere)).toBeNull();
     expect(source.grantCoversRepo(null, { ...personal, personal: false })).toBe(true);
   });
 
   it("accepts the qualified name in a repository list, and nothing else with a host", () => {
-    expect(cleanRepos(["acme/web", "git.infrawrench.com/acme/web"])).toEqual([
+    expect(cleanRepos(["acme/web", "ombud.io/acme/web"])).toEqual([
       "acme/web",
-      "git.infrawrench.com/acme/web",
+      "ombud.io/acme/web",
     ]);
     expect(() => cleanRepos(["example.com/acme/web"])).toThrow(/Not a repository/);
-    expect(() => cleanRepos(["git.infrawrench.com/acme/web/extra"])).toThrow(/Not a repository/);
+    expect(() => cleanRepos(["ombud.io/acme/web/extra"])).toThrow(/Not a repository/);
   });
 });

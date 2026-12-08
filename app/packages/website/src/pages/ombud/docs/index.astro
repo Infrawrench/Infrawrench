@@ -1,0 +1,48 @@
+---
+import OmbudDocsLayout from "../../../layouts/OmbudDocsLayout.astro";
+import { getOmbudDocsNav, ombudDocsBasePath } from "../../../lib/ombud-docs-nav";
+
+// On demand so middleware can negotiate; see src/middleware.ts.
+export const prerender = false;
+
+const sections = await getOmbudDocsNav(ombudDocsBasePath(Astro.url));
+---
+
+<OmbudDocsLayout
+  title="Ombud docs: Git hosting, branch pages, agents and CI"
+  documentTitle="Ombud docs · Ombud by Infrawrench"
+  description="Documentation for Ombud (ombud.io), the Git forge by Infrawrench: repositories, versioned branch pages, coding agents over MCP, push hooks, secret files, Terraform state and GitHub sync."
+>
+  <article class="docs-article">
+    <header class="docs-article-header">
+      <h1 class="docs-article-title">Ombud documentation</h1>
+      <p class="docs-article-lede">
+        Everything you need to host repositories on <a href="https://ombud.io">ombud.io</a>, review
+        changes from people and coding agents, run push hooks and Terraform plans, and connect Ombud
+        with your Infrawrench organization.
+      </p>
+    </header>
+
+    <div class="docs-index-grid">
+      {
+        sections.map((section) => (
+          <section class="docs-index-section">
+            <h2 class="docs-index-section-title">{section.label}</h2>
+            <ul class="docs-index-list">
+              {section.pages.map((page) => (
+                <li>
+                  <a class="docs-index-card" href={page.href}>
+                    <span class="docs-index-card-title">{page.title}</span>
+                    {page.description && (
+                      <span class="docs-index-card-desc">{page.description}</span>
+                    )}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))
+      }
+    </div>
+  </article>
+</OmbudDocsLayout>

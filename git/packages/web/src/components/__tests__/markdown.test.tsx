@@ -173,7 +173,7 @@ describe("Markdown images", () => {
   });
 
   test("an upload written with this site's address loads from this site, not through the proxy", () => {
-    const root = html(`![shot](https://git.infrawrench.com${UPLOAD}.png)`);
+    const root = html(`![shot](https://ombud.io${UPLOAD}.png)`);
     expect(root.querySelector("img")!.getAttribute("src")).toBe(`${UPLOAD}.png`);
     // The same path on another site is that site's image.
     const other = html(`![shot](https://example.com${UPLOAD}.png)`);

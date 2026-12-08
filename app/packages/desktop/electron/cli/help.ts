@@ -216,7 +216,7 @@ COMMANDS
   migrate-estimate    what a service or a set of resources would cost on another provider, side
                       by side (cloud only)   --service <id|slug|name> | --resources <id,id>
                       --to <plugin> [--region <id>] [--save <name>]
-  git                 the org's namespace on git.infrawrench.com: plan limits & usage (cloud only)
+  git                 the org's namespace on ombud.io: plan limits & usage (cloud only)
   git repos           its repositories: visibility, CI on the default branch, open PRs, last
                       push, size & address
   git secret          secret files in this checkout: install (the filter, diff, merge driver

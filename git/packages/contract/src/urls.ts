@@ -32,8 +32,8 @@
  * ambiguous and can be cached forever.
  */
 
-export const SITE_ORIGIN = "https://git.infrawrench.com";
-export const SSH_HOST = "git.infrawrench.com";
+export const SITE_ORIGIN = "https://ombud.io";
+export const SSH_HOST = "ssh.ombud.io";
 export const SSH_USER = "git";
 
 export const AUTH_PATHS = {
@@ -48,7 +48,7 @@ export const AUTH_PATHS = {
 
 /**
  * The MCP endpoint. One path, `POST` only: an agent's client is given
- * `https://git.infrawrench.com/mcp` and finds everything else from there. A
+ * `https://ombud.io/mcp` and finds everything else from there. A
  * namespace cannot be called `mcp` or `oauth` (client-core `git-names.ts`).
  */
 export const MCP_PATH = "/mcp";
@@ -105,12 +105,12 @@ export const chatPagePath = (ref: RepoRef, chatId?: string): string =>
 export const chatTurnPath = (ref: RepoRef, chatId: string): string =>
   `/api/repos/${segment(ref.owner)}/${segment(ref.repo)}/chats/${segment(chatId)}/turn`;
 
-/** `https://git.infrawrench.com/owner/repo.git` */
+/** `https://ombud.io/owner/repo.git` */
 export const httpCloneUrl = (ref: RepoRef, origin: string = SITE_ORIGIN): string =>
   `${origin}${repositoryPath(ref)}.git`;
 
 /**
- * `git@git.infrawrench.com:owner/repo.git`. `host` is the worker's `SSH_HOST`
+ * `git@ssh.ombud.io:owner/repo.git`. `host` is the worker's `SSH_HOST`
  * variable, the one place the SSH endpoint is named. With a port
  * (`127.0.0.1:8788`, local development) the scp-like form has nowhere to put
  * it, so the URL is `ssh://git@127.0.0.1:8788/owner/repo.git`.

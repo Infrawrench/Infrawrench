@@ -2,22 +2,14 @@ import type { APIRoute } from "astro";
 import { getCollection } from "astro:content";
 import { appOrigin } from "../lib/markdown/home";
 import { docMarkdownPath } from "../lib/markdown/docs";
+import { getOmbudDocsNav, isOmbudDocsHost, OMBUD_DOCS_ORIGIN } from "../lib/ombud-docs-nav";
 import { getBlogPosts } from "../lib/blog";
 import { renderBlogGuidesMarkdown, renderBlogListMarkdown } from "../lib/markdown/blog";
 
 /**
  * `/llms.txt`: the index an agent reads first.
- *
- * Same job `robots.txt` does for crawlers and `sitemap.xml` does for search:
- * one well-known path that says what is here and where the machine-readable
- * version of it lives. Negotiation covers the same ground for a caller that
- * already knows a URL; this is for the one that does not know any yet.
- *
- * The agent-signup section is first on purpose. Everything below it is reading
- * material; that part is the one thing on this site an agent can *act* on, and
- * burying it under a table of contents would waste the trip.
  */
-export const prerender = true;
+export const prerender = false;
 
 const SECTION_ORDER = [
   "getting-started",
@@ -31,11 +23,54 @@ function sectionOf(id: string): string {
   return id.includes("/") ? (id.split("/")[0] ?? "") : "";
 }
 
-export const GET: APIRoute = async ({ site }) => {
+export const GET: APIRoute = async ({ site, url }) => {
   const origin = site?.origin ?? "https://infrawrench.com";
+  if (isOmbudDocsHost(url)) {
+    const ombudSections = await getOmbudDocsNav("");
+    const ombudDocs = ombudSections
+      .map((section) => {
+        const items = section.pages
+          .map((page) => {
+            const suffix = page.description ? `: ${page.description}` : "";
+            return `- [${page.title}](${OMBUD_DOCS_ORIGIN}/${page.slug}.md)${suffix}`;
+          })
+          .join("\n");
+        return `## ${section.label}\n\n${items}`;
+      })
+      .join("\n\n");
+
+    const body = `# Ombud by Infrawrench (ombud.io)
+
+> Git hosting built for teams and their coding agents: versioned branch pages,
+> agent traces, push hooks, encrypted secret files, Terraform state, and
+> Infrawrench CI.
+
+Every documentation page on this site is available as markdown: send
+\`Accept: text/markdown\`, or append \`.md\` to any path.
+
+- [Ombud](https://ombud.io): the Git forge
+- [MCP server](https://ombud.io/mcp): Streamable HTTP with OAuth
+- [Agent skill](${OMBUD_DOCS_ORIGIN}/skills/infrawrench-git.md): complete agent instructions
+- [Infrawrench platform docs](${origin}/docs)
+
+${ombudDocs}
+`;
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
+  }
+
   const app = appOrigin(site);
-  const entries = await getCollection("docs");
-  const [posts, guides] = await Promise.all([getBlogPosts("post"), getBlogPosts("guide")]);
+  const [entries, ombudSections, posts, guides] = await Promise.all([
+    getCollection("docs"),
+    getOmbudDocsNav(""),
+    getBlogPosts("post"),
+    getBlogPosts("guide"),
+  ]);
 
   const bySection = new Map<string, typeof entries>();
   for (const entry of entries) {
@@ -64,6 +99,18 @@ export const GET: APIRoute = async ({ site }) => {
         })
         .join("\n");
       return `## ${heading}\n\n${items}`;
+    })
+    .join("\n\n");
+
+  const ombudDocs = ombudSections
+    .map((section) => {
+      const items = section.pages
+        .map((page) => {
+          const suffix = page.description ? `: ${page.description}` : "";
+          return `- [${page.title}](${OMBUD_DOCS_ORIGIN}/${page.slug}.md)${suffix}`;
+        })
+        .join("\n");
+      return `### ${section.label}\n\n${items}`;
     })
     .join("\n\n");
 
@@ -102,6 +149,12 @@ zero — bring your own model. Tell your user both things.
 - [Documentation](${origin}/docs): rendered HTML index
 
 ${docs}
+
+## Ombud by Infrawrench (ombud.io)
+
+Separate documentation for Ombud, Infrawrench's Git forge: ${OMBUD_DOCS_ORIGIN}
+
+${ombudDocs}
 
 ## Blog
 

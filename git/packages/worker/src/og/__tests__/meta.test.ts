@@ -4,8 +4,8 @@ import { SITE_CARD, cardOf, cardVersion, genericMeta, pageMeta } from "../meta";
 import { pageOf } from "../pages";
 import { FIXTURES } from "./fixtures";
 
-const ORIGIN = "https://git.infrawrench.com";
-const IMAGE = /^https:\/\/git\.infrawrench\.com\/-\/og\/[0-9a-f]{16}(\/.*)?$/;
+const ORIGIN = "https://ombud.io";
+const IMAGE = /^https:\/\/ombud\.io\/-\/og\/[0-9a-f]{16}(\/.*)?$/;
 
 const meta = (path: string, fixture: string | null) =>
   pageMeta(pageOf(path), fixture === null ? null : FIXTURES[fixture]!, ORIGIN);
@@ -14,10 +14,10 @@ describe("pageMeta", () => {
   it("gives every page without facts the site's tags, whatever its path", async () => {
     const site = await genericMeta(ORIGIN);
     expect(site).toMatchObject({
-      title: "Infrawrench Git",
+      title: "Ombud",
       url: `${ORIGIN}/`,
       canonical: `${ORIGIN}/`,
-      image: { width: 1200, height: 630, alt: "Infrawrench Git" },
+      image: { width: 1200, height: 630, alt: "Ombud" },
     });
     expect(site.image.url).toBe(`${ORIGIN}/-/og/${await cardVersion(SITE_CARD)}`);
     // A private repository, a missing one, a signed-in page, a private issue: one answer.
@@ -47,14 +47,14 @@ describe("pageMeta", () => {
 
   it("names explore", async () => {
     expect(await meta("/explore", null)).toMatchObject({
-      title: "Explore · Infrawrench Git",
+      title: "Explore · Ombud",
       url: `${ORIGIN}/explore`,
     });
   });
 
   it("describes a repository by its own words and numbers", async () => {
     const tags = await meta("/acme/platform-infra", "repository");
-    expect(tags.title).toBe("acme/platform-infra · Infrawrench Git");
+    expect(tags.title).toBe("acme/platform-infra · Ombud");
     expect(tags.description).toBe(
       "Terraform for the platform team: networking, the Kubernetes clusters, and the staging and production databases. HCL · 1,284 stars · 87 forks · 23 open issues.",
     );
@@ -66,11 +66,11 @@ describe("pageMeta", () => {
   it("names a repository's tab and a file, and shows the repository's card", async () => {
     const repo = await meta("/acme/platform-infra", "repository");
     const issues = await meta("/acme/platform-infra/issues", "repository");
-    expect(issues.title).toBe("Issues · acme/platform-infra · Infrawrench Git");
+    expect(issues.title).toBe("Issues · acme/platform-infra · Ombud");
     expect(issues.canonical).toBe(`${ORIGIN}/acme/platform-infra/issues`);
     expect(issues.image).toEqual(repo.image);
     const file = await meta("/acme/platform-infra/blob/main/modules/vpc/main.tf", "repository");
-    expect(file.title).toBe("modules/vpc/main.tf · acme/platform-infra · Infrawrench Git");
+    expect(file.title).toBe("modules/vpc/main.tf · acme/platform-infra · Ombud");
     expect(file.image).toEqual(repo.image);
   });
 
@@ -86,7 +86,7 @@ describe("pageMeta", () => {
 
     const issue = await meta("/acme/platform-infra/issues/412", "issue");
     expect(issue.title).toBe(
-      "Staging budget alarm fires at 80 percent although spend is flat · Issue #412 · acme/platform-infra · Infrawrench Git",
+      "Staging budget alarm fires at 80 percent although spend is flat · Issue #412 · acme/platform-infra · Ombud",
     );
     expect(issue.description).toBe("Open · Opened by Bob Builder · 14 comments");
     expect(issue.image.url).toMatch(/\/acme\/platform-infra\/issues\/412$/);
@@ -101,12 +101,12 @@ describe("pageMeta", () => {
 
   it("describes a namespace and a bot", async () => {
     expect(await meta("/acme", "namespace")).toMatchObject({
-      title: "Acme Corporation (acme) · Infrawrench Git",
+      title: "Acme Corporation (acme) · Ombud",
       description:
         "Infrastructure, tooling and the services behind acme.example. · 42 public repositories",
       type: "profile",
     });
-    expect((await meta("/claude", "bot")).title).toBe("Claude (bot) · Infrawrench Git");
+    expect((await meta("/claude", "bot")).title).toBe("Claude (bot) · Ombud");
   });
 
   it("moves an image's version with what it draws, and only then", async () => {

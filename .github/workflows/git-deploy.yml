@@ -1,4 +1,4 @@
-name: Deploy git.infrawrench.com
+name: Deploy ombud.io
 
 # Builds the forge's UI (git/packages/web) and deploys the `infrawrench-git`
 # Worker (git/packages/worker), which serves it as static assets. Its tests
@@ -22,7 +22,7 @@ name: Deploy git.infrawrench.com
 # every one and what breaks without it.
 #
 # Required repo variables:
-#   GIT_DEPLOY_ENABLED     - "true" once infra/README.md ("git.infrawrench.com")
+#   GIT_DEPLOY_ENABLED     - "true" once infra/README.md ("ombud.io")
 #                            has been followed: the bucket, the queues and the
 #                            Worker's own two secrets exist. Unset, the job is
 #                            skipped, so merging the forge deploys nothing.
@@ -33,8 +33,8 @@ name: Deploy git.infrawrench.com
 #   CLOUDFLARE_API_TOKEN   - web-deploy's, with these added for this Worker:
 #                            Workers Scripts, Workers R2 Storage and Queues
 #                            (account, edit), Hyperdrive (account, read) and
-#                            Workers Routes (zone infrawrench.com, edit) for
-#                            the custom domain.
+#                            Workers Routes (zone ombud.io, edit) for
+#                            the custom domains.
 #   PROD_DATABASE_URL      - web-deploy's; read here, never written.
 
 on:

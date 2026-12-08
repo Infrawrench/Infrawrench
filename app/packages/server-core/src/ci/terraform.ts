@@ -150,7 +150,7 @@ export function initialApplyStatus(workspace: {
 export function terraformDispatchRefusal(status: GitTerraformRunStatus): string | null {
   switch (status) {
     case "awaiting_approval":
-      return "This apply waits for an approval on git.infrawrench.com.";
+      return "This apply waits for an approval on ombud.io.";
     case "skipped":
       return "This run was skipped and never runs.";
     case "superseded":

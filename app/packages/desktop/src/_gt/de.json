@@ -24229,5 +24229,11 @@
   "cbdb5586091c016b": "Ob der Load Balancer den hybriden Schlüsselaustausch X25519MLKEM768 mit Clients aushandelt, die ihn unterstützen. DEFERRED schaltet ihn bis Oktober 2027 aus",
   "69d9565998dd488e": "Welche Cipher-Suites angeboten werden. FIPS_202205 erfordert mindestens TLS 1.2, und ein Minimum von TLS 1.3 erfordert RESTRICTED",
   "e402e46785a958c1": "Jährliche Rotation des Schlüsselmaterials. Nur symmetrische Verschlüsselungsschlüssel mit von AWS erzeugtem Schlüsselmaterial rotieren.",
-  "620e95acd256d27c": "Wo RSA- und Elliptische-Kurven-Kryptografie verwendet wird, das Dringendste zuerst."
+  "620e95acd256d27c": "Wo RSA- und Elliptische-Kurven-Kryptografie verwendet wird, das Dringendste zuerst.",
+  "b70f3cde622935c1": "Organisationen auf ombud.io benötigen einen kostenpflichtigen Tarif.",
+  "d258c26a24399731": "ombud.io: öffentliche Repositories, plus {count} private (bis zu {size} GiB)",
+  "9e293d41c73c6f6b": "ombud.io: der Name Ihrer Organisation, unbegrenzte private Repositories, {size} GiB enthalten",
+  "b72defacb52f8300": "ombud.io: der Name Ihrer Organisation, {count} private Repositories, {size} GiB enthalten",
+  "39f64ddc2851905f": "Ombud (ombud.io) gibt jedem Branch eine eigene Seite mit Review-Agenten, die jeden Push lesen.",
+  "290e956ba1da70d0": "Infrawrench CI führt Ihre Pipelines für Repositories auf Ombud (ombud.io) und GitHub aus. Teil von Pro."
 }

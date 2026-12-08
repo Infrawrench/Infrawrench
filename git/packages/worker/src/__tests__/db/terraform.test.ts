@@ -623,7 +623,7 @@ describe.skipIf(!configured)("Terraform runs, against a real Postgres", () => {
         rootPath: "infra",
         workspace: "prod",
         address: "hcloud_server.web",
-        url: `https://git.infrawrench.com/${organization.slug}/infra/terraform/prod`,
+        url: `https://ombud.io/${organization.slug}/infra/terraform/prod`,
       },
     ]);
     // On the endpoint the page reads, beside a badge that needs no uploaded state.

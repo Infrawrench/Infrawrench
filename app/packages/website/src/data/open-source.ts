@@ -57,7 +57,7 @@ export const openSourceIncluded = [
     body: "Ask about your infrastructure and have pull requests reviewed, without the free plan's spend cap.",
   },
   {
-    title: "git.infrawrench.com",
+    title: "Ombud (ombud.io)",
     body: "Claim your organization's namespace, keep private repositories alongside public ones, and wear an Open source badge on its page.",
   },
 ];

@@ -30,7 +30,7 @@ describe("uploadedFilePath", () => {
   test.each([
     [`${PATH}.png`, `${PATH}.png`],
     [`${PATH}.png?x=1#y`, `${PATH}.png`],
-    [`https://git.infrawrench.com${PATH}.mp4`, `${PATH}.mp4`],
+    [`https://ombud.io${PATH}.mp4`, `${PATH}.mp4`],
     [`${location.origin}${PATH}.gif`, `${PATH}.gif`],
     [`https://example.com${PATH}.png`, null],
     [`${PATH}.svg`, null],

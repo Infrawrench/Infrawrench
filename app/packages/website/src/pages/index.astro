@@ -22,11 +22,15 @@ import {
   KeyRound,
   ListChecks,
   House,
+  Layers,
+  Workflow,
+  Users,
 } from 'lucide-astro';
 import {
   PROVIDER_COUNT_COPY,
   STRIP_MORE,
   homeApps,
+  ombudPoints,
   nibbletsPoints,
   stripProviders,
   teamBenefits,
@@ -48,6 +52,7 @@ const appIcons: Record<string, typeof Server> = {
   chat: MessageSquare,
 };
 
+const ombudIcons = [Users, Workflow, Layers];
 const nibbletsIcons = [KeyRound, ListChecks, House];
 
 ---
@@ -96,6 +101,7 @@ const nibbletsIcons = [KeyRound, ListChecks, House];
         <div class="hm-nav-links">
           <a href="/docs">Docs</a>
           <a href="/blog">Blog</a>
+          <a href="#ombud">Ombud</a>
           <a href="https://instances.infrawrench.com">Instances</a>
           <a href="#nibblets">Nibblets</a>
           <button type="button" class="hm-nav-btn" data-open-providers>Providers</button>
@@ -193,6 +199,43 @@ const nibbletsIcons = [KeyRound, ListChecks, House];
         </div>
       </section>
 
+      <section class="hm-wrap ombud" id="ombud">
+        <div class="ombud-card">
+          <div class="ombud-copy">
+            <img class="ombud-mark" src="/ombud.svg" width="88" height="88" alt="Ombud" />
+            <span class="hm-eyebrow">Ombud by Infrawrench</span>
+            <h2 class="hm-h2">Git hosting built to work with your clouds.</h2>
+            <p class="hm-lede">
+              Ombud (<a href="https://ombud.io">ombud.io</a>) is our Git forge for teams shipping with people and coding
+              agents alike. Every branch gets a versioned page where agents record decisions, evidence and doubts before
+              you read the diff, and it shares your Infrawrench account, CI runners and cloud connections out of the box.
+            </p>
+            <div class="hm-btns">
+              <a class="hm-btn hm-btn-primary" href="https://ombud.io">Open Ombud <ArrowRight size={14} /></a>
+              <a class="hm-btn hm-btn-quiet" href="https://docs.ombud.io">Read Ombud docs</a>
+            </div>
+          </div>
+          <ul class="ombud-points">
+            {
+              ombudPoints.map((p, i) => {
+                const Icon = ombudIcons[i] ?? Users;
+                return (
+                  <li>
+                    <span class="ombud-icon">
+                      <Icon size={17} />
+                    </span>
+                    <div>
+                      <h3 class="hm-h3">{p.title}</h3>
+                      <p>{p.body}</p>
+                    </div>
+                  </li>
+                );
+              })
+            }
+          </ul>
+        </div>
+      </section>
+
       <section class="hm-section hm-wrap team">
         <div class="team-head">
           <span class="hm-eyebrow">Infrawrench Cloud</span>
@@ -286,6 +329,8 @@ const nibbletsIcons = [KeyRound, ListChecks, House];
         <span class="hm-muted">© 2026 Infrawrench Services, Inc. All rights reserved.</span>
         <div class="hm-footer-links">
           <a href="https://app.infrawrench.com">Cloud</a>
+          <a href="https://ombud.io">Ombud</a>
+          <a href="https://docs.ombud.io">Ombud Docs</a>
           <a href="/docs">Docs</a>
           <a href="/blog">Blog</a>
           <a href="/blog/kubernetes-troubleshooting-pods-logs-and-events">Kubernetes guides</a>
@@ -588,6 +633,84 @@ const nibbletsIcons = [KeyRound, ListChecks, House];
   @media (max-width: 860px) {
     .team-grid {
       grid-template-columns: 1fr;
+    }
+  }
+
+  .ombud {
+    scroll-margin-top: 80px;
+  }
+  .ombud-card {
+    position: relative;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 6fr 5fr;
+    gap: 56px;
+    align-items: center;
+    padding: 56px;
+    border-radius: 28px;
+    background: linear-gradient(155deg, #d7f5ea, #a7e4d4);
+    color: #042f2e;
+  }
+  .ombud-card .hm-eyebrow {
+    color: #115e59;
+  }
+  .ombud-card .hm-lede {
+    color: #134e4a;
+  }
+  .ombud-card .hm-lede a {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .ombud-card .hm-btn-primary {
+    background: #042f2e;
+    color: #fff !important;
+  }
+  .ombud-card .hm-btn-quiet {
+    background: rgb(255 255 255 / 0.65);
+    border-color: rgb(4 47 46 / 0.16);
+    color: #042f2e !important;
+  }
+  .ombud-mark {
+    display: block;
+    margin-bottom: 18px;
+    border-radius: 22px;
+    box-shadow: 0 12px 30px -10px rgb(4 120 87 / 0.42);
+  }
+  .ombud-points {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 14px;
+  }
+  .ombud-points li {
+    display: flex;
+    gap: 14px;
+    padding: 20px;
+    border-radius: 16px;
+    background: rgb(255 255 255 / 0.66);
+    backdrop-filter: blur(6px);
+  }
+  .ombud-points p {
+    margin: 6px 0 0;
+    font-size: 14.5px;
+    color: #115e59;
+  }
+  .ombud-icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: #fff;
+    color: #0d9488;
+  }
+  @media (max-width: 900px) {
+    .ombud-card {
+      grid-template-columns: 1fr;
+      padding: 28px 22px;
+      gap: 28px;
     }
   }
 

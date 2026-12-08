@@ -47,7 +47,7 @@ import {
   UPLOAD_FILE_PATH,
   HTML_PREVIEW_PATH,
 } from "@infrawrench/git-contract/urls";
-import type { Env } from "../env";
+import { siteOrigin, type Env } from "../env";
 import { requestIdOf, withSecurityHeaders } from "./security-headers";
 import { admissionFor } from "./admission";
 import { describeError, redact } from "./log";
@@ -387,6 +387,23 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
   }
 };
 
+/**
+ * Redirect `www.<siteHost>` to the root domain (`siteOrigin`), preserving path
+ * and query string. `301` for GET/HEAD, `308` otherwise so request methods are
+ * preserved. Runs before routing or auth so `www.` never serves the app.
+ */
+export const wwwRedirect = (request: Request, env: Pick<Env, "SITE_ORIGIN">): Response | null => {
+  const url = new URL(request.url);
+  const canonical = new URL(siteOrigin(env));
+  if (url.hostname.toLowerCase() !== `www.${canonical.hostname.toLowerCase()}`) return null;
+  const location = `${canonical.origin}${url.pathname}${url.search}`;
+  const status = request.method === "GET" || request.method === "HEAD" ? 301 : 308;
+  return new Response(null, {
+    status,
+    headers: { location, "cache-control": "public, max-age=3600" },
+  });
+};
+
 /** Serve a request: route it, and put the security headers and the request id on the answer. */
 export const serve = async (
   request: Request,
@@ -395,6 +412,8 @@ export const serve = async (
   routes: Routes,
 ): Promise<Response> => {
   const requestId = requestIdOf(request);
+  const redirect = wwwRedirect(request, env);
+  if (redirect) return withSecurityHeaders(redirect, request, env, requestId);
   // The UI's own files are not counted; everything that reaches code is.
   const counted = routeOf(new URL(request.url).pathname).kind !== "assets";
   const admission = counted ? admissionFor(env) : null;

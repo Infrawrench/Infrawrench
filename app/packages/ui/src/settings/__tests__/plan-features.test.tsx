@@ -24,12 +24,12 @@ describe("the plan comparison's CI and Git lines", () => {
     const { free, paid } = GIT_FORGE_LIMITS;
     const { result } = renderHook(() => usePlanFeatureLines());
     expect(result.current.free[0]).toBe(
-      `git.infrawrench.com: public repositories, plus ${free.privateRepositories} private (up to ${free.privateStorageBytes / GIB} GiB)`,
+      `ombud.io: public repositories, plus ${free.privateRepositories} private (up to ${free.privateStorageBytes / GIB} GiB)`,
     );
     // No limit on private repositories on a paid plan, and its included storage.
     expect(paid.privateRepositories).toBeNull();
     expect(result.current.pro[1]).toBe(
-      `git.infrawrench.com: your organization's name, unlimited private repositories, ${paid.includedStorageBytes / GIB} GiB included`,
+      `ombud.io: your organization's name, unlimited private repositories, ${paid.includedStorageBytes / GIB} GiB included`,
     );
   });
 

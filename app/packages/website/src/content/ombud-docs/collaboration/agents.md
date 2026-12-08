@@ -1,10 +1,10 @@
 ---
-title: Agents on git.infrawrench.com
+title: Agents on ombud.io
 description: Start work from an ask or an issue in a T3 Code thread or with any agent over MCP, send reviewer instructions to the agent that wrote a branch, and connect a T3 Code environment.
 sidebar_order: 9
 ---
 
-On [git.infrawrench.com](./git-getting-started.md) a branch can name the agent that writes it. Work starts from an ask, the agent pushes versions, and reviewers send it instructions from the branch's page.
+On [ombud.io](../getting-started/get-started) a branch can name the agent that writes it. Work starts from an ask, the agent pushes versions, and reviewers send it instructions from the branch's page.
 
 ## Start work from an ask
 
@@ -21,21 +21,21 @@ With **T3 Code**, pick the environment and the model, write what you want done, 
 
 **Title** is the page's title. Leave it empty and the page takes the ask's first line, shown greyed in the field. **Branch** follows the title until you change it.
 
-<insert [Start work on git.infrawrench.com with T3 Code selected under Agent: the Environment, Thread and Project pickers, the Model picker open with models grouped under Codex and Claude, the Reasoning picker beside it set to High, the Ask editor with a few lines written, Start from set to main, the Branch field holding the name made from the ask, and the Start work button] here>
+<insert [Start work on ombud.io with T3 Code selected under Agent: the Environment, Thread and Project pickers, the Model picker open with models grouped under Codex and Claude, the Reasoning picker beside it set to High, the Ask editor with a few lines written, Start from set to main, the Branch field holding the name made from the ask, and the Start work button] here>
 
-With **Another agent**, the page shows how to install the forge's [MCP server](./git-agents-and-mcp.md) in Claude Code, Codex and Cursor, each with a copy button, and there is nothing to submit. Ask the agent for the change in its own session. It creates the branch and its page with its `start_work` tool.
+With **Another agent**, the page shows how to install the forge's [MCP server](../collaboration/agents-and-mcp) in Claude Code, Codex and Cursor, each with a copy button, and there is nothing to submit. Ask the agent for the change in its own session. It creates the branch and its page with its `start_work` tool.
 
-<insert [Start work on git.infrawrench.com with Another agent selected under Agent: the Claude Code command, the two Codex commands and the Cursor mcp.json block, each with a copy button, the line about start_work, and no ask box or Start work button] here>
+<insert [Start work on ombud.io with Another agent selected under Agent: the Claude Code command, the two Codex commands and the Cursor mcp.json block, each with a copy button, the line about start_work, and no ask box or Start work button] here>
 
-Start work does not start an [agent session](./agents.md#work-on-a-branch-from-gitinfrawrenchcom) in the Infrawrench app.
+Start work does not start an [agent session](https://infrawrench.com/docs/features/agents#work-on-a-branch-from-gitinfrawrenchcom) in the Infrawrench app.
 
 ## Start work on an issue
 
 An open issue has a **Start work** button beside its title for anyone who can push to the repository. It opens the fields of the Start work page in a dialog, without the ask: the agent and, for **T3 Code**, the environment, thread, project and model, then the title, the branch to start from and the branch's name. **Title** starts as the issue's title and you can change it. **Branch** follows the title until you change it.
 
-The issue is the ask. The branch page's description is the issue's description followed by `Closes #<number>.`, so merging the page closes the issue ([Link a branch to an issue](./git-branches.md#link-a-branch-to-an-issue)). The issue's timeline links to the new page, and the issue shows the branch above its description, with **View branch** in place of **Start work** while the branch is open. The button is not shown on a closed issue.
+The issue is the ask. The branch page's description is the issue's description followed by `Closes #<number>.`, so merging the page closes the issue ([Link a branch to an issue](../collaboration/branches#link-a-branch-to-an-issue)). The issue's timeline links to the new page, and the issue shows the branch above its description, with **View branch** in place of **Start work** while the branch is open. The button is not shown on a closed issue.
 
-<insert [An open issue on git.infrawrench.com with the Start work dialog open over it: T3 Code selected under Agent, the Environment and Model pickers, the Title field holding the issue's title, Start from set to main, the Branch field holding the name made from the title, and the Start work button] here>
+<insert [An open issue on ombud.io with the Start work dialog open over it: T3 Code selected under Agent, the Environment and Model pickers, the Title field holding the issue's title, Start from set to main, the Branch field holding the name made from the title, and the Start work button] here>
 
 With **Another agent**, the dialog shows how to install the MCP server, and the agent starts the work itself with `start_work`, given the issue's number as `issue`.
 
@@ -52,19 +52,19 @@ Sending and withdrawing an instruction need write access to the repository.
 
 ## Connect a T3 Code environment
 
-[T3 Code](https://github.com/pingdotgg/t3code) runs agents in environments on your own machines. To let git.infrawrench.com start threads in one and send them instructions, connect it under **Settings > T3 Code**.
+[T3 Code](https://github.com/pingdotgg/t3code) runs agents in environments on your own machines. To let ombud.io start threads in one and send them instructions, connect it under **Settings > T3 Code**.
 
-<insert [Settings > T3 Code on git.infrawrench.com: three environments in a list, one Connected with a "T3 Connect" badge and its sign-in date, one "Sign-in ended" with its last error in red and a "Sign in again" button, one "Not signed in"] here>
+<insert [Settings > T3 Code on ombud.io: three environments in a list, one Connected with a "T3 Connect" badge and its sign-in date, one "Sign-in ended" with its last error in red and a "Sign in again" button, one "Not signed in"] here>
 
 1. In T3 Code, open **Settings > Sharing & access**, sign in and turn on **T3 Connect**. On a headless host, run `t3 connect`.
 2. Still in T3 Code, open **Settings > Environments**, open the environment's menu and choose **Copy MCP URL**.
-3. On git.infrawrench.com, open **Settings > T3 Code** and click **Add environment**. **T3 Connect** is already selected.
+3. On ombud.io, open **Settings > T3 Code** and click **Add environment**. **T3 Connect** is already selected.
 4. Give the environment a name and paste the MCP URL.
-5. Click **Add and sign in**. You are sent to T3 Code's approval page, where you approve git.infrawrench.com with your T3 Connect account, then back.
+5. Click **Add and sign in**. You are sent to T3 Code's approval page, where you approve ombud.io with your T3 Connect account, then back.
 
 <insert [The Add environment form on Settings > T3 Code with "T3 Connect" selected under "Connect through": a Name field, an MCP URL field holding a T3 Connect address ending in /mcp, the hint under it, and the Add and sign in button] here>
 
-git.infrawrench.com connects to the environment's own T3 Connect address. It does not sign in to your T3 Connect account and cannot see your other environments, so each one you want to use is added the same way.
+ombud.io connects to the environment's own T3 Connect address. It does not sign in to your T3 Connect account and cannot see your other environments, so each one you want to use is added the same way.
 
 ### Use an address instead
 
@@ -72,11 +72,11 @@ If the environment is published some other way, for example behind your own reve
 
 <insert [The Add environment form on Settings > T3 Code with "Use an address" selected: a Name field, an Address field holding an https address, and the Add and sign in button] here>
 
-The address has to be `https` and reachable from the internet. An environment on `localhost`, on your local network or on a tailnet cannot be reached, because git.infrawrench.com connects to it from its own servers. Use T3 Connect for those.
+The address has to be `https` and reachable from the internet. An environment on `localhost`, on your local network or on a tailnet cannot be reached, because ombud.io connects to it from its own servers. Use T3 Connect for those.
 
 ### What to approve in T3 Code
 
-T3 Code asks which access to give git.infrawrench.com. What works at each level:
+T3 Code asks which access to give ombud.io. What works at each level:
 
 | T3 Code access                      | Listing threads | Launching threads and sending instructions | Cloning a repository the environment does not have |
 | ----------------------------------- | --------------- | ------------------------------------------ | -------------------------------------------------- |
@@ -90,15 +90,15 @@ Without full access, add the repository as a project in T3 Code yourself first. 
 
 - If the environment has no project for the repository, the forge has T3 Code clone it to `~/infrawrench-git/<owner>/<repository>` and register it.
 - A thread is launched on a new worktree for the branch, with the model and reasoning level you chose. Its first message is the ask, the branch to push to, and how to record its work for the reviewers. The branch page's **Agent** panel names the model the thread runs.
-- The thread pushes with the Git credentials already on that machine. git.infrawrench.com sends no credentials to T3 Code. Make sure the machine can push to the repository, with an [SSH key or an access token](./git-getting-started.md).
+- The thread pushes with the Git credentials already on that machine. ombud.io sends no credentials to T3 Code. Make sure the machine can push to the repository, with an [SSH key or an access token](../getting-started/get-started).
 - The branch's page opens at once. Until the thread exists, the **Agent** panel says **Starting the thread**, and the page updates by itself when it has started. Starting can take a minute or two while T3 Code makes the worktree.
 - If the environment cannot list its threads, **Thread** says why and the work starts on a new thread. If your environments cannot be listed, the page says so with **Retry**.
 - If T3 Code refuses the launch, the branch and its page are kept. The **Agent** panel says **The thread did not start** with T3 Code's own reason, instead of a state such as **Idle**, which is only shown for a thread that exists. Fix what the reason names, pick a model and click **Try again**: the same ask is sent again, and if the first attempt did make a thread after all, that thread is found rather than a second one started. Only the person who connected the environment sees **Try again**, since the environment is theirs.
-- A thread started without a model chosen (through the API, or by trying again on a branch from before the model picker) runs the project's default model. If the project has none, git.infrawrench.com picks one: a Claude model when the environment offers one, otherwise the first model of the first provider. The **Agent** panel then shows the model with **picked automatically**.
+- A thread started without a model chosen (through the API, or by trying again on a branch from before the model picker) runs the project's default model. If the project has none, ombud.io picks one: a Claude model when the environment offers one, otherwise the first model of the first provider. The **Agent** panel then shows the model with **picked automatically**.
 
 ### When the branch is merged
 
-Once a branch page whose agent is a T3 Code thread is merged, git.infrawrench.com settles the thread in T3 Code, so finished work leaves your list of active threads. That happens however the page was merged: with **Merge**, or by a push that brought its changes into the base branch. The thread is kept, and you can unsettle it in T3 Code to carry on with it.
+Once a branch page whose agent is a T3 Code thread is merged, ombud.io settles the thread in T3 Code, so finished work leaves your list of active threads. That happens however the page was merged: with **Merge**, or by a push that brought its changes into the base branch. The thread is kept, and you can unsettle it in T3 Code to carry on with it.
 
 The merge never waits on T3 Code. If the environment does not answer, settling is tried a few more times over the next ten to fifteen minutes, then the thread is left as it is. With read-only access, or if the thread was deleted in T3 Code, nothing is changed.
 
@@ -112,9 +112,9 @@ A branch page with no agent has **Connect T3 Code** in its **Agent** panel for a
 
 ### How the thread records its work
 
-The thread's first message tells the agent to record its trace as it works: the ask as it understood it, each step, each decision with its reason and what it ruled out, evidence (the command, its exit code and the output that shows the result), doubts and notes, each pointing at the code it is about. When the change can be seen, it tells the agent to show it: to take screenshots and recordings with T3 Code's own preview tools, or write an HTML preview, and put them in the branch's [preview carousel](./git-branches.md#previews) with alt text for each. An HTML preview is drawn with the same [theme variables](./git-agents-and-mcp.md#the-theme-an-html-document-is-drawn-with) T3 Code gives a page, so a page the agent has already shown in the thread can go on the branch's page as it is. It also tells the agent to mark a reviewer's instruction delivered when it takes it on and answered before the push that answers it, how to report findings if it is asked to review, and the [note commands](./git-branches.md#notes-from-ci) for a CI job it writes. An instruction sent to the thread repeats the part about marking it.
+The thread's first message tells the agent to record its trace as it works: the ask as it understood it, each step, each decision with its reason and what it ruled out, evidence (the command, its exit code and the output that shows the result), doubts and notes, each pointing at the code it is about. When the change can be seen, it tells the agent to show it: to take screenshots and recordings with T3 Code's own preview tools, or write an HTML preview, and put them in the branch's [preview carousel](../collaboration/branches#previews) with alt text for each. An HTML preview is drawn with the same [theme variables](../collaboration/agents-and-mcp#the-theme-an-html-document-is-drawn-with) T3 Code gives a page, so a page the agent has already shown in the thread can go on the branch's page as it is. It also tells the agent to mark a reviewer's instruction delivered when it takes it on and answered before the push that answers it, how to report findings if it is asked to review, and the [note commands](../collaboration/branches#notes-from-ci) for a CI job it writes. An instruction sent to the thread repeats the part about marking it.
 
-The agent does this through the forge's MCP server, with a token it asks for itself. The thread runs a command that hands the access token in the machine's Git credential helper to git.infrawrench.com and gets back a token for that one branch:
+The agent does this through the forge's MCP server, with a token it asks for itself. The thread runs a command that hands the access token in the machine's Git credential helper to ombud.io and gets back a token for that one branch:
 
 | The branch token can                                               | It cannot                                             |
 | ------------------------------------------------------------------ | ----------------------------------------------------- |
@@ -123,12 +123,12 @@ The agent does this through the forge's MCP server, with a token it asks for its
 | List and report findings on the branch                             | Reach another branch or another repository            |
 |                                                                    | Read or change anything else, settings included       |
 
-It lasts six hours. The agent keeps it in a file inside the worktree's Git directory, which is never committed or pushed, and asks again when it runs out. git.infrawrench.com never sends a token to T3 Code, so none appears in the thread's messages.
+It lasts six hours. The agent keeps it in a file inside the worktree's Git directory, which is never committed or pushed, and asks again when it runs out. ombud.io never sends a token to T3 Code, so none appears in the thread's messages.
 
-For this to work the machine needs an [access token](./git-getting-started.md) with the `repo:write` scope stored for `https://git.infrawrench.com` in its Git credential helper. A machine that pushes over SSH only has none: there the agent says so and carries on, and you can sign the `infrawrench-git` MCP server in yourself from the thread (T3 Code shows a **Sign in** notice for it).
+For this to work the machine needs an [access token](../getting-started/get-started) with the `repo:write` scope stored for `https://ombud.io` in its Git credential helper. A machine that pushes over SSH only has none: there the agent says so and carries on, and you can sign the `infrawrench-git` MCP server in yourself from the thread (T3 Code shows a **Sign in** notice for it).
 
 ### Sign-ins
 
-A sign-in to an environment lasts thirty days. After that the environment shows **Sign-in ended**: click **Sign in again**. git.infrawrench.com stores the sign-in encrypted and never shows it.
+A sign-in to an environment lasts thirty days. After that the environment shows **Sign-in ended**: click **Sign in again**. ombud.io stores the sign-in encrypted and never shows it.
 
-**Remove** forgets the environment and its sign-in on git.infrawrench.com. T3 Code keeps listing the sign-in until you remove git.infrawrench.com there too. Branches whose threads ran in a removed environment stop being sent instructions; the agent can still read them itself.
+**Remove** forgets the environment and its sign-in on ombud.io. T3 Code keeps listing the sign-in until you remove ombud.io there too. Branches whose threads ran in a removed environment stop being sent instructions; the agent can still read them itself.

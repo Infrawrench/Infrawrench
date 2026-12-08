@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// Provisions what git.infrawrench.com needs on Cloudflare that a deploy does
+// Provisions what ombud.io needs on Cloudflare that a deploy does
 // not make: the R2 bucket, the event queue and its dead letter queue, the
 // Worker's own two secrets (the SSH host key among them) and the Spectrum
 // application that brings port 22 to the Worker. infra/README.md
-// ("git.infrawrench.com") is the runbook and says in what order.
+// ("ombud.io") is the runbook and says in what order.
 //
 //   node infra/git/setup.mjs --dry-run            print every request, send none
 //   node infra/git/setup.mjs                      everything a first deploy needs
 //   node infra/git/setup.mjs --only spectrum      one step (after the first deploy)
-//   node infra/git/setup.mjs --ssh-host ssh.git.infrawrench.com --only spectrum
+//   node infra/git/setup.mjs --ssh-host ssh.ombud.io --only spectrum
 //
 // Steps, in order: bucket, queues, hyperdrive, secrets, domain, workos,
 // spectrum. Each reads what is there first and changes nothing that is
@@ -59,7 +59,7 @@ function usage(problem) {
       `steps: ${STEPS.join(", ")}`,
       "  --dry-run    print the requests a first run would send; send nothing",
       "  --ssh-host   where Git over SSH answers (default: SSH_HOST in wrangler.jsonc)",
-      "  --zone       the zone the hosts are in (default: infrawrench.com)",
+      "  --zone       the zone the hosts are in (default: ombud.io)",
       "  --location   the bucket's location hint: apac, eeur, enam, weur, wnam, oc (default: enam)",
     ].join("\n"),
   );
@@ -70,7 +70,7 @@ const options = {
   dryRun: false,
   only: null,
   sshHost: null,
-  zone: "infrawrench.com",
+  zone: "ombud.io",
   location: "enam",
 };
 for (let args = process.argv.slice(2); args.length > 0;) {
@@ -131,6 +131,9 @@ const config = {
   ],
   hyperdrive: wrangler.hyperdrive[0].id,
   siteHost: new URL(wrangler.vars.SITE_ORIGIN).hostname,
+  siteHosts: (wrangler.routes ?? [])
+    .filter((route) => route.custom_domain && typeof route.pattern === "string")
+    .map((route) => route.pattern),
   siteOrigin: wrangler.vars.SITE_ORIGIN,
   sshHost: options.sshHost ?? wrangler.vars.SSH_HOST,
 };
@@ -285,7 +288,7 @@ const steps = {
    * caching off: Hyperdrive never drops a cached read when a write lands, and
    * every read the forge makes decides something (a page's state right after
    * a change, access right after a revocation). It is not made here, since
-   * that takes the database's password (infra/README.md, "git.infrawrench.com").
+   * that takes the database's password (infra/README.md, "ombud.io").
    */
   async hyperdrive() {
     const found = await find(`/accounts/${account}/hyperdrive/configs/${config.hyperdrive}`);
@@ -294,7 +297,7 @@ const steps = {
     }
     if (!found) {
       throw new Error(
-        `Hyperdrive ${config.hyperdrive} (wrangler.jsonc) does not exist in this account. Make it as infra/README.md ("git.infrawrench.com") says; nothing is created here.`,
+        `Hyperdrive ${config.hyperdrive} (wrangler.jsonc) does not exist in this account. Make it as infra/README.md ("ombud.io") says; nothing is created here.`,
       );
     }
     if (found.caching?.disabled !== true) {
@@ -332,20 +335,28 @@ const steps = {
     }
   },
 
-  /** `wrangler deploy` makes the custom domain from `routes`; this only says whether it is there. */
+  /** `wrangler deploy` makes the custom domains from `routes`; this only says whether they are there. */
   async domain() {
-    const path = `/accounts/${account}/workers/domains?hostname=${encodeURIComponent(config.siteHost)}`;
-    const found = (await find(path)) ?? [];
-    if (options.dryRun) return note(`${config.siteHost} is attached by the first wrangler deploy`);
-    const attached = found.find((domain) => domain.hostname === config.siteHost);
-    if (!attached)
-      return note(`${config.siteHost} is not attached yet: the first deploy attaches it`);
-    if (attached.service !== config.worker) {
-      throw new Error(
-        `${config.siteHost} is attached to the Worker ${attached.service}, not ${config.worker}.`,
-      );
+    const hosts = config.siteHosts.length > 0 ? config.siteHosts : [config.siteHost];
+    for (const host of hosts) {
+      const path = `/accounts/${account}/workers/domains?hostname=${encodeURIComponent(host)}`;
+      const found = (await find(path)) ?? [];
+      if (options.dryRun) {
+        note(`${host} is attached by the first wrangler deploy`);
+        continue;
+      }
+      const attached = found.find((domain) => domain.hostname === host);
+      if (!attached) {
+        note(`${host} is not attached yet: the first deploy attaches it`);
+        continue;
+      }
+      if (attached.service !== config.worker) {
+        throw new Error(
+          `${host} is attached to the Worker ${attached.service}, not ${config.worker}.`,
+        );
+      }
+      note(`${host} is attached to ${config.worker}`);
     }
-    note(`${config.siteHost} is attached to ${config.worker}`);
   },
 
   /** Not Cloudflare's, and not something an API token of ours can do: said, not done. */

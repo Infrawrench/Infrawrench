@@ -79,7 +79,7 @@ describe("gitBranchHead", () => {
     );
     expect(await gitBranchHead(repo, "main", fetcher)).toBe(A);
     const [request] = seen;
-    expect(request?.url).toBe("https://git.infrawrench.com/Acme/web.git/git-upload-pack");
+    expect(request?.url).toBe("https://ombud.io/Acme/web.git/git-upload-pack");
     expect(request?.init.method).toBe("POST");
     expect(header(request!.init, "Git-Protocol")).toBe("version=2");
     expect(request?.init.body).toBe(lsRefsRequest("refs/heads/main"));
@@ -114,7 +114,7 @@ describe("gitReadFile", () => {
   it("reads a file at a commit with a Bearer job token", async () => {
     const { fetcher, seen } = forge(() => new Response("[env]\nA = 1\n", { status: 200 }));
     expect(await gitReadFile(repo, "deploy/.infraenv", A, fetcher)).toBe("[env]\nA = 1\n");
-    expect(seen[0]?.url).toBe(`https://git.infrawrench.com/Acme/web/raw/${A}/deploy/.infraenv`);
+    expect(seen[0]?.url).toBe(`https://ombud.io/Acme/web/raw/${A}/deploy/.infraenv`);
     const token = header(seen[0]!.init, "Authorization").replace(/^Bearer /, "");
     expect((await verifyGitJobToken(KEY, token, { repositoryId: "repo-1" })).ok).toBe(true);
   });

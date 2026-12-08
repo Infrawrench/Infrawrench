@@ -116,7 +116,7 @@ export function secretFileRequests(access: readonly CiJobAccess[] | null): strin
 
 /** The sentence a job fails with when lending is off for its branch. */
 export function lendingOffReason(path: string, run: Pick<LendingRun, "repoFullName" | "headRef">) {
-  return `\`${path}\` is a secret file, and lending secret files to CI is off for ${run.headRef} in ${run.repoFullName}: an administrator turns on "Lend secret files to CI" for this branch in the repository's Secret files settings on git.infrawrench.com`;
+  return `\`${path}\` is a secret file, and lending secret files to CI is off for ${run.headRef} in ${run.repoFullName}: an administrator turns on "Lend secret files to CI" for this branch in the repository's Secret files settings on ombud.io`;
 }
 
 /**
@@ -142,7 +142,7 @@ export async function lendSecretFiles(
   if (!run.gitRepositoryId) {
     return all(
       (path) =>
-        `\`${path}\` cannot be lent: secret files are a git.infrawrench.com feature, and ${run.repoFullName} is not there`,
+        `\`${path}\` cannot be lent: secret files are an ombud.io feature, and ${run.repoFullName} is not there`,
     );
   }
   if (!SHA.test(run.sha)) return all((path) => `\`${path}\` cannot be lent: the run has no commit`);
@@ -169,9 +169,7 @@ export async function lendSecretFiles(
       });
     } catch (err) {
       for (const path of chunk) {
-        entries[path] = refused(
-          `\`${path}\` could not be read from git.infrawrench.com: ${message(err)}`,
-        );
+        entries[path] = refused(`\`${path}\` could not be read from ombud.io: ${message(err)}`);
       }
       continue;
     }
@@ -179,7 +177,7 @@ export async function lendSecretFiles(
     for (const path of chunk) {
       const answer = byPath.get(path);
       if (!answer) {
-        entries[path] = refused(`git.infrawrench.com did not answer for \`${path}\``);
+        entries[path] = refused(`ombud.io did not answer for \`${path}\``);
       } else if ("refused" in answer) {
         entries[path] = refused(answer.refused);
       } else {
@@ -211,7 +209,7 @@ export async function lendSecretFiles(
 /** The forge's answer, checked: never trusted to be the shape it says. */
 function parseAnswer(body: unknown, paths: readonly string[]): ForgeSecretFile[] {
   const files = (body as { files?: unknown } | null)?.files;
-  if (!Array.isArray(files)) throw new Error("git.infrawrench.com answered something else");
+  if (!Array.isArray(files)) throw new Error("ombud.io answered something else");
   const asked = new Set(paths);
   const out: ForgeSecretFile[] = [];
   for (const raw of files as unknown[]) {
@@ -258,7 +256,7 @@ export async function readFromForge(
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   const text = await res.text();
-  if (text.length > MAX_ANSWER_BYTES) throw new Error("git.infrawrench.com answered too much");
+  if (text.length > MAX_ANSWER_BYTES) throw new Error("ombud.io answered too much");
   let body: unknown = null;
   try {
     body = JSON.parse(text);
@@ -270,7 +268,7 @@ export async function readFromForge(
     throw new Error(
       typeof error === "string" && error.length > 0
         ? error.slice(0, 300)
-        : `git.infrawrench.com answered ${res.status}`,
+        : `ombud.io answered ${res.status}`,
     );
   }
   return parseAnswer(body, input.paths);
@@ -320,7 +318,7 @@ export async function listSecretFiles(
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
     throw new Error(
-      `git.infrawrench.com answered ${res.status} for the secret files of ${directory || "the root"}`,
+      `ombud.io answered ${res.status} for the secret files of ${directory || "the root"}`,
     );
   }
   const body = (await res.json().catch(() => null)) as { files?: unknown } | null;

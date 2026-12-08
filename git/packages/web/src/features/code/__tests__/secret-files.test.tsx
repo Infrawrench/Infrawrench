@@ -233,7 +233,7 @@ describe("Settings > Secret files", () => {
     expect(within(admins).getByRole("link", { name: /mara/ })).toBeTruthy();
     expect(
       screen.getByRole("link", { name: /Secret files in the docs/ }).getAttribute("href"),
-    ).toBe("https://infrawrench.com/docs/features/git-secret-files");
+    ).toBe("https://docs.ombud.io/security-and-automation/secret-files");
     expect(screen.getByRole("link", { name: "Secret files" })).toBeTruthy();
   });
 });

@@ -97,7 +97,7 @@ export function buildGitWorkPrompt(input: GitWorkPromptInput): string {
     : shellQuote(input.branch);
   const ask = input.body.trim();
   return [
-    `You are working on the branch \`${input.branch}\` of ${input.owner}/${input.repo} on the Infrawrench Git forge. Its page: ${input.pageUrl}`,
+    `You are working on the branch \`${input.branch}\` of ${input.owner}/${input.repo} on Ombud (ombud.io). Its page: ${input.pageUrl}`,
     "",
     "## The ask",
     "",

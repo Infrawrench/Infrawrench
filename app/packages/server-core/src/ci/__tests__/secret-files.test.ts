@@ -104,17 +104,16 @@ describe("secret files lent to CI", () => {
     const github = await lendSecretFiles({ ...run, gitRepositoryId: null }, access, d);
     expect(d.read).not.toHaveBeenCalled();
     expect(github?.entries["config/prod.yaml"]).toMatchObject({
-      refused: expect.stringContaining("git.infrawrench.com"),
+      refused: expect.stringContaining("ombud.io"),
     });
     const down = deps({
       read: async () => {
-        throw new Error("git.infrawrench.com answered 503");
+        throw new Error("ombud.io answered 503");
       },
     });
     const out = await lendSecretFiles(run, access, down);
     expect(out?.entries["config/prod.yaml"]).toEqual({
-      refused:
-        "`config/prod.yaml` could not be read from git.infrawrench.com: git.infrawrench.com answered 503",
+      refused: "`config/prod.yaml` could not be read from ombud.io: ombud.io answered 503",
     });
     expect(out?.records).toEqual([]);
   });

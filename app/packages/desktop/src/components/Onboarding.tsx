@@ -74,7 +74,7 @@ const PERKS: { title: string; description: string; icon: React.ReactNode }[] = [
   {
     title: msg("Host your code"),
     description: msg(
-      "git.infrawrench.com gives every branch a page, with review agents that read each push.",
+      "Ombud (ombud.io) gives every branch a page, with review agents that read each push.",
     ),
     icon: (
       <PerkIcon d="M6 3v12M18 9a9 9 0 01-9 9M18 9a3 3 0 100-6 3 3 0 000 6zM6 21a3 3 0 100-6 3 3 0 000 6z" />
@@ -83,7 +83,7 @@ const PERKS: { title: string; description: string; icon: React.ReactNode }[] = [
   {
     title: msg("Run CI on every push"),
     description: msg(
-      "Infrawrench CI runs your pipelines for repositories on git.infrawrench.com and GitHub. Part of Pro.",
+      "Infrawrench CI runs your pipelines for repositories on Ombud (ombud.io) and GitHub. Part of Pro.",
     ),
     icon: <PerkIcon d="M9 12l2 2 4-4M12 21a9 9 0 100-18 9 9 0 000 18z" />,
   },

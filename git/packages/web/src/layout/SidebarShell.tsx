@@ -16,7 +16,6 @@ import type { SessionUser } from "@infrawrench/git-contract";
 import { api } from "../api/client";
 import { queries } from "../api/queries";
 import { AppLink, useGo } from "../components/AppLink";
-import { Badge } from "../components/Badge";
 import { buttonClass } from "../components/Button";
 import { Icon, type IconName } from "../components/icons";
 import { Menu } from "../components/Menu";
@@ -27,8 +26,50 @@ import { accountName, useAccountMenuItems } from "./account-menu";
 import { BarTitle, useBarSlot } from "./TopBar";
 import { type Workspace, useStoredFlag, useWorkspaces, workspaceOwning } from "./workspace";
 
-/** The Infrawrench mark (`brand/mark.svg`), drawn in the text colour. */
+/** The Ombud mark (`brand/ombud-mark.svg`), drawn in the text colour. */
 export function BrandMark({ size = 20 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 512 512" aria-hidden="true" className="shrink-0">
+      <g fill="currentColor">
+        <path d="M 115.5 364.0 A 72 72 0 0 1 108 332 V 180 A 72 72 0 0 1 180 108 H 332 A 72 72 0 0 1 364.0 115.5 L 303.4 176.0 A 34 34 0 0 0 302 176 H 210 A 34 34 0 0 0 176 210 V 302 A 34 34 0 0 0 176.0 303.4 Z" />
+        <path d="M 396.5 148.0 A 72 72 0 0 1 404 180 V 332 A 72 72 0 0 1 332 404 H 180 A 72 72 0 0 1 148.0 396.5 L 208.6 336.0 A 34 34 0 0 0 210 336 H 302 A 34 34 0 0 0 336 302 V 210 A 34 34 0 0 0 336.0 208.6 Z" />
+        <rect x="220" y="220" width="72" height="72" rx="16" transform="rotate(45 256 256)" />
+      </g>
+    </svg>
+  );
+}
+
+/** The Ombud tile logo (`brand/ombud-logo.svg`), in its emerald-teal gradient. */
+export function OmbudLogo({ size = 28 }: { size?: number }) {
+  const gradient = useId();
+  return (
+    <svg width={size} height={size} viewBox="0 0 512 512" aria-hidden="true" className="shrink-0">
+      <defs>
+        <linearGradient
+          id={gradient}
+          x1="0"
+          y1="512"
+          x2="512"
+          y2="0"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0" stopColor="#047857" />
+          <stop offset="0.5" stopColor="#0d9488" />
+          <stop offset="1" stopColor="#34d399" />
+        </linearGradient>
+      </defs>
+      <rect width="512" height="512" rx="114" fill={`url(#${gradient})`} />
+      <g fill="#fff">
+        <path d="M 115.5 364.0 A 72 72 0 0 1 108 332 V 180 A 72 72 0 0 1 180 108 H 332 A 72 72 0 0 1 364.0 115.5 L 303.4 176.0 A 34 34 0 0 0 302 176 H 210 A 34 34 0 0 0 176 210 V 302 A 34 34 0 0 0 176.0 303.4 Z" />
+        <path d="M 396.5 148.0 A 72 72 0 0 1 404 180 V 332 A 72 72 0 0 1 332 404 H 180 A 72 72 0 0 1 148.0 396.5 L 208.6 336.0 A 34 34 0 0 0 210 336 H 302 A 34 34 0 0 0 336 302 V 210 A 34 34 0 0 0 336.0 208.6 Z" />
+        <rect x="220" y="220" width="72" height="72" rx="16" transform="rotate(45 256 256)" />
+      </g>
+    </svg>
+  );
+}
+
+/** The Infrawrench mark (`brand/mark.svg`), used for the "by Infrawrench" attribution. */
+export function InfrawrenchMark({ size = 14 }: { size?: number }) {
   const mask = useId();
   return (
     <svg width={size} height={size} viewBox="0 0 512 512" aria-hidden="true" className="shrink-0">
@@ -47,6 +88,31 @@ export function BrandMark({ size = 20 }: { size?: number }) {
         </g>
       </g>
     </svg>
+  );
+}
+
+/** Quiet attribution at the foot of the sidebar: links to Infrawrench and the Ombud docs. */
+function SidebarAttribution() {
+  return (
+    <div className="mt-2 flex items-center justify-between gap-2 px-1.5 text-[11px] text-on-surface-faint">
+      <a
+        href="https://infrawrench.com"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="inline-flex items-center gap-1.5 hover:text-on-surface-muted"
+      >
+        <InfrawrenchMark size={12} />
+        <span>Ombud by Infrawrench</span>
+      </a>
+      <a
+        href="https://docs.ombud.io"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="hover:text-on-surface-muted"
+      >
+        Docs
+      </a>
+    </div>
   );
 }
 
@@ -316,10 +382,15 @@ function WorkspaceSwitcher({
           aria-label={`Workspace: ${current?.name ?? "none"}`}
           className="flex h-8 max-w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-sm font-medium text-on-surface hover:bg-surface-sunken"
         >
-          <span className="shrink-0">
-            <BrandMark size={20} />
-          </span>
-          <span className="truncate">{current?.name ?? "Git"}</span>
+          {current !== null ? (
+            <Avatar
+              name={current.name}
+              src={current.avatarUrl}
+              size={18}
+              square={current.kind === "org"}
+            />
+          ) : null}
+          <span className="truncate">{current?.name ?? "Ombud"}</span>
           <Icon name="chevronsUpDown" size={13} className="shrink-0 text-on-surface-muted" />
         </button>
       )}
@@ -494,9 +565,6 @@ function MemberSidebar({
             select={choose}
             unclaimed={unclaimed}
           />
-          <Badge tone="outline" className="shrink-0">
-            Beta
-          </Badge>
         </div>
         <SearchLink />
       </div>
@@ -553,6 +621,7 @@ function MemberSidebar({
       </nav>
       <div className="shrink-0 px-2.5 py-2">
         <AccountButton user={user} appUrl={appUrl} />
+        <SidebarAttribution />
       </div>
     </div>
   );
@@ -577,14 +646,11 @@ function VisitorSidebar({ user, appUrl }: { user: SessionUser | null; appUrl: st
       <div className="flex h-12 shrink-0 items-center justify-between gap-1 px-2.5">
         <AppLink
           href={paths.home()}
-          aria-label="Infrawrench Git, home"
+          aria-label="Ombud, home"
           className="flex h-8 items-center gap-2 rounded-md px-1.5 text-sm font-semibold text-on-surface hover:bg-surface-sunken"
         >
           <BrandMark size={20} />
-          <span>Git</span>
-          <Badge tone="outline" className="shrink-0">
-            Beta
-          </Badge>
+          <span>Ombud</span>
         </AppLink>
         <SearchLink />
       </div>
@@ -618,6 +684,7 @@ function VisitorSidebar({ user, appUrl }: { user: SessionUser | null; appUrl: st
         ) : (
           <AccountButton user={user} appUrl={appUrl} />
         )}
+        <SidebarAttribution />
       </div>
     </div>
   );

@@ -21,13 +21,13 @@ There's a fourth list too: resources that are **in state but not in inventory**.
 
 Five Infrawrench features mention Terraform. Here's which is which:
 
-| Feature                                                | Direction                | Unit                          |
-| ------------------------------------------------------ | ------------------------ | ----------------------------- |
-| **IaC reconciliation** (this page)                     | Terraform state, in      | Your cloud resources          |
-| [Eject to Terraform](./terraform-export.md)            | HCL, out                 | Your cloud resources          |
-| [Config as code](./config-as-code.md)                  | JSON, both ways          | Your Infrawrench organization |
-| [Terraform provider](./terraform-provider.md)          | Terraform to Infrawrench | Your Infrawrench organization |
-| [Terraform on git.infrawrench.com](./git-terraform.md) | Runs Terraform for you   | Your cloud resources          |
+| Feature                                                                          | Direction                | Unit                          |
+| -------------------------------------------------------------------------------- | ------------------------ | ----------------------------- |
+| **IaC reconciliation** (this page)                                               | Terraform state, in      | Your cloud resources          |
+| [Eject to Terraform](./terraform-export.md)                                      | HCL, out                 | Your cloud resources          |
+| [Config as code](./config-as-code.md)                                            | JSON, both ways          | Your Infrawrench organization |
+| [Terraform provider](./terraform-provider.md)                                    | Terraform to Infrawrench | Your Infrawrench organization |
+| [Terraform on ombud.io](https://docs.ombud.io/security-and-automation/terraform) | Runs Terraform for you   | Your cloud resources          |
 
 This is the only one that reads your state. Eject to Terraform writes HCL describing your cloud resources. Config as code moves your whole Infrawrench organization as one JSON document. The Terraform provider lets Terraform manage Infrawrench's own settings.
 

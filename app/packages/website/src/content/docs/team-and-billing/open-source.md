@@ -4,7 +4,7 @@ description: Teams behind a large open source project get the paid plan free. Wh
 sidebar_order: 4
 ---
 
-An organization that maintains a large open source project gets the [paid plan](./billing-and-plans.md) at no cost: every seat, every paid feature, [CI](./billing-and-plans.md#ci) and [AI usage](./billing-and-plans.md#ai-usage) unmetered, and an organization namespace on [git.infrawrench.com](../features/git.md). You verify once, through the GitHub organization that owns the project, and the plan lasts as long as the project qualifies.
+An organization that maintains a large open source project gets the [paid plan](./billing-and-plans.md) at no cost: every seat, every paid feature, [CI](./billing-and-plans.md#ci) and [AI usage](./billing-and-plans.md#ai-usage) unmetered, and an organization namespace on [ombud.io](../features/git.md). You verify once, through the GitHub organization that owns the project, and the plan lasts as long as the project qualifies.
 
 ## Who qualifies
 
@@ -48,8 +48,8 @@ Everything on the paid plan, with nothing billed:
 
 - Unlimited seats and connected accounts, the audit log, API keys, custom graphs and every other paid feature.
 - [Infrawrench CI](../features/ci.md) with no compute or storage charges.
-- [AI chat](../features/ai-chat.md), workflows' `infra.ai()` and [review agents](../features/git-branches.md#review-agents) without the free plan's $5 monthly allowance. An admin can still set a monthly AI cap under **Settings > AI Chat**.
-- On git.infrawrench.com: your organization's namespace, unlimited private repositories and their storage. The organization's page there shows an **Open source** badge.
+- [AI chat](../features/ai-chat.md), workflows' `infra.ai()` and [review agents](https://docs.ombud.io/collaboration/branches#review-agents) without the free plan's $5 monthly allowance. An admin can still set a monthly AI cap under **Settings > AI Chat**.
+- On ombud.io: your organization's namespace, unlimited private repositories and their storage. The organization's page there shows an **Open source** badge.
 
 ### If you're already paying
 

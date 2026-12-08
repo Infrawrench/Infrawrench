@@ -11,7 +11,7 @@ import {
 } from "../t3-data";
 
 const LOCALHOST =
-  "git.infrawrench.com cannot reach an environment on localhost. Link T3 Connect in T3 Code and use the public https address it gives.";
+  "ombud.io cannot reach an environment on localhost. Link T3 Connect in T3 Code and use the public https address it gives.";
 
 /** The origin of what was typed, refused the way the API refuses it. */
 const originOf = (typed: string): string => {

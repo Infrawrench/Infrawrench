@@ -20,7 +20,7 @@ import { SettingsSection } from "../../components/SideNav";
 import { EmptyState, InlineError, QueryView, errorMessage } from "../../components/states";
 import { useRepoRef, useRepository } from "../../layout/RepoLayout";
 
-export const SECRET_FILES_DOCS = "https://infrawrench.com/docs/features/git-secret-files";
+export const SECRET_FILES_DOCS = "https://docs.ombud.io/security-and-automation/secret-files";
 
 function AddReader({ existing }: { existing: ReadonlyArray<string> }) {
   const repo = useRepoRef();

@@ -35,7 +35,7 @@ You can hold a paid seat two ways, and mix them: rent seats monthly at $20 each,
 
 ### AI usage
 
-Free organizations (no payment method on file) can use [AI chat](../features/ai-chat.md) up to **$5 of usage per month**. After that, the assistant stops taking new requests until next month or until you upgrade. The same allowance covers `infra.ai()` in [workflows](../features/workflows.md) and [review agents](../features/git-branches.md#review-agents) on git.infrawrench.com: it's one AI budget for the whole org, not one per feature.
+Free organizations (no payment method on file) can use [AI chat](../features/ai-chat.md) up to **$5 of usage per month**. After that, the assistant stops taking new requests until next month or until you upgrade. The same allowance covers `infra.ai()` in [workflows](../features/workflows.md) and [review agents](https://docs.ombud.io/collaboration/branches#review-agents) on ombud.io: it's one AI budget for the whole org, not one per feature.
 
 Paid organizations are billed for AI usage with no built-in limit. There's no self-serve cap, so ask us if you want one set.
 
@@ -47,9 +47,9 @@ Paid organizations are billed for AI usage with no built-in limit. There's no se
 
 You're on the paid plan as soon as the payment is confirmed.
 
-The Billing page shows your current plan (with a status badge and, on a paid plan, your seats), the upgrade button, a **Manage subscription** button that opens the Stripe portal, the **Prepaid capacity** card and the [**Open source**](./open-source.md) card. On the free plan it also lists what Pro includes, Infrawrench CI and an organization's name on git.infrawrench.com among them.
+The Billing page shows your current plan (with a status badge and, on a paid plan, your seats), the upgrade button, a **Manage subscription** button that opens the Stripe portal, the **Prepaid capacity** card and the [**Open source**](./open-source.md) card. On the free plan it also lists what Pro includes, Infrawrench CI and an organization's name on ombud.io among them.
 
-You also get the choice right after creating an organization, where Free and Pro are shown side by side, including what each gets on git.infrawrench.com and that Infrawrench CI is part of Pro. **Continue with Free** costs nothing and you can upgrade later from Settings. **Upgrade to Pro** takes you straight to checkout.
+You also get the choice right after creating an organization, where Free and Pro are shown side by side, including what each gets on ombud.io and that Infrawrench CI is part of Pro. **Continue with Free** costs nothing and you can upgrade later from Settings. **Upgrade to Pro** takes you straight to checkout.
 
 ![Onboarding plan-choice step showing the Free and Pro cards side by side after creating an organization](https://agent-assets.infrawrench.com/docs-screenshots/team-and-billing/billing-and-plans/onboarding-plan-choice.png)
 
@@ -108,7 +108,7 @@ If your subscription includes a trial period (for example a promotional offer), 
 
 ## CI
 
-[CI](../features/ci.md) is part of paid plans. On the free plan nothing runs: the **CI** tab in the app, and a repository's **CI** tab on git.infrawrench.com, say **Infrawrench CI is part of Pro** and offer **Upgrade to Pro**. On a paid plan it is billed by what your pipelines use, on the same invoice as your seats:
+[CI](../features/ci.md) is part of paid plans. On the free plan nothing runs: the **CI** tab in the app, and a repository's **CI** tab on ombud.io, say **Infrawrench CI is part of Pro** and offer **Upgrade to Pro**. On a paid plan it is billed by what your pipelines use, on the same invoice as your seats:
 
 | Unit      | Price                                              | What counts                                                                                                                                            |
 | --------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -122,7 +122,7 @@ The **CI** page shows this month's runs, compute and storage. Complimentary orga
 
 ## Git
 
-Repositories on [git.infrawrench.com](../features/git.md) follow your plan:
+Repositories on [ombud.io](../features/git.md) follow your plan:
 
 |                      | Free      | Paid                                                         |
 | -------------------- | --------- | ------------------------------------------------------------ |
@@ -131,14 +131,14 @@ Repositories on [git.infrawrench.com](../features/git.md) follow your plan:
 | Private repositories | 3         | Unlimited                                                    |
 | Private storage      | 1 GiB     | 10 GiB included, then metered by the GiB-hour, up to 100 GiB |
 
-An organization needs a paid plan to [claim its namespace](../features/git.md#claim-a-namespace), in the app or on git.infrawrench.com. A namespace it already has stays when the plan ends, with the free limits. Public repositories are free on every plan, and their storage counts toward nothing. On the free plan the limits are fixed: a fourth private repository is refused, and so are pushes to private repositories once they hold 1 GiB. On a paid plan the first 10 GiB of private storage is included, and storage above that is measured every hour and billed on the same invoice as your seats. Pushes to private repositories are refused at 100 GiB. Write to us if you need more.
+An organization needs a paid plan to [claim its namespace](../features/git.md#claim-a-namespace), in the app or on ombud.io. A namespace it already has stays when the plan ends, with the free limits. Public repositories are free on every plan, and their storage counts toward nothing. On the free plan the limits are fixed: a fourth private repository is refused, and so are pushes to private repositories once they hold 1 GiB. On a paid plan the first 10 GiB of private storage is included, and storage above that is measured every hour and billed on the same invoice as your seats. Pushes to private repositories are refused at 100 GiB. Write to us if you need more.
 
 Going over a limit never deletes or hides anything, including after you cancel: your repositories stay readable and clonable, and you can't add to the private ones until you're back under. **Settings > Git** shows where you stand. Complimentary organizations are never billed for Git storage.
 
-A personal namespace on git.infrawrench.com is separate from any organization's plan: it includes 5 private repositories and 1 GiB of private storage.
+A personal namespace on ombud.io is separate from any organization's plan: it includes 5 private repositories and 1 GiB of private storage.
 
-Someone who signs up on git.infrawrench.com without belonging to an organization can [set up a workspace](../features/git-getting-started.md#set-up-a-workspace) there: a new organization on the Pro plan with one seat, paid for on the same Stripe checkout as an upgrade in the app. It is billed and managed like any other organization from then on, on this page.
+Someone who signs up on ombud.io without belonging to an organization can [set up a workspace](https://docs.ombud.io/getting-started/get-started#set-up-a-workspace) there: a new organization on the Pro plan with one seat, paid for on the same Stripe checkout as an upgrade in the app. It is billed and managed like any other organization from then on, on this page.
 
-A personal [username](../features/git-getting-started.md#sign-in-and-choose-a-username) of 6 characters or fewer costs $50, paid once by card by the person who claims it. It is not part of any organization's plan and appears on no organization's invoice. Longer usernames are free, and so is every organization's name. If the name is taken before the payment goes through, the payment is refunded automatically.
+A personal [username](https://docs.ombud.io/getting-started/get-started#sign-in-and-choose-a-username) of 6 characters or fewer costs $50, paid once by card by the person who claims it. It is not part of any organization's plan and appears on no organization's invoice. Longer usernames are free, and so is every organization's name. If the name is taken before the payment goes through, the payment is refunded automatically.
 
-**Self-hosting:** storage is only billed when `INFRAWRENCH_STRIPE_GIT_STORAGE_METER_EVENT` and `STRIPE_GIT_STORAGE_PRICE_ID` are set. The limits apply either way. Short usernames are charged at the one-time Stripe price whose lookup key is `git_short_username` (or the one `STRIPE_GIT_SHORT_USERNAME_PRICE_ID` names); without such a price, or without the forge and the app sharing `GIT_JOB_TOKEN_KEY`, short usernames cannot be claimed. A platform admin can still [give someone a short username at no charge](../features/git-getting-started.md#usernames-given-by-an-operator).
+**Self-hosting:** storage is only billed when `INFRAWRENCH_STRIPE_GIT_STORAGE_METER_EVENT` and `STRIPE_GIT_STORAGE_PRICE_ID` are set. The limits apply either way. Short usernames are charged at the one-time Stripe price whose lookup key is `git_short_username` (or the one `STRIPE_GIT_SHORT_USERNAME_PRICE_ID` names); without such a price, or without the forge and the app sharing `GIT_JOB_TOKEN_KEY`, short usernames cannot be claimed. A platform admin can still [give someone a short username at no charge](https://docs.ombud.io/getting-started/get-started#usernames-given-by-an-operator).

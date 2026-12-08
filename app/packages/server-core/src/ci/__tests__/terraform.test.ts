@@ -78,7 +78,7 @@ describe("a Terraform run's CI run", () => {
       installationId: 0,
       gitRepositoryId: "repo-1",
       repoFullName: "Acme/infra",
-      ownerKey: "git.infrawrench.com-acme",
+      ownerKey: "ombud.io-acme",
       repoKey: "infra",
       event: "pull-request",
       branch: "pull/12",
@@ -92,8 +92,8 @@ describe("a Terraform run's CI run", () => {
     });
     const text = values.pipelineText!;
     expect(text).toContain("platform: linux");
-    expect(text).toContain("https://git.infrawrench.com/Acme/infra/terraform/prod/state");
-    expect(text).toContain("https://git.infrawrench.com/Acme/infra/terraform/prod/runs/run-1/plan");
+    expect(text).toContain("https://ombud.io/Acme/infra/terraform/prod/state");
+    expect(text).toContain("https://ombud.io/Acme/infra/terraform/prod/runs/run-1/plan");
     expect(text).toContain("AWS production");
     expect(text).toContain("TF_VAR_region: eu-central-1");
     // A plan never applies.
@@ -136,7 +136,7 @@ describe("a Terraform run's CI run", () => {
       event: "pull-request",
       ref: "refs/pull/12/head",
       trusted: true,
-      repo: "https://git.infrawrench.com/Acme/infra.git",
+      repo: "https://ombud.io/Acme/infra.git",
     });
     // Only a manual run names a file or inputs.
     expect(body).not.toHaveProperty("pipeline-file");
@@ -201,8 +201,8 @@ describe("a Terraform run's CI run", () => {
 
   it("gives a run its workspace's addresses and nothing else", () => {
     expect(terraformRunUrls("acme", "infra", "prod", "run 1")).toEqual({
-      stateUrl: "https://git.infrawrench.com/acme/infra/terraform/prod/state",
-      planUrl: "https://git.infrawrench.com/acme/infra/terraform/prod/runs/run%201/plan",
+      stateUrl: "https://ombud.io/acme/infra/terraform/prod/state",
+      planUrl: "https://ombud.io/acme/infra/terraform/prod/runs/run%201/plan",
     });
   });
 });

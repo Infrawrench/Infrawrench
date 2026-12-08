@@ -1,6 +1,6 @@
 # @infrawrench/git-worker
 
-The Cloudflare Worker behind git.infrawrench.com (`infrawrench-git`): the JSON API, sign-in, Git over HTTPS and SSH, one Durable Object per repository, the push event consumer, and the built UI as static assets. `git/README.md` is the design, `NOTES.md` and `NOTES-ci.md` the decisions per area, and this file is what the Worker is configured with.
+The Cloudflare Worker behind ombud.io (Ombud by Infrawrench, Worker `infrawrench-git`): the JSON API, sign-in, Git over HTTPS and SSH, one Durable Object per repository, the push event consumer, and the built UI as static assets. `git/README.md` is the design, `NOTES.md` and `NOTES-ci.md` the decisions per area, and this file is what the Worker is configured with.
 
 ```sh
 node git/dev.mjs                                        # the whole forge locally (git/README.md, "Local development")
@@ -11,13 +11,13 @@ pnpm --filter @infrawrench/git-worker bundle            # what a deploy would up
 pnpm --filter @infrawrench/git-worker check:startup     # what an isolate does before its first request
 ```
 
-Deploys are `.github/workflows/git-deploy.yml`, on pushes to `main` that touch the forge or what it bundles. Infrawrench CI runs the tests (`.infrawrench/ci/git.yml`). Provisioning is `infra/README.md` ("git.infrawrench.com") and `infra/git/setup.mjs`.
+Deploys are `.github/workflows/git-deploy.yml`, on pushes to `main` that touch the forge or what it bundles. Infrawrench CI runs the tests (`.infrawrench/ci/git.yml`). Provisioning is `infra/README.md` ("ombud.io") and `infra/git/setup.mjs`.
 
 ## Bindings (`wrangler.jsonc`)
 
 | Binding           | What                                                                                                                                                                                                                                                                  | Made by                                                           |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `HYPERDRIVE`      | `infrawrench-git-db`, the forge's Hyperdrive in front of the app's Postgres (the forge's tables are in it), with query caching off so every read sees the writes before it.                                                                                           | By hand, once (`infra/README.md`, "git.infrawrench.com").         |
+| `HYPERDRIVE`      | `infrawrench-git-db`, the forge's Hyperdrive in front of the app's Postgres (the forge's tables are in it), with query caching off so every read sees the writes before it.                                                                                           | By hand, once (`infra/README.md`, "ombud.io").                    |
 | `OBJECTS`         | R2 bucket `infrawrench-git`: packs and their indexes, Terraform state versions.                                                                                                                                                                                       | `setup.mjs bucket`                                                |
 | `REPO`            | Durable Object namespace, class `RepoDO`, one object per repository.                                                                                                                                                                                                  | The deploy (migration `v1`).                                      |
 | `TERRAFORM_STATE` | Durable Object namespace, class `TerraformStateDO`, one object per Terraform workspace.                                                                                                                                                                               | The deploy (migration `v2`).                                      |
@@ -42,12 +42,12 @@ Two settings there are about what the site exposes, and a test holds both: `prev
 
 | Variable              | Value in production           | What it is                                                                                                                                                         | Without it                                             |
 | --------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
-| `SITE_ORIGIN`         | `https://git.infrawrench.com` | This site's origin: the WorkOS redirect URI, HTTPS clone URLs, the origin a write must come from.                                                                  | Falls back to the same value.                          |
-| `SSH_HOST`            | `ssh.git.infrawrench.com`     | The host in SSH clone URLs, and the name `setup.mjs spectrum` creates the port 22 application under. `host:port` (local development) makes the URLs `ssh://` ones. | The site's host.                                       |
+| `SITE_ORIGIN`         | `https://ombud.io`            | This site's origin: the WorkOS redirect URI, HTTPS clone URLs, the origin a write must come from.                                                                  | Falls back to the same value.                          |
+| `SSH_HOST`            | `ssh.ombud.io`                | The host in SSH clone URLs, and the name `setup.mjs spectrum` creates the port 22 application under. `host:port` (local development) makes the URLs `ssh://` ones. | The site's host.                                       |
 | `SSH_ENABLED`         | `true`                        | `"false"` turns Git over SSH off: repositories have no SSH clone URL, the SSH key and deploy key pages say SSH is off, and an inbound connection is closed unread. | On.                                                    |
 | `APP_ORIGIN`          | `https://app.infrawrench.com` | The Infrawrench app, for links back.                                                                                                                               | Falls back to the same value.                          |
 | `WORKOS_API_HOSTNAME` | `auth-api.infrawrench.com`    | WorkOS's API host (the app's custom Authentication API domain). With a port it is reached over plain HTTP, which is how local development points at the emulator.  | `api.workos.com`, which a custom domain stops serving. |
-| `GIT_BASE_URL`        | unset                         | Read by server-core's CI: where runners clone a repository here from, and what a run's commit links open. Set it only for a forge on another host.                 | `https://git.infrawrench.com`.                         |
+| `GIT_BASE_URL`        | unset                         | Read by server-core's CI: where runners clone a repository here from, and what a run's commit links open. Set it only for a forge on another host.                 | `https://ombud.io`.                                    |
 
 The build's `define` (`scripts/build.mjs`) is not configuration but part of the build: `globalThis.__INFRAWRENCH_EDGE_PLUGINS__` says the bundle has no plugin code, which is what lets server-core drop the code that would need it (below).
 
@@ -71,7 +71,7 @@ Six are required: `wrangler deploy` refuses without them (`secrets.required`), a
 | `AI_GATEWAY_ID` | Optional. That gateway's name. | `app_env`, uploaded by each deploy when set. | As without `CLOUDFLARE_ACCOUNT_ID`: all three or none. |
 | `AI_GATEWAY_TOKEN` | Optional. A Cloudflare API token with the AI Gateway Run permission. The Worker holds no Anthropic key. | `app_env`, uploaded by each deploy when set. | As without `CLOUDFLARE_ACCOUNT_ID`. |
 | `INFRAWRENCH_PLATFORM_ADMIN_EMAILS` | Optional. The app's platform admins, comma separated: they may give an organisation a reserved name from Settings > Organisations, as in the app, and reserve usernames and give them to people at no charge from Settings > Usernames. | `app_env`, uploaded by each deploy when set. | Nobody may take a reserved name on the forge, and nobody sees Settings > Usernames. |
-| `GITHUB_SYNC_APP_ID` | Optional. The forge's own GitHub App's numeric id (`infra/README.md` "git.infrawrench.com", GitHub sync). | `wrangler secret put`, once. | GitHub sync is off: Settings > GitHub says it is not set up. All six or none. |
+| `GITHUB_SYNC_APP_ID` | Optional. The forge's own GitHub App's numeric id (`infra/README.md` "ombud.io", GitHub sync). | `wrangler secret put`, once. | GitHub sync is off: Settings > GitHub says it is not set up. All six or none. |
 | `GITHUB_SYNC_APP_SLUG` | Optional. The app's URL name, for its install page. | `wrangler secret put`, once. | As without `GITHUB_SYNC_APP_ID`. |
 | `GITHUB_SYNC_CLIENT_ID` | Optional. The app's client id: its OAuth client, and the `iss` of its JWT. | `wrangler secret put`, once. | As without `GITHUB_SYNC_APP_ID`. |
 | `GITHUB_SYNC_CLIENT_SECRET` | Optional. The app's client secret, for the code and refresh-token exchanges. | `wrangler secret put`, once. | As without `GITHUB_SYNC_APP_ID`. Changing it leaves connected accounts working until their tokens next renew, then they connect again. |

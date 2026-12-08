@@ -15,7 +15,7 @@
 #   - network failure: a warning in the job summary and nothing else.
 #
 # Where it writes is the repository variable PLUGINGEN_TARGET: `github` (the default,
-# as above) or `forge`, for when git.infrawrench.com holds the repository and this one
+# as above) or `forge`, for when ombud.io holds the repository and this one
 # is its push mirror. On the forge a branch needs no pull request: its first push opens
 # its page, so the watcher pushes `plugingen/<plugin>` there, gives the page its title
 # and description, and deletes the branch where it would have closed a pull request.
@@ -113,7 +113,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
-          PLUGINGEN_FORGE_URL: ${{ vars.PLUGINGEN_FORGE_URL || 'https://git.infrawrench.com' }}
+          PLUGINGEN_FORGE_URL: ${{ vars.PLUGINGEN_FORGE_URL || 'https://ombud.io' }}
           PLUGINGEN_FORGE_REPOSITORY: ${{ vars.PLUGINGEN_FORGE_REPOSITORY || 'Infrawrench/Infrawrench' }}
           PLUGINGEN_FORGE_TOKEN: ${{ vars.PLUGINGEN_TARGET == 'forge' && secrets.PLUGINGEN_FORGE_TOKEN || '' }}
         run: node plugingen/bin/plugingen.mjs watch --apply

@@ -220,9 +220,7 @@ describe("git routes", () => {
     for (const path of ["/alice/private.git", "/alice/missing.git"]) {
       const response = await get(`${path}/info/refs?service=git-upload-pack`, dir);
       expect(response?.status).toBe(401);
-      expect(response?.headers.get("www-authenticate")).toContain(
-        'Basic realm="git.infrawrench.com"',
-      );
+      expect(response?.headers.get("www-authenticate")).toContain('Basic realm="ombud.io"');
     }
   });
 

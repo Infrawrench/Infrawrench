@@ -101,7 +101,7 @@ describe.skipIf(!configured)("traces, against a real Postgres", () => {
       installationId: 0,
       gitRepositoryId: id,
       repoFullName: `${organization.slug}/traces-${count}`,
-      ownerKey: `git.infrawrench.com-${organization.slug}`,
+      ownerKey: `ombud.io-${organization.slug}`,
       repoKey: `traces-${count}`,
       event: options.fromFork ? "pull_request" : "push",
       branch: options.fromFork ? "pull/1" : headRef,

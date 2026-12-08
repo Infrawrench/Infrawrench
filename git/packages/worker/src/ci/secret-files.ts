@@ -170,7 +170,7 @@ export async function ciSecretFiles(request: Request, deps: CiSecretFilesDeps): 
     } else if (file.missing.length > 0 || file.content === null) {
       answers.push({
         path,
-        refused: `git.infrawrench.com does not hold the contents of \`${path}\` at ${at}; push them with the secret file filter (\`infrawrench git secret\`)`,
+        refused: `ombud.io does not hold the contents of \`${path}\` at ${at}; push them with the secret file filter (\`infrawrench git secret\`)`,
       });
     } else if (file.content.length > MAX_CI_SECRET_FILE_BYTES) {
       answers.push({

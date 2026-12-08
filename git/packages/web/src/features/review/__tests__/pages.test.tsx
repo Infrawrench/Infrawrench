@@ -555,13 +555,13 @@ describe("start work", () => {
     // Another agent starts work itself: how to install the server, and nothing to submit.
     fireEvent.click(screen.getByRole("radio", { name: /Another agent/ }));
     for (const snippet of [
-      "claude mcp add --transport http infrawrench-git https://git.infrawrench.com/mcp",
-      "codex mcp add infrawrench-git --url https://git.infrawrench.com/mcp",
+      "claude mcp add --transport http infrawrench-git https://ombud.io/mcp",
+      "codex mcp add infrawrench-git --url https://ombud.io/mcp",
       "codex mcp login infrawrench-git",
     ]) {
       expect(screen.getByText(snippet)).toBeTruthy();
     }
-    expect(screen.getByText(/"url": "https:\/\/git\.infrawrench\.com\/mcp"/)).toBeTruthy();
+    expect(screen.getByText(/"url": "https:\/\/ombud\.io\/mcp"/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy the Cursor configuration" })).toBeTruthy();
     expect(screen.getByText("start_work")).toBeTruthy();
     expect(screen.queryByPlaceholderText("What should change")).toBeNull();

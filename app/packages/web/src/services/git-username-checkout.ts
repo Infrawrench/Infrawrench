@@ -108,7 +108,7 @@ export async function openGitUsernameCheckout(token: string): Promise<string> {
     metadata,
     payment_intent_data: {
       metadata,
-      description: `git.infrawrench.com username ${hold.slug}`,
+      description: `ombud.io username ${hold.slug}`,
       receipt_email: user.email,
     },
     expires_at: expiresAt,

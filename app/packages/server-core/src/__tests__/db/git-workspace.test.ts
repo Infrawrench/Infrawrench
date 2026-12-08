@@ -1,5 +1,5 @@
 /**
- * A person's own namespace on git.infrawrench.com connected to an
+ * A person's own namespace on ombud.io connected to an
  * organization, against a real Postgres: who may connect it, that its
  * repositories' runs are the organization's (plan, bill, CI tab) under the
  * person's own owner key, that nothing is sent as the organization's once
@@ -265,14 +265,14 @@ describe.skipIf(!configured)("a person's namespace connected to an organization"
       organizationId: acme,
       gitRepositoryId: repositoryId,
       repoFullName: `${username}/dotfiles`,
-      ownerKey: `git.infrawrench.com-${username}`,
+      ownerKey: `ombud.io-${username}`,
     });
     const [sent] = sentRuns();
     // The proxy keeps secrets and variables per owner: the person's
     // namespace, which no secret of the organization's is stored under.
     expect(sent?.body).toMatchObject({
-      repo: `https://git.infrawrench.com/${username}/dotfiles.git`,
-      owner: `git.infrawrench.com-${username}`,
+      repo: `https://ombud.io/${username}/dotfiles.git`,
+      owner: `ombud.io-${username}`,
       "repo-id": "dotfiles",
     });
     expect(sent?.body).not.toHaveProperty("lent");
@@ -340,14 +340,14 @@ describe.skipIf(!configured)("a person's namespace connected to an organization"
     // is not theirs: the job that names the connection fails with the reason.
     const lent = await deploy("deploy");
     expect(lent?.connections?.["Production cluster"]).toEqual({
-      refused: `connection \`Production cluster\` is lent to the organization's own repositories; a person's repository is lent it by name (git.infrawrench.com/${username}/dotfiles)`,
+      refused: `connection \`Production cluster\` is lent to the organization's own repositories; a person's repository is lent it by name (ombud.io/${username}/dotfiles)`,
     });
 
     // Named by an administrator of the organization, the scope no longer
     // refuses it (what stops this fake connection is that it has no cluster).
     await db
       .update(schema.ciConnectionAccess)
-      .set({ lendRepos: [`git.infrawrench.com/${username}/dotfiles`] })
+      .set({ lendRepos: [`ombud.io/${username}/dotfiles`] })
       .where(orm.eq(schema.ciConnectionAccess.accountId, accountId));
     const named = await deploy("deploy-named");
     expect(named?.connections?.["Production cluster"]?.refused).not.toMatch(

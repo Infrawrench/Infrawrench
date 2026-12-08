@@ -53,7 +53,7 @@ export function isGitSource(row: CiSourceRef): row is CiSourceRef & { gitReposit
   return sourceKind(row) === "git";
 }
 
-const DEFAULT_GIT_BASE_URL = "https://git.infrawrench.com";
+const DEFAULT_GIT_BASE_URL = "https://ombud.io";
 
 /** `GIT_BASE_URL` without a trailing slash; read per call, so a test sees its own. */
 export function gitBaseUrl(): string {
@@ -195,9 +195,7 @@ export function gitJobTokenConfigured(): boolean {
 /** Thrown when a job token is needed and the server cannot sign one. */
 export class GitJobTokenUnavailable extends Error {
   constructor() {
-    super(
-      "This server cannot read git.infrawrench.com repositories for CI: GIT_JOB_TOKEN_KEY is not set.",
-    );
+    super("This server cannot read ombud.io repositories for CI: GIT_JOB_TOKEN_KEY is not set.");
     this.name = "GitJobTokenUnavailable";
   }
 }

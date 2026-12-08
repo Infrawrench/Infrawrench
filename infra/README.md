@@ -205,7 +205,7 @@ it) and every request goes straight to the session gateway again. Unset
   path on the edge. The Worker logs `[edge] <method> <path> reached a
 gateway-only path`; add the route to `src/edge/gateway-routes.ts`.
 
-## git.infrawrench.com
+## ombud.io (Ombud by Infrawrench)
 
 The forge (`git/`) is one Worker, `infrawrench-git` (`git/packages/worker`),
 on the Infrawrench Production account: the UI as static assets, the API, Git
@@ -227,13 +227,13 @@ node infra/git/setup.mjs --dry-run
 It needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the
 environment. The token: Workers Scripts, Workers R2 Storage and Queues (edit)
 and Hyperdrive (read) on the account; Zone (read) and Zone Settings (edit) on
-`infrawrench.com`, which is what Spectrum's API asks for.
+`ombud.io`, which is what Spectrum's API asks for.
 
 ### Provisioning (once)
 
 1. **WorkOS** (dashboard, production environment, **Redirects**): add the
-   redirect URI `https://git.infrawrench.com/auth/callback` and the sign-out
-   redirect `https://git.infrawrench.com/`. The forge uses the app's client,
+   redirect URI `https://ombud.io/auth/callback` and the sign-out
+   redirect `https://ombud.io/`. The forge uses the app's client,
    so there is no new key; without the redirect URI WorkOS refuses the
    sign-in before it shows a page.
 2. **The app's side of CI**: `GIT_JOB_TOKEN_KEY` in `app_env`
@@ -282,9 +282,10 @@ put` and deleted from disk. Both are made only when absent and never
    Lambda gateway's repository variables to read the edge-env secret, as
    `deploy-edge` does, and the `CLOUDFLARE_API_TOKEN` secret must cover this
    Worker (the workflow's header lists the permissions). The deploy attaches
-   the custom domain `git.infrawrench.com`, creates the Durable Object class
+   the custom domains `ombud.io` and `www.ombud.io` (which redirects to
+   `ombud.io`), creates the Durable Object class
    and attaches the queue consumer.
-5. **Check HTTPS** before opening SSH: sign in at `https://git.infrawrench.com`,
+5. **Check HTTPS** before opening SSH: sign in at `https://ombud.io`,
    create a repository, push to it with a personal access token.
 6. **Spectrum**, which needs the deployed Worker's tag:
 
@@ -301,7 +302,7 @@ put` and deleted from disk. Both are made only when absent and never
    zone's plan. `infrawrench.com` is an Enterprise zone with it, and the
    application (`eaa192f792a146c9b4108640ecc2d0e0`) was made on 2026-11-30.
 
-   The name is `ssh.git.infrawrench.com`, not the site's: Cloudflare refuses
+   The name is `ssh.ombud.io`, not the site's: Cloudflare refuses
    a Spectrum application on a name that already has a proxied record, and
    the site's name is the Worker's custom domain. Clone URLs follow
    `SSH_HOST`, so the two cannot disagree.
@@ -327,10 +328,10 @@ GitHub App of the forge's own; the app's CI GitHub App sends its webhooks to
 app.infrawrench.com and is not used. Make it under the GitHub organization
 that should own it (Settings > Developer settings > GitHub Apps > New):
 
-- **Callback URL** `https://git.infrawrench.com/auth/github/callback`, with
+- **Callback URL** `https://ombud.io/auth/github/callback`, with
   **Expire user authorization tokens** on and **Request user authorization
   (OAuth) during installation** off (people connect from Settings > GitHub).
-- **Webhook URL** `https://git.infrawrench.com/-/github/webhook`, with a
+- **Webhook URL** `https://ombud.io/-/github/webhook`, with a
   secret of 32 random bytes.
 - **Repository permissions**: Contents, Issues, Pull requests and Commit
   statuses read and write; Workflows write (a push that changes

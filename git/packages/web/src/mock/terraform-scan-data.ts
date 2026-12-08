@@ -285,7 +285,7 @@ function acmeRoots(repo: RepositoryRecord): TerraformRoot[] {
       settings: [
         {
           name: "address",
-          value: `https://git.infrawrench.com/acme/infra/terraform/${name}/state`,
+          value: `https://ombud.io/acme/infra/terraform/${name}/state`,
         },
       ],
     },

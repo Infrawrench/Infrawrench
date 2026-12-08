@@ -30,7 +30,7 @@ export const T3_HTTP_LIMITS = {
   maxBytes: 1024 * 1024,
 } as const;
 
-const USER_AGENT = "infrawrench-git (+https://git.infrawrench.com)";
+const USER_AGENT = "ombud (+https://ombud.io)";
 
 /** Why an environment could not be reached or would not answer. The message is safe to show and to store. */
 export class T3Error extends Error {
@@ -55,7 +55,7 @@ export class T3Error extends Error {
 }
 
 export const LOCALHOST_REFUSAL =
-  "git.infrawrench.com cannot reach an environment on localhost. Link T3 Connect in T3 Code and use the public https address it gives.";
+  "ombud.io cannot reach an environment on localhost. Link T3 Connect in T3 Code and use the public https address it gives.";
 
 const isLoopbackName = (host: string): boolean =>
   host === "localhost" ||
@@ -85,7 +85,7 @@ export const publicHttpsUrl = (value: string, siteHosts: readonly string[], base
   if (blockedHost(host) || siteHosts.some((site) => site.toLowerCase() === host)) {
     throw new T3Error(
       "address_refused",
-      "That address is not on the public internet, so git.infrawrench.com cannot reach it",
+      "That address is not on the public internet, so ombud.io cannot reach it",
     );
   }
   url.hash = "";

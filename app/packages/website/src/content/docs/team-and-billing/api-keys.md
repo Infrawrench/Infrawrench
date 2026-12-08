@@ -68,7 +68,7 @@ curl -X POST https://app.infrawrench.com/api/api-keys/revoke \
 
 The answer is `{"revoked": true}` when that request revoked it, and `{"revoked": false}` when it was already revoked or is not an Infrawrench key. Either way it no longer works. The key's organization sees **Revoked API key** in its [audit log](./audit-log.md), attributed to the key rather than to a person.
 
-Holding the key is the only permission this needs, because whoever has it can already use it. A key on git.infrawrench.com's `/oauth/revoke` is revoked the same way (see [Access tokens](../features/git-getting-started.md#revoke-a-token-you-found)).
+Holding the key is the only permission this needs, because whoever has it can already use it. A key on ombud.io's `/oauth/revoke` is revoked the same way (see [Access tokens](https://docs.ombud.io/getting-started/get-started#revoke-a-token-you-found)).
 
 ## Rotate a key
 

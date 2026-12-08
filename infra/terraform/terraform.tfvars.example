@@ -197,7 +197,7 @@ app_env = {
   # Optional: transactional email via Mailgun — the weekly digest's email
   # recipients, scheduled report deliveries, sending a managed account's
   # invoice to the customer with its CSV attached, and the code that verifies
-  # a commit email on git.infrawrench.com (the poller sends it; without these
+  # a commit email on ombud.io (the poller sends it; without these
   # keys a commit email still counts but cannot be verified). The first three are required
   # together — with any missing, email delivery is a logged no-op: the digest
   # still reaches Slack and Teams, and sending an invoice still records who
@@ -256,7 +256,7 @@ app_env = {
   # ARTIFACT_SIGNING_KEY Worker secret (`openssl rand -base64 32`). Without it
   # runs list their downloads but cannot hand out a link to one.
   CI_ARTIFACT_SIGNING_KEY = "<the proxy's ARTIFACT_SIGNING_KEY>"
-  # Optional: CI for repositories on git.infrawrench.com (the forge in git/).
+  # Optional: CI for repositories on ombud.io (the forge in git/).
   # GIT_JOB_TOKEN_KEY signs the short-lived job tokens runners clone those
   # repositories with (read-only; the app reads a branch's head, an
   # `env-file:` and a cloud job's source archive with one too), the write
@@ -274,8 +274,8 @@ app_env = {
   GIT_JOB_TOKEN_KEY = "<openssl rand -base64 48>"
   # Optional: where the forge is served, which runners clone from and a run's
   # commit and pull request links open. Without it,
-  # https://git.infrawrench.com.
-  GIT_BASE_URL = "https://git.infrawrench.com"
+  # https://ombud.io.
+  GIT_BASE_URL = "https://ombud.io"
   # Optional: billing CI. Each meter reports its unit (decimals allowed) and
   # its price carries the unit price; an unset pair goes unbilled. Checkout
   # attaches the prices to new subscriptions, and ticking Run CI for a GitHub
@@ -286,7 +286,7 @@ app_env = {
   STRIPE_CI_VCPU_PRICE_ID                   = "price_..."
   STRIPE_CI_MEMORY_PRICE_ID                 = "price_..."
   STRIPE_CI_STORAGE_PRICE_ID                = "price_..."
-  # Optional: billing storage on git.infrawrench.com. The meter reports
+  # Optional: billing storage on ombud.io. The meter reports
   # GiB-hours of private repositories above the paid plan's included 10 GiB
   # (sampled hourly per organization) and the price carries the unit price.
   # Unset, the hours are still sampled for Settings > Git but nothing is
@@ -294,11 +294,11 @@ app_env = {
   # the price to new subscriptions; claiming a namespace in Settings > Git
   # adds it to a subscription that lacks it, and the poller's git-storage
   # pass adds it wherever it is still missing (a namespace claimed on
-  # git.infrawrench.com itself).
+  # ombud.io itself).
   INFRAWRENCH_STRIPE_GIT_STORAGE_METER_EVENT = "git_storage_gib_hours"
   STRIPE_GIT_STORAGE_PRICE_ID                = "price_..."
   # Optional, and normally left empty: the one-time price of a short username
-  # on git.infrawrench.com (6 characters or fewer, $50, a person's own
+  # on ombud.io (6 characters or fewer, $50, a person's own
   # purchase). Without it the app finds the active one-time price whose
   # lookup_key is `git_short_username` on the Stripe account, which is how
   # production runs; set it only to name another price. It needs
@@ -348,7 +348,7 @@ app_env = {
   # token with the AI Gateway Run permission). ANTHROPIC_API_KEY is not read;
   # remove it from app_env.
   #
-  # git.infrawrench.com's review agents use the same three (git-deploy passes
+  # ombud.io's review agents use the same three (git-deploy passes
   # them to the forge's Worker). Without them review agents do not run there.
   # Optional
   # AI_GATEWAY_ID        = "infrawrench"

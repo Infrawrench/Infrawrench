@@ -24,16 +24,36 @@ import { renderHomeMarkdown } from "./lib/markdown/home";
 import { renderDocMarkdown } from "./lib/markdown/docs";
 import { renderBlogIndexMarkdown, renderBlogPostMarkdown } from "./lib/markdown/blog";
 import { getBlogPost, getBlogPosts } from "./lib/blog";
+import {
+  isOmbudDocsHost,
+  LEGACY_OMBUD_DOC_SLUGS,
+  OMBUD_DOCS_HOST,
+  OMBUD_DOCS_ORIGIN,
+} from "./lib/ombud-docs-nav";
 import { PAGE_CACHE_SECONDS, withPageCache } from "./lib/page-cache";
 
 /** Paths that never negotiate: machine endpoints and their own formats. */
-const EXCLUDED_PREFIXES = ["/api/", "/_astro/", "/_image"];
-const EXCLUDED_EXACT = new Set(["/robots.txt", "/sitemap.xml", "/llms.txt", "/blog/rss.xml"]);
+const EXCLUDED_PREFIXES = ["/api/", "/_astro/", "/_image", "/skills/"];
+const EXCLUDED_EXACT = new Set([
+  "/robots.txt",
+  "/sitemap.xml",
+  "/llms.txt",
+  "/blog/rss.xml",
+  "/ombud.svg",
+  "/ombud.png",
+  "/icon.svg",
+  "/icon.png",
+]);
+
+function isLocalHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+}
 
 /** The markdown URL for a path, for the `Link: rel="alternate"` header. */
 function alternateFor(pathname: string): string | null {
   if (pathname === "/") return "/index.md";
   if (pathname.startsWith("/docs/")) return `${pathname}.md`;
+  if (pathname.startsWith("/ombud/docs/")) return `${pathname}.md`;
   if (pathname === "/blog" || pathname.startsWith("/blog/")) return `${pathname}.md`;
   return null;
 }
@@ -49,6 +69,11 @@ async function renderMarkdown(pathname: string, site: URL | undefined): Promise<
     const entry = await getEntry("docs", slug);
     return entry ? renderDocMarkdown(entry) : null;
   }
+  if (pathname.startsWith("/ombud/docs/")) {
+    const slug = pathname.slice("/ombud/docs/".length);
+    const entry = await getEntry("ombudDocs", slug);
+    return entry ? renderDocMarkdown(entry) : null;
+  }
   if (pathname === "/blog") {
     return renderBlogIndexMarkdown(await getBlogPosts(), site?.origin ?? "https://infrawrench.com");
   }
@@ -61,7 +86,113 @@ async function renderMarkdown(pathname: string, site: URL | undefined): Promise<
 }
 
 export const onRequest: MiddlewareHandler = async (context, next) => {
+  const locals = context.locals as unknown as Record<string, unknown>;
+  if (locals["__ombudRewrite"]) {
+    return next();
+  }
+
   const pathname = context.url.pathname.replace(/\/+$/, "") || "/";
+  const hostname = context.url.hostname.toLowerCase();
+
+  // We do not serve www.docs.ombud.io; redirect to docs.ombud.io.
+  if (hostname === `www.${OMBUD_DOCS_HOST}`) {
+    return context.redirect(
+      `${OMBUD_DOCS_ORIGIN}${context.url.pathname}${context.url.search}`,
+      301,
+    );
+  }
+
+  // Dedicated Ombud documentation domain (`docs.ombud.io`).
+  if (isOmbudDocsHost(context.url)) {
+    if (pathname === "/ombud/docs" || pathname.startsWith("/ombud/docs/")) {
+      const stripped = pathname.slice("/ombud/docs".length) || "/";
+      return context.redirect(`${stripped}${context.url.search}`, 301);
+    }
+    if (pathname.startsWith("/docs/features/git-")) {
+      const isMd = pathname.endsWith(".md");
+      const slug = pathname.slice("/docs/".length, isMd ? -3 : undefined);
+      const target = LEGACY_OMBUD_DOC_SLUGS[slug];
+      if (target) {
+        return context.redirect(`/${target}${isMd ? ".md" : ""}`, 301);
+      }
+    }
+    if (EXCLUDED_EXACT.has(pathname) || EXCLUDED_PREFIXES.some((p) => pathname.startsWith(p))) {
+      return next();
+    }
+    if (pathname === "/") {
+      locals["__ombudRewrite"] = true;
+      return context.rewrite("/ombud/docs");
+    }
+    if (pathname.endsWith(".md")) {
+      const slug = pathname.slice(1, -3);
+      const entry = await getEntry("ombudDocs", slug);
+      if (entry) {
+        return new Response(renderDocMarkdown(entry), {
+          status: 200,
+          headers: markdownHeaders({
+            "Cache-Control": `public, max-age=60, s-maxage=${PAGE_CACHE_SECONDS}`,
+          }),
+        });
+      }
+      locals["__ombudRewrite"] = true;
+      return context.rewrite(`/ombud/docs${pathname}`);
+    }
+    const slug = pathname.slice(1);
+    const wantsMarkdown = prefersMarkdown(context.request.headers.get("accept"));
+    const cfContext = context.locals.cfContext;
+    return withPageCache(context.url, wantsMarkdown, cfContext, async () => {
+      if (wantsMarkdown) {
+        const entry = await getEntry("ombudDocs", slug);
+        if (entry) {
+          return new Response(renderDocMarkdown(entry), {
+            status: 200,
+            headers: markdownHeaders({
+              "Cache-Control": `public, max-age=60, s-maxage=${PAGE_CACHE_SECONDS}`,
+              Link: `<${OMBUD_DOCS_ORIGIN}/${slug}.md>; rel="alternate"; type="text/markdown"`,
+            }),
+          });
+        }
+      }
+      locals["__ombudRewrite"] = true;
+      const response = await context.rewrite(`/ombud/docs/${slug}`);
+      if (response.status === 200) {
+        response.headers.append("Vary", "Accept");
+        response.headers.append(
+          "Link",
+          `<${OMBUD_DOCS_ORIGIN}/${slug}.md>; rel="alternate"; type="text/markdown"`,
+        );
+        if (!response.headers.has("Cache-Control")) {
+          response.headers.set(
+            "Cache-Control",
+            `public, max-age=60, s-maxage=${PAGE_CACHE_SECONDS}`,
+          );
+        }
+      }
+      return response;
+    });
+  }
+
+  // Redirect old `/docs/features/git-*` URLs (HTML and `.md`) to the separate Ombud docs.
+  if (pathname.startsWith("/docs/features/git-")) {
+    const isMd = pathname.endsWith(".md");
+    const slug = pathname.slice("/docs/".length, isMd ? -3 : undefined);
+    const target = LEGACY_OMBUD_DOC_SLUGS[slug];
+    if (target) {
+      const dest = isLocalHost(hostname)
+        ? `/ombud/docs/${target}${isMd ? ".md" : ""}`
+        : `${OMBUD_DOCS_ORIGIN}/${target}${isMd ? ".md" : ""}`;
+      return context.redirect(dest, 301);
+    }
+  }
+
+  // In production on infrawrench.com, redirect `/ombud/docs` to the dedicated `docs.ombud.io` host.
+  if (
+    !isLocalHost(hostname) &&
+    (pathname === "/ombud/docs" || pathname.startsWith("/ombud/docs/"))
+  ) {
+    const rest = pathname.slice("/ombud/docs".length) || "/";
+    return context.redirect(`${OMBUD_DOCS_ORIGIN}${rest}${context.url.search}`, 301);
+  }
 
   const excluded =
     EXCLUDED_EXACT.has(pathname) ||

@@ -86,4 +86,4 @@ export const presentsCredentials = (header: string | null | undefined): boolean 
   header !== null && header !== undefined && header.trim() !== "";
 
 /** The challenge a 401 carries so `git` asks for credentials. */
-export const BASIC_CHALLENGE = 'Basic realm="git.infrawrench.com", charset="UTF-8"';
+export const BASIC_CHALLENGE = 'Basic realm="ombud.io", charset="UTF-8"';

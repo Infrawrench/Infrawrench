@@ -1,9 +1,9 @@
 ---
-title: Terraform on git.infrawrench.com
-description: Keep Terraform state on git.infrawrench.com, plan every branch and apply on merge with your connected accounts, and see on each resource which repository manages it.
+title: Terraform on ombud.io
+description: Keep Terraform state on ombud.io, plan every branch and apply on merge with your connected accounts, and see on each resource which repository manages it.
 ---
 
-A repository on git.infrawrench.com that holds Terraform (or OpenTofu) gets an **Infrastructure** tab. It lists every Terraform configuration in the repository with an estimate of what it costs a month, before you set anything up. From there the forge can be your state backend, run your plans and applies on [Infrawrench CI](./ci.md) with the accounts you have already connected, and tell the app which repository and directory manage each of your resources.
+A repository on ombud.io that holds Terraform (or OpenTofu) gets an **Infrastructure** tab. It lists every Terraform configuration in the repository with an estimate of what it costs a month, before you set anything up. From there the forge can be your state backend, run your plans and applies on [Infrawrench CI](https://infrawrench.com/docs/features/ci) with the accounts you have already connected, and tell the app which repository and directory manage each of your resources.
 
 <insert [The Infrastructure tab of a repository with two workspaces, prod and staging: each row shows its root directory, the last run's status, the resource count and the monthly cost] here>
 
@@ -26,7 +26,7 @@ Everyone who can read the repository sees the list. A root that already has a wo
 
 The scan is cached by the commit's tree, so opening the tab again costs nothing until a push changes a file. A very large repository is read up to a limit (20,000 directories, 3,000 Terraform files, 8 MiB of text, 1 MiB per file); past it the tab says the list may be incomplete. A file that cannot be parsed is named, and the rest of its directory is still read.
 
-### Using git.infrawrench.com for state
+### Using ombud.io for state
 
 Expand a configuration to see what moving it here takes, filled in for that directory:
 
@@ -53,18 +53,18 @@ Each workspace has:
 
 <insert [The Add workspace dialog: the directory picker listing detected Terraform roots, the name field, and the connected accounts picker with two accounts ticked] here>
 
-Linking an account is what lends it: a workspace's runs get short-lived credentials for the accounts linked here, and only those. That includes the plan of every branch of the repository, which runs that branch's Terraform code, so link accounts with the people who can push to the repository in mind. Linking takes admin access to the repository and `accounts:read` in the organization, and every lend is in the [audit log](../team-and-billing/audit-log.md).
+Linking an account is what lends it: a workspace's runs get short-lived credentials for the accounts linked here, and only those. That includes the plan of every branch of the repository, which runs that branch's Terraform code, so link accounts with the people who can push to the repository in mind. Linking takes admin access to the repository and `accounts:read` in the organization, and every lend is in the [audit log](https://infrawrench.com/docs/team-and-billing/audit-log).
 
 ### Secret variable files
 
-A `*.tfvars` or `*.tfvars.json` directly in the workspace's directory that is a [secret file](./git-secret-files.md) is given to its runs in full, in place of its pointer, so Terraform reads it as it would on a reader's machine. It is given only on the branches the repository lends secret files to CI on (**Settings > Secret files > Lend secret files to CI**); on any other branch the run fails before it starts, naming the file and the setting. Its values are masked in the run's log, including where a plan prints a variable that is not `sensitive`.
+A `*.tfvars` or `*.tfvars.json` directly in the workspace's directory that is a [secret file](../security-and-automation/secret-files) is given to its runs in full, in place of its pointer, so Terraform reads it as it would on a reader's machine. It is given only on the branches the repository lends secret files to CI on (**Settings > Secret files > Lend secret files to CI**); on any other branch the run fails before it starts, naming the file and the setting. Its values are masked in the run's log, including where a plan prints a variable that is not `sensitive`.
 
 ## State
 
 Every workspace has an HTTP state backend at:
 
 ```
-https://git.infrawrench.com/<owner>/<repo>/terraform/<workspace>/state
+https://ombud.io/<owner>/<repo>/terraform/<workspace>/state
 ```
 
 Runs on the forge use it without any configuration: whatever backend the root declares is overridden for the run. An admin of the repository can use the same state from their own machine: copy the block the workspace's State tab shows and put a [personal access token](#access) with `repo:write` in `TF_HTTP_PASSWORD`:
@@ -72,9 +72,9 @@ Runs on the forge use it without any configuration: whatever backend the root de
 ```hcl
 terraform {
   backend "http" {
-    address        = "https://git.infrawrench.com/acme/infra/terraform/prod/state"
-    lock_address   = "https://git.infrawrench.com/acme/infra/terraform/prod/state/lock"
-    unlock_address = "https://git.infrawrench.com/acme/infra/terraform/prod/state/lock"
+    address        = "https://ombud.io/acme/infra/terraform/prod/state"
+    lock_address   = "https://ombud.io/acme/infra/terraform/prod/state/lock"
+    unlock_address = "https://ombud.io/acme/infra/terraform/prod/state/lock"
     lock_method    = "POST"
     unlock_method  = "DELETE"
     username       = "you"
@@ -96,7 +96,7 @@ A state holds every secret its workspace manages, and whoever writes it decides 
 | ----------------------------------------------------------------- | ------------------------------------------------------ |
 | Read or write access (a public repository gives everyone read)    | Nothing. Requests answer 403.                          |
 | Admin access, and a personal access token with `repo:write`       | Read, lock and write, through the backend.             |
-| Admin access, signed in on git.infrawrench.com                    | Download a version, restore one, and force unlock.     |
+| Admin access, signed in on ombud.io                               | Download a version, restore one, and force unlock.     |
 | Admin access through an organization API key that has `git:admin` | Everything the backend serves, deleting the state too. |
 
 The backend takes tokens only. A personal access token never deletes the state or forces a lock open.
@@ -139,7 +139,7 @@ A merge into the workspace's branch records an apply. The apply plans again at t
 
 You can also start a plan or an apply by hand from the workspace page. An apply started by someone who may approve it needs no second approval.
 
-Runs appear in the organization's CI tab and count toward CI usage like any other run. Their logs are the CI run's logs. On git.infrawrench.com a run's output takes write access to the repository, because Terraform prints the values of attributes that are not marked sensitive; anyone who can read the repository still sees the run, its jobs and the plan's summary.
+Runs appear in the organization's CI tab and count toward CI usage like any other run. Their logs are the CI run's logs. On ombud.io a run's output takes write access to the repository, because Terraform prints the values of attributes that are not marked sensitive; anyone who can read the repository still sees the run, its jobs and the plan's summary.
 
 ## What a workspace manages
 
@@ -151,7 +151,7 @@ In the app, a resource's **Ownership** tab says where it is managed:
 
 > Managed by acme/infra (network/prod)
 
-The link opens the workspace on git.infrawrench.com. A workspace of a private repository is named only to people who can read the organization's repositories there (`git:read` or more).
+The link opens the workspace on ombud.io. A workspace of a private repository is named only to people who can read the organization's repositories there (`git:read` or more).
 
 <insert [A resource page in the app, Ownership tab, with the line "Managed by acme/infra (network/prod)" above the owner picker] here>
 

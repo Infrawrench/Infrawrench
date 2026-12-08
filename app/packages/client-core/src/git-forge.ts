@@ -69,7 +69,7 @@ export interface GitForgeUsage {
 }
 
 export interface GitForgeOverview {
-  /** The forge's origin (`https://git.infrawrench.com`). */
+  /** The forge's origin (`https://ombud.io`). */
   forgeUrl: string;
   /** Null until someone with `git:admin` claims one. */
   namespace: GitForgeNamespace | null;
@@ -128,7 +128,7 @@ export const GIT_FORGE_UPGRADE =
  * where the claim form would be. A namespace claimed before the rule, or
  * while the organisation was paying, stays: only the first claim asks.
  */
-export const GIT_FORGE_NAMESPACE_PLAN_REQUIRED = `Organisations on git.infrawrench.com need a paid plan. To claim a name, ${GIT_FORGE_UPGRADE}`;
+export const GIT_FORGE_NAMESPACE_PLAN_REQUIRED = `Organisations on ombud.io need a paid plan. To claim a name, ${GIT_FORGE_UPGRADE}`;
 
 /** {@link GIT_FORGE_NAMESPACE_PLAN_REQUIRED} for an organisation on this plan, or null when it may claim. */
 export function gitNamespaceClaimRefusal(plan: Exclude<GitForgePlan, "personal">): string | null {

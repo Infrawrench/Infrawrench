@@ -180,7 +180,7 @@ describe.skipIf(!enabled)("git against the worker in workerd", () => {
       const response = await info(path, "git-upload-pack");
       expect(response.status).toBe(401);
       expect(response.headers.get("www-authenticate")).toBe(
-        'Basic realm="git.infrawrench.com", charset="UTF-8"',
+        'Basic realm="ombud.io", charset="UTF-8"',
       );
     }
     // A push to a public repository needs someone.
@@ -395,7 +395,7 @@ describe.skipIf(!enabled)("git against the worker in workerd", () => {
     const greeting = await ssh(aliceKey);
     expect(greeting.status).toBe(1);
     expect(greeting.stdout + greeting.stderr).toContain(
-      "Hi alice! You've authenticated, but git.infrawrench.com does not provide shell access.",
+      "Hi alice! You've authenticated, but ombud.io does not provide shell access.",
     );
     const shell = await ssh(aliceKey, "ls", "/");
     expect(shell.status).toBe(1);

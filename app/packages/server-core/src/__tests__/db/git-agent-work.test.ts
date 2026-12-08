@@ -29,7 +29,7 @@ const ids = {
 };
 const OID = "a".repeat(40);
 
-describe.skipIf(!configured)("agent work on a git.infrawrench.com branch page", () => {
+describe.skipIf(!configured)("agent work on an ombud.io branch page", () => {
   async function modules() {
     const { db } = await import("../../db/client");
     const schema = await import("../../db/schema");
@@ -157,8 +157,8 @@ describe.skipIf(!configured)("agent work on a git.infrawrench.com branch page", 
       ref: "refs/heads/work/ask-1",
       title: "Ask 1",
       body: "Do thing 1.",
-      cloneUrl: `https://git.infrawrench.com/${namespace}/Infra.git`,
-      pageUrl: `https://git.infrawrench.com/${namespace}/Infra/branches/work/ask-1`,
+      cloneUrl: `https://ombud.io/${namespace}/Infra.git`,
+      pageUrl: `https://ombud.io/${namespace}/Infra/branches/work/ask-1`,
     });
   });
 

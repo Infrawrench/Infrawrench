@@ -24,7 +24,7 @@ export const CARD_IMAGE_LIMITS = {
 const REMOTE_TYPES = new Set(["image/png", "image/jpeg", "image/gif"]);
 const OWN_TYPES = new Set([...REMOTE_TYPES, "image/svg+xml"]);
 
-const USER_AGENT = "infrawrench-git-images (+https://git.infrawrench.com)";
+const USER_AGENT = "ombud-images (+https://ombud.io)";
 
 export interface CardImageOptions {
   /** Fetches another site: the Worker's `fetch`, or a fake in tests. */

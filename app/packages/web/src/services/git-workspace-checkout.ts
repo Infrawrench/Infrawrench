@@ -160,7 +160,7 @@ export async function settleGitWorkspaceCheckout(
       action: "organization.create",
       entityType: "organization",
       entityId: organizationId,
-      metadata: { name, source: "git.infrawrench.com" },
+      metadata: { name, source: "ombud.io" },
     });
   }
   if (outcome.connectedNamespace !== null) {

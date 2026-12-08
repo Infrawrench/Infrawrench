@@ -134,7 +134,7 @@ Some older custom roles and API keys that granted `dashboards:read` / `dashboard
 
 ### Git
 
-The organization's repositories on git.infrawrench.com use three permissions:
+The organization's repositories on ombud.io use three permissions:
 
 - `git:read`: see and clone the organization's repositories, private ones included. Members hold it.
 - `git:write`: push, merge branches, and create repositories in the organization's namespace. Members hold it. Protected branches and required reviews decide what a push may change in a given repository.

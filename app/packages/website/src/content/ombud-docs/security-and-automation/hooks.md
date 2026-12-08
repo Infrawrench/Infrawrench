@@ -1,12 +1,12 @@
 ---
 title: Push hooks
-description: Check the files a push changes before it lands on git.infrawrench.com, with Prettier, TypeScript, gofmt and other fast checks, or a WebAssembly tool of your own. Covers rules, paths, block and warn, tools, what the pusher sees, skipping and the limits.
+description: Check the files a push changes before it lands on ombud.io, with Prettier, TypeScript, gofmt and other fast checks, or a WebAssembly tool of your own. Covers rules, paths, block and warn, tools, what the pusher sees, skipping and the limits.
 sidebar_order: 11
 ---
 
-Push hooks run fast checks on the files a push changes, on [git.infrawrench.com](./git-getting-started.md) itself, before any branch moves. They do what a pre-commit hook does, without anyone having to install one: a push whose files fail a blocking rule is refused, and the problems are printed in the pusher's terminal.
+Push hooks run fast checks on the files a push changes, on [ombud.io](../getting-started/get-started) itself, before any branch moves. They do what a pre-commit hook does, without anyone having to install one: a push whose files fail a blocking rule is refused, and the problems are printed in the pusher's terminal.
 
-Hooks are a quick first look, not a replacement for [CI](./ci.md). They see only the changed files, run in seconds, and let a push through when a tool cannot run.
+Hooks are a quick first look, not a replacement for [CI](https://infrawrench.com/docs/features/ci). They see only the changed files, run in seconds, and let a push through when a tool cannot run.
 
 ## Turn on a check
 
@@ -26,7 +26,7 @@ Click **Add rule** beside a check to add a rule for it with the check's usual pa
 | **Conflict markers** | A line left from a merge conflict (`<<<<<<<`, `=======`, `>>>>>>>`).                                                                             |
 | **JSON**             | A JSON file that does not parse. `tsconfig.json`, `.vscode/*.json` and dev container files may have comments and trailing commas.                |
 
-TypeScript and gofmt are the same builds the [CI runners](./ci.md) use. A check this server cannot run says why on the page, and rules that use it are skipped.
+TypeScript and gofmt are the same builds the [CI runners](https://infrawrench.com/docs/features/ci) use. A check this server cannot run says why on the page, and rules that use it are skipped.
 
 ### Prettier's configuration
 
@@ -73,7 +73,7 @@ remote: prettier failed on 1 problem:
 remote:   src/app.ts: is not formatted as Prettier would write it
 remote: gofmt warned on 1 problem:
 remote:   cmd/main.go: is not formatted (run gofmt -w)
-To git.infrawrench.com:acme/widgets.git
+To ombud.io:acme/widgets.git
  ! [remote rejected] main -> main (push hook prettier failed (see above))
 ```
 

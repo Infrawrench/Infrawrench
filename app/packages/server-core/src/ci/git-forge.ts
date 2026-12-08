@@ -108,12 +108,10 @@ export async function gitBranchHead(
   }
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
-    throw new Error(
-      `git.infrawrench.com answered ${res.status} for the branches of ${repo.repoFullName}`,
-    );
+    throw new Error(`ombud.io answered ${res.status} for the branches of ${repo.repoFullName}`);
   }
   const body = await readCapped(res, MAX_REFS_BYTES);
-  if (body === null) throw new Error("git.infrawrench.com listed more refs than were asked for");
+  if (body === null) throw new Error("ombud.io listed more refs than were asked for");
   // `ref-prefix` matches `main` and `main-2` alike: only the exact name counts.
   return parseLsRefs(body).get(ref) ?? null;
 }
@@ -149,7 +147,7 @@ export async function gitReadFile(
   }
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
-    throw new Error(`git.infrawrench.com answered ${res.status} for ${path}`);
+    throw new Error(`ombud.io answered ${res.status} for ${path}`);
   }
   const text = await readCapped(res, MAX_FILE_BYTES);
   if (text === null) throw new Error(`${path} is too large to read`);

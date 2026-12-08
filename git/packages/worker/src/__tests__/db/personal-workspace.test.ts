@@ -149,7 +149,7 @@ describe.skipIf(!configured)("a person's namespace connected to an organisation"
       gitRepositoryId: own.id,
       // Secrets, variables and caches are kept per owner key: the person's
       // namespace, never the organisation's.
-      ownerKey: `git.infrawrench.com-${alice.username.toLowerCase()}`,
+      ownerKey: `ombud.io-${alice.username.toLowerCase()}`,
       repoFullName: `${alice.username}/mine`,
       fromFork: false,
     });

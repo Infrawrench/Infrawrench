@@ -1,12 +1,12 @@
-# git.infrawrench.com and Infrawrench CI
+# ombud.io and Infrawrench CI
 
-git.infrawrench.com is a Git forge where a branch is reviewed as a record of versions. Every push to a branch that is not the default branch makes a version, and the branch's page shows what there is to read about that version before its code: what the agent that wrote it recorded (its trace), what reviewers and CI jobs found (findings), and what reviewers sent back (instructions). There are no pull requests to open: a branch gets its page at its first push.
+ombud.io is a Git forge where a branch is reviewed as a record of versions. Every push to a branch that is not the default branch makes a version, and the branch's page shows what there is to read about that version before its code: what the agent that wrote it recorded (its trace), what reviewers and CI jobs found (findings), and what reviewers sent back (instructions). There are no pull requests to open: a branch gets its page at its first push.
 
-You are in such a repository when `git remote -v` names `git.infrawrench.com`. The user-facing guides are https://infrawrench.com/docs/features/git-branches and https://infrawrench.com/docs/features/git-agents-and-mcp. Read the files under `references/` when a step below says so.
+You are in such a repository when `git remote -v` names `ombud.io`. The user-facing guides are https://docs.ombud.io/collaboration/branches and https://docs.ombud.io/collaboration/agents-and-mcp. Read the files under `references/` when a step below says so.
 
 ## Connect
 
-The forge's MCP server is `https://git.infrawrench.com/mcp`, usually added under the name `infrawrench-git`. If its tools (`record_trace`, `get_branch`, ...) are not available, tell the user how to add it: `references/connect.md` has the command for Claude Code, Codex and Cursor. Call `whoami` once when you are unsure whether you can write. Tools take a repository as `owner/name` and a branch by its name.
+The forge's MCP server is `https://ombud.io/mcp`, usually added under the name `infrawrench-git`. If its tools (`record_trace`, `get_branch`, ...) are not available, tell the user how to add it: `references/connect.md` has the command for Claude Code, Codex and Cursor. Call `whoami` once when you are unsure whether you can write. Tools take a repository as `owner/name` and a branch by its name.
 
 ## When you write code on a branch
 
@@ -59,7 +59,7 @@ Never show a secret: a screenshot is not masked, and an HTML document only has w
 
 ## Images and videos
 
-A trace entry, a finding and an ask are Markdown, and can show a screenshot or a short recording (a UI before and after a change, a failing test's screen). Call `upload_media` with the file as base64 (3 MB at most) and put the `markdown` it answers in what you write next. For a larger file or a video, post the bytes to the repository's upload address with the same token: `curl -fsS --data-binary @shot.png -H "Authorization: Bearer <token>" "https://git.infrawrench.com/<owner>/<name>/uploads?name=shot.png"` answers the same JSON. Images: PNG, JPEG, GIF, WebP, AVIF up to 10 MB; videos: MP4, WebM, QuickTime up to 90 MB. Never upload a screenshot that shows a secret. A file uploaded this way can also be a preview's slide: give `add_preview` its `url`.
+A trace entry, a finding and an ask are Markdown, and can show a screenshot or a short recording (a UI before and after a change, a failing test's screen). Call `upload_media` with the file as base64 (3 MB at most) and put the `markdown` it answers in what you write next. For a larger file or a video, post the bytes to the repository's upload address with the same token: `curl -fsS --data-binary @shot.png -H "Authorization: Bearer <token>" "https://ombud.io/<owner>/<name>/uploads?name=shot.png"` answers the same JSON. Images: PNG, JPEG, GIF, WebP, AVIF up to 10 MB; videos: MP4, WebM, QuickTime up to 90 MB. Never upload a screenshot that shows a secret. A file uploaded this way can also be a preview's slide: give `add_preview` its `url`.
 
 ## Infrawrench CI
 

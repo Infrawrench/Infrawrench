@@ -1,10 +1,10 @@
 ---
-title: Secret files on git.infrawrench.com
-description: Commit configuration, keys and credentials to a repository on git.infrawrench.com so that everyone sees the file exists and changed, and only the people you list can read it.
+title: Secret files on ombud.io
+description: Commit configuration, keys and credentials to a repository on ombud.io so that everyone sees the file exists and changed, and only the people you list can read it.
 sidebar_order: 10
 ---
 
-A repository on [git.infrawrench.com](./git-getting-started.md) can mark files as secret. Everyone who can read the repository sees that a secret file exists, where it is, and in which commits it changed. Only the repository's **secret readers** see what is in it.
+A repository on [ombud.io](../getting-started/get-started) can mark files as secret. Everyone who can read the repository sees that a secret file exists, where it is, and in which commits it changed. Only the repository's **secret readers** see what is in it.
 
 The commit history is the same for everyone. What is committed at a secret path is a small pointer, or, for YAML and JSON, the file with its values replaced by tokens. The contents are kept by the forge beside the repository, encrypted, and handed to readers' checkouts by a Git filter. Commit ids never depend on who is looking, and the contents never enter a Git object.
 
@@ -26,7 +26,7 @@ Raw files, archive downloads and link previews always serve what is committed, t
 
 ## Set up a checkout
 
-Secret files need the `infrawrench` CLI ([install it](../getting-started/install.md)) and one command in each checkout:
+Secret files need the `infrawrench` CLI ([install it](https://infrawrench.com/docs/getting-started/install)) and one command in each checkout:
 
 ```sh
 infrawrench git secret install
@@ -34,7 +34,7 @@ infrawrench git secret install
 
 It sets up the `iwsecret` Git filter, diff and merge driver for this repository, and adds a block to its `pre-push` hook that uploads the contents your push's commits name. A `pre-push` hook you already have keeps what it does. Running it again is safe. Files that were checked out before it still hold their pointers; it checks those out again.
 
-The filter calls git.infrawrench.com with the credential `git push` uses for it. A checkout that pushes over SSH has no such credential: set `INFRAWRENCH_GIT_TOKEN` to a [personal access token](./git-getting-started.md) instead, and `install` says so when it finds none.
+The filter calls ombud.io with the credential `git push` uses for it. A checkout that pushes over SSH has no such credential: set `INFRAWRENCH_GIT_TOKEN` to a [personal access token](../getting-started/get-started) instead, and `install` says so when it finds none.
 
 To mark a file or a pattern secret:
 
@@ -99,7 +99,7 @@ Removing a reader takes effect on their next request, and their agents' next req
 
 ## Agents
 
-An agent that works on a branch is told which files are secret, through [the forge's MCP server](./git-agents-and-mcp.md) (`get_branch`, `start_work`) and in a T3 Code thread's first message. It can read and edit them in its checkout when the person it works for is a reader.
+An agent that works on a branch is told which files are secret, through [the forge's MCP server](../collaboration/agents-and-mcp) (`get_branch`, `start_work`) and in a T3 Code thread's first message. It can read and edit them in its checkout when the person it works for is a reader.
 
 An agent session started from the app reads secret files only while the person who started it is a reader, checked on every request.
 

@@ -214,6 +214,40 @@ describe("serve", () => {
     expect(await head.text()).toBe("<!doctype html>");
   });
 
+  it("redirects www.ombud.io to the apex domain with path and query preserved", async () => {
+    const get = await serve(
+      new Request("https://www.ombud.io/acme/infra?tab=branches"),
+      env,
+      ctx,
+      routes,
+    );
+    expect(get.status).toBe(301);
+    expect(get.headers.get("location")).toBe("https://ombud.io/acme/infra?tab=branches");
+    expect(get.headers.get("x-frame-options")).toBe("DENY");
+
+    const head = await serve(
+      new Request("https://www.ombud.io/", { method: "HEAD" }),
+      env,
+      ctx,
+      routes,
+    );
+    expect(head.status).toBe(301);
+    expect(head.headers.get("location")).toBe("https://ombud.io/");
+
+    const post = await serve(
+      new Request("https://www.ombud.io/acme/infra.git/git-upload-pack", { method: "POST" }),
+      env,
+      ctx,
+      routes,
+    );
+    expect(post.status).toBe(308);
+    expect(post.headers.get("location")).toBe("https://ombud.io/acme/infra.git/git-upload-pack");
+
+    // The apex host itself is not redirected.
+    const apex = await serve(new Request("https://ombud.io/api/session"), env, ctx, routes);
+    expect(apex.status).toBe(200);
+  });
+
   it("answers a route that throws with a 500 that says nothing", async () => {
     const broken: Routes = {
       ...routes,

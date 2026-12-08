@@ -494,14 +494,12 @@ describe("urls", () => {
   const ref = { owner: "acme", repo: "infra" };
 
   it("builds clone URLs", () => {
-    expect(httpCloneUrl(ref)).toBe("https://git.infrawrench.com/acme/infra.git");
-    expect(sshCloneUrl(ref)).toBe("git@git.infrawrench.com:acme/infra.git");
+    expect(httpCloneUrl(ref)).toBe("https://ombud.io/acme/infra.git");
+    expect(sshCloneUrl(ref)).toBe("git@ssh.ombud.io:acme/infra.git");
   });
 
   it("names the configured SSH host, with its port when it has one", () => {
-    expect(sshCloneUrl(ref, "ssh.git.infrawrench.com")).toBe(
-      "git@ssh.git.infrawrench.com:acme/infra.git",
-    );
+    expect(sshCloneUrl(ref, "ssh.ombud.io")).toBe("git@ssh.ombud.io:acme/infra.git");
     expect(sshCloneUrl(ref, "127.0.0.1:8788")).toBe("ssh://git@127.0.0.1:8788/acme/infra.git");
   });
 

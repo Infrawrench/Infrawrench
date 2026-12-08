@@ -29,11 +29,11 @@ Each push to a branch is numbered: v1, v2, v3. A forced push is a version like a
 
 ## Notes before code
 
-An agent connected over [MCP](/docs/features/git-agents-and-mcp) records its doubts, decisions and the steps it took while it works. They come before the diff, each with the file and line it is about, and with the code shown only where the note needs it to make sense.
+An agent connected over [MCP](https://docs.ombud.io/collaboration/agents-and-mcp) records its doubts, decisions and the steps it took while it works. They come before the diff, each with the file and line it is about, and with the code shown only where the note needs it to make sense.
 
 ![Doubts and decisions above the diff, with the lines they are about](/blog/infrawrench-git/04-notes.jpg)
 
-Work can start on the forge too: write the ask and it launches a [T3 Code](/docs/features/git-agents) thread itself, or hand it to Claude Code, Codex, Cursor or any other MCP client.
+Work can start on the forge too: write the ask and it launches a [T3 Code](https://docs.ombud.io/collaboration/agents) thread itself, or hand it to Claude Code, Codex, Cursor or any other MCP client.
 
 ## Review agents
 
@@ -65,7 +65,7 @@ A review comment can go straight to the agent with **Send to agent**, with a not
 
 ## Terraform, with what it costs
 
-The **Infrastructure** tab finds every Terraform configuration in a repository, managed by Infrawrench or not, and estimates what each costs a month from list prices. Repositories can keep their [Terraform state](/docs/features/git-terraform) here as well.
+The **Infrastructure** tab finds every Terraform configuration in a repository, managed by Infrawrench or not, and estimates what each costs a month from list prices. Repositories can keep their [Terraform state](https://docs.ombud.io/security-and-automation/terraform) here as well.
 
 ![Detected Terraform configurations with monthly estimates](/blog/infrawrench-git/11-terraform.jpg)
 
@@ -76,7 +76,7 @@ A branch that changes Terraform shows the resources it creates, changes and dest
 ## Moving in
 
 - **Push over HTTPS** with an access token. SSH is coming soon.
-- **Keep another host in sync** with [push mirrors](/docs/features/git-mirrors): branches and tags are pushed there after every push, with the same commit ids.
+- **Keep another host in sync** with [push mirrors](https://docs.ombud.io/integrations/mirrors): branches and tags are pushed there after every push, with the same commit ids.
 - **Bring your issues** across from GitHub, with their labels, milestones and comments.
 
 That is how we moved: the monorepo lives on Infrawrench Git now, and its old repository is a read-only mirror that our release workflows still run from.
@@ -87,4 +87,4 @@ Your own repositories are free: unlimited public repositories, three private one
 
 ## Try it
 
-Sign in at [git.infrawrench.com](https://git.infrawrench.com) with your Infrawrench account, pick a username and push. [Getting started](/docs/features/git-getting-started) walks through it.
+Sign in at [git.infrawrench.com](https://git.infrawrench.com) with your Infrawrench account, pick a username and push. [Getting started](https://docs.ombud.io/getting-started/get-started) walks through it.

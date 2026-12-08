@@ -64,4 +64,14 @@ render 1024 "$tmp/background.svg" "$pkgs/mobile/assets/adaptive-icon-background.
 inset 1024 205 614 "$here/mark.svg" >"$tmp/adaptive.svg"
 render 1024 "$tmp/adaptive.svg" "$pkgs/mobile/assets/adaptive-icon.png"
 
+# Ombud (ombud.io): its own tile and mark.
+ombud="$here/ombud-logo.svg"
+if [ -f "$ombud" ]; then
+  grep -v 'id="ombud-tile' "$ombud" | grep -v 'ombud-fill\|stop-color\|linearGradient' >"$here/ombud-mark.svg"
+  cp "$ombud" "$root/git/packages/web/public/favicon.svg"
+  render 512 "$ombud" "$root/git/packages/web/public/favicon.png"
+  cp "$ombud" "$pkgs/website/public/ombud.svg"
+  render 512 "$ombud" "$pkgs/website/public/ombud.png"
+fi
+
 echo "Rendered logo assets from $src"

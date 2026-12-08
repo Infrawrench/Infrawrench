@@ -102,9 +102,7 @@ describe("Settings > Organisations", () => {
     ).toHaveLength(5);
 
     const acme = rowOf(list, "Acme");
-    expect(acme.getByRole("link", { name: "git.infrawrench.com/acme" }).getAttribute("href")).toBe(
-      "/acme",
-    );
+    expect(acme.getByRole("link", { name: "ombud.io/acme" }).getAttribute("href")).toBe("/acme");
     expect(acme.getByRole("link", { name: "Create a repository" }).getAttribute("href")).toBe(
       "/new?owner=acme",
     );
@@ -121,9 +119,7 @@ describe("Settings > Organisations", () => {
     // An administrator of an organisation on the free plan: the plan's
     // sentence, and the way to its billing page in the app.
     const saltmarsh = rowOf(list, "Saltmarsh Studio");
-    expect(
-      saltmarsh.getByText(/Organisations on git\.infrawrench\.com need a paid plan/),
-    ).toBeTruthy();
+    expect(saltmarsh.getByText(/Organisations on ombud\.io need a paid plan/)).toBeTruthy();
     expect(saltmarsh.getByRole("link", { name: "Open billing" }).getAttribute("href")).toBe(
       "https://app.infrawrench.com/org/org_saltmarsh/settings/billing",
     );
@@ -218,7 +214,7 @@ describe("Settings > Organisations", () => {
     await northwind.findByText("Available", undefined, wait);
     fireEvent.click(northwind.getByRole("button", { name: "Claim" }));
 
-    const link = await list.findByRole("link", { name: "git.infrawrench.com/northwind" }, wait);
+    const link = await list.findByRole("link", { name: "ombud.io/northwind" }, wait);
     expect(link.getAttribute("href")).toBe("/northwind");
     const claimed = rowOf(list, "Northwind Labs");
     expect(claimed.queryByRole("textbox", { name: /^Name for/ })).toBeNull();

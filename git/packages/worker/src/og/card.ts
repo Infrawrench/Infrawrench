@@ -94,11 +94,11 @@ const glyph = (name: Glyph, size: number, color: string): Node =>
     size,
   );
 
-/** The forge's mark, `BrandMark` in the UI, in one colour. */
+/** The Ombud mark (`BrandMark` in the UI), in one colour. */
 const brandMark = (size: number, color: string): Node =>
   img(
     svgData(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><defs><mask id="m" maskUnits="userSpaceOnUse" x="-300" y="-300" width="600" height="600"><rect x="-300" y="-300" width="600" height="600" fill="#fff"/><path d="M-34 -240H34V-112Q34 -98 20 -98H-20Q-34 -98 -34 -112Z" fill="#000"/><circle cx="0" cy="128" r="22" fill="#000"/></mask></defs><g transform="translate(256 256) rotate(45) translate(0 16)"><g mask="url(#m)" fill="${color}"><circle cx="0" cy="-114" r="88"/><path d="M-34 100V20C-34 -10 -44 -34 -64 -60H64C44 -34 34 -10 34 20V100Z"/><circle cx="0" cy="128" r="48"/></g></g></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><g fill="${color}"><path d="M 115.5 364.0 A 72 72 0 0 1 108 332 V 180 A 72 72 0 0 1 180 108 H 332 A 72 72 0 0 1 364.0 115.5 L 303.4 176.0 A 34 34 0 0 0 302 176 H 210 A 34 34 0 0 0 176 210 V 302 A 34 34 0 0 0 176.0 303.4 Z"/><path d="M 396.5 148.0 A 72 72 0 0 1 404 180 V 332 A 72 72 0 0 1 332 404 H 180 A 72 72 0 0 1 148.0 396.5 L 208.6 336.0 A 34 34 0 0 0 210 336 H 302 A 34 34 0 0 0 336 302 V 210 A 34 34 0 0 0 336.0 208.6 Z"/><rect x="220" y="220" width="72" height="72" rx="16" transform="rotate(45 256 256)"/></g></svg>`,
     ),
     size,
   );
@@ -162,7 +162,7 @@ const header = (context: string | null): Node =>
     "div",
     { display: "flex", alignItems: "center", gap: 14, fontSize: 26, color: INK.muted },
     brandMark(34, INK.ink),
-    h("div", { display: "flex", fontWeight: 600, color: INK.ink }, "Infrawrench Git"),
+    h("div", { display: "flex", fontWeight: 600, color: INK.ink }, "Ombud"),
     context === null ? null : h("div", { display: "flex", color: INK.faint }, "/"),
     context === null ? null : h("div", { display: "flex" }, context),
   );
@@ -379,9 +379,9 @@ const siteCard = (): Node =>
       h(
         "div",
         { display: "flex", fontSize: 92, fontWeight: 700, letterSpacing: -3, color: INK.ink },
-        "Infrawrench Git",
+        "Ombud",
       ),
-      h("div", { display: "flex", fontSize: 34, color: INK.muted }, "git.infrawrench.com"),
+      h("div", { display: "flex", fontSize: 34, color: INK.muted }, "by Infrawrench · ombud.io"),
     ),
   );
 

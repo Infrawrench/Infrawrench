@@ -1,0 +1,74 @@
+---
+import { getEntry, render } from "astro:content";
+import OmbudDocsLayout from "../../../layouts/OmbudDocsLayout.astro";
+import SkillModal from "../../../components/SkillModal.astro";
+import { isOmbudDocsHost } from "../../../lib/ombud-docs-nav";
+
+export const prerender = false;
+
+const { slug } = Astro.params;
+const entry = slug ? await getEntry("ombudDocs", slug) : undefined;
+const homeHref = isOmbudDocsHost(Astro.url) ? "/" : "/ombud/docs";
+
+if (!entry) {
+  Astro.response.status = 404;
+}
+
+const rendered = entry ? await render(entry) : null;
+const tocItems = rendered ? rendered.headings.filter((h) => h.depth === 2 || h.depth === 3) : [];
+const Content = rendered?.Content;
+const skillIds = [...new Set([...(entry?.body ?? "").matchAll(/^<skill\s+id="([a-z0-9-]+)"/gm)].map((m) => m[1]!))];
+---
+
+{
+  !entry && (
+    <OmbudDocsLayout title="Page not found">
+      <article class="docs-article docs-article-body">
+        <header class="docs-article-header">
+          <h1 class="docs-article-title">Page not found</h1>
+          <p class="docs-article-lede">
+            There's no Ombud documentation page at this address. Try the{" "}
+            <a href={homeHref}>Ombud documentation index</a>.
+          </p>
+        </header>
+      </article>
+    </OmbudDocsLayout>
+  )
+}
+
+{
+  entry && Content && (
+    <OmbudDocsLayout
+      title={entry.data.title}
+      description={entry.data.description}
+      activeSlug={entry.id}
+    >
+      <div class="docs-article-with-toc" data-has-toc={tocItems.length > 0 ? "" : undefined}>
+        <article class="docs-article docs-article-body">
+          <header class="docs-article-header">
+            <h1 class="docs-article-title">{entry.data.title}</h1>
+            {entry.data.description && <p class="docs-article-lede">{entry.data.description}</p>}
+          </header>
+
+          <div class="docs-prose">
+            <Content />
+          </div>
+        </article>
+
+        {tocItems.length > 0 && (
+          <nav class="docs-toc" aria-label="On this page">
+            <div class="docs-toc-title">On this page</div>
+            <ul>
+              {tocItems.map((h) => (
+                <li data-depth={h.depth}>
+                  <a href={`#${h.slug}`}>{h.text}</a>
+                </li>
+              ))}
+            </ul>
+          </nav>
+        )}
+      </div>
+      {skillIds.map((id) => <SkillModal id={id} />)}
+    </OmbudDocsLayout>
+  )
+}

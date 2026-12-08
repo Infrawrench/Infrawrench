@@ -24,6 +24,7 @@ function Root() {
   useUsernameOnboarding();
   useDocumentTitle();
   const session = useSession();
+  const pathname = useLocation({ select: (location) => location.pathname });
   // Not one sidebar and then the other: nothing is drawn until the reader is known.
   if (session.data === undefined) {
     return (
@@ -33,6 +34,11 @@ function Root() {
         ) : null}
       </div>
     );
+  }
+  // Signed-out visitors on `/` get the full-bleed Ombud landing page rather than an empty sidebar.
+  const member = session.data.user !== null && session.data.user.username !== null;
+  if (!member && pathname === "/") {
+    return <Outlet />;
   }
   return (
     <SidebarShell session={session.data}>

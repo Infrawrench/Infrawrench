@@ -287,7 +287,7 @@ describe("OAuth with a T3 Code environment", () => {
     expect(client.clientSecret).toBeUndefined();
     expect(t3.registrations).toEqual([
       {
-        client_name: "Infrawrench Git",
+        client_name: "Ombud",
         redirect_uris: [REDIRECT],
         token_endpoint_auth_method: "none",
       },

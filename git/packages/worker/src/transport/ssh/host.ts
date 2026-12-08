@@ -179,7 +179,7 @@ export async function sshConnect(
     },
 
     shellGreeting: ({ name }) =>
-      `Hi ${name}! You've authenticated, but git.infrawrench.com does not provide shell access.\n`,
+      `Hi ${name}! You've authenticated, but ombud.io does not provide shell access.\n`,
 
     exec: gitExec(env, directory),
 

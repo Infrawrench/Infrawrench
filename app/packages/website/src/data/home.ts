@@ -54,6 +54,21 @@ export const teamBenefits = [
   },
 ];
 
+export const ombudPoints = [
+  {
+    title: "One organization, one set of roles",
+    body: "Claim your organization's namespace on ombud.io from Settings > Git. Sign in once with your Infrawrench account, and your existing roles govern repository access automatically.",
+  },
+  {
+    title: "CI wired to your connected clouds",
+    body: "Push to Ombud and Infrawrench CI runs your pipelines in fast sandboxes, lending your connected cloud accounts, SSH keys and encrypted secret files without copying long-lived keys.",
+  },
+  {
+    title: "Terraform state linked to live resources",
+    body: "Host Terraform state on Ombud, review monthly cost estimates on every branch plan, apply on merge and see which repository manages each resource right inside Infrawrench.",
+  },
+];
+
 export const nibbletsPoints = [
   {
     title: "A key of its own",
@@ -343,6 +358,7 @@ export const homeApps: HomeApp[] = [
     id: "delivery",
     name: "Delivery",
     points: [
+      "Git hosting on Ombud with versioned branch pages, agent review and encrypted secret files",
       "Pipelines on every push and pull request, each job in its own sandbox",
       "Deployment frequency, lead time, failure rate and time to restore",
       "Environments from a template that delete themselves when time runs out",
@@ -352,6 +368,11 @@ export const homeApps: HomeApp[] = [
       "From a push to production: pipelines, short-lived environments and how fast you ship.",
     tools: [
       { name: "CI", doc: "ci", body: "Pipelines on every push and pull request." },
+      {
+        name: "Ombud (Git)",
+        doc: "git",
+        body: "Git hosting on ombud.io with versioned branch pages, agent traces and Terraform state.",
+      },
       {
         name: "Delivery",
         doc: "dora-metrics",

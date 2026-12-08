@@ -209,7 +209,7 @@ describe("acceptGitEvent", () => {
       installationId: 0,
       gitRepositoryId: "repo-1",
       repoFullName: "Acme/web",
-      ownerKey: "git.infrawrench.com-acme",
+      ownerKey: "ombud.io-acme",
       repoKey: "web",
       defaultBranch: "main",
       actorLogin: "octo",
@@ -277,7 +277,7 @@ describe("acceptGitEvent", () => {
         organizationId: "org-connected",
         gitRepositoryId: "repo-own",
         // Its secrets, variables and caches are the person's namespace's.
-        ownerKey: "git.infrawrench.com-mara",
+        ownerKey: "ombud.io-mara",
       });
       expect(state.noted[0]).toMatchObject({ organizationId: "org-connected" });
 

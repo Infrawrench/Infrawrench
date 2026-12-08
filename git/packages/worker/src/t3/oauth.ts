@@ -208,7 +208,7 @@ export const registerClient = async (
     // The fields every server takes, and no others: T3 Code's registration
     // reads these and a strict server may refuse what it does not know.
     body: JSON.stringify({
-      client_name: "Infrawrench Git",
+      client_name: "Ombud",
       redirect_uris: [options.redirectUri],
       token_endpoint_auth_method: "none",
     }),

@@ -10,7 +10,7 @@ import { ToolFailure } from "./api";
 import { TOOLS, type ToolContext } from "./tools";
 
 export const MCP_SERVER_NAME = "infrawrench-git";
-export const MCP_SERVER_TITLE = "git.infrawrench.com";
+export const MCP_SERVER_TITLE = "Ombud (ombud.io)";
 /** Bumped when a tool is added, removed or changes what it takes. */
 export const MCP_SERVER_VERSION = "1.5.1";
 
@@ -22,7 +22,7 @@ export const MCP_SKILL_URL = "https://infrawrench.com/skills/infrawrench-git.md"
 
 /** What a client shows the model about the server as a whole. */
 export const MCP_INSTRUCTIONS = [
-  "This is git.infrawrench.com, a Git forge where a branch is reviewed as a record of versions: every push to a branch makes a version, and what you record about your work is attached to it.",
+  "This is Ombud (ombud.io), a Git forge by Infrawrench where a branch is reviewed as a record of versions: every push to a branch makes a version, and what you record about your work is attached to it.",
   "",
   "If you write code on a branch here:",
   "1. Call record_trace as you work: the ask, each step, each decision, evidence for what you ran (command, exit code, the output that shows the result), and any doubt. Record before you push; entries are attached to the version the next push makes.",

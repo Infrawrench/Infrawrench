@@ -42,7 +42,7 @@ jobs:
 
 The next push runs it. Each run shows on the commit or pull request on GitHub as a check, **Infrawrench CI / push** or **Infrawrench CI / pull request**, so a branch with an open pull request shows both. The check's **Details** link opens the run in Infrawrench.
 
-Repositories on git.infrawrench.com run the same pipelines with nothing to connect: every repository of your organization's namespace runs CI on a paid plan, and an administrator of a repository can switch CI off for it under **Settings > CI** on git.infrawrench.com (secrets, variables and approvals stay here in the app). Their runs are in the same list, link to the commit or branch page on git.infrawrench.com, and show there as commit statuses under the same names. A member's own repositories run here too once they [connect their namespace to your organization](./git-getting-started.md#where-your-own-repositories-run): the runs are listed and billed like the rest, with secrets and variables of their own, and anything lent to "every repository" under [CI access](#ci-access) is not lent to them unless the repository is added by name. In a list of chosen repositories under [CI access](#ci-access), one of these is written `git.infrawrench.com/namespace/name`; a plain `owner/name` is a GitHub repository. [GitHub tokens](#write-back-to-github) are for GitHub repositories only.
+Repositories on ombud.io run the same pipelines with nothing to connect: every repository of your organization's namespace runs CI on a paid plan, and an administrator of a repository can switch CI off for it under **Settings > CI** on ombud.io (secrets, variables and approvals stay here in the app). Their runs are in the same list, link to the commit or branch page on ombud.io, and show there as commit statuses under the same names. A member's own repositories run here too once they [connect their namespace to your organization](https://docs.ombud.io/getting-started/get-started#where-your-own-repositories-run): the runs are listed and billed like the rest, with secrets and variables of their own, and anything lent to "every repository" under [CI access](#ci-access) is not lent to them unless the repository is added by name. In a list of chosen repositories under [CI access](#ci-access), one of these is written `ombud.io/namespace/name`; a plain `owner/name` is a GitHub repository. [GitHub tokens](#write-back-to-github) are for GitHub repositories only.
 
 ### Check your first run
 
@@ -549,7 +549,7 @@ jobs:
 
 ## Notes on a branch page
 
-A job of a repository on [git.infrawrench.com](./git.md) can leave notes on the [branch page](./git-branches.md#notes-from-ci) of the commit it ran on. It prints one line per note:
+A job of a repository on [ombud.io](./git.md) can leave notes on the [branch page](https://docs.ombud.io/collaboration/branches#notes-from-ci) of the commit it ran on. It prints one line per note:
 
 ```
 ::must-fix file=src/db.ts,line=42,title=Unbounded query::This read has no LIMIT.
@@ -625,7 +625,7 @@ jobs:
 - **Secrets**: your secrets are replaced with `***` in a note as they are in the log, and anything shaped like a credential is masked again before the note is stored. Everyone who can read the repository reads its notes.
 - Lines that start with `::` and another name, such as `::group::`, are left alone. Runs for GitHub repositories leave no notes.
 
-An agent working in a repository on git.infrawrench.com can learn the commands, and how they fit with the forge's own tools, from a skill:
+An agent working in a repository on ombud.io can learn the commands, and how they fit with the forge's own tools, from a skill:
 
 <skill id="infrawrench-git" />
 
@@ -916,7 +916,7 @@ More about how the variables reach a job:
 
 ### Secret files
 
-On git.infrawrench.com, a job can be given the repository's [secret files](./git-secret-files.md) by naming them:
+On ombud.io, a job can be given the repository's [secret files](https://docs.ombud.io/security-and-automation/secret-files) by naming them:
 
 ```yaml
 jobs:
@@ -928,7 +928,7 @@ jobs:
 
 Up to 32 paths from the repository's root, written out in full. Each is written into the job's checkout at its path before the first step, readable by the job alone, in place of the pointer the commit holds.
 
-- **Only where the repository lends them.** An administrator lists the branches under **Settings > Secret files > Lend secret files to CI** on git.infrawrench.com. On any other branch the job fails before it starts, naming the file and the setting.
+- **Only where the repository lends them.** An administrator lists the branches under **Settings > Secret files > Lend secret files to CI** on ombud.io. On any other branch the job fails before it starts, naming the file and the setting.
 - **Never for a fork.** A branch proposed from a fork gets no secret file, and a job of it that names one fails.
 - **Masked.** Every value is masked in every log and output, and a file is never part of what a job commits, its artifacts, its downloads or a cache.
 - **All or nothing per file.** A file whose contents were purged, or that is larger than 64 KiB, fails the job with that reason.

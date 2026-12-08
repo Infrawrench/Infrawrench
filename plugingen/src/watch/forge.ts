@@ -11,7 +11,7 @@ import {
 import type { TrackerPort } from "./tracker.js";
 
 /**
- * The forge (git.infrawrench.com) as the watcher's tracker.
+ * The forge (ombud.io) as the watcher's tracker.
  *
  * There are no pull requests to open there: every branch but the default one gets a page
  * at its first push, as a draft. So "open the pull request" is the push itself, followed
@@ -28,7 +28,7 @@ export const FORGE_URL_ENV = "PLUGINGEN_FORGE_URL";
 export const FORGE_REPOSITORY_ENV = "PLUGINGEN_FORGE_REPOSITORY";
 export const FORGE_TOKEN_ENV = "PLUGINGEN_FORGE_TOKEN";
 
-const DEFAULT_URL = "https://git.infrawrench.com";
+const DEFAULT_URL = "https://ombud.io";
 const DEFAULT_REPOSITORY = "Infrawrench/Infrawrench";
 
 export interface ForgeSettings {

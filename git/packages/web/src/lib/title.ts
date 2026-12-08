@@ -1,6 +1,6 @@
 /**
- * The tab's title, following the page: `Issues · acme/infra · Infrawrench
- * Git`. The root route sets it from the path (`titleForPath`), which covers
+ * The tab's title, following the page: `Issues · acme/infra · Ombud`. The root
+ * route sets it from the path (`titleForPath`), which covers
  * every page; a page that knows something better (an issue's title, the
  * folder a ref resolved to) says so with `usePageTitle`, which wins for as
  * long as that page is shown.
@@ -8,7 +8,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useLocation } from "@tanstack/react-router";
 
-export const SITE_TITLE = "Infrawrench Git";
+export const SITE_TITLE = "Ombud";
 
 const decode = (segment: string): string => {
   try {

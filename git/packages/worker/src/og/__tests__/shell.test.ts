@@ -89,13 +89,13 @@ const fakeRewriter = (): Rewriter & { readonly edits: ShellEdit[] } => {
 
 describe("the shell", () => {
   it("has every tag the Worker sets, once", async () => {
-    for (const edit of shellEdits(await genericMeta("https://git.infrawrench.com"))) {
+    for (const edit of shellEdits(await genericMeta("https://ombud.io"))) {
       expect(find(SHELL, edit.selector), edit.selector).toHaveLength(1);
     }
   });
 
   it("is built with the site's own tags", async () => {
-    for (const edit of shellEdits(await genericMeta("https://git.infrawrench.com"))) {
+    for (const edit of shellEdits(await genericMeta("https://ombud.io"))) {
       const wanted = "text" in edit ? edit.text : edit.value;
       expect(valueOf(SHELL, edit), edit.selector).toBe(wanted);
     }
@@ -103,7 +103,7 @@ describe("the shell", () => {
 
   it("takes a page's tags, and nothing else changes", async () => {
     const page = pageOf("/acme/platform-infra/issues/412");
-    const tags = await pageMeta(page, FIXTURES["issue"]!, "https://git.infrawrench.com");
+    const tags = await pageMeta(page, FIXTURES["issue"]!, "https://ombud.io");
     const shell = new Response(SHELL, {
       headers: { "content-type": "text/html", etag: '"abc"', "content-length": "10" },
     });
@@ -126,7 +126,7 @@ describe("the shell", () => {
     const tags = await pageMeta(
       pageOf("/acme/platform-infra"),
       { ...facts, repository: { ...facts.repository, description: hostile } },
-      "https://git.infrawrench.com",
+      "https://ombud.io",
     );
     const rewriter = fakeRewriter();
     await rewriteShell(new Response(SHELL), shellEdits(tags), rewriter).text();

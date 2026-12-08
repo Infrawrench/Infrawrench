@@ -438,7 +438,7 @@ infrawrench env hooks uninstall
 
 ## Git repositories
 
-`git` reads your organization's side of [git.infrawrench.com](./git.md). Cloud only.
+`git` reads your organization's side of [ombud.io](./git.md). Cloud only.
 
 ```
 infrawrench git           # the namespace, the plan's limits and what is used
@@ -976,7 +976,7 @@ Reading needs `resources:read`, `dismiss` and `restore` need `resources:write`, 
 
 Two more run on your own machine. They don't sign in, they send nothing to Infrawrench, and they work in the standalone CLI too.
 
-**`crypto scan [path]`** scans a working tree with the same scanner git.infrawrench.com runs on your repositories. It prints what it found grouped by status, each with its file and line, and then what it did not read:
+**`crypto scan [path]`** scans a working tree with the same scanner ombud.io runs on your repositories. It prints what it found grouped by status, each with its file and line, and then what it did not read:
 
 ```bash
 infrawrench crypto scan                        # the current directory
@@ -987,7 +987,7 @@ infrawrench crypto scan --fail-on vulnerable,unknown
 infrawrench crypto scan --json
 ```
 
-Dependency and build directories (`node_modules`, `vendor`, `dist`, `target` and the like) are not scanned, symbolic links are not followed, and a file over 1 MiB is reported, not read. A scan stops reading at 20,000 files or 256 MiB and says so. A private key committed to the tree is reported by its header alone; none of the key is read or printed. Algorithms set in Terraform files are read on git.infrawrench.com, not by the local scan.
+Dependency and build directories (`node_modules`, `vendor`, `dist`, `target` and the like) are not scanned, symbolic links are not followed, and a file over 1 MiB is reported, not read. A scan stops reading at 20,000 files or 256 MiB and says so. A private key committed to the tree is reported by its header alone; none of the key is read or printed. Algorithms set in Terraform files are read on ombud.io, not by the local scan.
 
 **`crypto probe <host[:port]>`** probes one TLS or SSH endpoint from your machine and prints what it negotiates: the TLS version, the key exchange group, whether it accepts a hybrid post-quantum key exchange, and its certificate's key, or an SSH server's key exchange and host key algorithms. Infrawrench Cloud only probes public addresses, so this is how you check an internal host:
 

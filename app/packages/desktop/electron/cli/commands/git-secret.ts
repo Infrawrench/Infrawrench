@@ -130,9 +130,7 @@ const install = Command.make(
     yield* Print.line(`  pre-push hook: ${next.change} ${c.dim(safe(hookPath))}`);
     if (!forge) {
       yield* Print.line(
-        c.yellow(
-          "  The origin remote is not a repository on git.infrawrench.com: set iwsecret.url.",
-        ),
+        c.yellow("  The origin remote is not a repository on ombud.io: set iwsecret.url."),
       );
     } else if (credential === null) {
       yield* Print.line(
@@ -240,7 +238,7 @@ const status = Command.make(
     const remote = forge ? `${forge.repo.origin}/${forge.repo.owner}/${forge.repo.name}` : null;
     if (cliSession.output === "json") return yield* Print.json({ remote, access, files });
     yield* Print.keyValues([
-      ["remote", remote ? safe(remote) : c.dim("not on git.infrawrench.com")],
+      ["remote", remote ? safe(remote) : c.dim("not on ombud.io")],
       [
         "your access",
         access === null ? c.dim("unknown (offline, or no credential)") : safe(access),
@@ -344,7 +342,7 @@ const prePushCommand = Command.make(
 );
 
 export const secret = Command.make("secret", {}, () => Effect.void).pipe(
-  Command.withDescription("Secret files on git.infrawrench.com: install, add, status"),
+  Command.withDescription("Secret files on ombud.io: install, add, status"),
   Command.withSubcommands([
     install,
     add,

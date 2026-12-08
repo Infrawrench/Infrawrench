@@ -10,6 +10,15 @@ const docs = defineCollection({
   }),
 });
 
+const ombudDocs = defineCollection({
+  loader: glob({ pattern: "**/*.md", base: "./src/content/ombud-docs" }),
+  schema: z.object({
+    title: z.string(),
+    description: z.string().optional(),
+    sidebar_order: z.number().optional(),
+  }),
+});
+
 // Posts are flat files: the filename is the slug (`/blog/<slug>`). `date` is a
 // plain `YYYY-MM-DD`, read as UTC midnight and displayed in UTC so a post never
 // shows the day before it was published to a reader west of Greenwich.
@@ -29,4 +38,4 @@ const blog = defineCollection({
   }),
 });
 
-export const collections = { docs, blog };
+export const collections = { docs, ombudDocs, blog };

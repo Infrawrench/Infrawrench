@@ -110,7 +110,7 @@ export interface PlanRouteInput {
  */
 export const MAX_PLAN_BYTES = 16 * 1024 * 1024;
 
-const CHALLENGE = 'Basic realm="git.infrawrench.com", charset="UTF-8"';
+const CHALLENGE = 'Basic realm="ombud.io", charset="UTF-8"';
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): Response =>
   new Response(JSON.stringify(body), {

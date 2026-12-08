@@ -16,14 +16,15 @@ import { OG_IMAGE_SIZE, ogImagePath } from "@infrawrench/git-contract";
 import { type OgFacts, type RepositoryFacts, clip } from "./facts";
 import { type OgCardPage, type OgPage, REPOSITORY_SECTIONS, cardPagePath } from "./pages";
 
-export const SITE_NAME = "Infrawrench Git";
-export const SITE_DESCRIPTION = "Git repositories, branch pages and CI on Infrawrench.";
+export const SITE_NAME = "Ombud";
+export const SITE_DESCRIPTION =
+  "Ombud by Infrawrench. Git repositories, branch pages, agent review and CI.";
 
 /**
  * Bumped when a card's drawing changes, so every image's version moves and
  * caches that kept the old one let it go.
  */
-export const CARD_DESIGN = 1;
+export const CARD_DESIGN = 2;
 
 /** What a card draws: the site's own, or the facts of the thing a page shows. */
 export type Card = { readonly kind: "site" } | OgFacts;
@@ -189,7 +190,7 @@ export async function pageMeta(
     return {
       ...(await genericMeta(origin)),
       title: titled("Explore"),
-      description: "Public repositories on Infrawrench Git.",
+      description: "Public repositories on Ombud.",
       url: `${origin}/explore`,
       canonical: `${origin}/explore`,
     };
@@ -207,7 +208,7 @@ export async function pageMeta(
             : facts.slug;
       const description =
         facts.namespaceKind === "bot"
-          ? `Bot account. Commits and branches by ${facts.displayName ?? facts.slug} on Infrawrench Git.`
+          ? `Bot account. Commits and branches by ${facts.displayName ?? facts.slug} on Ombud.`
           : join(
               facts.description === null ? null : clip(facts.description, 200),
               facts.repositories === null

@@ -41,7 +41,9 @@ export function renderSkillTags(markdown: string): string {
   });
 }
 
-export function renderDocMarkdown(entry: CollectionEntry<"docs">): string {
+export function renderDocMarkdown(
+  entry: CollectionEntry<"docs"> | CollectionEntry<"ombudDocs">,
+): string {
   const body = renderSkillTags(stripScreenshotPlaceholders(entry.body ?? ""));
 
   const lede = entry.data.description ? `\n${entry.data.description}\n` : "";

@@ -1,0 +1,151 @@
+---
+import "../styles/global.css";
+import Analytics from "../components/Analytics.astro";
+import {
+  getOmbudDocsNav,
+  INFRAWRENCH_ORIGIN,
+  isOmbudDocsHost,
+  ombudDocsBasePath,
+} from "../lib/ombud-docs-nav";
+
+interface Props {
+  title: string;
+  documentTitle?: string;
+  description?: string;
+  activeSlug?: string;
+}
+
+const { title, documentTitle, description, activeSlug } = Astro.props;
+const onOmbudHost = isOmbudDocsHost(Astro.url);
+const basePath = ombudDocsBasePath(Astro.url);
+const homeHref = onOmbudHost ? "/" : "/ombud/docs";
+const iwOrigin = onOmbudHost ? INFRAWRENCH_ORIGIN : "";
+const sections = await getOmbudDocsNav(basePath);
+const markdownHref = activeSlug ? `${basePath}/${activeSlug}.md` : undefined;
+const pageTitle = documentTitle ?? `${title} · Ombud docs`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{pageTitle}</title>
+    {description && <meta name="description" content={description} />}
+    <link rel="icon" href="/ombud.svg" type="image/svg+xml" />
+    <link rel="icon" href="/ombud.png" type="image/png" />
+    {markdownHref && <link rel="alternate" type="text/markdown" href={markdownHref} />}
+
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="Ombud by Infrawrench" />
+    <meta property="og:title" content={title} />
+    {description && <meta property="og:description" content={description} />}
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content={title} />
+    {description && <meta name="twitter:description" content={description} />}
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <nav class="nav-bar" aria-label="Ombud documentation">
+      <div class="nav-inner">
+        <div class="ombud-nav-brand">
+          <a class="nav-logo" href={homeHref}>
+            <img src="/ombud.svg" width="28" height="28" alt="" />
+            <span class="nav-logo-text">Ombud Docs</span>
+          </a>
+          <a class="ombud-by-link" href={`${iwOrigin}/`}>by Infrawrench</a>
+        </div>
+        <div class="nav-links">
+          <a class="nav-link" href="https://ombud.io">Ombud</a>
+          <a class="nav-link" href="https://ombud.io/explore">Explore</a>
+          <a class="nav-link" href={`${iwOrigin}/docs`}>Infrawrench Docs</a>
+          <a class="btn-ghost" href="https://ombud.io">Open Ombud</a>
+        </div>
+      </div>
+    </nav>
+
+    <div class="docs-shell">
+      <aside class="docs-sidebar" aria-label="Ombud documentation navigation">
+        <nav class="docs-sidebar-inner">
+          {
+            sections.map((section) => (
+              <div class="docs-sidebar-group">
+                <div class="docs-sidebar-group-title">{section.label}</div>
+                <ul class="docs-sidebar-list">
+                  {section.pages.map((page) => (
+                    <li>
+                      <a
+                        href={page.href}
+                        class="docs-sidebar-link"
+                        data-active={activeSlug === page.slug ? "" : undefined}
+                      >
+                        {page.title}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))
+          }
+          <div class="docs-sidebar-group ombud-sidebar-crosslink">
+            <div class="docs-sidebar-group-title">Infrawrench platform</div>
+            <ul class="docs-sidebar-list">
+              <li>
+                <a href={`${iwOrigin}/docs/features/git`} class="docs-sidebar-link">Git in the Infrawrench app</a>
+              </li>
+              <li>
+                <a href={`${iwOrigin}/docs/features/ci`} class="docs-sidebar-link">Infrawrench CI</a>
+              </li>
+              <li>
+                <a href={`${iwOrigin}/docs`} class="docs-sidebar-link">All Infrawrench docs</a>
+              </li>
+            </ul>
+          </div>
+        </nav>
+      </aside>
+      <main class="docs-main" id="main-content" tabindex="-1">
+        <slot />
+      </main>
+    </div>
+
+    <footer>
+      <div class="footer-inner">
+        <span class="footer-copy">Ombud by Infrawrench · © 2026 Infrawrench Services, Inc.</span>
+        <div style="display: flex; gap: 20px; flex-wrap: wrap;">
+          <a class="footer-link" href="https://ombud.io">Ombud</a>
+          <a class="footer-link" href={homeHref}>Ombud Docs</a>
+          <a class="footer-link" href={`${iwOrigin}/`}>Infrawrench</a>
+          <a class="footer-link" href={`${iwOrigin}/docs`}>Infrawrench Docs</a>
+          <a class="footer-link" href="https://app.infrawrench.com">Cloud</a>
+          <a class="footer-link" href={`${iwOrigin}/privacy`}>Privacy</a>
+        </div>
+      </div>
+    </footer>
+    <Analytics />
+  </body>
+</html>
+
+<style>
+  .ombud-nav-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .ombud-by-link {
+    font-size: 12px;
+    color: var(--color-on-surface-muted, #71717a);
+    text-decoration: none;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(128, 128, 138, 0.28);
+  }
+  .ombud-by-link:hover {
+    color: inherit;
+    border-color: rgba(128, 128, 138, 0.55);
+  }
+  .ombud-sidebar-crosslink {
+    margin-top: 24px;
+    padding-top: 16px;
+    border-top: 1px solid rgba(128, 128, 138, 0.2);
+  }
+</style>

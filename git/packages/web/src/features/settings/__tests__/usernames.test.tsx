@@ -184,7 +184,7 @@ describe("Settings > Usernames", () => {
     const dialog = await chooseFor("kit", "priya", "priya@acme.example");
     expect(
       dialog.getByText(
-        "Their username changes from priya to kit, and links to git.infrawrench.com/priya stop working. They are not charged.",
+        "Their username changes from priya to kit, and links to ombud.io/priya stop working. They are not charged.",
       ),
     ).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: "Give username" }));

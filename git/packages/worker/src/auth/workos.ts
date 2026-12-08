@@ -19,7 +19,7 @@ export interface WorkosConfig {
   readonly clientId: string;
   /** The API key, sent as `client_secret` on token exchanges and as the bearer elsewhere. */
   readonly apiKey: string;
-  /** `https://git.infrawrench.com/auth/callback`: must be registered in the WorkOS dashboard. */
+  /** `https://ombud.io/auth/callback`: must be registered in the WorkOS dashboard. */
   readonly redirectUri: string;
 }
 

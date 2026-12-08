@@ -87,7 +87,7 @@ const requireCloud = Effect.gen(function* () {
   const session = yield* CliSession;
   if (session.local) {
     return yield* new CliFailure({
-      message: "A namespace on git.infrawrench.com belongs to a cloud organization. Drop --local.",
+      message: "A namespace on ombud.io belongs to a cloud organization. Drop --local.",
     });
   }
 });
@@ -160,7 +160,7 @@ const repos = Command.make(
     }
     const { repositories } = yield* decodeBody(Repositories, path)(body);
     if (repositories.length === 0) {
-      return yield* Print.line(c.dim("No repositories on git.infrawrench.com yet."));
+      return yield* Print.line(c.dim("No repositories on ombud.io yet."));
     }
     yield* Print.line(
       `${c.bold(safe(org.displayName))} ${c.dim(`· ${repositories.length} repositor${repositories.length === 1 ? "y" : "ies"}, most recently pushed first`)}`,
@@ -192,13 +192,13 @@ const repos = Command.make(
   }),
 ).pipe(
   Command.withDescription(
-    "The organization's repositories on git.infrawrench.com: visibility, CI, open branches & last push",
+    "The organization's repositories on ombud.io: visibility, CI, open branches & last push",
   ),
 );
 
 export const git = Command.make("git", {}, showOverview).pipe(
   Command.withDescription(
-    "The organization's namespace on git.infrawrench.com and its usage against the plan",
+    "The organization's namespace on ombud.io and its usage against the plan",
   ),
   Command.withSubcommands([repos, secret]),
 );

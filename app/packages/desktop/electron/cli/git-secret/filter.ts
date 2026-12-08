@@ -145,8 +145,7 @@ export class SecretSession {
     const kept = local?.cleaned(path, content);
     if (kept) return kept;
     const client = await this.forge();
-    if (!client)
-      throw new Error(`${path}: this checkout's remote is not a repository on git.infrawrench.com`);
+    if (!client) throw new Error(`${path}: this checkout's remote is not a repository on ombud.io`);
     const blob = await client.clean(path, content, whole);
     local?.rememberCleaned(path, content, blob);
     return blob;
@@ -165,7 +164,7 @@ export class SecretSession {
     if (asked.length === 0) return out;
     const client = await this.forge();
     if (!client) {
-      for (const _ of asked) this.note("the remote is not on git.infrawrench.com");
+      for (const _ of asked) this.note("the remote is not on ombud.io");
       return out;
     }
     const access = await this.access();
@@ -419,7 +418,7 @@ export async function prePush(
   if (!client)
     return {
       code: 1,
-      message: "infrawrench: this remote is not a repository on git.infrawrench.com",
+      message: "infrawrench: this remote is not a repository on ombud.io",
     };
   try {
     for (let at = 0; at < due.length; at += 1000) {

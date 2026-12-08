@@ -156,7 +156,14 @@ const encode = (segment: string): string => encodeURIComponent(segment);
 export const repositoryPath = (value: unknown, origin: string): string => {
   if (typeof value !== "string") throw new ToolFailure("`repository` must be `owner/name`.");
   let text = value.trim();
-  for (const prefix of [`${origin}/`, "https://git.infrawrench.com/", "git@git.infrawrench.com:"]) {
+  for (const prefix of [
+    `${origin}/`,
+    "https://ombud.io/",
+    "git@ombud.io:",
+    "git@ssh.ombud.io:",
+    "https://git.infrawrench.com/",
+    "git@git.infrawrench.com:",
+  ]) {
     if (text.startsWith(prefix)) text = text.slice(prefix.length);
   }
   const [owner, name, ...rest] = text.replace(/^\/+/, "").split("/");
@@ -1340,7 +1347,7 @@ export const MCP_UPLOAD_MAX_BYTES = 3 * 1024 * 1024;
 const uploadMedia: ToolDefinition = {
   name: "upload_media",
   title: "Upload an image or a video",
-  description: `Uploads a screenshot, an image or a short video to a repository and answers the Markdown that shows it (\`markdown\`). Put that Markdown in what you write next: a trace entry's body (record_trace), a finding (report_finding), the ask (start_work). It shows inline on the branch page; a video plays there. To put pictures in the carousel at the top of the page instead, which is where a change's own screenshots belong, call add_preview (it uploads too). Use this one when a picture says what text cannot: the page before and after a UI change, a failing test's screenshot, a recording of a bug. PNG, JPEG, GIF, WebP and AVIF images and MP4, WebM and QuickTime videos are taken, judged by their bytes. Send the file as base64, ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB at most here; for a larger file (a video up to ${Math.round(UPLOAD_LIMITS.videoBytes / (1024 * 1024))} MB, an image up to ${Math.round(UPLOAD_LIMITS.imageBytes / (1024 * 1024))} MB) post the bytes yourself with the same credential: \`curl -fsS --data-binary @file.mp4 -H "Authorization: Bearer <token>" "https://git.infrawrench.com/<owner>/<name>/uploads?name=file.mp4"\`, which answers the same JSON. The file is as private as the repository: only those who can read it can see it.`,
+  description: `Uploads a screenshot, an image or a short video to a repository and answers the Markdown that shows it (\`markdown\`). Put that Markdown in what you write next: a trace entry's body (record_trace), a finding (report_finding), the ask (start_work). It shows inline on the branch page; a video plays there. To put pictures in the carousel at the top of the page instead, which is where a change's own screenshots belong, call add_preview (it uploads too). Use this one when a picture says what text cannot: the page before and after a UI change, a failing test's screenshot, a recording of a bug. PNG, JPEG, GIF, WebP and AVIF images and MP4, WebM and QuickTime videos are taken, judged by their bytes. Send the file as base64, ${Math.floor(MCP_UPLOAD_MAX_BYTES / (1024 * 1024))} MB at most here; for a larger file (a video up to ${Math.round(UPLOAD_LIMITS.videoBytes / (1024 * 1024))} MB, an image up to ${Math.round(UPLOAD_LIMITS.imageBytes / (1024 * 1024))} MB) post the bytes yourself with the same credential: \`curl -fsS --data-binary @file.mp4 -H "Authorization: Bearer <token>" "https://ombud.io/<owner>/<name>/uploads?name=file.mp4"\`, which answers the same JSON. The file is as private as the repository: only those who can read it can see it.`,
   inputSchema: object(
     {
       repository: REPOSITORY,

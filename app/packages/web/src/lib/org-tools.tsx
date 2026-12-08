@@ -309,7 +309,7 @@ export function useOrgTools(orgId: string | undefined): SidebarToolDef[] {
       icon: <CiIcon />,
       onClick: () => void navigate({ to: "/org/$orgId/ci", params: { orgId: orgId! } }),
     },
-    // git.infrawrench.com is its own site, so this is a link out, not a tab:
+    // ombud.io is its own site, so this is a link out, not a tab:
     // the organisation's namespace there, or Settings > Git to claim one.
     // Left out for someone without `git:read`, who could open neither.
     ...(gitForge.status === "unavailable"
@@ -318,7 +318,6 @@ export function useOrgTools(orgId: string | undefined): SidebarToolDef[] {
           {
             key: "git",
             label: gt("Git"),
-            beta: true,
             icon: <GitIcon />,
             onClick: () => {
               if (gitForge.status === "ready" && gitForge.url) {

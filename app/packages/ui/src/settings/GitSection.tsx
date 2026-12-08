@@ -13,7 +13,6 @@ import {
   type GitForgeVisibility,
   type GitNameProblem,
 } from "@infrawrench/client-core";
-import { BetaBadge } from "../components/BetaBadge.js";
 import { CiStatusIcon } from "../ci/CiStatusIcon.js";
 import { useStableGT } from "../i18n/stable-gt.js";
 import { notifyGitForgeNamespaceChanged } from "../git/forge-link.js";
@@ -111,7 +110,7 @@ function useCiStatusText(): (status: string) => string {
 }
 
 /**
- * Settings > Git: the organisation's side of git.infrawrench.com. The forge
+ * Settings > Git: the organisation's side of Ombud (ombud.io). The forge
  * is its own site, so this page holds only what belongs to the organisation
  * (its namespace, what a new repository starts as, what the plan allows) and
  * links out for everything else.
@@ -148,10 +147,7 @@ export function GitSection() {
   if (!overview) {
     return (
       <div className="max-w-4xl">
-        <h1 className="mb-6 flex items-center gap-2 text-xl font-semibold">
-          {gt("Git")}
-          <BetaBadge />
-        </h1>
+        <h1 className="mb-6 flex items-center gap-2 text-xl font-semibold">{gt("Git")}</h1>
         {error ? (
           <p className="text-sm text-danger">{error}</p>
         ) : (
@@ -165,10 +161,7 @@ export function GitSection() {
   return (
     <div className="max-w-4xl">
       <div className="mb-6 flex items-center justify-between gap-3">
-        <h1 className="flex items-center gap-2 text-xl font-semibold">
-          {gt("Git")}
-          <BetaBadge />
-        </h1>
+        <h1 className="flex items-center gap-2 text-xl font-semibold">{gt("Git")}</h1>
         {namespace && (
           <button
             type="button"
@@ -269,7 +262,7 @@ function NamespaceCard({
         // shown where the form would be so nobody types a name it will not take.
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-sm text-on-surface-muted">
-            {gt("Organisations on git.infrawrench.com need a paid plan.")}
+            {gt("Organisations on ombud.io need a paid plan.")}
           </p>
           <button type="button" onClick={onUpgrade} className={SECONDARY_BUTTON}>
             {gt("Upgrade")}

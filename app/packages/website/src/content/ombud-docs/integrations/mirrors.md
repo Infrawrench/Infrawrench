@@ -1,12 +1,12 @@
 ---
 title: Push mirrors
-description: Keep a repository on another Git host, such as GitHub, equal to a repository on git.infrawrench.com. Covers the token, what is mirrored, exclude patterns, the last result and what to do when a push is refused.
+description: Keep a repository on another Git host, such as GitHub, equal to a repository on ombud.io. Covers the token, what is mirrored, exclude patterns, the last result and what to do when a push is refused.
 sidebar_order: 11
 ---
 
-A push mirror keeps a repository on another Git host equal to one on [git.infrawrench.com](./git-getting-started.md). After every push here, the same branches and tags are pushed there, with the same commit ids. Use it to keep a GitHub repository as a copy while its workflows, releases or integrations still run from GitHub.
+A push mirror keeps a repository on another Git host equal to one on [ombud.io](../getting-started/get-started). After every push here, the same branches and tags are pushed there, with the same commit ids. Use it to keep a GitHub repository as a copy while its workflows, releases or integrations still run from GitHub.
 
-A mirror only pushes. Nothing is ever fetched from the target, so work pushed there directly is not brought back. To keep a GitHub repository in step both ways, with its issues, pull requests and statuses too, use [GitHub sync](./git-github-sync.md) instead.
+A mirror only pushes. Nothing is ever fetched from the target, so work pushed there directly is not brought back. To keep a GitHub repository in step both ways, with its issues, pull requests and statuses too, use [GitHub sync](../integrations/github-sync) instead.
 
 ## Add a mirror
 
@@ -66,7 +66,7 @@ Tags are pushed at most three at a time, because GitHub does not start workflows
 
 ## Infrawrench CI and a GitHub mirror
 
-When the repository here runs [Infrawrench CI](./ci.md) and its mirror target is a GitHub repository your organization also runs CI for, the GitHub copy starts no runs: CI has already run on the same commit here, so its pushes, pull requests and schedules are left alone. GitHub's own workflows still run there as usual. Switch CI off for the repository here, or remove the mirror, and the GitHub repository runs CI again from its next push.
+When the repository here runs [Infrawrench CI](https://infrawrench.com/docs/features/ci) and its mirror target is a GitHub repository your organization also runs CI for, the GitHub copy starts no runs: CI has already run on the same commit here, so its pushes, pull requests and schedules are left alone. GitHub's own workflows still run there as usual. Switch CI off for the repository here, or remove the mirror, and the GitHub repository runs CI again from its next push.
 
 ## The last result
 

@@ -357,7 +357,7 @@ ${MIGRATION_EXAMPLES}
 If the version has no static hits and you find nothing the scanner missed, finish with no findings.`;
 
 /** The system prompt of an inventory assessment: a repository's default branch, not a change. */
-export const CRYPTO_INVENTORY_SYSTEM_PROMPT = `You assess the public-key cryptography in a repository's default branch on git.infrawrench.com, a Git forge, so the people who own it can plan a move to post-quantum cryptography. RSA, Diffie-Hellman and elliptic-curve cryptography (ECDSA, ECDH, Ed25519, X25519) can be broken by a large quantum computer.
+export const CRYPTO_INVENTORY_SYSTEM_PROMPT = `You assess the public-key cryptography in a repository's default branch on Ombud (ombud.io), a Git forge, so the people who own it can plan a move to post-quantum cryptography. RSA, Diffie-Hellman and elliptic-curve cryptography (ECDSA, ECDH, Ed25519, X25519) can be broken by a large quantum computer.
 
 A static scanner has already found the uses, with no model. You are given them in groups: one file's uses of one algorithm for one purpose. For each group, read the code around its lines with read_file (and list_directory to find what calls it), then record one assessment with record_assessment:
 - verdict: is this code that runs (\`real\`), a test or a fixture (\`test\`), documentation (\`doc\`) or somebody else's code kept in the tree (\`vendored\`)? Say \`unclear\` when you cannot tell; never guess toward the harmless answer.

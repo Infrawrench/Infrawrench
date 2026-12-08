@@ -102,7 +102,7 @@ export default function AccountsScreen() {
         {has("git:read") ? (
           <Row
             title="Git"
-            subtitle="Repositories on git.infrawrench.com"
+            subtitle="Repositories on ombud.io"
             right={<Text style={{ color: colors.textMuted, fontSize: 13 }}>Beta</Text>}
             onPress={() => router.push(`/org/${orgId}/git`)}
           />

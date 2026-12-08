@@ -1,26 +1,26 @@
 ---
 title: GitHub sync
-description: Link a repository on git.infrawrench.com to one on GitHub and keep them in step both ways. Covers connecting your GitHub account, branches and tags, issues and comments, pull requests and branch pages, commit statuses, conflicts and limits.
+description: Link a repository on ombud.io to one on GitHub and keep them in step both ways. Covers connecting your GitHub account, branches and tags, issues and comments, pull requests and branch pages, commit statuses, conflicts and limits.
 sidebar_order: 12
 ---
 
-GitHub sync links a repository on [git.infrawrench.com](./git-getting-started.md) to a repository on GitHub and keeps the two in step, both ways:
+GitHub sync links a repository on [ombud.io](../getting-started/get-started) to a repository on GitHub and keeps the two in step, both ways:
 
 - **Branches and tags.** A push to either side reaches the other, with the same commit ids.
 - **Issues and their comments.** Opened, edited, closed, reopened, labelled or commented on either side, the other follows.
-- **Pull requests and branch pages.** A pull request on GitHub is the [branch page](./git-branches.md) of its branch here, and a branch page here that is ready for review opens a pull request on GitHub. Their titles, descriptions, state, labels and comments follow each other.
-- **Commit statuses.** Statuses reported here, such as [Infrawrench CI](./ci.md)'s, are shown on GitHub, and GitHub's statuses and check runs, such as GitHub Actions', are shown here.
+- **Pull requests and branch pages.** A pull request on GitHub is the [branch page](../collaboration/branches) of its branch here, and a branch page here that is ready for review opens a pull request on GitHub. Their titles, descriptions, state, labels and comments follow each other.
+- **Commit statuses.** Statuses reported here, such as [Infrawrench CI](https://infrawrench.com/docs/features/ci)'s, are shown on GitHub, and GitHub's statuses and check runs, such as GitHub Actions', are shown here.
 
-Use it while a team works from both places, or to move from GitHub to here gradually. A [push mirror](./git-mirrors.md) is the one-way alternative: it only pushes, and works with any Git host.
+Use it while a team works from both places, or to move from GitHub to here gradually. A [push mirror](../integrations/mirrors) is the one-way alternative: it only pushes, and works with any Git host.
 
 ## Connect your GitHub account
 
-GitHub sync acts through the git.infrawrench.com GitHub App. Connecting your account lets you pick a repository to link, and lets what you write here appear on GitHub as written by you.
+GitHub sync acts through the ombud.io GitHub App. Connecting your account lets you pick a repository to link, and lets what you write here appear on GitHub as written by you.
 
 1. Go to **Settings > GitHub** and click **Connect GitHub**.
 2. GitHub asks you to authorize the app. Accept, and you come back to the page with your GitHub login shown.
 
-<insert [Personal Settings > GitHub on git.infrawrench.com showing a connected account: the GitHub login in monospace, "Connected 3 days ago", and the Install the GitHub App link, Reconnect and Disconnect buttons] here>
+<insert [Personal Settings > GitHub on ombud.io showing a connected account: the GitHub login in monospace, "Connected 3 days ago", and the Install the GitHub App link, Reconnect and Disconnect buttons] here>
 
 To link a repository, the app also has to be installed on the GitHub account or organization that owns it. **Install the GitHub App** opens GitHub's install page, where you choose the account and the repositories the app may reach. Installing it on an organization needs an owner of that organization.
 
@@ -36,14 +36,14 @@ An administrator of the repository here opens **Settings > GitHub**.
 
 <insert [A repository's Settings > GitHub page before linking: a Filter box above a list of GitHub repositories with radio buttons, one marked Private, one marked Not an admin and greyed out, the Add repositories to the GitHub App link, the checkboxes Branches and tags, Issues and comments, Pull requests as branch pages, Commit statuses and check runs, and Let changes on GitHub move branches protected here, an Exclude box, and the Link button] here>
 
-| Option                                                 | What it does                                                                                                                        |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| **Branches and tags**                                  | Brings each side's new commits, branches and tags to the other.                                                                     |
-| **Issues and comments**                                | Keeps issues and their comments in step.                                                                                            |
-| **Pull requests as branch pages**                      | Keeps GitHub's pull requests and the branch pages here in step, with their comments.                                                |
-| **Commit statuses and check runs**                     | Sends statuses reported here to GitHub, and shows GitHub's statuses and check runs here.                                            |
-| **Let changes on GitHub move branches protected here** | Off by default: a change pushed or merged on GitHub to a [protected branch](./git-branches.md#protected-branches) is not taken.     |
-| **Exclude**                                            | Optional. Branches and tags left alone on both sides, one pattern a line, as for [push mirrors](./git-mirrors.md#exclude-patterns). |
+| Option                                                 | What it does                                                                                                                               |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Branches and tags**                                  | Brings each side's new commits, branches and tags to the other.                                                                            |
+| **Issues and comments**                                | Keeps issues and their comments in step.                                                                                                   |
+| **Pull requests as branch pages**                      | Keeps GitHub's pull requests and the branch pages here in step, with their comments.                                                       |
+| **Commit statuses and check runs**                     | Sends statuses reported here to GitHub, and shows GitHub's statuses and check runs here.                                                   |
+| **Let changes on GitHub move branches protected here** | Off by default: a change pushed or merged on GitHub to a [protected branch](../collaboration/branches#protected-branches) is not taken.    |
+| **Exclude**                                            | Optional. Branches and tags left alone on both sides, one pattern a line, as for [push mirrors](../integrations/mirrors#exclude-patterns). |
 
 The first sync starts at once. Either repository may start empty: linking an empty repository here to a GitHub repository brings its whole history, issues and pull requests here, and the other way round.
 
@@ -55,11 +55,11 @@ Each sync compares three things for every branch and tag: what it is here, what 
 - **Changed on both sides**, and one side's commit already contains the other's: the side that is behind is moved forward.
 - **Changed on both sides differently**: it is a conflict. Neither side is touched, and the branch is listed under the link with the reason. Make the two agree, for example by pulling one side's commits into the other and pushing, and the next sync carries on.
 
-Commits are never rewritten, so every commit and tag has the same id on both sides. What arrives from GitHub is checked as a push here is, including [secret files](./git-secret-files.md): a plaintext file at a secret path is refused and listed. A push brought from GitHub starts branch pages, reviews and CI here like any other push.
+Commits are never rewritten, so every commit and tag has the same id on both sides. What arrives from GitHub is checked as a push here is, including [secret files](../security-and-automation/secret-files): a plaintext file at a secret path is refused and listed. A push brought from GitHub starts branch pages, reviews and CI here like any other push.
 
-Anyone who can push to the GitHub repository can therefore push here: their pushes arrive like any other and start [Infrawrench CI](./ci.md) here with this repository's settings and secrets. Pull requests from forks are not brought here. Link only a GitHub repository whose writers you would let write here.
+Anyone who can push to the GitHub repository can therefore push here: their pushes arrive like any other and start [Infrawrench CI](https://infrawrench.com/docs/features/ci) here with this repository's settings and secrets. Pull requests from forks are not brought here. Link only a GitHub repository whose writers you would let write here.
 
-A branch or tag GitHub refuses, such as one a [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) blocks, is listed under the link with GitHub's reason, and the sync carries on with everything else: issues, pull requests and statuses still sync, and the link still shows **In sync**. It is tried again on every sync. For a ruleset, add the git.infrawrench.com GitHub App to the ruleset's bypass list on GitHub, or leave the branch out of the ruleset.
+A branch or tag GitHub refuses, such as one a [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) blocks, is listed under the link with GitHub's reason, and the sync carries on with everything else: issues, pull requests and statuses still sync, and the link still shows **In sync**. It is tried again on every sync. For a ruleset, add the ombud.io GitHub App to the ruleset's bypass list on GitHub, or leave the branch out of the ruleset.
 
 An archived repository is not kept in step until it is unarchived. When private storage is over its quota, nothing new is brought from GitHub, and the branches that would have moved are listed with the reason.
 
@@ -75,7 +75,7 @@ A pull request merged on GitHub moves its base branch on GitHub, and that change
 
 What you write here goes to GitHub with your own GitHub account when you have connected it. Otherwise the app posts it, ending with a line that says who wrote it here.
 
-<insert [An issue on GitHub opened from git.infrawrench.com by the GitHub App: the issue body ending in the small line "Written by mara on git.infrawrench.com", with the link on the site name] here>
+<insert [An issue on GitHub opened from ombud.io by the GitHub App: the issue body ending in the small line "Written by mara on ombud.io", with the link on the site name] here>
 
 Milestones, assignees, reactions and locking are not kept in step.
 
@@ -94,7 +94,7 @@ Statuses reported here are sent to GitHub on the same commit, under the same nam
 
 ## Infrawrench CI and a linked GitHub repository
 
-When the repository here runs [Infrawrench CI](./ci.md) and the GitHub repository is one your organization also runs CI for, the GitHub copy starts no runs while the link keeps branches and tags in step: every push there reaches here within seconds and CI runs on the same commit here, and its statuses are sent back to GitHub. GitHub's own workflows still run there. Turn **Branches and tags** off, switch CI off here, or unlink, and the GitHub repository runs CI again from its next push.
+When the repository here runs [Infrawrench CI](https://infrawrench.com/docs/features/ci) and the GitHub repository is one your organization also runs CI for, the GitHub copy starts no runs while the link keeps branches and tags in step: every push there reaches here within seconds and CI runs on the same commit here, and its statuses are sent back to GitHub. GitHub's own workflows still run there. Turn **Branches and tags** off, switch CI off here, or unlink, and the GitHub repository runs CI again from its next push.
 
 ## When it syncs
 

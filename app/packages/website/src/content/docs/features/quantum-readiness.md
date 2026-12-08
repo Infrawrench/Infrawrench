@@ -57,7 +57,7 @@ Click **Quantum readiness** in the sidebar, on web or the desktop app. From top 
 - **Endpoints**: see [Endpoint probes](#endpoint-probes).
 - **Held keys**: the same table for the keys Infrawrench holds for you.
 - **GitHub repositories**: the repositories you listed for scanning, with what each scan found. See [Code on GitHub](#code-on-github).
-- **Repositories**: a link to your organization's Cryptography page on git.infrawrench.com, when you have a namespace there.
+- **Repositories**: a link to your organization's Cryptography page on ombud.io, when you have a namespace there.
 - **Settings**: for people with `org:settings:write`.
 
 The filters above each table narrow it by status and priority. The infrastructure table can also be narrowed by source (synced resource or endpoint probe) and by account. **Show dismissed** swaps the table to the assets you dismissed. When a table has more rows than it shows, a line under it says how many there are.
@@ -126,17 +126,17 @@ A dismissal is not a delete. The asset keeps being computed. Tick **Show dismiss
 
 **Download CBOM**, at the top of the tab, saves `cbom.cdx.json`: the inventory as a [CycloneDX](https://cyclonedx.org/capabilities/cbom/) 1.7 cryptography bill of materials, for a compliance tool or an auditor. Every asset is in it, dismissed ones included, and so is what the scans of your [GitHub repositories](#code-on-github) found, with each file named `github.com/<owner>/<name>/<path>`. It carries algorithms, sizes and where each was found, and no key or certificate.
 
-## Code on git.infrawrench.com
+## Code on ombud.io
 
-Repositories on [git.infrawrench.com](./git.md) have their own cryptography inventory, shown on the forge. The tab links to your organization's Cryptography page there and shows no counts of its own, because the forge decides who can read each repository.
+Repositories on [ombud.io](./git.md) have their own cryptography inventory, shown on the forge. The tab links to your organization's Cryptography page there and shows no counts of its own, because the forge decides who can read each repository.
 
 **Settings** in the tab also sets how severe RSA or elliptic-curve cryptography that a change introduces is in a review, unless a repository says otherwise: a note, should fix or must fix. It needs `org:settings:write`.
 
 On the forge, three things read a repository's code, and their results are kept apart and labelled:
 
-- **The cryptography check** reads every version of every branch with no model and reports what the version introduces, under **Static checks** on the branch's page. See [Static checks](./git-branches.md#static-checks).
-- **The Cryptography tab** of a repository is the same scanner over the default branch: the inventory, with dismissals, a CBOM download and **Scan now**. See [Cryptography](./git-branches.md#cryptography).
-- **AI** works on top of both and never replaces either. The [cryptography reviewer](./git-branches.md#the-cryptography-reviewer) assesses a version's findings and looks for uses the check missed, and [Assess with AI](./git-branches.md#assess-with-ai) does the same reading for the inventory: whether a use is real code or a test, what its key protects and for how long, and a step to migrate it. A model's assessment is shown beside the static result, marked AI. It cannot change, downgrade or dismiss one.
+- **The cryptography check** reads every version of every branch with no model and reports what the version introduces, under **Static checks** on the branch's page. See [Static checks](https://docs.ombud.io/collaboration/branches#static-checks).
+- **The Cryptography tab** of a repository is the same scanner over the default branch: the inventory, with dismissals, a CBOM download and **Scan now**. See [Cryptography](https://docs.ombud.io/collaboration/branches#cryptography).
+- **AI** works on top of both and never replaces either. The [cryptography reviewer](https://docs.ombud.io/collaboration/branches#the-cryptography-reviewer) assesses a version's findings and looks for uses the check missed, and [Assess with AI](https://docs.ombud.io/collaboration/branches#assess-with-ai) does the same reading for the inventory: whether a use is real code or a test, what its key protects and for how long, and a step to migrate it. A model's assessment is shown beside the static result, marked AI. It cannot change, downgrade or dismiss one.
 
 ## Code on GitHub
 
@@ -152,7 +152,7 @@ After that, a repository is scanned again whenever its default branch moves. **S
 
 ### What a scan does
 
-The scan reads the default branch's files as text, with the same static scanner that runs on git.infrawrench.com and in `infrawrench crypto scan`. Nothing from the repository is run.
+The scan reads the default branch's files as text, with the same static scanner that runs on ombud.io and in `infrawrench crypto scan`. Nothing from the repository is run.
 
 - **Source code**: calls into the cryptography libraries of JavaScript and TypeScript, Python, Go, Java and Kotlin, Rust, C and C++, C#, Ruby, PHP and Swift. A call counts only when the file also imports the library, and commented-out code never counts.
 - **Keys and certificates**: PEM and DER certificates and public keys, OpenSSH public keys, `authorized_keys` and `known_hosts`.
@@ -196,7 +196,7 @@ The mobile app has a read-only **Quantum readiness** screen under **Accounts**: 
 
 Two commands run on your own machine and need no sign-in:
 
-- `infrawrench crypto scan [path]` scans a working tree with the scanner git.infrawrench.com runs, and can fail a CI job with `--fail-on vulnerable`.
+- `infrawrench crypto scan [path]` scans a working tree with the scanner ombud.io runs, and can fail a CI job with `--fail-on vulnerable`.
 - `infrawrench crypto probe <host[:port]>` probes one endpoint from where you are, so it reaches the internal hosts Infrawrench Cloud will not connect to. Add `--ssh` for an SSH server.
 
 See [Quantum readiness in the CLI](./cli.md#quantum-readiness).

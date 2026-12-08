@@ -36,7 +36,7 @@ describe("the UI's files served without the Worker", () => {
   it("carry the headers the Worker gives an answer that is not a page", () => {
     const fromWorker = withSecurityHeaders(
       new Response("x", { headers: { "content-type": "text/javascript" } }),
-      { url: "https://git.infrawrench.com/assets/app.js" },
+      { url: "https://ombud.io/assets/app.js" },
       {} as Env,
       "id",
     );

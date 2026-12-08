@@ -325,16 +325,24 @@ describe("the sidebar", () => {
     }, wait);
   });
 
-  it("is reduced for a signed-out reader: the site, Explore, the repository read, and Sign in", async () => {
+  it("shows the Ombud landing page for a signed-out visitor and reduced sidebar on Explore", async () => {
     setScenario("signed-out");
-    const router = open("/");
-    // Nothing of theirs is here: home is Explore.
-    await waitFor(() => expect(router.state.location.pathname).toBe("/explore"), wait);
+    open("/");
+    expect(
+      await screen.findByRole("heading", { name: "Source control for agentic teams" }, wait),
+    ).toBeTruthy();
+    expect(screen.getAllByText(/Ombud by Infrawrench/).length).toBeGreaterThan(0);
+    expect(screen.queryByText("Beta")).toBeNull();
+    cleanup();
+    queryClient.clear();
+
+    open("/explore");
     const site = within(await screen.findByRole("navigation", { name: "Site" }, wait));
     expect(site.getByRole("link", { name: "Explore" }).getAttribute("aria-current")).toBe("page");
     expect(screen.queryByRole("navigation", { name: "Workspace" })).toBeNull();
     expect(screen.getByRole("link", { name: "Sign in" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Account menu/ })).toBeNull();
+    expect(screen.queryByText("Beta")).toBeNull();
     cleanup();
     queryClient.clear();
 

@@ -1,11 +1,11 @@
 # Connecting the forge's MCP server
 
-The server is one address, `https://git.infrawrench.com/mcp`, over Streamable HTTP. A client that supports OAuth needs only the address: the first call opens the user's browser on git.infrawrench.com to sign in and allow the application. Adding a server is the user's to do; give them the command for their client.
+The server is one address, `https://ombud.io/mcp`, over Streamable HTTP. A client that supports OAuth needs only the address: the first call opens the user's browser on ombud.io to sign in and allow the application. Adding a server is the user's to do; give them the command for their client.
 
 ## Claude Code
 
 ```sh
-claude mcp add --transport http infrawrench-git https://git.infrawrench.com/mcp
+claude mcp add --transport http infrawrench-git https://ombud.io/mcp
 ```
 
 Then `/mcp` inside Claude Code, pick `infrawrench-git` and sign in.
@@ -13,7 +13,7 @@ Then `/mcp` inside Claude Code, pick `infrawrench-git` and sign in.
 ## Codex
 
 ```sh
-codex mcp add infrawrench-git --url https://git.infrawrench.com/mcp
+codex mcp add infrawrench-git --url https://ombud.io/mcp
 codex mcp login infrawrench-git
 ```
 
@@ -25,7 +25,7 @@ In `~/.cursor/mcp.json`, or `.cursor/mcp.json` in the project:
 {
   "mcpServers": {
     "infrawrench-git": {
-      "url": "https://git.infrawrench.com/mcp"
+      "url": "https://ombud.io/mcp"
     }
   }
 }
@@ -33,10 +33,10 @@ In `~/.cursor/mcp.json`, or `.cursor/mcp.json` in the project:
 
 ## Without a browser
 
-A client that cannot open a browser sends a personal access token (`iwg_...`, made under **Settings > Access tokens** on git.infrawrench.com, with the `repo:write` scope to record traces and report findings) in the `Authorization` header:
+A client that cannot open a browser sends a personal access token (`iwg_...`, made under **Settings > Access tokens** on ombud.io, with the `repo:write` scope to record traces and report findings) in the `Authorization` header:
 
 ```sh
-claude mcp add --transport http infrawrench-git https://git.infrawrench.com/mcp \
+claude mcp add --transport http infrawrench-git https://ombud.io/mcp \
   --header "Authorization: Bearer $IWG_TOKEN"
 ```
 
@@ -48,21 +48,21 @@ An agent that works on one branch does not need a person's whole access. Ask the
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $IWG_TOKEN" \
-  https://git.infrawrench.com/api/repos/<owner>/<repository>/branches/<branch>/agent/token
+  https://ombud.io/api/repos/<owner>/<repository>/branches/<branch>/agent/token
 ```
 
 `<branch>` is the branch's name as one URL segment (`work%2Fadd-rate-limits`). The answer is `{ "token", "expiresAt", "branch" }`. The token lasts six hours; ask again for another. Send it as the MCP server's `Authorization: Bearer` header, or to the API.
 
 It records that branch's trace, lists its instructions and marks them delivered and answered, and lists and reports findings on it. It does nothing else: it cannot clone or push, reach another branch or repository, send or withdraw an instruction, or dismiss a finding. With it, `whoami` answers `kind: "agent"` and the `branch`, and `get_branch`, `get_version_diff`, `list_my_branches` and `start_work` are refused.
 
-A thread git.infrawrench.com starts in T3 Code is told to ask for one with the machine's own Git credential and to keep it in a file in the worktree's Git directory. Never print the token, and never put it in a message, a commit or a trace.
+A thread ombud.io starts in T3 Code is told to ask for one with the machine's own Git credential and to keep it in a file in the worktree's Git directory. Never print the token, and never put it in a message, a commit or a trace.
 
 ## Calling a tool without a client
 
 A session that has not loaded the server's tools can still call them: each call is one `POST` of a JSON-RPC request, and `tools/list` in place of `tools/call` describes every tool.
 
 ```sh
-curl -fsS https://git.infrawrench.com/mcp \
+curl -fsS https://ombud.io/mcp \
   -H "Authorization: Bearer $INFRAWRENCH_GIT_TOKEN" \
   -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"record_trace","arguments":{"repository":"acme/infra","branch":"work/add-rate-limits","entries":[{"kind":"decision","body":"A token bucket, not a fixed window: bursts are fine here."}]}}}'

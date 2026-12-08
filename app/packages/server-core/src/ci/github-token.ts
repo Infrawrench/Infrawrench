@@ -209,7 +209,7 @@ export async function lendGithubTokens(
         .map((key) => [
           key,
           refused(
-            `${run.repoFullName} is on git.infrawrench.com, so there is no GitHub token to lend it; \`github-token:\` is for repositories on GitHub`,
+            `${run.repoFullName} is on ombud.io, so there is no GitHub token to lend it; \`github-token:\` is for repositories on GitHub`,
           ),
         ]),
     );

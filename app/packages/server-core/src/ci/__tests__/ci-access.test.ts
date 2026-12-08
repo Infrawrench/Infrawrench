@@ -284,7 +284,7 @@ describe("matching a cloud job to a connection", () => {
       refuse: "No `aws` connection runs cloud jobs for mara/dotfiles on main.",
     });
     expect(
-      matchConnections(mine, spec, [{ ...row, jobRepos: ["git.infrawrench.com/mara/dotfiles"] }]),
+      matchConnections(mine, spec, [{ ...row, jobRepos: ["ombud.io/mara/dotfiles"] }]),
     ).toMatchObject([{ accountId: "a1" }]);
   });
 

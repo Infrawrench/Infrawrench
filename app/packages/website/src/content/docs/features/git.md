@@ -1,52 +1,50 @@
 ---
-title: Git (git.infrawrench.com)
-description: Claim your organization's namespace on git.infrawrench.com, set what new repositories start as, and see repositories and storage against your plan.
+title: Ombud (ombud.io)
+description: Claim your organization's namespace on ombud.io, set what new repositories start as, and see repositories and storage against your plan.
 sidebar_order: 6
 ---
 
-[git.infrawrench.com](https://git.infrawrench.com) is Infrawrench's Git forge: repositories, branches and their review, issues, [CI](./ci.md) and Terraform state. It is its own site with its own pages. The app does not embed it. It links to it, and keeps the few settings that belong to your organization in **Settings > Git**.
+[ombud.io](https://ombud.io) is Infrawrench's Git forge: repositories, branches and their review, issues, [CI](./ci.md) and Terraform state. It is its own site with its own pages. The app does not embed it. It links to it, and keeps the few settings that belong to your organization in **Settings > Git**.
 
-Using the forge itself is covered in [Get started on git.infrawrench.com](./git-getting-started.md) (signing in, access tokens, cloning and pushing over HTTPS), [Issues and branches](./git-branches.md) (branch pages, reviews, merging, protected branches, forks) and [Agents and MCP](./git-agents-and-mcp.md) (connecting Claude Code, Codex, Cursor or another agent).
+Using the forge itself is covered in [Get started on ombud.io](https://docs.ombud.io/getting-started/get-started) (signing in, access tokens, cloning and pushing over HTTPS), [Issues and branches](https://docs.ombud.io/collaboration/branches) (branch pages, reviews, merging, protected branches, forks) and [Agents and MCP](https://docs.ombud.io/collaboration/agents-and-mcp) (connecting Claude Code, Codex, Cursor or another agent).
 
-Coding agents can learn to work on the forge and with its CI from two skills, listed under [Skills for your coding agent](./git-getting-started.md#skills-for-your-coding-agent).
+Coding agents can learn to work on the forge and with its CI from two skills, listed under [Skills for your coding agent](https://docs.ombud.io/getting-started/get-started#skills-for-your-coding-agent).
 
 > **Cloud only.** A namespace belongs to a cloud organization. The desktop app shows Git when it is signed in to one.
 
-> **Beta.** Git is in beta: it is open to every organization, and parts of it are still changing.
-
 ## Open your repositories
 
-The sidebar has a **Git** entry under **Delivery**. It opens your organization's page on git.infrawrench.com in your browser (the desktop app opens your system browser). If your organization has no namespace yet, it opens **Settings > Git** so you can claim one.
+The sidebar has a **Git** entry under **Delivery**. It opens your organization's page on ombud.io in your browser (the desktop app opens your system browser). If your organization has no namespace yet, it opens **Settings > Git** so you can claim one.
 
-You sign in on git.infrawrench.com with the same account as the app, and your [role](../team-and-billing/roles-and-permissions.md) decides what you can do there: `git:read` reads every repository of the organization, `git:write` pushes and creates, `git:admin` changes repository settings and the namespace.
+You sign in on ombud.io with the same account as the app, and your [role](../team-and-billing/roles-and-permissions.md) decides what you can do there: `git:read` reads every repository of the organization, `git:write` pushes and creates, `git:admin` changes repository settings and the namespace.
 
 <insert [Web sidebar with the Delivery app expanded, showing the Git entry between CI and Delivery] here>
 
 ## Claim a namespace
 
-A namespace is the first part of every repository address: `git.infrawrench.com/<namespace>/<repository>`. An organization has one.
+A namespace is the first part of every repository address: `ombud.io/<namespace>/<repository>`. An organization has one.
 
 1. Go to **Settings > Git**.
 2. Type a name and click **Claim**.
 
-You can also claim it on git.infrawrench.com itself, without opening the app: open the account menu there and go to **Settings > Organisations**, which lists every organization you belong to, and click **Claim** beside yours. Both places follow the same rules and write the same [audit log](../team-and-billing/audit-log.md) entry.
+You can also claim it on ombud.io itself, without opening the app: open the account menu there and go to **Settings > Organisations**, which lists every organization you belong to, and click **Claim** beside yours. Both places follow the same rules and write the same [audit log](../team-and-billing/audit-log.md) entry.
 
-Names use letters, digits, dots, dashes and underscores, start with a letter, digit or underscore, are at most 39 characters, and cannot end in `.git`. Some names are reserved (`api`, `settings`, `explore` and similar), and `claude` and `cursor` belong to the forge's [bot accounts](./git-getting-started.md#who-a-commit-is-by). The page tells you which rule a name breaks as you type, and tells you when someone else already has it.
+Names use letters, digits, dots, dashes and underscores, start with a letter, digit or underscore, are at most 39 characters, and cannot end in `.git`. Some names are reserved (`api`, `settings`, `explore` and similar), and `claude` and `cursor` belong to the forge's [bot accounts](https://docs.ombud.io/getting-started/get-started#who-a-commit-is-by). The page tells you which rule a name breaks as you type, and tells you when someone else already has it.
 
 You need the `git:admin` permission. Admins and owners have it by default.
 
-An organization's namespace needs a [paid plan](../team-and-billing/billing-and-plans.md#git). On the free plan, **Settings > Git** and the forge's **Settings > Organisations** show **Organisations on git.infrawrench.com need a paid plan** with a button to billing where the name field would be. An organization on [Infrawrench for Open Source](../team-and-billing/open-source.md) has the paid plan for free, and its page on git.infrawrench.com shows an **Open source** badge. Your own username on git.infrawrench.com needs no plan. A namespace your organization already has stays, and you can still rename it, if the plan later ends.
+An organization's namespace needs a [paid plan](../team-and-billing/billing-and-plans.md#git). On the free plan, **Settings > Git** and the forge's **Settings > Organisations** show **Organisations on ombud.io need a paid plan** with a button to billing where the name field would be. An organization on [Infrawrench for Open Source](../team-and-billing/open-source.md) has the paid plan for free, and its page on ombud.io shows an **Open source** badge. Your own username on ombud.io needs no plan. A namespace your organization already has stays, and you can still rename it, if the plan later ends.
 
-<insert [Settings > Organisations on git.infrawrench.com: one organization with its git.infrawrench.com link and a Create a repository button, one with the Name field filled in, "Available" under it and the Claim button, one that says to ask an administrator, and one on the free plan with the paid plan sentence and Open billing] here>
+<insert [Settings > Organisations on ombud.io: one organization with its ombud.io link and a Create a repository button, one with the Name field filled in, "Available" under it and the Claim button, one that says to ask an administrator, and one on the free plan with the paid plan sentence and Open billing] here>
 
-<insert [Settings > Git before a namespace is claimed: the Name field with git.infrawrench.com/ in front, a reserved name typed in and the "That name is reserved" message under it] here>
+<insert [Settings > Git before a namespace is claimed: the Name field with ombud.io/ in front, a reserved name typed in and the "That name is reserved" message under it] here>
 
 ### Rename it
 
 Type a new name in the same field and click **Rename**. Repositories keep their history, issues and branch pages, and nothing is copied. Every repository address changes, and the old addresses stop working, so update your remotes afterwards:
 
 ```
-git remote set-url origin https://git.infrawrench.com/<new-namespace>/<repository>.git
+git remote set-url origin https://ombud.io/<new-namespace>/<repository>.git
 ```
 
 ## Default visibility
@@ -76,11 +74,11 @@ Nothing is ever deleted or hidden when you go over, including after a plan ends.
 
 <insert [Settings > Git on the free plan: the Usage card showing 3 of 3 private repositories with a full red bar, 622 MiB of 1 GiB private storage, and the Upgrade button] here>
 
-A personal namespace (your own username on git.infrawrench.com) is not part of any organization's plan. It includes 5 private repositories and 1 GiB of private storage. A member can [connect their own namespace to your organization](./git-getting-started.md#where-your-own-repositories-run) so their repositories run CI and review agents here: that uses your organization's CI and AI usage, and changes nothing about these limits or about who can read their repositories.
+A personal namespace (your own username on ombud.io) is not part of any organization's plan. It includes 5 private repositories and 1 GiB of private storage. A member can [connect their own namespace to your organization](https://docs.ombud.io/getting-started/get-started#where-your-own-repositories-run) so their repositories run CI and review agents here: that uses your organization's CI and AI usage, and changes nothing about these limits or about who can read their repositories.
 
 ## Repositories
 
-The table lists your organization's repositories, most recently pushed first: visibility, the latest [CI](./ci.md) run on the default branch, open branches, last push and size. Click a name to open the repository on git.infrawrench.com. **Open <namespace>** at the top opens your organization's page there.
+The table lists your organization's repositories, most recently pushed first: visibility, the latest [CI](./ci.md) run on the default branch, open branches, last push and size. Click a name to open the repository on ombud.io. **Open <namespace>** at the top opens your organization's page there.
 
 Creating, renaming, transferring and deleting repositories, collaborators and protected branches are all on the forge, in each repository's settings.
 

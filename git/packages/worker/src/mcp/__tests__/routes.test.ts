@@ -26,7 +26,7 @@ const request = (path: string, init?: RequestInit) =>
 
 describe("where the MCP server is", () => {
   it("routes the endpoint, the authorization server and discovery", () => {
-    expect(mcpUrl()).toBe("https://git.infrawrench.com/mcp");
+    expect(mcpUrl()).toBe("https://ombud.io/mcp");
     expect(routeOf(MCP_PATH)).toEqual({ kind: "mcp" });
     expect(routeOf("/mcp/")).toEqual({ kind: "mcp" });
     expect(routeOf(OAUTH_PATHS.authorize)).toEqual({ kind: "oauth", action: "authorize" });

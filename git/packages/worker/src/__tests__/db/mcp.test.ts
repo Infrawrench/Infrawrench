@@ -325,7 +325,7 @@ describe.skipIf(!configured)("the MCP server, against a real Postgres", () => {
       installationId: 0,
       gitRepositoryId: id,
       repoFullName: repository,
-      ownerKey: `git.infrawrench.com-${organization.slug}`,
+      ownerKey: `ombud.io-${organization.slug}`,
       repoKey: repository.split("/")[1]!,
       event: "push",
       branch: "feature",

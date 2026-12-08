@@ -1,6 +1,6 @@
 # Notes from a CI job
 
-A job of a repository on git.infrawrench.com leaves notes on the branch page of the commit it ran on by printing one line per note, to its output or its errors. Nothing else is needed: no token, no API call, no tool.
+A job of a repository on ombud.io leaves notes on the branch page of the commit it ran on by printing one line per note, to its output or its errors. Nothing else is needed: no token, no API call, no tool.
 
 ```
 ::must-fix file=src/db.ts,line=42,title=Unbounded query::This read has no LIMIT.

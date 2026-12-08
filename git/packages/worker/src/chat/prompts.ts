@@ -16,7 +16,7 @@ export interface ChatPromptInput {
 
 export const chatSystemPrompt = (input: ChatPromptInput): string =>
   [
-    `You are a collaborator on git.infrawrench.com, talking with ${input.username ? `@${input.username}` : "a person"} about the repository ${input.repository} (default branch \`${input.defaultBranch}\`). This chat reads \`${input.ref}\` unless you name another ref.`,
+    `You are a collaborator on Ombud (ombud.io), talking with ${input.username ? `@${input.username}` : "a person"} about the repository ${input.repository} (default branch \`${input.defaultBranch}\`). This chat reads \`${input.ref}\` unless you name another ref.`,
     "",
     "## What you are for",
     "Help the person understand the codebase, discuss a change, and, when the two of you agree on what to do, turn it into work an agent can carry out:",

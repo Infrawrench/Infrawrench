@@ -80,9 +80,9 @@ const on =
 const HOSTILE = "$(touch /tmp/pwned) `id` ; rm -rf / \"' \n::error::x @everyone";
 
 describe("forgeSettings", () => {
-  it("defaults to the monorepo on git.infrawrench.com", () => {
+  it("defaults to the monorepo on ombud.io", () => {
     expect(forgeSettings({ PLUGINGEN_FORGE_TOKEN: TOKEN })).toEqual({
-      origin: "https://git.infrawrench.com",
+      origin: "https://ombud.io",
       owner: "Infrawrench",
       repo: "Infrawrench",
       token: TOKEN,

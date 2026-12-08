@@ -134,6 +134,29 @@ ${providers}
 
 ---
 
+## Ombud by Infrawrench
+
+Ombud (https://ombud.io) is Infrawrench's Git forge for teams working with both
+people and coding agents. Every branch gets a versioned page where agents record
+asks, decisions, evidence and doubts before you read the diff.
+
+Ombud and Infrawrench work together out of the box:
+
+- **One organization and role model**: claim your organization's namespace on
+  ombud.io from Settings > Git; your existing Infrawrench roles (\`git:read\`,
+  \`git:write\`, \`git:admin\`) govern access with one sign-in.
+- **CI wired to your connected clouds**: push to Ombud and Infrawrench CI runs
+  pipelines in fast sandboxes, lending your connected cloud accounts, SSH keys
+  and encrypted secret files without copying long-lived credentials.
+- **Terraform state linked to live resources**: host Terraform state on Ombud,
+  see monthly cost estimates on every branch plan, apply on merge and see which
+  repository manages each resource inside Infrawrench.
+
+- **Ombud** — https://ombud.io
+- **Ombud documentation** — https://docs.ombud.io
+
+---
+
 ## Infrawrench for Open Source
 
 Teams behind a large open source project get the paid plan free: every seat,

@@ -270,7 +270,7 @@ describe("cryptoForgeLink", () => {
     const link = await cryptoForgeLink("org-1", { includeUrl: true });
     expect(link).toEqual({
       connected: true,
-      url: "https://git.infrawrench.com/acme?tab=cryptography",
+      url: "https://ombud.io/acme?tab=cryptography",
     });
     expect(Object.keys(link).sort()).toEqual(["connected", "url"]);
   });

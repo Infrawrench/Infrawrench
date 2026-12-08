@@ -3,7 +3,7 @@ import { GIT_FORGE_LIMITS } from "@infrawrench/client-core";
 
 const GIB = 1024 ** 3;
 
-/** What each plan says about Infrawrench CI and git.infrawrench.com, as list lines. */
+/** What each plan says about Infrawrench CI and Ombud (ombud.io), as list lines. */
 export interface PlanFeatureLines {
   /** What the free plan includes. */
   free: string[];
@@ -26,7 +26,7 @@ export function usePlanFeatureLines(): PlanFeatureLines {
   const gib = (bytes: number) => String(bytes / GIB);
   return {
     free: [
-      gt("git.infrawrench.com: public repositories, plus {count} private (up to {size} GiB)", {
+      gt("ombud.io: public repositories, plus {count} private (up to {size} GiB)", {
         count: String(free.privateRepositories ?? 0),
         size: gib(free.privateStorageBytes),
       }),
@@ -37,11 +37,11 @@ export function usePlanFeatureLines(): PlanFeatureLines {
       gt("Infrawrench CI, billed by usage"),
       paid.privateRepositories === null
         ? gt(
-            "git.infrawrench.com: your organization's name, unlimited private repositories, {size} GiB included",
+            "ombud.io: your organization's name, unlimited private repositories, {size} GiB included",
             { size: gib(paid.includedStorageBytes) },
           )
         : gt(
-            "git.infrawrench.com: your organization's name, {count} private repositories, {size} GiB included",
+            "ombud.io: your organization's name, {count} private repositories, {size} GiB included",
             { count: String(paid.privateRepositories), size: gib(paid.includedStorageBytes) },
           ),
       gt("Review agents, billed with your AI usage"),

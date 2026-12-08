@@ -222,7 +222,7 @@ export interface Env {
    * `api.workos.com`.
    */
   readonly WORKOS_API_HOSTNAME?: string;
-  /** This site's origin, `https://git.infrawrench.com`. The redirect URI is built from it. */
+  /** This site's origin, `https://ombud.io`. The redirect URI is built from it. */
   readonly SITE_ORIGIN?: string;
   /**
    * Where Git over SSH answers, as a repository's SSH clone URL names it:
@@ -244,7 +244,7 @@ export interface Env {
   readonly APP_ORIGIN?: string;
 }
 
-export const DEFAULT_SITE_ORIGIN = "https://git.infrawrench.com";
+export const DEFAULT_SITE_ORIGIN = "https://ombud.io";
 export const DEFAULT_APP_ORIGIN = "https://app.infrawrench.com";
 
 export const siteOrigin = (env: Pick<Env, "SITE_ORIGIN">): string =>

@@ -1,5 +1,5 @@
 /**
- * git.infrawrench.com: the composition root. Routing, auth, the API, the
+ * ombud.io (Ombud by Infrawrench): the composition root. Routing, auth, the API, the
  * queue consumer and (when they exist) the Durable Objects live in their own
  * modules; this file only wires them together.
  *

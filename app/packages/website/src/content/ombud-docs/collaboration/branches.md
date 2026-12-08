@@ -1,14 +1,14 @@
 ---
 title: Issues and branches
-description: Track work with issues, review and merge each branch on its page, protect branches and propose changes from forks on git.infrawrench.com.
+description: Track work with issues, review and merge each branch on its page, protect branches and propose changes from forks on ombud.io.
 sidebar_order: 8
 ---
 
-Every repository on [git.infrawrench.com](./git-getting-started.md) has **Issues** and **Branches**. Issues can be switched off under the repository's **Settings > General**.
+Every repository on [ombud.io](../getting-started/get-started) has **Issues** and **Branches**. Issues can be switched off under the repository's **Settings > General**.
 
 ## Issues
 
-Click **New issue**, give it a title and describe it in Markdown (**Preview** shows how it renders). Images from other sites in Markdown are loaded through git.infrawrench.com, so the site hosting an image never sees who is reading. Anyone signed in can open an issue on a repository they can read, and comment on it.
+Click **New issue**, give it a title and describe it in Markdown (**Preview** shows how it renders). Images from other sites in Markdown are loaded through ombud.io, so the site hosting an image never sees who is reading. Anyone signed in can open an issue on a repository they can read, and comment on it.
 
 The sidebar of an issue sets its **Assignees**, **Labels** and **Milestone**. Labels and milestones are created under the **Labels** and **Milestones** links at the top of the list. The list filters by author, label, milestone and assignee, and its search box takes the same filters as text, such as `is:closed`.
 
@@ -32,7 +32,7 @@ Fixes #12
 
 The issue shows each branch linked to it above its description, with the branch's state, its name, where it merges into and, while it is open, its checks. While one linked branch is open, the issue's **Start work** button becomes **View branch**. The branch page names the issues it closes beside its branch, in the line above its title.
 
-<insert [An issue on git.infrawrench.com with the Branch panel above its description: the open branch page "Peer with the shared services VPC", feature/vpc-peering → main, updated 2 days ago, a green check, and the View branch button beside the issue's title] here>
+<insert [An issue on ombud.io with the Branch panel above its description: the open branch page "Peer with the shared services VPC", feature/vpc-peering → main, updated 2 days ago, a green check, and the View branch button beside the issue's title] here>
 
 ### Mention an issue or a branch
 
@@ -40,7 +40,7 @@ The issue shows each branch linked to it above its description, with the branch'
 
 Type `#` in any of those boxes to pick an issue or a branch without knowing its number: keep typing a number, words of a title or part of a branch's name, then use the arrow keys and **Enter** or **Tab** to pick one, or **Escape** to close the list. Picking a branch is how you mention a branch.
 
-<insert [The comment box of an issue on git.infrawrench.com with "This is being done on #peer" typed, and the list under the caret offering the branch "Peer with the shared services VPC" (feature/vpc-peering) and the issue "Document how the peering routes are laid out" #3] here>
+<insert [The comment box of an issue on ombud.io with "This is being done on #peer" typed, and the list under the caret offering the branch "Peer with the shared services VPC" (feature/vpc-peering) and the issue "Document how the peering routes are laid out" #3] here>
 
 ### Blocked by another thread
 
@@ -58,9 +58,9 @@ An issue or a branch page can wait on other issues and branch pages, in the same
 - **Who can change it:** the thread's author and anyone who can triage the repository. A thread can wait on at most 50 others, and a link that would leave two threads waiting on each other, directly or through others, is refused.
 - **A private repository stays private.** Someone who cannot read the repository a blocker is in sees only that the thread waits on an open thread they cannot see, and can still remove the link. Once that blocker is closed it is not listed to them at all.
 
-Agents do the same through the [MCP server](./git-agents-and-mcp.md) with `list_blockers`, `add_blocker` and `remove_blocker`.
+Agents do the same through the [MCP server](../collaboration/agents-and-mcp) with `list_blockers`, `add_blocker` and `remove_blocker`.
 
-<insert [The column beside a branch page on git.infrawrench.com: the Blocked by section listing the open branch page "Add the schema version header" with acme/api under it and an x to remove it, a second row reading "An open thread you cannot see" with a lock, and the Blocking section below listing issue #7] here>
+<insert [The column beside a branch page on ombud.io: the Blocked by section listing the open branch page "Add the schema version header" with acme/api under it and an x to remove it, a second row reading "An open thread you cannot see" with a lock, and the Blocking section below listing issue #7] here>
 
 ### Import issues from GitHub
 
@@ -80,9 +80,9 @@ An administrator of a repository can bring in the issues of a GitHub repository 
 
 **Numbers.** An issue keeps its GitHub number when nothing here has that number yet, so `#12` in an old description or commit message still points at the same issue. Issues and branch pages share one sequence of numbers, so if a number is already taken, the imported issue gets a new one, placed after the highest number the GitHub repository uses, and its page says **#12 on GitHub**. The numbers that were pull requests on GitHub stay unused: new issues and branch pages are numbered after everything that was imported.
 
-**Authors.** An issue or a comment is shown as written by an account on git.infrawrench.com when either of these is true:
+**Authors.** An issue or a comment is shown as written by an account on ombud.io when either of these is true:
 
-- The email address on the author's public GitHub profile is the address of an account here, or a [commit email](./git-getting-started.md#who-a-commit-is-by) that someone has verified for this repository's organization or, in a person's own repositories, for themselves.
+- The email address on the author's public GitHub profile is the address of an account here, or a [commit email](../getting-started/get-started#who-a-commit-is-by) that someone has verified for this repository's organization or, in a person's own repositories, for themselves.
 - The author's GitHub username is the username of someone who already has access to the repository: its owner, a member of the organization that owns it, or a collaborator.
 
 Assignees are matched the same way, and one with no account here is left off. Everything else is shown as **name on GitHub**, linked to the original, and every imported issue links to its page on GitHub. Nobody is notified by an import, and `@mentions` in imported text notify nobody.
@@ -102,27 +102,27 @@ Every box you write Markdown in takes images and videos: an issue and its commen
 
 What a file is comes from its contents, not its name: an SVG or anything else is refused, whatever it is called. A file is kept with the repository it was attached in and is as private as that repository: people who cannot read the repository cannot open the file, even with its link. Moving or renaming the repository keeps every link working. Deleting the repository deletes its files.
 
-Agents attach files too, with the MCP server's `upload_media` tool or by posting the file to the repository's upload address ([Agents and MCP](./git-agents-and-mcp.md#images-and-videos)). To show what a change looks like at the top of a branch's page, an agent adds the same files to the branch's [preview](#previews).
+Agents attach files too, with the MCP server's `upload_media` tool or by posting the file to the repository's upload address ([Agents and MCP](../collaboration/agents-and-mcp#images-and-videos)). To show what a change looks like at the top of a branch's page, an agent adds the same files to the branch's [preview](#previews).
 
 ## Branches
 
 Every branch of a repository other than its default branch has a page, where it is read, reviewed and merged. The first push of a branch opens its page as a draft against the default branch, titled after the commit when there is one, or after the branch's name. Edit its title and description and click **Ready for review** when it is. A page you close is not opened again by the next push.
 
-To hand a draft over only once its tests are green, click **Ready when checks pass** instead, or have the agent working on the branch ask for it (the `mark_ready_when_checks_pass` tool, [Agents and MCP](./git-agents-and-mcp.md)). The page then leaves draft by itself the moment every check reported on its newest commit has passed and every check the base branch requires has reported success, with "Marked ready for review once its checks passed" on its timeline. If they have already passed, it is marked at once. A failing check keeps it a draft and the request waits for the next push. **Keep as draft** withdraws the request, and so does marking the page a draft or ready by hand.
+To hand a draft over only once its tests are green, click **Ready when checks pass** instead, or have the agent working on the branch ask for it (the `mark_ready_when_checks_pass` tool, [Agents and MCP](../collaboration/agents-and-mcp)). The page then leaves draft by itself the moment every check reported on its newest commit has passed and every check the base branch requires has reported success, with "Marked ready for review once its checks passed" on its timeline. If they have already passed, it is marked at once. A failing check keeps it a draft and the request waits for the next push. **Keep as draft** withdraws the request, and so does marking the page a draft or ready by hand.
 
 The **Branches** tab lists the pages of the repository, open, merged and closed, one line each: where its review stands, its title, its branch, its labels, the people on it and when it last moved. The search box and the filters work as they do for issues. The same tab is where the repository's branches themselves are managed.
 
-<insert [A repository's Branches tab on git.infrawrench.com: the top bar reading "acme / infra" with a lock and Branches current, the open, merged and closed filter, two one-line rows of open branches with their state icons, and one row marked "from fork"] here>
+<insert [A repository's Branches tab on ombud.io: the top bar reading "acme / infra" with a lock and Branches current, the open, merged and closed filter, two one-line rows of open branches with their state icons, and one row marked "from fork"] here>
 
-A branch's page is at its name: `git.infrawrench.com/acme/infra/branches/feature/rate-limits`. From the top it shows the title, what the branch needs next, the ask it was started from, what has to be done by hand before merging, its versions (one for each push), a preview of what the change looks like, the notes on the picked version, and its changed files with a tree of them beside. Findings, the merge box and the conversation follow, with the agent, instructions, reviewers and labels beside them. The page has three tabs:
+A branch's page is at its name: `ombud.io/acme/infra/branches/feature/rate-limits`. From the top it shows the title, what the branch needs next, the ask it was started from, what has to be done by hand before merging, its versions (one for each push), a preview of what the change looks like, the notes on the picked version, and its changed files with a tree of them beside. Findings, the merge box and the conversation follow, with the agent, instructions, reviewers and labels beside them. The page has three tabs:
 
-| Tab         | What it shows                                                           |
-| ----------- | ----------------------------------------------------------------------- |
-| **Review**  | The versions, the notes, the files, the merge box and the conversation. |
-| **Commits** | The commits it would merge.                                             |
-| **Checks**  | [CI](./ci.md) runs and commit statuses for its latest commit.           |
+| Tab         | What it shows                                                                                  |
+| ----------- | ---------------------------------------------------------------------------------------------- |
+| **Review**  | The versions, the notes, the files, the merge box and the conversation.                        |
+| **Commits** | The commits it would merge.                                                                    |
+| **Checks**  | [CI](https://infrawrench.com/docs/features/ci) runs and commit statuses for its latest commit. |
 
-<insert [A branch's page on git.infrawrench.com: the title and the line under it with the branch and its base, the version strip with three versions, the notes with "Doubts and decisions" first, the list of files all closed with the file tree beside it, and below it the merge box showing "1 of 1 required approval" and "No conflicts with main"] here>
+<insert [A branch's page on ombud.io: the title and the line under it with the branch and its base, the version strip with three versions, the notes with "Doubts and decisions" first, the list of files all closed with the file tree beside it, and below it the merge box showing "1 of 1 required approval" and "No conflicts with main"] here>
 
 Each push to the branch makes a new version and updates the page: its commits, its diff and whether it still merges cleanly. The diff can show the whole change, what one version changed, or everything since the version you last marked as reviewed.
 
@@ -149,13 +149,13 @@ When a change can be seen (a page, a component, a chart, a terminal's output), t
 
 <insert [The Preview carousel on a branch page: the heading "Preview" with "v3" beside it and "2 / 4" at the right, a screenshot of a settings page as the current slide with round arrows on either side, a row of four thumbnails under it with the second outlined, then the caption, the alt text and the agent's name] here>
 
-A branch that has an agent and shows nothing says **No preview**, with **Ask for a preview** for anyone who can write to the repository: it sends the agent an [instruction](./git-agents.md) to add screenshots, a recording or an HTML preview. An agent is also reminded on its own: when it asks for the page to be marked ready and the branch changes files that look like a user interface, the answer tells it that nothing shows the change yet.
+A branch that has an agent and shows nothing says **No preview**, with **Ask for a preview** for anyone who can write to the repository: it sends the agent an [instruction](../collaboration/agents) to add screenshots, a recording or an HTML preview. An agent is also reminded on its own: when it asks for the page to be marked ready and the branch changes files that look like a user interface, the answer tells it that nothing shows the change yet.
 
 <insert [A branch page with no preview: under the version strip, an image icon, the words "No preview" and an "Ask for a preview" button] here>
 
-**What an HTML document can do.** It is someone else's page, so it is shut in. It is one self-contained file of up to 1 MB: its stylesheets, scripts, images and fonts are inline, and it loads nothing from the network, this site included. It has no access to the page around it, to your session or to anything stored for this site, and it cannot open a window, send a form, or take the page somewhere else. Its address shows the document only inside the branch's page: opened directly, it is the document's source as plain text. Like an uploaded file it is as private as its repository. A document is masked like the rest of an agent's record before it is kept, for the values of the branch's [secret files](./git-secret-files.md) and for anything shaped like a credential; a screenshot is not, so an agent is told never to show a secret in one.
+**What an HTML document can do.** It is someone else's page, so it is shut in. It is one self-contained file of up to 1 MB: its stylesheets, scripts, images and fonts are inline, and it loads nothing from the network, this site included. It has no access to the page around it, to your session or to anything stored for this site, and it cannot open a window, send a form, or take the page somewhere else. Its address shows the document only inside the branch's page: opened directly, it is the document's source as plain text. Like an uploaded file it is as private as its repository. A document is masked like the rest of an agent's record before it is kept, for the values of the branch's [secret files](../security-and-automation/secret-files) and for anything shaped like a credential; a screenshot is not, so an agent is told never to show a secret in one.
 
-Previews are added with the MCP server's `add_preview` tool or as a `preview` entry of the trace ([Agents and MCP](./git-agents-and-mcp.md#previews)).
+Previews are added with the MCP server's `add_preview` tool or as a `preview` entry of the trace ([Agents and MCP](../collaboration/agents-and-mcp#previews)).
 
 ### Notes before the code
 
@@ -222,7 +222,7 @@ A reviewer leaves findings on the lines they are about, each **must fix**, **sho
 - When an agent is named as the branch's author, a must-fix finding is sent back to it as an instruction.
 - A branch proposed from a fork is not reviewed on its own: someone with write access asks for the review.
 
-Review agents run for repositories an organization owns, and what they use counts toward that organization's [AI usage](../team-and-billing/billing-and-plans.md#ai-usage). A repository in a personal namespace gets them once its owner [connects the namespace to an organization](./git-getting-started.md#where-your-own-repositories-run), and they count toward that organization's usage in the same way. When the organization has reached its AI budget for the month, a review is skipped and says so. A reviewer of your own can report findings through the API under its own name, in any repository: its findings are listed on the branch's page whether or not review agents are turned on.
+Review agents run for repositories an organization owns, and what they use counts toward that organization's [AI usage](https://infrawrench.com/docs/team-and-billing/billing-and-plans#ai-usage). A repository in a personal namespace gets them once its owner [connects the namespace to an organization](../getting-started/get-started#where-your-own-repositories-run), and they count toward that organization's usage in the same way. When the organization has reached its AI budget for the month, a review is skipped and says so. A reviewer of your own can report findings through the API under its own name, in any repository: its findings are listed on the branch's page whether or not review agents are turned on.
 
 #### The cryptography reviewer
 
@@ -237,7 +237,7 @@ It cannot change, downgrade or dismiss one of the check's findings. When it call
 
 A static check reads each version of a branch with no model. It costs nothing and does not depend on review agents: it runs for every repository, a personal one included, on every push to a branch that has a page, and on a branch proposed from a fork. Its findings are listed on the branch's page under **Static checks**, apart from **Review agents** and **CI**, and behave like any other finding: a must fix holds the merge, and you dismiss one with a reason.
 
-The first check is **Cryptography**. It finds the RSA and elliptic-curve cryptography (RSA, Diffie-Hellman, ECDSA, ECDH, Ed25519, X25519) that a version introduces compared with the branch's base: key generation and signing calls, TLS and SSH settings, certificates and keys in the tree, and the algorithm set on a Terraform resource. Each finding names the algorithm, what it is used for and its [quantum status](./quantum-readiness.md#statuses).
+The first check is **Cryptography**. It finds the RSA and elliptic-curve cryptography (RSA, Diffie-Hellman, ECDSA, ECDH, Ed25519, X25519) that a version introduces compared with the branch's base: key generation and signing calls, TLS and SSH settings, certificates and keys in the tree, and the algorithm set on a Terraform resource. Each finding names the algorithm, what it is used for and its [quantum status](https://infrawrench.com/docs/features/quantum-readiness#statuses).
 
 - What the repository already uses is not reported on every branch. It is in the repository's [Cryptography tab](#cryptography).
 - A finding the next push no longer has is marked fixed in that version. Moving code within a file, or renaming the file, is not a new finding.
@@ -248,7 +248,7 @@ An administrator sets the check's severity under **Settings**, **Review**, **Sta
 
 ### Notes from CI
 
-A job in [Infrawrench CI](./ci.md) can put notes on the branch's page by printing a line for each. They land on the version its run was of, in the same cards and the same places in the diff as any other note, and the findings count in the page's tally.
+A job in [Infrawrench CI](https://infrawrench.com/docs/features/ci) can put notes on the branch's page by printing a line for each. They land on the version its run was of, in the same cards and the same places in the diff as any other note, and the findings count in the page's tally.
 
 ```
 ::must-fix file=src/db.ts,line=42,title=Unbounded query::This read has no LIMIT.
@@ -265,7 +265,7 @@ A job in [Infrawrench CI](./ci.md) can put notes on the branch's page by printin
 | `::step`       | A step, under **Steps**.                                                        |
 | `::evidence`   | Evidence, under **Steps**.                                                      |
 
-`file`, `line`, `end_line`, `title` and `needs_code` say where a note goes and how it is shown. [Notes on a branch page](./ci.md#notes-on-a-branch-page) in the CI guide has the parameters, the escapes for line breaks, commas and colons, the limits, and a job that turns a linter's report into notes.
+`file`, `line`, `end_line`, `title` and `needs_code` say where a note goes and how it is shown. [Notes on a branch page](https://infrawrench.com/docs/features/ci#notes-on-a-branch-page) in the CI guide has the parameters, the escapes for line breaks, commas and colons, the limits, and a job that turns a linter's report into notes.
 
 <insert [The notes on a version of a branch page with two notes from CI: under "Doubts and decisions" a doubt marked "CI terraform/lint" beside the label "modules/network/main.tf:176", and under "Findings" a Should fix finding titled "DNS is allowed over UDP only" marked "CI terraform/lint" where a reviewer's name would be, with the label "modules/network/main.tf:165-174"] here>
 
@@ -337,7 +337,7 @@ The same record is on the default branch, where the code is:
 | **Blame**             | A dot beside the lines a merged branch's findings were about. Hover it for the severity and how the finding was settled; click it to open the finding. |
 | **A file**            | **Review history**: the findings merged branches left on that file, the most recent merge first.                                                       |
 
-<insert [A merged commit's page on git.infrawrench.com: the commit header, then the Review section with "2 versions", the ask, and findings grouped under Must fix, Should fix and Note, one marked "Fixed in v2", one "Merged past it" with the administrator's reason, one "Dismissed" with its reason] here>
+<insert [A merged commit's page on ombud.io: the commit header, then the Review section with "2 versions", the ask, and findings grouped under Must fix, Should fix and Note, one marked "Fixed in v2", one "Merged past it" with the administrator's reason, one "Dismissed" with its reason] here>
 
 Blame marks a line only when it can tell the line is the one the finding was about. A finding whose lines have changed since is counted in the file's header instead, and listed under **Review history**.
 
@@ -345,7 +345,7 @@ Thirty days after a branch is merged or deleted, the commits of its versions sto
 
 ## Cryptography
 
-A repository's **Cryptography** tab is an inventory of the public-key cryptography on its default branch: each use by file and line, with its algorithm, what it is used for, its [quantum status](./quantum-readiness.md#statuses) and its [priority](./quantum-readiness.md#priorities), counts by status and by priority, and the NIST dates with their source. It is the [cryptography check's](#static-checks) scanner run over the whole tree, with no model.
+A repository's **Cryptography** tab is an inventory of the public-key cryptography on its default branch: each use by file and line, with its algorithm, what it is used for, its [quantum status](https://infrawrench.com/docs/features/quantum-readiness#statuses) and its [priority](https://infrawrench.com/docs/features/quantum-readiness#priorities), counts by status and by priority, and the NIST dates with their source. It is the [cryptography check's](#static-checks) scanner run over the whole tree, with no model.
 
 - A push to the default branch scans it again, reading only the files that changed. Anyone with write access can press **Scan now**.
 - The page says what a scan left out: the limits it reached and how many files it did not read, by reason (too large, binary, generated, lockfiles, dependency directories).
@@ -358,7 +358,7 @@ Your profile and each organization have a **Cryptography** tab too, listing the 
 
 ### Assess with AI
 
-**Assess with AI** asks a model to read the code around the quantum-vulnerable uses and the ones the scanner could not read, and to say for each: whether the code is real, a test, documentation or vendored, what the key protects and for how long, whether the algorithm is set in configuration or written into the code, and a step to migrate it. It needs write access, and review agents turned on for the repository; what it uses counts toward the organization's [AI usage](../team-and-billing/billing-and-plans.md#ai-usage).
+**Assess with AI** asks a model to read the code around the quantum-vulnerable uses and the ones the scanner could not read, and to say for each: whether the code is real, a test, documentation or vendored, what the key protects and for how long, whether the algorithm is set in configuration or written into the code, and a step to migrate it. It needs write access, and review agents turned on for the repository; what it uses counts toward the organization's [AI usage](https://infrawrench.com/docs/team-and-billing/billing-and-plans#ai-usage).
 
 An assessment is shown under the use it is about, marked **AI**, with the model and the date. It never changes the inventory: a use a model calls a test fixture is still listed, still counted and still in the CBOM, and only a person dismisses it.
 
@@ -384,7 +384,7 @@ A refused push says why, for example:
 ! [remote rejected] main -> main (protected branch: changes must arrive through a branch page)
 ```
 
-Administrators are exempt unless **Administrators are bound by this rule too** is ticked: they see **Merge without waiting for the requirements** in the merge box and can push over SSH. An [access token](./git-getting-started.md#access-tokens) never administers, so a push over HTTPS with a token is bound by the rule even when the token is an administrator's.
+Administrators are exempt unless **Administrators are bound by this rule too** is ticked: they see **Merge without waiting for the requirements** in the merge box and can push over SSH. An [access token](../getting-started/get-started#access-tokens) never administers, so a push over HTTPS with a token is bound by the rule even when the token is an administrator's.
 
 <insert [Settings > Branches with the Add rule form open: the pattern "main", Changes arrive through a branch page only ticked, Required approvals set to 1, and the Required checks picker] here>
 
@@ -397,14 +397,14 @@ A fork's branches get no page of their own when they are pushed. To propose a ch
 1. Push a branch to your fork.
 2. Open the branch in your fork and click **Propose to <original>**, where `<original>` is the repository the fork came from.
 
-The branch's page then lives in the original repository, among its branches with a "from fork" marker, and is reviewed and merged like any other. Its address names the fork: `git.infrawrench.com/acme/infra/branches/you/infra:feature/a`.
+The branch's page then lives in the original repository, among its branches with a "from fork" marker, and is reviewed and merged like any other. Its address names the fork: `ombud.io/acme/infra/branches/you/infra:feature/a`.
 
-<insert [A branch of a fork on git.infrawrench.com with the Propose to acme/infra button, and the branch's page in acme/infra afterwards with the "from fork" marker beside the branch name] here>
+<insert [A branch of a fork on ombud.io with the Propose to acme/infra button, and the branch's page in acme/infra afterwards with the "from fork" marker beside the branch name] here>
 
-A fork of a private repository stays private and within the reach of the same owner. A fork made under the same owner starts with the original's collaborators and their roles; after that, each repository's list changes on its own. A branch proposed from a fork never gets the original repository's CI secrets, and its Terraform changes are [never planned](./git-terraform.md#plans-on-branches).
+A fork of a private repository stays private and within the reach of the same owner. A fork made under the same owner starts with the original's collaborators and their roles; after that, each repository's list changes on its own. A branch proposed from a fork never gets the original repository's CI secrets, and its Terraform changes are [never planned](../security-and-automation/terraform#plans-on-branches).
 
 ## CI and Terraform on branches
 
-- Repositories of an organization on a paid plan run [Infrawrench CI](./ci.md) on every push from the pipelines in `.infrawrench/ci/`. Results show on a branch's **Checks** tab, beside each commit, and under the repository's **CI** tab. A job can also put [notes on the branch's page](#notes-from-ci). Repositories in a personal namespace run CI once their owner [connects the namespace to an organization](./git-getting-started.md#where-your-own-repositories-run) on a paid plan. When the organization is on the free plan, the repository's **CI** tab, its **Settings > CI** and a branch's **Checks** tab say **Infrawrench CI is part of Pro**, with an **Upgrade to Pro** link to the organization's billing page in the app for its members. A personal namespace that is connected to no organization is pointed to **Settings > Profile** instead.
-- A repository with [Terraform workspaces](./git-terraform.md) plans each branch that touches one and shows the plan on the branch's page.
-- An agent that works in the repository can learn the branch workflow and the CI note commands from the [git.infrawrench.com and CI skill](./git-agents-and-mcp.md#a-skill-for-your-agent).
+- Repositories of an organization on a paid plan run [Infrawrench CI](https://infrawrench.com/docs/features/ci) on every push from the pipelines in `.infrawrench/ci/`. Results show on a branch's **Checks** tab, beside each commit, and under the repository's **CI** tab. A job can also put [notes on the branch's page](#notes-from-ci). Repositories in a personal namespace run CI once their owner [connects the namespace to an organization](../getting-started/get-started#where-your-own-repositories-run) on a paid plan. When the organization is on the free plan, the repository's **CI** tab, its **Settings > CI** and a branch's **Checks** tab say **Infrawrench CI is part of Pro**, with an **Upgrade to Pro** link to the organization's billing page in the app for its members. A personal namespace that is connected to no organization is pointed to **Settings > Profile** instead.
+- A repository with [Terraform workspaces](../security-and-automation/terraform) plans each branch that touches one and shows the plan on the branch's page.
+- An agent that works in the repository can learn the branch workflow and the CI note commands from the [ombud.io and CI skill](../collaboration/agents-and-mcp#a-skill-for-your-agent).

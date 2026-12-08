@@ -19,7 +19,7 @@ import { T3Error, type T3Answer, type T3Http } from "./http";
 export const MCP_PROTOCOL_VERSION = "2025-11-25";
 const ACCEPTED_VERSIONS: ReadonlySet<string> = new Set(["2025-11-25", "2025-06-18", "2025-03-26"]);
 
-const CLIENT_INFO = { name: "infrawrench-git", title: "Infrawrench Git", version: "1.0.0" };
+const CLIENT_INFO = { name: "ombud", title: "Ombud", version: "1.0.0" };
 
 interface JsonRpcResponse {
   readonly jsonrpc: "2.0";

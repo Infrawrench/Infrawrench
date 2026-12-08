@@ -23,12 +23,12 @@ import { CiRunView, useCiLiveRun } from "./CiRunView.js";
 import { formatDuration } from "./format.js";
 import { useLiveRefresh } from "../live/index.js";
 
-/** The forge a run's link opens, as its host: `git.infrawrench.com`. */
+/** The forge a run's link opens, as its host: `ombud.io`. */
 function sourceHost(run: CiRun): string {
   try {
     return new URL(run.sourceUrl ?? run.githubUrl).host;
   } catch {
-    return "git.infrawrench.com";
+    return "ombud.io";
   }
 }
 

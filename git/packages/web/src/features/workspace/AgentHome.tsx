@@ -4,11 +4,11 @@
  * review, and what happened. A reader with nothing of their own here is sent
  * to Explore.
  */
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { ActivityEvent, WorkspaceHome } from "@infrawrench/git-contract";
 import { queries } from "../../api/queries";
-import { AppLink, useGo } from "../../components/AppLink";
+import { AppLink } from "../../components/AppLink";
 import { ButtonLink, buttonClass } from "../../components/Button";
 import { Icon } from "../../components/icons";
 import { Menu } from "../../components/Menu";
@@ -20,6 +20,7 @@ import { useSession } from "../../lib/session";
 import { paths } from "../../lib/paths";
 import { TopBar } from "../../layout/TopBar";
 import { type Workspace, useWorkspaces } from "../../layout/workspace";
+import { LandingPage } from "../landing/LandingPage";
 import { AvatarStack, ChangeRow, SuggestedRow, WorkCard, personOf } from "./rows";
 import { activityActor, activityVerb, headline, pushedSentence, windowLabel } from "./sentences";
 
@@ -221,16 +222,13 @@ function StartWork({ workspace }: { workspace: Workspace }) {
   );
 }
 
-/** `/`: the workspace's home for a member, Explore for anyone else. */
+/** `/`: the workspace's home for a member, the Ombud landing page for anyone else. */
 export function HomePage() {
   const session = useSession();
-  const go = useGo();
-  const member = session.data?.user != null && session.data.user.username !== null;
-  const known = session.data !== undefined;
-  useEffect(() => {
-    if (known && !member) go(paths.explore(), { replace: true });
-  }, [known, member, go]);
-  return member ? <AgentHome /> : <Loading shape="page" />;
+  const data = session.data;
+  if (data === undefined) return <Loading shape="page" />;
+  const member = data.user != null && data.user.username !== null;
+  return member ? <AgentHome /> : <LandingPage appUrl={data.appUrl} />;
 }
 
 export function AgentHome() {

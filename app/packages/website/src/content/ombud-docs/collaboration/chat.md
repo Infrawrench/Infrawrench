@@ -1,12 +1,12 @@
 ---
 title: Chat with a repository
-description: Talk with Claude about a repository on git.infrawrench.com, let it run commands in a short-lived container, and turn the discussion into a branch page a T3 Code thread works on.
+description: Talk with Claude about a repository on ombud.io, let it run commands in a short-lived container, and turn the discussion into a branch page a T3 Code thread works on.
 sidebar_order: 10
 ---
 
-Every repository on [git.infrawrench.com](./git-getting-started.md) has a **Chat** tab beside **Code**, and a **Chat** button beside the **Code** button on its front page. A chat is a conversation with Claude about the repository: it reads the code, the history, issues and branch pages, answers with paths and line numbers, and when the two of you agree on a change, it opens a [branch page](./git-branches.md) for it and hands the work to an agent.
+Every repository on [ombud.io](../getting-started/get-started) has a **Chat** tab beside **Code**, and a **Chat** button beside the **Code** button on its front page. A chat is a conversation with Claude about the repository: it reads the code, the history, issues and branch pages, answers with paths and line numbers, and when the two of you agree on a change, it opens a [branch page](../collaboration/branches) for it and hands the work to an agent.
 
-<insert [The Chat tab of a repository on git.infrawrench.com: the list of chats on the left, a conversation on the right with a question, Claude's answer citing two files, a few collapsed tool calls (List a directory, Read a file), and the message box at the bottom] here>
+<insert [The Chat tab of a repository on ombud.io: the list of chats on the left, a conversation on the right with a question, Claude's answer citing two files, a few collapsed tool calls (List a directory, Read a file), and the message box at the bottom] here>
 
 ## Model and effort
 
@@ -39,8 +39,8 @@ A chat is yours: nobody else sees it, including the repository's administrators,
 It acts as you and can do no more than you could on the site.
 
 - **Read**: list directories and read files at any branch, tag or commit; read history, commits and comparisons; list branches; read issues.
-- **Branch pages**: everything the branch page does, through the same tools agents use over [MCP](./git-agents-and-mcp.md): open a page (**start_work**), edit its title and description, comment, review, resolve threads, send its agent instructions, ask for a review run, dismiss findings, mark it ready, update it from its base, merge it, close and reopen it.
-- **Hand work to T3 Code**: list your [T3 Code environments](./git-agents.md) and their models, and start a T3 Code thread on one of them for a branch page, so another machine does the work.
+- **Branch pages**: everything the branch page does, through the same tools agents use over [MCP](../collaboration/agents-and-mcp): open a page (**start_work**), edit its title and description, comment, review, resolve threads, send its agent instructions, ask for a review run, dismiss findings, mark it ready, update it from its base, merge it, close and reopen it.
+- **Hand work to T3 Code**: list your [T3 Code environments](../collaboration/agents) and their models, and start a T3 Code thread on one of them for a branch page, so another machine does the work.
 
 ### Approving what changes the forge
 
@@ -56,7 +56,7 @@ This is deliberate. Claude reads what is in the repository, and a README, an iss
 
 With write access, Claude can start a Linux container with the repository's code at a branch unpacked in `/workspace`, to search it, run its tests or try a command, and tell you what happened. It is Debian with Node.js 24, running as root, so it can install what it needs with `apt-get` or the project's package manager; it has internet access for that.
 
-The container has no credentials and no Git history. Nothing done in it reaches the repository: changes reach the repository only through a branch page an agent works on. A [secret file](./git-secret-files.md) is in it as its pointer, never its contents.
+The container has no credentials and no Git history. Nothing done in it reaches the repository: changes reach the repository only through a branch page an agent works on. A [secret file](../security-and-automation/secret-files) is in it as its pointer, never its contents.
 
 | Limit                                  | Value                      |
 | -------------------------------------- | -------------------------- |

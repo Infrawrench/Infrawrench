@@ -356,7 +356,7 @@ function RootDetail({ root, onAdd }: { root: TerraformRoot; onAdd: (() => void) 
         </section>
       </div>
       <section className="border-t border-border pt-3 lg:col-span-2">
-        <SectionTitle>Use git.infrawrench.com for state</SectionTitle>
+        <SectionTitle>Use ombud.io for state</SectionTitle>
         <StateSetup root={root} onAdd={onAdd} />
       </section>
     </div>

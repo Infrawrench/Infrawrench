@@ -62,12 +62,12 @@ export const IMAGE_TYPES: ReadonlySet<string> = new Set([
 export const IMAGE_CONTENT_SECURITY_POLICY =
   "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
 
-const USER_AGENT = "infrawrench-git-images (+https://git.infrawrench.com)";
+const USER_AGENT = "ombud-images (+https://ombud.io)";
 
 export interface ImageProxyOptions {
   /** Fetches upstream: the Worker's `fetch`, or a fake in tests. */
   readonly fetch: (input: string, init: RequestInit) => Promise<Response>;
-  /** This site's hosts (`git.infrawrench.com`, the request's own): never fetched. */
+  /** This site's hosts (`ombud.io`, the request's own): never fetched. */
   readonly siteHosts: readonly string[];
 }
 

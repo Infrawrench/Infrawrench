@@ -1,4 +1,4 @@
-// git.infrawrench.com. See git/README.md; `src/env.ts` types every binding here.
+// ombud.io (Ombud by Infrawrench). See git/README.md; `src/env.ts` types every binding here.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "infrawrench-git",
@@ -34,7 +34,12 @@
   // the origin checks, so both are off.
   "workers_dev": false,
   "preview_urls": false,
-  "routes": [{ "pattern": "git.infrawrench.com", "custom_domain": true }],
+  // `www.ombud.io` is attached only so the Worker redirects it to `ombud.io`
+  // (`src/http/router.ts` `wwwRedirect`); the site itself has one origin.
+  "routes": [
+    { "pattern": "ombud.io", "custom_domain": true },
+    { "pattern": "www.ombud.io", "custom_domain": true },
+  ],
   // Workers Logs record each request's URL. The archive route takes a job
   // token in its query (`?token=`), so query strings are left out of logs
   // and traces.
@@ -73,21 +78,21 @@
   },
 
   "vars": {
-    "SITE_ORIGIN": "https://git.infrawrench.com",
+    "SITE_ORIGIN": "https://ombud.io",
     // The host in a repository's SSH clone URL, and the name the Spectrum
     // application for port 22 is created under: `infra/git/setup.mjs` reads
     // it from here, so the two cannot disagree. It is not the site's host:
     // Cloudflare refuses a Spectrum application on a name that already has a
     // proxied record, which this Worker's custom domain is
-    // (infra/README.md "git.infrawrench.com").
-    "SSH_HOST": "ssh.git.infrawrench.com",
+    // (infra/README.md "ombud.io").
+    "SSH_HOST": "ssh.ombud.io",
     // "false" turns Git over SSH off: no SSH clone URLs, no SSH or deploy key pages,
     // and inbound connections are closed unread.
     "SSH_ENABLED": "true",
     "APP_ORIGIN": "https://app.infrawrench.com",
     // WorkOS's custom Authentication API domain, as the app uses. The redirect
-    // URI `https://git.infrawrench.com/auth/callback` and the sign-out
-    // redirect `https://git.infrawrench.com/` are registered in WorkOS.
+    // URI `https://ombud.io/auth/callback` and the sign-out
+    // redirect `https://ombud.io/` are registered in WorkOS.
     "WORKOS_API_HOSTNAME": "auth-api.infrawrench.com",
   },
 
