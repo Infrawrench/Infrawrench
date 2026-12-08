@@ -1273,6 +1273,7 @@ export interface components {
             destination_cluster_name: string;
             id: string;
             objects?: components["schemas"]["RestoreItem"][];
+            pause_reason: string;
             restore_opts?: components["schemas"]["RestoreOpts"];
             source_cluster_name: string;
             status: components["schemas"]["RestoreStatus.Type"];
@@ -1286,6 +1287,7 @@ export interface components {
         RestoreOpts: {
             into_db?: string;
             new_db_name?: string;
+            online_restore?: boolean;
             schema_only?: boolean;
             skip_localities_check?: boolean;
             skip_missing_foreign_keys?: boolean;
@@ -1293,7 +1295,7 @@ export interface components {
             skip_missing_views?: boolean;
         };
         /** @enum {string} */
-        "RestoreStatus.Type": "PENDING" | "SUCCESS" | "FAILED";
+        "RestoreStatus.Type": "PENDING" | "SUCCESS" | "FAILED" | "DOWNLOADING" | "PAUSED";
         /** @enum {string} */
         "RestoreType.Type": "CLUSTER" | "DATABASE" | "TABLE";
         ServerlessClusterConfig: {
