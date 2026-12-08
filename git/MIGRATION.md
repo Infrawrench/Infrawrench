@@ -106,7 +106,7 @@ GitHub Actions workflows that only test (`ci-runner.yml`; `linux-appserver.yml` 
 ## 7. Switch plugingen
 
 1. On the forge, signed in as an account with write access to the repository, create a personal access token (`iwg_`, scope `repo:write`). An organisation API key (`iwk_`) cannot do this: opening issues and editing a branch page need a person.
-2. On GitHub, add the secret `PLUGINGEN_FORGE_TOKEN` to the `release` environment, and set the repository variable `PLUGINGEN_TARGET` to `forge`. (`PLUGINGEN_FORGE_URL` and `PLUGINGEN_FORGE_REPOSITORY` default to `https://git.infrawrench.com` and `Infrawrench/Infrawrench`.)
+2. On GitHub, add the secret `PLUGINGEN_FORGE_TOKEN` to the `release` environment, and set the repository variable `PLUGINGEN_TARGET` to `forge`. (`PLUGINGEN_FORGE_URL` and `PLUGINGEN_FORGE_REPOSITORY` default to `https://ombud.io` and `Infrawrench/Infrawrench`.)
 3. Close the watcher's open pull requests and issues on GitHub and delete its `plugingen/*` branches there. The first forge run opens again whatever is still true.
 4. Run **plugingen watch** once by hand (Actions > plugingen watch > Run workflow, on `main`) and read its summary.
 
