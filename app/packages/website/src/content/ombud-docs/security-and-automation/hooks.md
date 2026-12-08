@@ -12,7 +12,7 @@ Hooks are a quick first look, not a replacement for [CI](https://infrawrench.com
 
 An administrator of the repository opens **Settings > Hooks**. The page has three parts: the built-in **Checks**, the repository's **Rules**, and any **Tools** added to it. Nothing runs until a rule uses a check.
 
-<insert [A repository's Settings > Hooks page: the Checks panel listing Prettier, TypeScript, gofmt, Conflict markers and JSON with their versions, and the Rules panel below it with a Prettier rule on "**/*.{ts,tsx}" set to Block and a gofmt rule set to Warn] here>
+![A repository's Settings > Hooks page: the Checks panel listing Prettier, TypeScript, gofmt, Conflict markers and JSON with their versions, and the Rules panel below it with a Prettier rule on "**/*.{ts,tsx}" set to Block and a gofmt rule set to Warn](https://agent-assets.infrawrench.com/docs-screenshots/ombud/security-and-automation/hooks/repo-settings-hooks.png)
 
 Click **Add rule** beside a check to add a rule for it with the check's usual paths, change what you need, and click **Save hooks**.
 

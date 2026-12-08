@@ -21,11 +21,11 @@ With **T3 Code**, pick the environment and the model, write what you want done, 
 
 **Title** is the page's title. Leave it empty and the page takes the ask's first line, shown greyed in the field. **Branch** follows the title until you change it.
 
-<insert [Start work on ombud.io with T3 Code selected under Agent: the Environment, Thread and Project pickers, the Model picker open with models grouped under Codex and Claude, the Reasoning picker beside it set to High, the Ask editor with a few lines written, Start from set to main, the Branch field holding the name made from the ask, and the Start work button] here>
+![Start work on ombud.io with T3 Code selected under Agent: the Environment, Thread and Project pickers, the Model picker (a native dropdown, shown closed) and Reasoning picker beside it, the Ask editor with a few lines written, Start from set to main, the Branch field holding the name made from the ask, and the Start work button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents/start-work-t3.png)
 
 With **Another agent**, the page shows how to install the forge's [MCP server](../collaboration/agents-and-mcp) in Claude Code, Codex and Cursor, each with a copy button, and there is nothing to submit. Ask the agent for the change in its own session. It creates the branch and its page with its `start_work` tool.
 
-<insert [Start work on ombud.io with Another agent selected under Agent: the Claude Code command, the two Codex commands and the Cursor mcp.json block, each with a copy button, the line about start_work, and no ask box or Start work button] here>
+![Start work on ombud.io with Another agent selected under Agent: the Claude Code command, the two Codex commands and the Cursor mcp.json block, each with a copy button, the line about start_work, and no ask box or Start work button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents/start-work-other-agent.png)
 
 Start work does not start an [agent session](https://infrawrench.com/docs/features/agents#work-on-a-branch-from-gitinfrawrenchcom) in the Infrawrench app.
 
@@ -35,7 +35,7 @@ An open issue has a **Start work** button beside its title for anyone who can pu
 
 The issue is the ask. The branch page's description is the issue's description followed by `Closes #<number>.`, so merging the page closes the issue ([Link a branch to an issue](../collaboration/branches#link-a-branch-to-an-issue)). The issue's timeline links to the new page, and the issue shows the branch above its description, with **View branch** in place of **Start work** while the branch is open. The button is not shown on a closed issue.
 
-<insert [An open issue on ombud.io with the Start work dialog open over it: T3 Code selected under Agent, the Environment and Model pickers, the Title field holding the issue's title, Start from set to main, the Branch field holding the name made from the title, and the Start work button] here>
+![An open issue on ombud.io with the Start work dialog open over it: T3 Code selected under Agent, the Environment and Model pickers, the Title field holding the issue's title, Start from set to main, the Branch field holding the name made from the title, and the Start work button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents/issue-start-work-dialog.png)
 
 With **Another agent**, the dialog shows how to install the MCP server, and the agent starts the work itself with `start_work`, given the issue's number as `issue`.
 
@@ -54,7 +54,7 @@ Sending and withdrawing an instruction need write access to the repository.
 
 [T3 Code](https://github.com/pingdotgg/t3code) runs agents in environments on your own machines. To let ombud.io start threads in one and send them instructions, connect it under **Settings > T3 Code**.
 
-<insert [Settings > T3 Code on ombud.io: three environments in a list, one Connected with a "T3 Connect" badge and its sign-in date, one "Sign-in ended" with its last error in red and a "Sign in again" button, one "Not signed in"] here>
+![Settings > T3 Code on ombud.io: three environments in a list, one Connected with a "T3 Connect" badge and its sign-in date, one "Sign-in ended" with its last error in red and a "Sign in again" button, one "Not signed in"](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents/settings-t3-list.png)
 
 1. In T3 Code, open **Settings > Sharing & access**, sign in and turn on **T3 Connect**. On a headless host, run `t3 connect`.
 2. Still in T3 Code, open **Settings > Environments**, open the environment's menu and choose **Copy MCP URL**.
@@ -62,7 +62,7 @@ Sending and withdrawing an instruction need write access to the repository.
 4. Give the environment a name and paste the MCP URL.
 5. Click **Add and sign in**. You are sent to T3 Code's approval page, where you approve ombud.io with your T3 Connect account, then back.
 
-<insert [The Add environment form on Settings > T3 Code with "T3 Connect" selected under "Connect through": a Name field, an MCP URL field holding a T3 Connect address ending in /mcp, the hint under it, and the Add and sign in button] here>
+![The Add environment form on Settings > T3 Code with "T3 Connect" selected under "Connect through": a Name field, an MCP URL field holding a T3 Connect address ending in /mcp, the hint under it, and the Add and sign in button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents/settings-t3-add-connect.png)
 
 ombud.io connects to the environment's own T3 Connect address. It does not sign in to your T3 Connect account and cannot see your other environments, so each one you want to use is added the same way.
 
@@ -70,7 +70,7 @@ ombud.io connects to the environment's own T3 Connect address. It does not sign 
 
 If the environment is published some other way, for example behind your own reverse proxy, choose **Use an address** in the form and type its address.
 
-<insert [The Add environment form on Settings > T3 Code with "Use an address" selected: a Name field, an Address field holding an https address, and the Add and sign in button] here>
+![The Add environment form on Settings > T3 Code with "Use an address" selected: a Name field, an Address field holding an https address, and the Add and sign in button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents/settings-t3-add-address.png)
 
 The address has to be `https` and reachable from the internet. An environment on `localhost`, on your local network or on a tailnet cannot be reached, because ombud.io connects to it from its own servers. Use T3 Connect for those.
 
@@ -106,9 +106,9 @@ The merge never waits on T3 Code. If the environment does not answer, settling i
 
 A branch page with no agent has **Connect T3 Code** in its **Agent** panel for anyone who can push to the repository. Pick the environment, then a **New thread** or a thread that is already running, and for a new thread the model. A new thread starts with the page's description as its ask, on a worktree for the branch, exactly as if the work had been started in T3 Code. A running thread is named as the agent and gets reviewers' instructions from then on. To switch agents, click **Disconnect** first.
 
-<insert [The Agent panel on a branch page with no agent: "No agent connected", Connect T3 Code opened with the Environment, Thread, Model and Reasoning pickers and a Connect button, and "Connect one over MCP" under it] here>
+![The Agent panel on a branch page with no agent: "No agent connected", Connect T3 Code opened with the Environment, Thread, Model and Reasoning pickers and a Connect button, and "Connect one over MCP" under it](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents/branch-agent-panel-unconnected.png)
 
-<insert [The Agent panel on a branch page after a failed launch: the agent's name with "T3 Code" beside it, "The thread did not start" in red, T3 Code's reason under it, a Model picker, a Reasoning picker and a Try again button] here>
+![The Agent panel on a branch page after a failed launch: the agent's name with "T3 Code" beside it, "The thread did not start" in red, T3 Code's reason under it, a Model picker, a Reasoning picker and a Try again button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/agents/branch-agent-panel-failed.png)
 
 ### How the thread records its work
 

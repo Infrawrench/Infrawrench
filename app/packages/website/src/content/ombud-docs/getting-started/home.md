@@ -6,7 +6,7 @@ sidebar_order: 8
 
 A sidebar runs down the left of every page of [ombud.io](../getting-started/get-started). When you are signed in, the site opens on your work: the branches that are active in your repositories, the ones waiting on you, and what happened lately.
 
-<insert [The ombud.io home page for an organisation: the sidebar with Home, Your work and the organisation's repositories, the headline "Your team has 15 active branches", the Your changes and Team changes cards side by side, and Suggested for your review underneath] here>
+![The ombud.io home page for an organisation: the sidebar with Home, Your work and the organisation's repositories, the headline "Your team has 15 active branches", the Your changes and Team changes cards side by side, and Suggested for your review underneath](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/home/org-home.png)
 
 ## The sidebar
 
@@ -23,7 +23,7 @@ On a narrow window the sidebar is behind the menu button in the top bar.
 
 Someone who is not signed in gets a shorter sidebar: the site's name, **Explore**, the public repository they are reading, and **Sign in** at the foot.
 
-<insert [A public repository on ombud.io while signed out: the sidebar with the site's name, Explore and the repository, and Sign in at the foot, beside the repository's Code tab] here>
+![A public repository on ombud.io while signed out: the sidebar with the site's name, Explore and the repository, and Sign in at the foot, beside the repository's Code tab](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/home/public-repo-signed-out.png)
 
 ## Inside a repository
 
@@ -58,4 +58,4 @@ A row shows the first line of the branch's description. A branch that has none s
 - **Reviews** lists the open branches you have a part in (you wrote it, are assigned, reviewed it, or connected its agent) that have a version you have not marked as reviewed, the longest wait first. A row opens on what changed since the version you reviewed.
 - **Mentions** lists comments and review comments by other people that name you with `@username`, in the repositories you have a tie to.
 
-<insert [The Changes page on ombud.io: the list of a workspace's open branches, each with its state icon, title, first line of the description, repository, author and age, with the Everyone / Mine / Team and Open / Merged / All filters in the top bar] here>
+![The Changes page on ombud.io: the list of a workspace's open branches, each with its state icon, title, first line of the description, repository, author and age, with the Everyone / Mine / Team and Open / Merged / All filters in the top bar](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/home/changes-page.png)

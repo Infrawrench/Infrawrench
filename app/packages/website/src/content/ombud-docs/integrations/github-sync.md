@@ -20,7 +20,7 @@ GitHub sync acts through the ombud.io GitHub App. Connecting your account lets y
 1. Go to **Settings > GitHub** and click **Connect GitHub**.
 2. GitHub asks you to authorize the app. Accept, and you come back to the page with your GitHub login shown.
 
-<insert [Personal Settings > GitHub on ombud.io showing a connected account: the GitHub login in monospace, "Connected 3 days ago", and the Install the GitHub App link, Reconnect and Disconnect buttons] here>
+![Personal Settings > GitHub on ombud.io showing a connected account: the GitHub login in monospace, "Connected 3 days ago", and the Install the GitHub App link, Reconnect and Disconnect buttons](https://agent-assets.infrawrench.com/docs-screenshots/ombud/integrations/github-sync/settings-github-connected.png)
 
 To link a repository, the app also has to be installed on the GitHub account or organization that owns it. **Install the GitHub App** opens GitHub's install page, where you choose the account and the repositories the app may reach. Installing it on an organization needs an owner of that organization.
 
@@ -34,7 +34,7 @@ An administrator of the repository here opens **Settings > GitHub**.
 2. Pick the GitHub repository from the list. It shows every repository the app is installed on that your GitHub account reaches. You can link one you administer on GitHub; one linked to another repository here already is shown as **Linked**.
 3. Choose what to keep in step, and click **Link**.
 
-<insert [A repository's Settings > GitHub page before linking: a Filter box above a list of GitHub repositories with radio buttons, one marked Private, one marked Not an admin and greyed out, the Add repositories to the GitHub App link, the checkboxes Branches and tags, Issues and comments, Pull requests as branch pages, Commit statuses and check runs, and Let changes on GitHub move branches protected here, an Exclude box, and the Link button] here>
+![A repository's Settings > GitHub page before linking: a Filter box above a list of GitHub repositories with radio buttons, one marked Private, one marked Not an admin and greyed out, the Add repositories to the GitHub App link, the checkboxes Branches and tags, Issues and comments, Pull requests as branch pages, Commit statuses and check runs, and Let changes on GitHub move branches protected here, an Exclude box, and the Link button](https://agent-assets.infrawrench.com/docs-screenshots/ombud/integrations/github-sync/repo-settings-github-before-link.png)
 
 | Option                                                 | What it does                                                                                                                               |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -104,7 +104,7 @@ When the repository here runs [Infrawrench CI](https://infrawrench.com/docs/feat
 
 The link shows its state and what its last sync did, with any conflicts. While a sync runs, the page follows it: which part it is on (branches and tags, then issues, pull requests, comments and statuses) and what it has written so far. Once it is past branches and tags, the conflicts shown are its own, so a branch that has just gone through drops off the list before the sync ends.
 
-<insert [A repository's Settings > GitHub page with a link: the GitHub repository name linking to GitHub, an In sync badge, "Keeps branches and tags, issues, pull requests, statuses in step", "In sync 2 minutes ago · 1 ref from GitHub, 3 threads written", a Conflicts list with one branch and its reason, and Sync now, Edit, Turn off and Unlink buttons] here>
+![A repository's Settings > GitHub page with a link: the GitHub repository name linking to GitHub, an In sync badge, "Keeps branches and tags, issues, pull requests, statuses in step", the sync summary line, and Sync now, Edit, Turn off and Unlink buttons](https://agent-assets.infrawrench.com/docs-screenshots/ombud/integrations/github-sync/repo-settings-github-linked.png)
 
 | State       | Meaning                                                                                        |
 | ----------- | ---------------------------------------------------------------------------------------------- |

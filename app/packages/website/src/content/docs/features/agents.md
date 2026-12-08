@@ -89,7 +89,7 @@ A branch page on [ombud.io](https://docs.ombud.io/collaboration/agents) whose ag
 
 You need `git:write` in the organization. The branch's page must be open, in one of the organization's repositories, and the branch must be in that same repository, not a fork.
 
-<insert [Agents tab on the web app opened from ombud.io, with the branch line (branch name and repository) in place of the repository picker and the Dismiss button] here>
+![Agents tab on the web app opened from ombud.io, with the branch line (branch name and repository) in place of the repository picker and the Dismiss button](https://agent-assets.infrawrench.com/docs-screenshots/features/agents/agents-tab-from-ombud.png)
 
 The VM gets a credential that pushes that one branch and nothing else. It can't push another branch or a tag, delete the branch, or download archives. It lasts 6 hours. After that, pushes are refused until you **Open** the session again, which gives the VM a new one. The credential is also in the tool's environment as `INFRAWRENCH_GIT_TOKEN`, which the forge's trace and instruction endpoints take.
 

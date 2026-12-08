@@ -6,7 +6,7 @@ sidebar_order: 10
 
 Every repository on [ombud.io](../getting-started/get-started) has a **Chat** tab beside **Code**, and a **Chat** button beside the **Code** button on its front page. A chat is a conversation with Claude about the repository: it reads the code, the history, issues and branch pages, answers with paths and line numbers, and when the two of you agree on a change, it opens a [branch page](../collaboration/branches) for it and hands the work to an agent.
 
-<insert [The Chat tab of a repository on ombud.io: the list of chats on the left, a conversation on the right with a question, Claude's answer citing two files, a few collapsed tool calls (List a directory, Read a file), and the message box at the bottom] here>
+![The Chat tab of a repository on ombud.io: the list of chats on the left, a conversation on the right with a question, Claude's answer citing two files, a few collapsed tool calls (List a directory, Read a file), and the message box at the bottom](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/chat/chat-tab.png)
 
 ## Model and effort
 
@@ -50,7 +50,7 @@ When one answer holds several such calls, three T3 Code threads started at once 
 
 This is deliberate. Claude reads what is in the repository, and a README, an issue or a comment can say anything; nothing it reads can make it act with your account without you seeing it first.
 
-<insert [A chat waiting for approval: Claude's message proposing the branch page, then a card titled Start work from an ask showing the ask, title, branch, T3 Code environment and model as JSON, with Approve and Decline buttons] here>
+![A chat waiting for approval: Claude's message proposing the branch page, then a card titled Start work from an ask showing the ask, title, branch, T3 Code environment and model as JSON, with Approve and Decline buttons](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/chat/chat-approval-card.png)
 
 ## The container
 
@@ -70,7 +70,7 @@ The container has no credentials and no Git history. Nothing done in it reaches 
 
 While a command runs, its row in the chat shows how long it has been running and the last lines it printed, as they are printed, even with the row closed. Open the row for the command and everything it has printed so far. Once it ends, the row shows its exit code (in red when the command failed) and the end of its output, which is what Claude reads too.
 
-<insert [A chat with a Run a command row in progress: the command on the row, a running timer, and the last six lines of its output beneath it while the row is closed] here>
+![A chat with a Run a command row in progress: the command on the row, a running timer, and the last six lines of its output beneath it while the row is closed](https://agent-assets.infrawrench.com/docs-screenshots/ombud/collaboration/chat/chat-run-command-in-progress.png)
 
 The chat shows when its container runs, with **Stop** beside it. Removing a chat stops its container.
 
