@@ -662,7 +662,10 @@ export interface components {
             override: components["schemas"]["AlertDefOverride"];
         };
         AnalyticsResultCountRuleCondition: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @default 0
+             */
             countThreshold?: number;
             expression?: string;
         };
