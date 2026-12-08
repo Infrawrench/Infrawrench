@@ -291,6 +291,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["ProjectGetEventLogs"];
         put?: never;
         post?: never;
