@@ -34,9 +34,10 @@
   // the origin checks, so both are off.
   "workers_dev": false,
   "preview_urls": false,
-  // `www.ombud.io` and `git.infrawrench.com` (the previous host) are attached
-  // only so the Worker redirects them to `ombud.io` (`src/http/router.ts`
-  // `hostRedirect`); the site itself has one origin.
+  // `www.ombud.io` redirects every path to `ombud.io`; `git.infrawrench.com`
+  // (the previous host) redirects browser/UI/API routes to `ombud.io` and
+  // keeps serving non-browser transports (Git smart HTTP, Terraform, webhooks,
+  // MCP) so existing remotes and credentials keep working (`src/http/router.ts`).
   "routes": [
     { "pattern": "ombud.io", "custom_domain": true },
     { "pattern": "www.ombud.io", "custom_domain": true },

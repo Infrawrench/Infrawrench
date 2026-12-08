@@ -31,7 +31,7 @@ describe.skipIf(!hasSh)("the commands a thread runs to reach the forge's tools",
   });
 
   /** A directory of stand-ins, and where each one writes what it was given. */
-  const stage = (credential: string) => {
+  const stage = (credentials: string | Readonly<Record<string, string>>) => {
     const dir = mkdtempSync(join(tmpdir(), "marker-setup-"));
     dirs.push(dir);
     const bin = join(dir, "bin");
@@ -42,16 +42,28 @@ describe.skipIf(!hasSh)("the commands a thread runs to reach the forge's tools",
       writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
       chmodSync(join(bin, name), 0o755);
     };
+    const byHost =
+      typeof credentials === "string"
+        ? credentials === ""
+          ? {}
+          : { "git.example.test": credentials }
+        : credentials;
+    const hostBranches = Object.entries(byHost)
+      .map(
+        ([host, secret]) =>
+          `  if [ "$host" = "${host}" ]; then printf 'protocol=https\\nhost=${host}\\nusername=someone\\npassword=${secret}\\n'; exit 0; fi`,
+      )
+      .join("\n");
     script(
       "git",
       [
         `if [ "$1" = "rev-parse" ]; then echo "${gitDir}"; exit 0; fi`,
         `if [ "$1" = "credential" ]; then`,
-        `  cat > "${dir}/credential-asked"`,
-        `  echo "prompt=$GIT_TERMINAL_PROMPT" >> "${dir}/credential-asked"`,
-        credential === ""
-          ? "  exit 128"
-          : `  printf 'protocol=https\\nhost=git.example.test\\nusername=someone\\npassword=${credential}\\n'`,
+        `  req=$(cat)`,
+        `  printf '%s\\n\\nprompt=%s\\n' "$req" "$GIT_TERMINAL_PROMPT" >> "${dir}/credential-asked"`,
+        `  host=$(printf '%s\\n' "$req" | sed -n 's/^host=//p')`,
+        hostBranches,
+        "  exit 128",
         "fi",
       ].join("\n"),
     );
@@ -68,16 +80,17 @@ describe.skipIf(!hasSh)("the commands a thread runs to reach the forge's tools",
     return { dir, bin, gitDir };
   };
 
-  const commands = markerSetup(
-    { repository: { owner: "acme", name: "infra" }, key: "work/a", branch: "work/a" },
-    "https://git.example.test",
-  )
-    .split("\n")
-    .filter((line) => !line.startsWith("```"))
-    .join("\n");
+  const commandsFor = (origin: string) =>
+    markerSetup(
+      { repository: { owner: "acme", name: "infra" }, key: "work/a", branch: "work/a" },
+      origin,
+    )
+      .split("\n")
+      .filter((line) => !line.startsWith("```"))
+      .join("\n");
 
-  const run = (bin: string) =>
-    execFileSync("sh", ["-c", commands], {
+  const run = (bin: string, origin = "https://git.example.test") =>
+    execFileSync("sh", ["-c", commandsFor(origin)], {
       env: { PATH: `${bin}:/usr/bin:/bin` },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -115,6 +128,44 @@ describe.skipIf(!hasSh)("the commands a thread runs to reach the forge's tools",
     // Nothing a thread's transcript would show.
     expect(printed).not.toContain(TOKEN);
     expect(printed).not.toContain(PASSWORD);
+  });
+
+  it("falls back to git.infrawrench.com credentials on ombud.io without leaking them", () => {
+    const { dir, bin, gitDir } = stage({ "git.infrawrench.com": PASSWORD });
+    const printed = run(bin, "https://ombud.io");
+
+    expect(readFileSync(join(dir, "credential-asked"), "utf8")).toBe(
+      [
+        "protocol=https",
+        "host=ombud.io",
+        "",
+        "prompt=0",
+        "protocol=https",
+        "host=git.infrawrench.com",
+        "",
+        "prompt=0",
+        "",
+      ].join("\n"),
+    );
+    expect(readFileSync(join(dir, "curl-config"), "utf8")).toBe(
+      `header = "Authorization: Bearer ${PASSWORD}"\n`,
+    );
+    expect(readFileSync(join(dir, "curl-args"), "utf8")).toContain(
+      "-X POST https://ombud.io/api/repos/acme/infra/branches/work%2Fa/agent/token",
+    );
+    expect(readFileSync(join(gitDir, "infrawrench-git-token"), "utf8").trim()).toBe(TOKEN);
+    expect(printed).not.toContain(TOKEN);
+    expect(printed).not.toContain(PASSWORD);
+  });
+
+  it("uses ombud.io credentials directly when present without querying the legacy host", () => {
+    const { dir, bin, gitDir } = stage({ "ombud.io": PASSWORD });
+    run(bin, "https://ombud.io");
+
+    expect(readFileSync(join(dir, "credential-asked"), "utf8")).toBe(
+      "protocol=https\nhost=ombud.io\n\nprompt=0\n",
+    );
+    expect(readFileSync(join(gitDir, "infrawrench-git-token"), "utf8").trim()).toBe(TOKEN);
   });
 
   it("writes an empty file when the machine has no credential for the forge", () => {

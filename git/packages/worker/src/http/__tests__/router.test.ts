@@ -214,7 +214,7 @@ describe("serve", () => {
     expect(await head.text()).toBe("<!doctype html>");
   });
 
-  it("redirects www.ombud.io and git.infrawrench.com to the apex domain with path and query preserved", async () => {
+  it("redirects www.ombud.io and browser routes on git.infrawrench.com to the apex domain", async () => {
     for (const host of ["www.ombud.io", "git.infrawrench.com", "GIT.INFRAWRENCH.COM"]) {
       const get = await serve(
         new Request(`https://${host}/Infrawrench/Infrawrench?tab=branches`),
@@ -238,19 +238,31 @@ describe("serve", () => {
       expect(head.status, host).toBe(301);
       expect(head.headers.get("location"), host).toBe("https://ombud.io/");
 
-      const post = await serve(
-        new Request(`https://${host}/Infrawrench/Infrawrench.git/git-upload-pack`, {
-          method: "POST",
-        }),
+      const apiPost = await serve(
+        new Request(`https://${host}/api/repos/Infrawrench/Infrawrench`, { method: "POST" }),
         env,
         ctx,
         routes,
       );
-      expect(post.status, host).toBe(308);
-      expect(post.headers.get("location"), host).toBe(
-        "https://ombud.io/Infrawrench/Infrawrench.git/git-upload-pack",
+      expect(apiPost.status, host).toBe(308);
+      expect(apiPost.headers.get("location"), host).toBe(
+        "https://ombud.io/api/repos/Infrawrench/Infrawrench",
       );
     }
+
+    // www.ombud.io redirects Git smart HTTP too; only legacy hosts keep serving it.
+    const wwwGit = await serve(
+      new Request("https://www.ombud.io/Infrawrench/Infrawrench.git/git-upload-pack", {
+        method: "POST",
+      }),
+      env,
+      ctx,
+      routes,
+    );
+    expect(wwwGit.status).toBe(308);
+    expect(wwwGit.headers.get("location")).toBe(
+      "https://ombud.io/Infrawrench/Infrawrench.git/git-upload-pack",
+    );
 
     // Requests carrying a credential or query token are not marked publicly cacheable.
     const withToken = await serve(
@@ -266,8 +278,8 @@ describe("serve", () => {
     expect(withToken.headers.get("cache-control")).toBe("no-store");
 
     const withAuth = await serve(
-      new Request("https://git.infrawrench.com/Infrawrench/Infrawrench.git/info/refs", {
-        headers: { authorization: "Basic dXNlcjp0b2tlbg==" },
+      new Request("https://git.infrawrench.com/api/session", {
+        headers: { authorization: "Bearer iwg_secret" },
       }),
       env,
       ctx,
@@ -287,6 +299,62 @@ describe("serve", () => {
       routes,
     );
     expect(legacyCanonical.status).toBe(200);
+  });
+
+  it("serves non-browser machine transports directly on git.infrawrench.com without redirecting", async () => {
+    const handled: string[] = [];
+    const ok = (label: string) => async (): Promise<Response> => {
+      handled.push(label);
+      return new Response(label, { status: 200 });
+    };
+    const machineRoutes: Routes = {
+      ...routes,
+      smartHttp: ok("smart-http"),
+      terraformState: ok("terraform-state"),
+      terraformPlan: ok("terraform-plan"),
+      githubWebhook: ok("github-webhook"),
+      ciSecretFiles: ok("ci-secret-files"),
+      mcp: ok("mcp"),
+    };
+
+    const requests: Array<[string, RequestInit | undefined, string]> = [
+      [
+        "https://git.infrawrench.com/Infrawrench/Infrawrench.git/info/refs?service=git-receive-pack",
+        { headers: { authorization: "Basic dXNlcjp0b2tlbg==" } },
+        "smart-http",
+      ],
+      [
+        "https://git.infrawrench.com/Infrawrench/Infrawrench.git/git-receive-pack",
+        { method: "POST" },
+        "smart-http",
+      ],
+      [
+        "https://GIT.INFRAWRENCH.COM/Infrawrench/Infrawrench.git/git-upload-pack",
+        { method: "POST" },
+        "smart-http",
+      ],
+      [
+        "https://git.infrawrench.com/Infrawrench/Infrawrench/terraform/prod/state/lock",
+        { method: "LOCK" },
+        "terraform-state",
+      ],
+      [
+        "https://git.infrawrench.com/Infrawrench/Infrawrench/terraform/prod/runs/r1/plan",
+        { method: "POST" },
+        "terraform-plan",
+      ],
+      ["https://git.infrawrench.com/-/github/webhook", { method: "POST" }, "github-webhook"],
+      ["https://git.infrawrench.com/-/ci/secret-files", { method: "POST" }, "ci-secret-files"],
+      ["https://git.infrawrench.com/mcp", { method: "POST" }, "mcp"],
+    ];
+
+    for (const [url, init, expected] of requests) {
+      const response = await serve(new Request(url, init), env, ctx, machineRoutes);
+      expect(response.status, url).toBe(200);
+      expect(await response.text(), url).toBe(expected);
+      expect(response.headers.get("location"), url).toBeNull();
+    }
+    expect(handled).toEqual(requests.map(([, , expected]) => expected));
   });
 
   it("answers a route that throws with a 500 that says nothing", async () => {

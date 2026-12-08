@@ -283,7 +283,10 @@ put` and deleted from disk. Both are made only when absent and never
    `deploy-edge` does, and the `CLOUDFLARE_API_TOKEN` secret must cover this
    Worker (the workflow's header lists the permissions). The deploy attaches
    the custom domains `ombud.io`, `www.ombud.io`, and `git.infrawrench.com`
-   (the last two redirect to `ombud.io`), creates the Durable Object class
+   (`www.ombud.io` redirects to `ombud.io`; `git.infrawrench.com` redirects
+   browser routes to `ombud.io` and keeps serving Git smart HTTP, Terraform,
+   webhooks, and MCP directly so existing remotes and credentials keep
+   working), creates the Durable Object class
    and attaches the queue consumer.
 5. **Check HTTPS** before opening SSH: sign in at `https://ombud.io`,
    create a repository, push to it with a personal access token.

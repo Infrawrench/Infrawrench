@@ -388,18 +388,51 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
 };
 
 /**
+ * Non-browser routes served directly on legacy hosts (`git.infrawrench.com`)
+ * instead of redirecting to `siteOrigin`. Every route here authenticates by
+ * header or signature, never reads a session cookie and never serves HTML:
+ *
+ * - `smart-http`: Git's credential helpers key credentials by hostname, so a
+ *   cross-host redirect makes `git` drop credentials saved for the old host
+ *   and ask for `ombud.io` (failing non-interactive pushes and agents).
+ * - `terraform-state` / `terraform-plan`: Go's `net/http` strips
+ *   `Authorization` on cross-host redirects and breaks `LOCK`/`UNLOCK`.
+ * - `github-webhook`: GitHub does not follow redirects on webhook deliveries.
+ * - `ci-secret-files` / `mcp`: HTTP clients strip `Authorization` on
+ *   cross-host redirects.
+ */
+const LEGACY_SERVED_ROUTES: ReadonlySet<Route["kind"]> = new Set<Route["kind"]>([
+  "smart-http",
+  "terraform-state",
+  "terraform-plan",
+  "github-webhook",
+  "ci-secret-files",
+  "mcp",
+]);
+
+/**
  * Redirect `www.<siteHost>` and previous hosts (`git.infrawrench.com`) to the
  * canonical root domain (`siteOrigin`), preserving path and query string.
  * `301` for GET/HEAD, `308` otherwise so request methods are preserved.
- * Runs before routing or auth so alternate hosts never serve the app.
+ * Runs before routing or auth so alternate hosts never serve the web app,
+ * except for {@link LEGACY_SERVED_ROUTES} on `LEGACY_SITE_HOSTS` so existing
+ * Git HTTPS remotes, Terraform backends, webhooks and MCP clients keep working
+ * with their saved host credentials.
  */
-export const hostRedirect = (request: Request, env: Pick<Env, "SITE_ORIGIN">): Response | null => {
+export const hostRedirect = (
+  request: Request,
+  env: Pick<Env, "SITE_ORIGIN">,
+  route?: Route,
+): Response | null => {
   const url = new URL(request.url);
   const canonical = new URL(siteOrigin(env));
   const host = url.hostname.toLowerCase();
   const canonicalHost = canonical.hostname.toLowerCase();
   if (host === canonicalHost) return null;
-  if (host !== `www.${canonicalHost}` && !LEGACY_SITE_HOSTS.includes(host)) return null;
+  const isWww = host === `www.${canonicalHost}`;
+  const isLegacy = LEGACY_SITE_HOSTS.includes(host);
+  if (!isWww && !isLegacy) return null;
+  if (isLegacy && LEGACY_SERVED_ROUTES.has((route ?? routeOf(url.pathname)).kind)) return null;
   const location = `${canonical.origin}${url.pathname}${url.search}`;
   const status = request.method === "GET" || request.method === "HEAD" ? 301 : 308;
   const sensitive = url.searchParams.has("token") || request.headers.has("authorization");
@@ -420,10 +453,11 @@ export const serve = async (
   routes: Routes,
 ): Promise<Response> => {
   const requestId = requestIdOf(request);
-  const redirect = hostRedirect(request, env);
+  const route = routeOf(new URL(request.url).pathname);
+  const redirect = hostRedirect(request, env, route);
   if (redirect) return withSecurityHeaders(redirect, request, env, requestId);
   // The UI's own files are not counted; everything that reaches code is.
-  const counted = routeOf(new URL(request.url).pathname).kind !== "assets";
+  const counted = route.kind !== "assets";
   const admission = counted ? admissionFor(env) : null;
   let response: Response;
   try {

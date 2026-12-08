@@ -38,7 +38,7 @@ import type { T3ModelChoice, T3Models, T3Thread } from "@infrawrench/git-contrac
 import { branchPagePath, httpCloneUrl } from "@infrawrench/git-contract";
 import { pageKey } from "../db/branch-pages";
 import { getAgentLink, noteAgentLinkRef } from "../db/review";
-import { type Env, LEGACY_SITE_HOSTS, LEGACY_SSH_HOSTS } from "../env";
+import { DEFAULT_SITE_ORIGIN, type Env, LEGACY_SITE_HOSTS, LEGACY_SSH_HOSTS } from "../env";
 import type { InstructionSender } from "../review/instructions";
 import {
   type EnvironmentRow,
@@ -388,13 +388,25 @@ export interface MarkerTarget {
 export const markerSetup = (target: MarkerTarget, siteOrigin: string): string => {
   const { owner, name } = target.repository;
   const site = new URL(siteOrigin);
+  const protocol = site.protocol.replace(":", "");
+  const canonicalHost = new URL(DEFAULT_SITE_ORIGIN).hostname.toLowerCase();
+  // Try the canonical host first, then legacy hosts so credentials saved
+  // before the move to ombud.io still exchange for a branch token.
+  const credentialHosts =
+    site.hostname.toLowerCase() === canonicalHost ? [site.host, ...LEGACY_SITE_HOSTS] : [site.host];
+  const fillHost = (host: string) =>
+    `printf 'protocol=${protocol}\\nhost=${host}\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill`;
+  const credentialFill =
+    credentialHosts.length === 1
+      ? `${fillHost(credentialHosts[0]!)} \\`
+      : `(${credentialHosts.map((host) => `${fillHost(host)} 2>/dev/null`).join(" \\\n  || ")}) \\`;
   const exchange = `${siteOrigin}/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
     name,
   )}/branches/${encodeURIComponent(target.key)}/agent/token`;
   return [
     "```sh",
     "umask 077",
-    `printf 'protocol=${site.protocol.replace(":", "")}\\nhost=${site.host}\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill \\`,
+    credentialFill,
     `  | sed -n 's/^password=\\(.*\\)$/header = "Authorization: Bearer \\1"/p' \\`,
     `  | curl -fsS -K - -X POST ${exchange} \\`,
     `  | sed -n 's/.*"token":"\\([^"]*\\)".*/\\1/p' > ${TOKEN_FILE}`,

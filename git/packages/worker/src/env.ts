@@ -247,7 +247,11 @@ export interface Env {
 export const DEFAULT_SITE_ORIGIN = "https://ombud.io";
 export const DEFAULT_APP_ORIGIN = "https://app.infrawrench.com";
 
-/** Previous hosts attached to this Worker only so they redirect to {@link siteOrigin}. */
+/**
+ * Previous hosts attached to this Worker so browser traffic redirects to
+ * {@link siteOrigin} while non-browser transports (Git smart HTTP, Terraform,
+ * webhooks, MCP) keep working with saved host credentials (`http/router.ts`).
+ */
 export const LEGACY_SITE_HOSTS: readonly string[] = ["git.infrawrench.com"];
 /** Previous SSH hosts kept pointing at this Worker via Spectrum so existing SSH remotes keep working. */
 export const LEGACY_SSH_HOSTS: readonly string[] = ["ssh.git.infrawrench.com"];
