@@ -619,6 +619,7 @@ export interface components {
             environment?: components["schemas"]["billing.v1.Environment"] | null;
             id?: string;
         };
+        BooleanFilter: boolean;
         "byok.v1.AwsKey": {
             key_arn: string;
             /**
@@ -992,8 +993,11 @@ export interface components {
             };
         };
         "iam.v2.ApiKeySpec": {
+            readonly created_by?: string;
             description?: string;
             display_name?: string;
+            /** Format: date */
+            expires_at?: string;
             owner?: components["schemas"]["TypedGlobalObjectReference"];
             resource?: components["schemas"]["TypedEnvScopedObjectReference"] | null;
             readonly secret?: string;
@@ -2137,6 +2141,7 @@ export interface operations {
             query?: {
                 page_size?: number;
                 page_token?: string;
+                show_expired?: components["schemas"]["BooleanFilter"];
                 "spec.owner"?: components["schemas"]["SearchFilter"];
                 "spec.resource"?: components["schemas"]["SearchFilter"];
             };
