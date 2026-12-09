@@ -333,6 +333,20 @@ describe("the sidebar", () => {
     ).toBeTruthy();
     expect(screen.getAllByText(/Ombud by Infrawrench/).length).toBeGreaterThan(0);
     expect(screen.queryByText("Beta")).toBeNull();
+    const productHuntBadge = screen.getByRole("img", {
+      name: "Ombud - Source control for agentic teams | Product Hunt",
+    });
+    expect(productHuntBadge.getAttribute("src")).toBe(
+      "/-/image?url=https%3A%2F%2Fapi.producthunt.com%2Fwidgets%2Fembed-image%2Fv1%2Ffeatured.svg%3Fpost_id%3D1351114%26theme%3Dlight%26t%3D1796809410530",
+    );
+    expect(productHuntBadge.closest("a")?.getAttribute("href")).toBe(
+      "https://www.producthunt.com/products/ombud?embed=true&utm_source=badge-featured&utm_medium=badge&utm_campaign=badge-ombud",
+    );
+    expect(
+      productHuntBadge.closest("picture")?.querySelector("source")?.getAttribute("srcset"),
+    ).toBe(
+      "/-/image?url=https%3A%2F%2Fapi.producthunt.com%2Fwidgets%2Fembed-image%2Fv1%2Ffeatured.svg%3Fpost_id%3D1351114%26theme%3Ddark%26t%3D1796809410530",
+    );
     cleanup();
     queryClient.clear();
 

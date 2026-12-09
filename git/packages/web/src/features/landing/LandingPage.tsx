@@ -9,11 +9,18 @@ import { buttonClass } from "../../components/Button";
 import { Icon, type IconName } from "../../components/icons";
 import { InfrawrenchMark, OmbudLogo } from "../../layout/SidebarShell";
 import { paths } from "../../lib/paths";
+import { imageSrc } from "../../lib/safe-url";
 import { signInHref } from "../../lib/session";
 
 const OMBUD_DOCS_URL = "https://docs.ombud.io";
 const OMBUD_SKILL_URL = "https://docs.ombud.io/skills/infrawrench-git.md";
 const INFRAWRENCH_URL = "https://infrawrench.com";
+const PRODUCT_HUNT_URL =
+  "https://www.producthunt.com/products/ombud?embed=true&utm_source=badge-featured&utm_medium=badge&utm_campaign=badge-ombud";
+const PRODUCT_HUNT_BADGE_LIGHT =
+  "https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1351114&theme=light&t=1796809410530";
+const PRODUCT_HUNT_BADGE_DARK =
+  "https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1351114&theme=dark&t=1796809410530";
 
 type AgentTabId = "skill" | "claude" | "codex" | "cursor";
 
@@ -65,7 +72,7 @@ function AgentSkillCard() {
   }
 
   return (
-    <div className="mx-auto mt-10 max-w-3xl overflow-hidden rounded-xl border border-border bg-surface text-left shadow-xs">
+    <div className="mx-auto mt-8 max-w-3xl overflow-hidden rounded-xl border border-border bg-surface text-left shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
         <span className="inline-flex items-center gap-2 text-xs font-medium text-on-surface">
           <Icon name="bot" size={14} className="text-on-surface-muted" />
@@ -316,6 +323,29 @@ export function LandingPage({ appUrl }: { appUrl: string }) {
                 >
                   <Icon name="book" size={15} />
                   Read the docs
+                </a>
+              </div>
+
+              <div className="mt-6 flex justify-center">
+                <a
+                  href={PRODUCT_HUNT_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-block rounded-[10px] transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                >
+                  <picture>
+                    <source
+                      media="(prefers-color-scheme: dark)"
+                      srcSet={imageSrc(PRODUCT_HUNT_BADGE_DARK) ?? undefined}
+                    />
+                    <img
+                      src={imageSrc(PRODUCT_HUNT_BADGE_LIGHT) ?? undefined}
+                      alt="Ombud - Source control for agentic teams | Product Hunt"
+                      width={250}
+                      height={54}
+                      className="block h-[54px] w-[250px]"
+                    />
+                  </picture>
                 </a>
               </div>
 
