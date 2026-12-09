@@ -43,7 +43,7 @@ import {
   isCloneableGitRepo,
 } from "@infrawrench/ui/agents/launch-command";
 import { GIT_JOB_TOKEN_MAX_TTL_SECONDS } from "@infrawrench/client-core";
-import { gitBaseUrl, mintGitJobToken } from "@infrawrench/server-core/ci/source";
+import { isForgeRepoUrl, mintGitJobToken } from "@infrawrench/server-core/ci/source";
 import { gitWorkForSession, type GitWork } from "@infrawrench/server-core/git/agent-work";
 import {
   buildT3CodeBootstrapCommand,
@@ -425,7 +425,7 @@ async function deliverNibbletsAppLink(
  */
 async function agentGitWork(row: SessionRow, organizationId: string): Promise<GitWork | null> {
   if (isNibbletsSurface(row.surface) || isT3CodeSurface(row.surface)) return null;
-  if (!row.repo.startsWith(`${gitBaseUrl()}/`)) return null;
+  if (!isForgeRepoUrl(row.repo)) return null;
   return gitWorkForSession(organizationId, row.id);
 }
 

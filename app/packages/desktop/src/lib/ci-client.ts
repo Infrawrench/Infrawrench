@@ -93,6 +93,7 @@ async function* streamRunLogs(
 }
 
 const ci = () => cloudClient("ci").ci;
+const gitForge = () => cloudClient("git").gitForge;
 const github = () => cloudClient("github").github;
 const search = () => cloudClient("search").search;
 
@@ -272,14 +273,25 @@ export function createDesktopCiClient(): CiClient {
     },
     listAllRepos: async () => {
       const orgId = requireOrgId();
-      const [{ repos }, status] = await Promise.all([
-        runRpc(github().repos({ params: { orgId } })),
+      const [githubResult, status, forgeResult] = await Promise.all([
+        runRpc(github().repos({ params: { orgId } })).catch(() => ({ repos: [] })),
         runRpc(ci().status({ params: { orgId } })),
+        runRpc(gitForge().repositories({ params: { orgId } })).catch(() => ({ repositories: [] })),
       ]);
       const enabled = new Set(
         status.accounts.filter((a) => a.ciEnabled).map((a) => a.installationId),
       );
-      return repos.filter((r) => enabled.has(r.installationId)).map((r) => r.fullName);
+      const githubRepos = githubResult.repos
+        .filter((r) => enabled.has(r.installationId))
+        .map((r) => r.fullName);
+      const forgeRepos = forgeResult.repositories.flatMap((r) => {
+        try {
+          return [`${new URL(r.url).hostname.toLowerCase()}/${r.fullName}`];
+        } catch {
+          return [];
+        }
+      });
+      return [...githubRepos, ...forgeRepos];
     },
     // The renderer's own plugin manifests: no cloud round trip for artwork.
     pluginLogos: async () => {

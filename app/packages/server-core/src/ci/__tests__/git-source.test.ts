@@ -321,4 +321,49 @@ describe("what is lent to a repository by name", () => {
     expect(() => cleanRepos(["example.com/acme/web"])).toThrow(/Not a repository/);
     expect(() => cleanRepos(["ombud.io/acme/web/extra"])).toThrow(/Not a repository/);
   });
+
+  it("still matches and normalizes legacy git.infrawrench.com repository entries", () => {
+    const legacyScope = { repos: ["git.infrawrench.com/acme/web"], branchPattern: "main" };
+    expect(scopeRefusal("Production", forge, legacyScope)).toBeNull();
+    // Never matches a GitHub repository of the same name.
+    expect(scopeRefusal("Production", github, legacyScope)).not.toBeNull();
+    // Also covers a personal repository named with the legacy host.
+    const mine = {
+      ...lending,
+      repoFullName: "mara/dotfiles",
+      gitRepositoryId: "repo-2",
+      personal: true,
+    };
+    expect(
+      scopeRefusal("Production", mine, {
+        repos: ["git.infrawrench.com/mara/dotfiles"],
+        branchPattern: "main",
+      }),
+    ).toBeNull();
+    // Cleaning and normalizing rewrites the legacy host to the current one and deduplicates.
+    expect(
+      cleanRepos([
+        "acme/web",
+        "git.infrawrench.com/Infrawrench/Infrawrench",
+        "ombud.io/infrawrench/infrawrench",
+      ]),
+    ).toEqual(["acme/web", "ombud.io/Infrawrench/Infrawrench"]);
+    expect(
+      source.normalizeGrantRepos([
+        "git.infrawrench.com/Infrawrench/Infrawrench",
+        "ombud.io/Infrawrench/Infrawrench",
+      ]),
+    ).toEqual(["ombud.io/Infrawrench/Infrawrench"]);
+    expect(source.normalizeGrantRepos(null)).toBeNull();
+    expect(() => cleanRepos(["git.infrawrench.com/acme/web/extra"])).toThrow(/Not a repository/);
+  });
+
+  it("recognizes forge repository URLs on both the current and legacy hosts", () => {
+    expect(source.isForgeRepoUrl("https://ombud.io/Infrawrench/Infrawrench.git")).toBe(true);
+    expect(source.isForgeRepoUrl("https://git.infrawrench.com/Infrawrench/Infrawrench.git")).toBe(
+      true,
+    );
+    expect(source.isForgeRepoUrl("https://github.com/Infrawrench/Infrawrench.git")).toBe(false);
+    expect(source.isForgeRepoUrl("https://ombud.io.evil.example/a/b.git")).toBe(false);
+  });
 });

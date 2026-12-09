@@ -47,7 +47,7 @@ import { getClientForResource } from "../peer-clients.js";
 import { loadPlugins } from "../plugin-loader.js";
 import { ciPeerClient, credentialInfoOf, executorInfoOf, peerOptionsOf } from "./peers.js";
 import { CiInputError } from "./runs.js";
-import { isGitGrantRepoName } from "./source.js";
+import { isGitGrantRepoName, normalizeGitGrantRepoName, normalizeGrantRepos } from "./source.js";
 
 const SECRET_VALUE_OUTPUT = CI_SECRET_VALUE_OUTPUT;
 
@@ -66,13 +66,20 @@ async function pluginsById(): Promise<Map<string, HostPlugin>> {
  */
 export function cleanRepos(repos: readonly string[] | null | undefined): string[] | null {
   if (repos === null || repos === undefined) return null;
-  const out = [...new Set(repos.map((r) => r.trim()).filter((r) => r.length > 0))];
-  if (out.length > MAX_REPOS) throw new CiInputError(`At most ${MAX_REPOS} repositories.`, 400);
-  for (const r of out) {
+  const trimmed = repos.map((r) => r.trim()).filter((r) => r.length > 0);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const r of trimmed) {
     if (!REPO.test(r) && !isGitGrantRepoName(r)) {
       throw new CiInputError(`Not a repository (owner/name): ${r}`, 400);
     }
+    const normalized = normalizeGitGrantRepoName(r);
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
   }
+  if (out.length > MAX_REPOS) throw new CiInputError(`At most ${MAX_REPOS} repositories.`, 400);
   return out;
 }
 
@@ -106,10 +113,10 @@ function settingsOf(row: AccessRow | undefined): CiConnectionAccessSettings {
     ),
     maxConcurrentJobs: row.maxConcurrentJobs,
     maxJobMinutes: row.maxJobMinutes,
-    jobRepos: row.jobRepos,
+    jobRepos: normalizeGrantRepos(row.jobRepos),
     jobBranchPattern: row.jobBranchPattern,
     lendEnabled: row.lendEnabled,
-    lendRepos: row.lendRepos,
+    lendRepos: normalizeGrantRepos(row.lendRepos),
     lendBranchPattern: row.lendBranchPattern,
   };
 }
@@ -350,7 +357,7 @@ function grantOf(
     ciName: row.ciName,
     outputs: row.outputs,
     secretVersion: row.secretVersion,
-    repos: row.repos,
+    repos: normalizeGrantRepos(row.repos),
     branchPattern: row.branchPattern,
     peer: row.peerPluginId
       ? {
@@ -806,7 +813,7 @@ export async function listSshKeyLending(
     ownerUserId: r.ownerUserId,
     ownerName: r.ownerName ?? r.ownerEmail ?? null,
     ciName: r.access.ciName,
-    repos: r.access.repos,
+    repos: normalizeGrantRepos(r.access.repos),
     branchPattern: r.access.branchPattern,
     mine: userId !== null && r.ownerUserId === userId,
     createdAt: r.access.createdAt.toISOString(),

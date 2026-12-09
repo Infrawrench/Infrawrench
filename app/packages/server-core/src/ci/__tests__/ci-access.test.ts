@@ -286,6 +286,10 @@ describe("matching a cloud job to a connection", () => {
     expect(
       matchConnections(mine, spec, [{ ...row, jobRepos: ["ombud.io/mara/dotfiles"] }]),
     ).toMatchObject([{ accountId: "a1" }]);
+    // Stored lists written before the move from git.infrawrench.com still match.
+    expect(
+      matchConnections(mine, spec, [{ ...row, jobRepos: ["git.infrawrench.com/mara/dotfiles"] }]),
+    ).toMatchObject([{ accountId: "a1" }]);
   });
 
   it("matches a resource granted as its peer, by the grant's CI name", () => {

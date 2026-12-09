@@ -142,14 +142,27 @@ export function createWebCiClient(orgId: string): CiClient {
       await apiDelete(`${base}/access/ssh-keys/${encodeURIComponent(sshKeyId)}`);
     },
     listAllRepos: async () => {
-      const [{ repos }, status] = await Promise.all([
+      const [githubResult, status, forgeResult] = await Promise.all([
         apiGet<{ repos: Array<{ installationId: number; fullName: string }> }>(
           `/api/org/${org}/github/repos`,
-        ),
+        ).catch(() => ({ repos: [] })),
         apiGet<CiStatus>(base),
+        apiGet<{ repositories: Array<{ fullName: string; url: string }> }>(
+          `/api/org/${org}/git/repositories`,
+        ).catch(() => ({ repositories: [] })),
       ]);
       const ci = new Set(status.accounts.filter((a) => a.ciEnabled).map((a) => a.installationId));
-      return repos.filter((r) => ci.has(r.installationId)).map((r) => r.fullName);
+      const githubRepos = githubResult.repos
+        .filter((r) => ci.has(r.installationId))
+        .map((r) => r.fullName);
+      const forgeRepos = forgeResult.repositories.flatMap((r) => {
+        try {
+          return [`${new URL(r.url).hostname.toLowerCase()}/${r.fullName}`];
+        } catch {
+          return [];
+        }
+      });
+      return [...githubRepos, ...forgeRepos];
     },
     pluginLogos: async () =>
       Object.fromEntries((await fetchPluginCatalog(orgId)).map((p) => [p.id, p.logoSvg])),

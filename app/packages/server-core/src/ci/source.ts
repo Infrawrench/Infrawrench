@@ -55,6 +55,15 @@ export function isGitSource(row: CiSourceRef): row is CiSourceRef & { gitReposit
 
 const DEFAULT_GIT_BASE_URL = "https://ombud.io";
 
+/**
+ * Previous hostnames of the forge (`git/packages/worker/src/env.ts`
+ * `LEGACY_SITE_HOSTS`). Stored CI repository lists and agent session URLs
+ * created before the move to `ombud.io` still name these hosts.
+ */
+export const LEGACY_GIT_HOSTS: readonly string[] = ["git.infrawrench.com"];
+
+const REPO_NAME_PAIR = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
 /** `GIT_BASE_URL` without a trailing slash; read per call, so a test sees its own. */
 export function gitBaseUrl(): string {
   const configured = process.env["GIT_BASE_URL"]?.trim();
@@ -175,16 +184,59 @@ export function grantCoversRepo(
   run: CiSourceRef & { repoFullName: string; personal?: boolean | undefined },
 ): boolean {
   if (run.personal === true && (repos === null || repos === undefined)) return false;
-  return ciRepoAllowed(repos, grantRepoName(run));
+  if (ciRepoAllowed(repos, grantRepoName(run))) return true;
+  if (!isGitSource(run)) return false;
+  return LEGACY_GIT_HOSTS.some((host) => ciRepoAllowed(repos, `${host}/${run.repoFullName}`));
 }
 
 /** Whether `name` is a repository of the forge as a list of repositories spells it. */
 export function isGitGrantRepoName(name: string): boolean {
-  const prefix = `${gitHost()}/`;
-  return (
-    name.toLowerCase().startsWith(prefix) &&
-    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name.slice(prefix.length))
-  );
+  const lower = name.toLowerCase();
+  return [gitHost(), ...LEGACY_GIT_HOSTS].some((host) => {
+    const prefix = `${host}/`;
+    return lower.startsWith(prefix) && REPO_NAME_PAIR.test(name.slice(prefix.length));
+  });
+}
+
+/**
+ * Rewrites a forge repository entry written with a legacy hostname (such as
+ * `git.infrawrench.com/owner/name`) to the current forge host (`ombud.io/owner/name`).
+ * Leaves GitHub `owner/name` and already-canonical forge names as they are.
+ */
+export function normalizeGitGrantRepoName(name: string): string {
+  const lower = name.toLowerCase();
+  const current = gitHost();
+  for (const host of LEGACY_GIT_HOSTS) {
+    if (host === current) continue;
+    const prefix = `${host}/`;
+    if (lower.startsWith(prefix)) {
+      const rest = name.slice(prefix.length);
+      if (REPO_NAME_PAIR.test(rest)) return `${current}/${rest}`;
+    }
+  }
+  return name;
+}
+
+/** Normalizes every legacy forge hostname in a repository list and drops duplicates. */
+export function normalizeGrantRepos(repos: readonly string[] | null): string[] | null {
+  if (repos === null) return null;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of repos) {
+    const normalized = normalizeGitGrantRepoName(raw);
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+  }
+  return out;
+}
+
+/** Whether `url` points at a repository on the forge (current or legacy host). */
+export function isForgeRepoUrl(url: string): boolean {
+  if (url.startsWith(`${gitBaseUrl()}/`)) return true;
+  const lower = url.toLowerCase();
+  return LEGACY_GIT_HOSTS.some((host) => lower.startsWith(`https://${host}/`));
 }
 
 /** The server has the key the forge's Worker checks job tokens with. */

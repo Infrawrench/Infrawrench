@@ -1463,7 +1463,7 @@ export async function insertRetry(
       installationId: original.installationId,
       gitRepositoryId: original.gitRepositoryId,
       repoFullName: original.repoFullName,
-      ownerKey: original.ownerKey,
+      ownerKey: sourceOwnerKey(original),
       repoKey: original.repoKey,
       event: original.event,
       pipelineFile: original.pipelineFile,
