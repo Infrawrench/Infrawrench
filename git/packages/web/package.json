@@ -14,6 +14,7 @@
     "dev:mock": "VITE_GIT_MOCK=1 vite"
   },
   "dependencies": {
+    "@infrawrench/analytics": "workspace:*",
     "@infrawrench/git-contract": "workspace:*",
     "@infrawrench/ui": "workspace:*",
     "@pierre/diffs": "1.7.1",

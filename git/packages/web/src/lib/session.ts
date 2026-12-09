@@ -1,5 +1,6 @@
 /** Who is signed in, and the ways in and out. */
 import { useQuery } from "@tanstack/react-query";
+import { resetAnalytics } from "@infrawrench/analytics";
 import { signInPath } from "@infrawrench/git-contract";
 import { api } from "../api/client";
 import { queries } from "../api/queries";
@@ -34,6 +35,7 @@ export function currentPath(): string {
 
 /** Signs out and loads the page the server names, so nothing cached for the person stays on screen. */
 export async function signOut(): Promise<void> {
+  resetAnalytics();
   const { redirectTo } = await api.session.signOut();
   window.location.assign(redirectTo);
 }

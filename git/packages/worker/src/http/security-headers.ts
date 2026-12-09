@@ -16,17 +16,24 @@ import type { Env } from "../env";
 const workosOrigin = (env: Pick<Env, "WORKOS_API_HOSTNAME">): string =>
   `https://${env.WORKOS_API_HOSTNAME ?? "api.workos.com"}`;
 
+/** PostHog's managed reverse proxy (`@infrawrench/analytics` `DEFAULT_HOST`). */
+const POSTHOG_ORIGIN = "https://hedgehogs.infrawrench.com";
+/** Revnu's browser tag and collect origin (`@infrawrench/analytics` `revnu.ts`). */
+const REVNU_TAG_URL = "https://revnu.com/v1.js";
+const REVNU_ORIGIN = "https://revnu.com";
+
 /**
- * The page's policy: scripts, styles, fonts and requests from this origin
- * only. The UI is a built bundle with no inline script; styles allow inline
- * because the component library sets `style` attributes. Images load from
- * this origin only: one from another site comes through the image proxy
- * (`images/proxy.ts`), so its host never sees the reader, and one the UI
- * forgot to route there does not load. Nothing may frame the site, and the
- * site frames one thing: an HTML preview on a branch page, from its own
- * route and nowhere else (`previews/store.ts`), so a preview cannot send its
- * frame to another address, on this site or off it. `origin` is the origin
- * the page is served on.
+ * The page's policy: scripts, styles, fonts and requests from this origin,
+ * plus PostHog's managed reverse proxy and Revnu's measurement tag (both
+ * gated by the consent model in `@infrawrench/analytics`). The UI is a built
+ * bundle with no inline script; styles allow inline because the component
+ * library sets `style` attributes. Images load from this origin only: one from
+ * another site comes through the image proxy (`images/proxy.ts`), so its host
+ * never sees the reader, and one the UI forgot to route there does not load.
+ * Nothing may frame the site, and the site frames one thing: an HTML preview
+ * on a branch page, from its own route and nowhere else (`previews/store.ts`),
+ * so a preview cannot send its frame to another address, on this site or off
+ * it. `origin` is the origin the page is served on.
  */
 export const pageContentSecurityPolicy = (
   env: Pick<Env, "WORKOS_API_HOSTNAME">,
@@ -34,11 +41,11 @@ export const pageContentSecurityPolicy = (
 ): string =>
   [
     "default-src 'self'",
-    "script-src 'self'",
+    `script-src 'self' ${POSTHOG_ORIGIN} ${REVNU_TAG_URL}`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
-    "connect-src 'self'",
+    `connect-src 'self' ${POSTHOG_ORIGIN} ${REVNU_ORIGIN}`,
     "worker-src 'self' blob:",
     `frame-src ${origin}${HTML_PREVIEW_PATH}/`,
     "object-src 'none'",

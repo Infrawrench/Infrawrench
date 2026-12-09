@@ -6,7 +6,7 @@ import Footer from "../components/Footer.astro";
 // On demand so middleware can negotiate; see src/middleware.ts.
 export const prerender = false;
 
-const lastUpdated = "November 17, 2026";
+const lastUpdated = "December 9, 2026";
 const contactEmail = "astrid@infrawrench.com";
 
 const title = "Privacy Policy";
@@ -58,13 +58,13 @@ const subprocessors = [
   {
     name: "PostHog",
     purpose:
-      "Product analytics, web analytics and session replay on the web app, this website and instances.infrawrench.com",
-    data: "Pages viewed, clicks and other interactions, browser and device type, approximate location derived from your IP address, session recordings, and in the web app your account ID, email address and organization ID",
+      "Product analytics, web analytics and session replay on the web app, ombud.io, this website and instances.infrawrench.com",
+    data: "Pages viewed, clicks and other interactions, browser and device type, approximate location derived from your IP address, session recordings, and when signed in to the web app or ombud.io your account ID and email address (plus organization ID in the web app)",
   },
   {
     name: "Revnu",
     purpose:
-      "Purchase measurement for this website, the web app and purchases started in the desktop app. A confirmed purchase may be forwarded to advertising platforms when analytics was not declined",
+      "Purchase measurement for this website, the web app, ombud.io and purchases started in the desktop app. A confirmed purchase may be forwarded to advertising platforms when analytics was not declined",
     data: "After analytics consent, a random visitor id and the pages the tag sees. For a confirmed purchase, unless you declined analytics: the amount, currency, time, your analytics choice, whether it was a subscription or a capacity slot, and the checkout email and phone Stripe already collected",
   },
   {
@@ -119,7 +119,8 @@ const subprocessors = [
           <p>
             Infrawrench is made by Infrawrench Services, Inc. (“Infrawrench”, “we”, “us”). This policy explains
             what personal data we handle, why, and what control you have over it. It covers the
-            Infrawrench desktop app, the web app at <code>app.infrawrench.com</code>, the mobile
+            Infrawrench desktop app, the web app at <code>app.infrawrench.com</code>, Ombud at
+            <code>ombud.io</code> (and <code>docs.ombud.io</code>), the mobile
             app, the <code>infrawrench</code> CLI, and this website.
           </p>
 
@@ -131,11 +132,12 @@ const subprocessors = [
               <a href="#revnu">Revnu</a>, and only when you have not declined analytics.
             </li>
             <li>
-              <strong>We use PostHog to understand how our sites are used.</strong> The web app, this
-              website and instances.infrawrench.com run <a href="#telemetry">PostHog</a> analytics and
-              session replay. In the EEA, UK and Switzerland we ask first; everywhere else you can turn
-              it off from "Cookie preferences". The desktop and mobile apps do not run it; the desktop
-              app sends one small <a href="#telemetry">telemetry ping</a> when it starts.
+              <strong>We use PostHog to understand how our sites are used.</strong> The web app,
+              <code>ombud.io</code>, this website and <code>instances.infrawrench.com</code> run
+              <a href="#telemetry">PostHog</a> analytics and session replay. In the EEA, UK and
+              Switzerland we ask first; everywhere else you can turn it off from "Cookie
+              preferences". The desktop and mobile apps do not run it; the desktop app sends one
+              small <a href="#telemetry">telemetry ping</a> when it starts.
             </li>
             <li>
               <strong>The desktop app is local-first.</strong> Used without signing in, it keeps your
@@ -333,14 +335,14 @@ const subprocessors = [
             resets the identifier to a fresh one. We keep these records for as long as they are useful
             for understanding install and version trends.
           </p>
-          <h3 id="posthog">PostHog on the web app and websites</h3>
+          <h3 id="posthog">PostHog on the web app, Ombud and websites</h3>
           <p>
-            The web app at <code>app.infrawrench.com</code>, this website, and
-            <code>instances.infrawrench.com</code> use <a href="https://posthog.com">PostHog</a> for
-            product analytics, web analytics and session replay, to understand which features are
-            used and where people get stuck. Your browser sends this data to
-            <code>hedgehogs.infrawrench.com</code>, an address PostHog operates on our behalf that
-            passes it straight on to PostHog. It records:
+            The web app at <code>app.infrawrench.com</code>, Ombud at <code>ombud.io</code> (and
+            <code>docs.ombud.io</code>), this website, and <code>instances.infrawrench.com</code>
+            use <a href="https://posthog.com">PostHog</a> for product analytics, web analytics and
+            session replay, to understand which features are used and where people get stuck. Your
+            browser sends this data to <code>hedgehogs.infrawrench.com</code>, an address PostHog
+            operates on our behalf that passes it straight on to PostHog. It records:
           </p>
           <ul>
             <li>
@@ -356,27 +358,32 @@ const subprocessors = [
             <li>
               Session replays: a reconstruction of the page as you used it, including mouse movement
               and scrolling. Everything you type into a form is masked before it leaves your browser.
-              In the web app, every piece of text on screen is masked as well, so a replay shows the
-              layout and your clicks but not your resources, secrets, query results or other
-              content, and no network request or response is recorded.
+              In the web app and on <code>ombud.io</code>, every piece of text on screen is masked as
+              well, so a replay shows the layout and your clicks but not your repositories, code,
+              resources, secrets, query results or other content, and no network request or response
+              is recorded.
             </li>
             <li>
-              In the web app, once you are signed in: your account ID, email address and the ID of the
-              organization you are viewing, so we can understand usage per account. Secret tokens in
-              web app addresses, such as share and invite links, are removed before anything is sent.
+              In the web app and on <code>ombud.io</code>, once you are signed in: your account ID
+              and email address (and in the web app, the ID of the organization you are viewing), so
+              we can understand usage per account. Query strings, fragments, and secret tokens in
+              addresses, such as share and invite links, are removed before anything is sent.
             </li>
           </ul>
           <p>
             <strong>Your choice.</strong> Except in the embedded cards described below, if you are in
             the EEA, the UK or Switzerland, we ask before PostHog stores anything on your device or
-            records anything, and nothing is recorded until you answer. Elsewhere it is on by default. Either way you can change your answer at any
-            time from "Cookie preferences" in the footer of this website and of
-            instances.infrawrench.com, or in the web app's Settings; your answer is remembered across
-            all three. If you decline, or your browser sends a Do Not Track or Global Privacy Control
-            signal, PostHog stores nothing on your device, never records your session and never
-            links activity to your account; it still counts the page view, using a privacy-preserving
-            hash that PostHog's servers compute from your IP address and browser instead of an
-            identifier stored on your device, so we can see overall traffic.
+            records anything, and nothing is recorded until you answer. Elsewhere it is on by default.
+            Either way you can change your answer at any time from "Cookie preferences" in the footer
+            of this website, <code>docs.ombud.io</code>, <code>instances.infrawrench.com</code>, and
+            <code>ombud.io</code> (landing page footer, sidebar footer, and Settings), or in the web
+            app's Settings; your answer is remembered across <code>infrawrench.com</code> subdomains
+            and separately across <code>ombud.io</code> subdomains. If you decline, or your browser
+            sends a Do Not Track or Global Privacy Control signal, PostHog stores nothing on your
+            device, never records your session and never links activity to your account; it still
+            counts the page view, using a privacy-preserving hash that PostHog's servers compute from
+            your IP address and browser instead of an identifier stored on your device, so we can see
+            overall traffic.
           </p>
           <p>
             <strong>Cards embedded in X posts.</strong> A post on X can show a page from
@@ -400,22 +407,25 @@ const subprocessors = [
           </p>
           <h3 id="revnu">Purchase measurement (Revnu)</h3>
           <p>
-            This website and the web app at <code>app.infrawrench.com</code> use
+            This website, the web app at <code>app.infrawrench.com</code>, and Ombud at
+            <code>ombud.io</code> (and <code>docs.ombud.io</code>) use
             <a href="https://revnu.com">Revnu</a> to measure which visits lead to a paid subscription
             or a prepaid capacity purchase. The same analytics choice that governs PostHog governs
             Revnu's browser tag. Accept, or the automatic opt-in outside the EEA, the UK and
             Switzerland, allows it. Until then the tag is not loaded and your browser makes no request
             to Revnu, and Decline stops it and removes what it stored. It does not run on
             <code>instances.infrawrench.com</code>, the desktop app, the mobile app, public status
-            pages, or links that carry a secret such as a share or invite link. We do not ask a
-            Google ad-personalization question, so a purchase carries no Google ad choice of its own.
+            pages, authentication routes, or links that carry a secret such as a share or invite link.
+            We do not ask a Google ad-personalization question, so a purchase carries no Google ad
+            choice of its own.
           </p>
           <p>
             After you allow analytics, Revnu stores a random visitor id in first-party cookies named
             <code>revnu_aid</code> and <code>revnu_attr</code>, and in the browser's local storage, so
             a later purchase can be joined to that visit. On <code>infrawrench.com</code> that visitor
-            id is also copied to a cookie the web app can read. We do not put it in the address bar,
-            and we do not send your consent choice to Stripe.
+            id is also copied to a cookie the web app can read, and on <code>ombud.io</code> it is
+            copied to a cookie shared with <code>docs.ombud.io</code>. We do not put it in the address
+            bar, and we do not send your consent choice to Stripe.
           </p>
           <p>
             If you declined analytics, your purchase is not reported to Revnu at all. Otherwise, when
@@ -438,13 +448,14 @@ const subprocessors = [
           </p>
           <p>
             PostHog (see <a href="#posthog">Analytics and telemetry</a>) sets cookies and uses local
-            storage on <code>infrawrench.com</code> and its subdomains: one remembers your answer to
-            the analytics question, and, only once analytics is on for you, others hold a random
-            identifier and the current session so that visits can be counted and replays stitched
-            together. In the EEA, the UK and Switzerland none of these are set until you answer,
-            except the one remembering that answer. Revnu (see <a href="#revnu">Purchase measurement</a>)
-            sets <code>revnu_aid</code> and <code>revnu_attr</code> only after analytics is allowed.
-            We do not set third-party advertising cookies.
+            storage on <code>infrawrench.com</code>, <code>ombud.io</code> and their subdomains: one
+            remembers your answer to the analytics question, and, only once analytics is on for you,
+            others hold a random identifier and the current session so that visits can be counted and
+            replays stitched together. In the EEA, the UK and Switzerland none of these are set until
+            you answer, except the one remembering that answer. Revnu (see
+            <a href="#revnu">Purchase measurement</a>) sets <code>revnu_aid</code> and
+            <code>revnu_attr</code> only after analytics is allowed. We do not set third-party
+            advertising cookies.
           </p>
 
           <h2 id="retention">How long we keep it</h2>

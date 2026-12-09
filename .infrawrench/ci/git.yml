@@ -47,6 +47,7 @@ on:
       - app/packages/server-core/**
       - app/packages/client-core/**
       - app/packages/ui/**
+      - app/packages/analytics/**
       - app/packages/api-contract/**
       - plugin-architecture/packages/plugin-base/**
       - plugin-architecture/packages/appstream-core/**
@@ -258,6 +259,7 @@ jobs:
       - git/packages/web/**
       - git/packages/contract/**
       - app/packages/ui/**
+      - app/packages/analytics/**
       - app/packages/api-contract/**
       - app/packages/client-core/**
       - plugin-architecture/packages/plugin-base/**
