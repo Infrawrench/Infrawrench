@@ -1638,6 +1638,8 @@ export interface components {
         /** @enum {string} */
         ConnectionIdTokenSignedResponseAlgEnum: "ES256" | "ES384" | "PS256" | "PS384" | "RS256" | "RS384" | "RS512";
         ConnectionIdTokenSignedResponseAlgs: components["schemas"]["ConnectionIdTokenSignedResponseAlgEnum"][] | null;
+        /** Format: uri */
+        ConnectionOidcMetadataPushedAuthorizationRequestEndpoint: string;
         ConnectionOptions: {
             [key: string]: unknown;
         };
@@ -1712,9 +1714,11 @@ export interface components {
         ConnectionPhoneOtpAuthenticationMethod: {
             enabled?: boolean;
         };
-        ConnectionPropertiesOptions: ConnectionPropertiesOptions_63cd29cc;
-        /** Format: uri */
-        ConnectionPushedAuthorizationRequestEndpoint: string;
+        ConnectionPropertiesOptions: ConnectionPropertiesOptions_599d2089;
+        ConnectionPushedAuthorizationRequestEndpoint: components["schemas"]["ConnectionOidcMetadataPushedAuthorizationRequestEndpoint"];
+        ConnectionRequireIdTokenEncryptedResponse: boolean;
+        ConnectionRequireUserinfoEncryptedResponse: boolean;
+        ConnectionRequireUserinfoSignedResponse: boolean;
         ConnectionsDiscoveryUrl: string | null;
         /**
          * @default on_each_login
@@ -1803,6 +1807,14 @@ export interface components {
             value?: string;
         };
         ConnectionUseOauthSpecScope: boolean;
+        /** @enum {string} */
+        ConnectionUserinfoEncryptedResponseAlgEnum: "RSA-OAEP-256" | "RSA-OAEP-384" | "RSA-OAEP-512" | "ECDH-ES" | "ECDH-ES+A128KW" | "ECDH-ES+A192KW" | "ECDH-ES+A256KW";
+        /** @enum {string} */
+        ConnectionUserinfoEncryptedResponseEncEnum: "A128CBC-HS256" | "A192CBC-HS384" | "A256CBC-HS512" | "A128GCM" | "A192GCM" | "A256GCM";
+        ConnectionUserinfoEncryptedResponseEncs: components["schemas"]["ConnectionUserinfoEncryptedResponseEncEnum"][];
+        /** @enum {string} */
+        ConnectionUserinfoSignedResponseAlgEnum: "ES256" | "ES384" | "PS256" | "PS384" | "RS256" | "RS384" | "RS512";
+        ConnectionUserinfoSignedResponseAlgs: components["schemas"]["ConnectionUserinfoSignedResponseAlgEnum"][];
         ConnectionUsernameValidationOptions: {
             max: number;
             min: number;
@@ -2655,6 +2667,7 @@ export interface components {
             roles?: components["schemas"]["Role"][];
             start: number;
             total: number;
+            total_is_capped?: boolean;
         };
         ListRolesResponseContent: components["schemas"]["Role"][] | components["schemas"]["ListRolesOffsetPaginatedResponseContent"] | components["schemas"]["ListRolesCheckpointPaginatedResponseContent"];
         ListRoleUsersOffsetPaginatedResponseContent: {
@@ -3563,7 +3576,7 @@ export interface components {
             web_origins?: string[];
         };
         UpdateClientResponseContent: Client_832e0428;
-        UpdateConnectionOptions: (ConnectionPropertiesOptions_63cd29cc) | null;
+        UpdateConnectionOptions: (ConnectionPropertiesOptions_599d2089) | null;
         UpdateConnectionRequestContent: {
             authentication?: components["schemas"]["ConnectionAuthenticationPurpose"];
             connected_accounts?: components["schemas"]["ConnectionConnectedAccountsPurpose"];
@@ -6177,7 +6190,7 @@ type Client_832e0428 = {
 } & {
     [key: string]: unknown;
 };
-type ConnectionPropertiesOptions_63cd29cc = {
+type ConnectionPropertiesOptions_599d2089 = {
     allowed_audiences?: string[] | null;
     api_enable_groups?: boolean;
     api_enable_users?: boolean;
@@ -6220,6 +6233,9 @@ type ConnectionPropertiesOptions_63cd29cc = {
     passwordPolicy?: components["schemas"]["ConnectionPasswordPolicyEnum"];
     precedence?: components["schemas"]["ConnectionIdentifierPrecedenceEnum"][];
     pushed_authorization_request_endpoint?: components["schemas"]["ConnectionPushedAuthorizationRequestEndpoint"];
+    require_id_token_encrypted_response?: components["schemas"]["ConnectionRequireIdTokenEncryptedResponse"];
+    require_userinfo_encrypted_response?: components["schemas"]["ConnectionRequireUserinfoEncryptedResponse"];
+    require_userinfo_signed_response?: components["schemas"]["ConnectionRequireUserinfoSignedResponse"];
     set_user_root_attributes?: components["schemas"]["ConnectionSetUserRootAttributesEnum"];
     thumbprints?: components["schemas"]["ConnectionThumbprints"];
     thumbprints_sha384?: components["schemas"]["ConnectionThumbprintsSha384"];
@@ -6228,6 +6244,9 @@ type ConnectionPropertiesOptions_63cd29cc = {
     token_endpoint_jwtca_aud_format?: components["schemas"]["ConnectionTokenEndpointJwtcaAudFormatEnumOIDC"];
     upstream_params?: components["schemas"]["ConnectionUpstreamParams"];
     useOauthSpecScope?: components["schemas"]["ConnectionUseOauthSpecScope"];
+    userinfo_encrypted_response_alg?: components["schemas"]["ConnectionUserinfoEncryptedResponseAlgEnum"];
+    userinfo_encrypted_response_encs?: components["schemas"]["ConnectionUserinfoEncryptedResponseEncs"];
+    userinfo_signed_response_algs?: components["schemas"]["ConnectionUserinfoSignedResponseAlgs"];
     validation?: components["schemas"]["ConnectionValidationOptions"];
 } & {
     [key: string]: unknown;
