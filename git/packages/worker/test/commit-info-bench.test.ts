@@ -168,6 +168,7 @@ describe.skipIf(!enabled)("commit info under production R2 latency", () => {
       // Disable background indexing just for the cold-walk measurement so bucket counts reflect only the walk.
       coldRepo.ensureCommitIndexInBackground = () => {};
       const coldReader = localRepoReader(coldRepo, new ReaderState(), locator);
+      // ci-reads-ignore: paths inside the synthetic test repository, not files this test reads
       for (const dir of ["", "app/packages", "app/packages/web/src", "git/packages/worker/src"]) {
         const res = await browseDir(coldReader, dir);
         record(
@@ -193,6 +194,7 @@ describe.skipIf(!enabled)("commit info under production R2 latency", () => {
     }
 
     // 2. Indexed warm browsing across directories & files (single-call cached tree!)
+    // ci-reads-ignore: paths inside the synthetic test repository, not files this test reads
     for (const dir of ["", "app/packages", "app/packages/web/src", "git/packages/worker/src"]) {
       const res = await browseDir(cold, dir);
       expect(res.singleCall).toBe(true);
@@ -210,6 +212,7 @@ describe.skipIf(!enabled)("commit info under production R2 latency", () => {
       const started = performance.now();
       const file = await cold.blob({
         ref: head,
+        // ci-reads-ignore: a path inside the synthetic test repository, not a file this test reads
         path: "app/packages/analytics/package.json",
         lastCommit: "cached",
       });
@@ -228,6 +231,7 @@ describe.skipIf(!enabled)("commit info under production R2 latency", () => {
       const started = performance.now();
       const page = await cold.listCommits({
         ref: head,
+        // ci-reads-ignore: a path inside the synthetic test repository, not a file this test reads
         path: "app/packages/analytics",
         limit: 30,
       });
@@ -241,6 +245,7 @@ describe.skipIf(!enabled)("commit info under production R2 latency", () => {
 
     // 5. Freshly woken DO (all in-memory caches cleared, only SQLite + R2 shards!)
     const { reader: woken } = wake();
+    // ci-reads-ignore: paths inside the synthetic test repository, not files this test reads
     for (const dir of ["", "app/packages", "app/packages/web/src", "git/packages/worker/src"]) {
       const res = await browseDir(woken, dir);
       expect(res.singleCall).toBe(true);

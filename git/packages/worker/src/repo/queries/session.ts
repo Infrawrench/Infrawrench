@@ -152,7 +152,8 @@ export const unavailable = (): RepoReaderError =>
  */
 function graphOf(cx: ReaderContext): CommitGraphSource {
   const mem = cx.state.graph;
-  const index = cx.repo.commitIndex;
+  const index = (cx.repo as { readonly commitIndex?: Repository["commitIndex"] }).commitIndex;
+  if (!index) return mem;
   return {
     get(oid: ObjectId): CommitNode | undefined {
       const hit = mem.get(oid);
@@ -399,8 +400,9 @@ export async function summaries(
 ): Promise<Map<ObjectId, CommitSummary>> {
   const unique = [...new Set(oids)];
   if (unique.length === 0) return new Map();
-  const commitIndex = session.cx.repo.commitIndex;
-  const out = commitIndex.getSummaries(unique);
+  const commitIndex = (session.cx.repo as { readonly commitIndex?: Repository["commitIndex"] })
+    .commitIndex;
+  const out = commitIndex ? commitIndex.getSummaries(unique) : new Map<ObjectId, CommitSummary>();
   const missing = unique.filter((oid) => !out.has(oid));
   if (missing.length === 0) return out;
   const discovered: Array<{
@@ -432,7 +434,7 @@ export async function summaries(
       }
     }),
   );
-  if (discovered.length > 0) commitIndex.saveSummaries(discovered);
+  if (commitIndex && discovered.length > 0) commitIndex.saveSummaries(discovered);
   return out;
 }
 

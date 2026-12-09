@@ -97,6 +97,114 @@ async function entryMap(
   return map;
 }
 
+async function evalLinearSliceBounded(
+  cache: ObjectCache,
+  parts: readonly string[],
+  chain: readonly CommitNode[],
+  tailParent: CommitNode,
+  names: ReadonlySet<string>,
+  cost: { scanned: number },
+  maxEntries: number,
+  deadline: number | null,
+): Promise<{
+  readonly settled: Map<string, ObjectId>;
+  readonly processed: number;
+  readonly nextNode: CommitNode;
+}> {
+  // Resolve directory OID for every commit in chain + tailParent ONCE, in parallel.
+  const nodes = [...chain, tailParent];
+  const dirOids = await Promise.all(nodes.map((n) => directory(cache, n.tree, parts)));
+
+  const changedIndices: number[] = [];
+  for (let i = 0; i < chain.length; i++) {
+    if (dirOids[i] !== dirOids[i + 1]) changedIndices.push(i);
+  }
+
+  const settled = new Map<string, ObjectId>();
+  const empty = new Map<string, EntryRef>();
+  const mapByTree = new Map<ObjectId, Map<string, EntryRef>>();
+  const chargedTrees = new Set<ObjectId>();
+  const remaining = new Set(names);
+  let nextChangedPos = 0;
+  let observedDirSize: number | null = null;
+
+  const ensureLoadedFrom = async (fromChangedPos: number): Promise<void> => {
+    const estEntryCount = Math.max(observedDirSize ?? names.size, 1);
+    const remainingBudget = Math.max(1, maxEntries - cost.scanned);
+    const waveSize = Number.isFinite(remainingBudget)
+      ? Math.max(1, Math.min(LINEAR_WINDOW, Math.ceil(remainingBudget / (estEntryCount * 2))))
+      : LINEAR_WINDOW;
+    const needed = new Set<ObjectId>();
+    const end = Math.min(changedIndices.length, fromChangedPos + waveSize);
+    for (let p = fromChangedPos; p < end; p++) {
+      const idx = changedIndices[p]!;
+      const cur = dirOids[idx]!;
+      const par = dirOids[idx + 1]!;
+      if (cur !== null && !mapByTree.has(cur)) needed.add(cur);
+      if (par !== null && !mapByTree.has(par)) needed.add(par);
+    }
+    if (needed.size === 0) return;
+    await Promise.all(
+      [...needed].map(async (treeOid) => {
+        const entries = await cache.tree(treeOid);
+        const map = new Map<string, EntryRef>();
+        for (const entry of entries) map.set(entry.name, entry);
+        mapByTree.set(treeOid, map);
+        observedDirSize = entries.length;
+      }),
+    );
+  };
+
+  let processed = 0;
+  for (let i = 0; i < chain.length; i++) {
+    if (remaining.size === 0) break;
+    if (
+      processed > 0 &&
+      (cost.scanned >= maxEntries || (deadline !== null && Date.now() >= deadline))
+    ) {
+      return { settled, processed, nextNode: chain[i]! };
+    }
+    cost.scanned += 1;
+    processed++;
+    const curOid = dirOids[i]!;
+    const parOid = dirOids[i + 1]!;
+    if (curOid === parOid) continue;
+
+    while (nextChangedPos < changedIndices.length && changedIndices[nextChangedPos]! < i) {
+      nextChangedPos++;
+    }
+    if (
+      (curOid !== null && !mapByTree.has(curOid)) ||
+      (parOid !== null && !mapByTree.has(parOid))
+    ) {
+      await ensureLoadedFrom(nextChangedPos);
+    }
+    const curMap = curOid !== null ? mapByTree.get(curOid)! : empty;
+    const parMap = parOid !== null ? mapByTree.get(parOid)! : empty;
+    if (curOid !== null && !chargedTrees.has(curOid)) {
+      chargedTrees.add(curOid);
+      cost.scanned += curMap.size;
+    }
+    if (parOid !== null && !chargedTrees.has(parOid)) {
+      chargedTrees.add(parOid);
+      cost.scanned += parMap.size;
+    }
+
+    const oid = chain[i]!.oid;
+    for (const name of [...remaining]) {
+      if (refKey(curMap.get(name)) !== refKey(parMap.get(name))) {
+        settled.set(name, oid);
+        remaining.delete(name);
+      }
+    }
+  }
+  return {
+    settled,
+    processed,
+    nextNode: processed < chain.length ? chain[processed]! : tailParent,
+  };
+}
+
 /**
  * Evaluates a linear run of single-parent commits `chain[0..k-1]` whose last
  * commit's parent is `tailParent`, resolving directory trees in parallel and
@@ -110,48 +218,16 @@ export async function evalLinearSlice(
   names: ReadonlySet<string>,
   cost: { scanned: number },
 ): Promise<Map<string, ObjectId>> {
-  // Resolve directory OID for every commit in chain + tailParent ONCE, in parallel.
-  const nodes = [...chain, tailParent];
-  const dirOids = await Promise.all(nodes.map((n) => directory(cache, n.tree, parts)));
-  cost.scanned += chain.length;
-
-  // Only load entry maps for commits where the directory tree OID actually changed.
-  const changedIndices: number[] = [];
-  const neededTrees = new Set<ObjectId>();
-  for (let i = 0; i < chain.length; i++) {
-    const cur = dirOids[i]!;
-    const par = dirOids[i + 1]!;
-    if (cur !== par) {
-      changedIndices.push(i);
-      if (cur !== null) neededTrees.add(cur);
-      if (par !== null) neededTrees.add(par);
-    }
-  }
-
-  const settled = new Map<string, ObjectId>();
-  if (changedIndices.length === 0) return settled;
-
-  const mapByTree = new Map<ObjectId, Map<string, EntryRef>>();
-  await Promise.all(
-    [...neededTrees].map(async (treeOid) => {
-      mapByTree.set(treeOid, await entryMap(cache, treeOid, cost));
-    }),
+  const { settled } = await evalLinearSliceBounded(
+    cache,
+    parts,
+    chain,
+    tailParent,
+    names,
+    cost,
+    Number.POSITIVE_INFINITY,
+    null,
   );
-  const empty = new Map<string, EntryRef>();
-
-  const remaining = new Set(names);
-  for (const i of changedIndices) {
-    if (remaining.size === 0) break;
-    const curMap = dirOids[i] !== null ? mapByTree.get(dirOids[i]!)! : empty;
-    const parMap = dirOids[i + 1] !== null ? mapByTree.get(dirOids[i + 1]!)! : empty;
-    const oid = chain[i]!.oid;
-    for (const name of [...remaining]) {
-      if (refKey(curMap.get(name)) !== refKey(parMap.get(name))) {
-        settled.set(name, oid);
-        remaining.delete(name);
-      }
-    }
-  }
   return settled;
 }
 
@@ -224,7 +300,13 @@ export async function lastCommitsForEntries(
           }
 
           let settled: ReadonlyMap<string, ObjectId> | null = null;
-          if (budget.walkSlice && chain.length >= 8) {
+          let processed = chain.length;
+          let resumeNode = nextNode;
+          if (
+            budget.walkSlice &&
+            chain.length >= 8 &&
+            maxEntries - cost.scanned >= chain.length * Math.max(names.size, 1) * 2
+          ) {
             settled = await budget.walkSlice({
               dirPath: cleanDir,
               commits: chain.map((n) => n.oid),
@@ -233,11 +315,23 @@ export async function lastCommitsForEntries(
             });
           }
           if (settled === null) {
-            settled = await evalLinearSlice(cache, parts, chain, nextNode, names, cost);
+            const bounded = await evalLinearSliceBounded(
+              cache,
+              parts,
+              chain,
+              nextNode,
+              names,
+              cost,
+              maxEntries,
+              deadline,
+            );
+            settled = bounded.settled;
+            processed = bounded.processed;
+            resumeNode = bounded.nextNode;
           } else {
             cost.scanned += chain.length;
           }
-          walked += chain.length;
+          walked += processed;
           const stillUnresolved: string[] = [];
           for (const name of names) {
             const found = settled.get(name);
@@ -245,8 +339,8 @@ export async function lastCommitsForEntries(
             else stillUnresolved.push(name);
           }
           if (stillUnresolved.length > 0) {
-            held.set(nextNode.oid, new Set(stillUnresolved));
-            queue.push(nextNode);
+            held.set(resumeNode.oid, new Set(stillUnresolved));
+            queue.push(resumeNode);
           }
           continue;
         }

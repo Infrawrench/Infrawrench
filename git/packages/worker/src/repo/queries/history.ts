@@ -66,18 +66,15 @@ export async function listCommits(
   // Fast path: path-limited history without `--follow` or author/date filters reads
   // directly from `commit_changes` + `commit_meta` (zero Git tree reads).
   if (path !== "" && input.follow !== true && !filtered) {
-    const index = cx.repo.commitIndex;
-    const indexed = await logPathFromIndex(
-      ref.commitOid,
-      path,
-      async (oid) => index.getChange(oid),
-      {
-        skip: offset,
-        limit: input.limit,
-        maxCommits: cx.limits.logScanCommits,
-        existsInTree: async (treeOid, parts) => (await cache.entryAt(treeOid, parts)) !== null,
-      },
-    );
+    const index = (cx.repo as { readonly commitIndex?: typeof cx.repo.commitIndex }).commitIndex;
+    const indexed = index
+      ? await logPathFromIndex(ref.commitOid, path, async (oid) => index.getChange(oid), {
+          skip: offset,
+          limit: input.limit,
+          maxCommits: cx.limits.logScanCommits,
+          existsInTree: async (treeOid, parts) => (await cache.entryAt(treeOid, parts)) !== null,
+        })
+      : null;
     if (indexed !== null) {
       const found = await summaries(session, indexed.oids);
       const list = indexed.oids.flatMap((oid) => found.get(oid) ?? []);

@@ -72,7 +72,9 @@ export async function sizesOf(
   oids: readonly ObjectId[],
 ): Promise<Map<ObjectId, number>> {
   const { sizes } = session.cx.state;
-  const commitIndex = session.cx.repo.commitIndex;
+  const commitIndex = (
+    session.cx.repo as { readonly commitIndex?: typeof session.cx.repo.commitIndex }
+  ).commitIndex;
   const out = new Map<ObjectId, number>();
   const missingMem: ObjectId[] = [];
   for (const oid of new Set(oids)) {
@@ -81,7 +83,7 @@ export async function sizesOf(
     else missingMem.push(oid);
   }
   if (missingMem.length === 0) return out;
-  const fromSql = commitIndex.getBlobSizes(missingMem);
+  const fromSql = commitIndex ? commitIndex.getBlobSizes(missingMem) : new Map<ObjectId, number>();
   const todo: ObjectId[] = [];
   for (const oid of missingMem) {
     const stored = fromSql.get(oid);
@@ -106,7 +108,7 @@ export async function sizesOf(
     }
   };
   await Promise.all(Array.from({ length: Math.min(SIZE_PROBES_AT_ONCE, todo.length) }, worker));
-  if (discovered.length > 0) commitIndex.saveBlobSizes(discovered);
+  if (commitIndex && discovered.length > 0) commitIndex.saveBlobSizes(discovered);
   return out;
 }
 
@@ -169,7 +171,10 @@ async function tryFastLastCommits(
   if (progress && !progress.continuation) {
     return { resolved: progress.resolved, complete: true, pending: [] };
   }
-  const index = repo.commitIndex;
+  const index = (repo as { readonly commitIndex?: typeof repo.commitIndex }).commitIndex;
+  if (!index) {
+    return { resolved: progress?.resolved ?? new Map(), complete: false, pending: [] };
+  }
   const snapExact = await index.loadSnapshotDir(commit, path);
   if (snapExact) {
     const resolved = new Map<string, ObjectId>();
@@ -283,7 +288,8 @@ async function countCommits(
     }
   }
   // Instant SQLite count when `commit_meta` holds the commit graph (0 R2 reads).
-  const parentsMap = repo.commitIndex.loadAllParents();
+  const index = (repo as { readonly commitIndex?: typeof repo.commitIndex }).commitIndex;
+  const parentsMap = index ? index.loadAllParents() : new Map<ObjectId, readonly ObjectId[]>();
   if (parentsMap.has(commit)) {
     const seen = new Set<ObjectId>([commit]);
     const stack = [commit];
