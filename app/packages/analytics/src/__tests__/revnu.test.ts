@@ -25,13 +25,23 @@ describe("revnuParentCookie", () => {
     expect(revnuParentCookie("granted", ANON, "app.infrawrench.com", "https:")).toContain(
       "Domain=.infrawrench.com",
     );
+    expect(revnuParentCookie("granted", ANON, "ombud.io", "https:")).toBe(
+      `revnu_aid=${ANON}; Domain=.ombud.io; Path=/; Max-Age=31536000; SameSite=Lax; Secure`,
+    );
+    expect(revnuParentCookie("granted", ANON, "docs.ombud.io", "https:")).toContain(
+      "Domain=.ombud.io",
+    );
   });
 
   it("deletes the parent cookie on denial and leaves it alone while pending", () => {
     expect(revnuParentCookie("denied", ANON, "www.infrawrench.com", "https:")).toBe(
       "revnu_aid=; Domain=.infrawrench.com; Path=/; Max-Age=0; SameSite=Lax; Secure",
     );
+    expect(revnuParentCookie("denied", ANON, "ombud.io", "https:")).toBe(
+      "revnu_aid=; Domain=.ombud.io; Path=/; Max-Age=0; SameSite=Lax; Secure",
+    );
     expect(revnuParentCookie("pending", ANON, "infrawrench.com", "https:")).toBeNull();
+    expect(revnuParentCookie("pending", ANON, "ombud.io", "https:")).toBeNull();
   });
 
   it("does not write the cookie off the site, without https, or for a bad id", () => {
@@ -46,9 +56,13 @@ describe("revnuTagAllowed", () => {
   it("only allows our own https hosts", () => {
     expect(revnuTagAllowed("infrawrench.com", "https:")).toBe(true);
     expect(revnuTagAllowed("app.infrawrench.com", "https:")).toBe(true);
+    expect(revnuTagAllowed("ombud.io", "https:")).toBe(true);
+    expect(revnuTagAllowed("docs.ombud.io", "https:")).toBe(true);
     expect(revnuTagAllowed("localhost", "http:")).toBe(false);
+    expect(revnuTagAllowed("ombud.io", "http:")).toBe(false);
     expect(revnuTagAllowed("preview.example.com", "https:")).toBe(false);
     expect(revnuTagAllowed("notinfrawrench.com", "https:")).toBe(false);
+    expect(revnuTagAllowed("notombud.io", "https:")).toBe(false);
   });
 });
 

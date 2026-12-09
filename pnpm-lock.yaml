@@ -2309,6 +2309,9 @@ importers:
 
   git/packages/web:
     dependencies:
+      '@infrawrench/analytics':
+        specifier: workspace:*
+        version: link:../../../app/packages/analytics
       '@infrawrench/git-contract':
         specifier: workspace:*
         version: link:../contract

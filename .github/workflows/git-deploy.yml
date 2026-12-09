@@ -48,6 +48,7 @@ on:
       - "app/packages/client-core/**"
       # The UI's components and tokens, and what ui is built on.
       - "app/packages/ui/**"
+      - "app/packages/analytics/**"
       - "app/packages/api-contract/**"
       - "plugin-architecture/packages/plugin-base/**"
       - "plugin-architecture/packages/appstream-core/**"
@@ -89,6 +90,11 @@ jobs:
         run: |
           pnpm exec turbo run build --filter="@infrawrench/git-web^..." --filter=@infrawrench/client-core
           pnpm --filter @infrawrench/git-web build
+        # PostHog for the SPA: the public project key (phc_...) and ingestion
+        # host, from repository variables. Unset builds without analytics.
+        env:
+          VITE_POSTHOG_KEY: ${{ vars.POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
 
       # What the upload is made of, before anything is uploaded: no plugin
       # code, no library that cannot run in a Worker, the size it was measured

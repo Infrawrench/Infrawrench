@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { analyticsEnabled, openConsentPrompt } from "@infrawrench/analytics";
 import { buttonClass } from "../../components/Button";
 import { Icon } from "../../components/icons";
 import { Page } from "../../components/Panel";
@@ -81,15 +82,26 @@ export function SettingsLayout({ children }: { children: ReactNode }) {
                 : []),
             ]}
           />
-          <a
-            href={session.data.appUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="mt-3 flex items-center gap-2 border-t border-border px-2.5 pt-3 text-xs text-on-surface-secondary hover:underline"
-          >
-            Infrawrench account
-            <Icon name="externalLink" size={11} />
-          </a>
+          <div className="mt-3 space-y-2 border-t border-border px-2.5 pt-3 text-xs text-on-surface-secondary">
+            <a
+              href={session.data.appUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-2 hover:underline"
+            >
+              Infrawrench account
+              <Icon name="externalLink" size={11} />
+            </a>
+            {analyticsEnabled() ? (
+              <button
+                type="button"
+                onClick={openConsentPrompt}
+                className="block cursor-pointer text-left hover:underline"
+              >
+                Cookie preferences
+              </button>
+            ) : null}
+          </div>
         </>
       }
     >

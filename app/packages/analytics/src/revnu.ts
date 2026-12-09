@@ -1,12 +1,13 @@
 /**
- * Join the marketing site and the app to one Revnu visitor.
+ * Join the marketing site, the app and Ombud to one Revnu visitor per domain.
  *
  * The tag is only ever loaded after analytics consent is granted (see
  * `bindRevnuToAnalyticsConsent`), so a visitor who has not answered makes no
  * request to revnu.com. Its own cookies are host-only, so after a grant we copy
- * `revnu_aid` onto `.infrawrench.com` for the app tag to adopt. Pending must not
- * delete that cookie: PostHog can pass through pending before an automatic
- * opt-in, and deleting it would mint a new visitor. Denial does delete it.
+ * `revnu_aid` onto the site's registrable domain (`.infrawrench.com` or
+ * `.ombud.io`) for sibling subdomains to adopt. Pending must not delete that
+ * cookie: PostHog can pass through pending before an automatic opt-in, and
+ * deleting it would mint a new visitor. Denial does delete it.
  */
 
 export const REVNU_ANONYMOUS_ID = /^ra_[0-9a-f]{32}$/;
@@ -40,9 +41,19 @@ export function revnuAnonymousId(value: unknown): string | null {
   return typeof value === "string" && REVNU_ANONYMOUS_ID.test(value) ? value : null;
 }
 
+const ALLOWED_PARENT_DOMAINS = ["infrawrench.com", "ombud.io"] as const;
+
+function parentDomainFor(host: string): string | null {
+  const lower = host.toLowerCase();
+  for (const domain of ALLOWED_PARENT_DOMAINS) {
+    if (lower === domain || lower.endsWith(`.${domain}`)) return `.${domain}`;
+  }
+  return null;
+}
+
 /** Local development, preview and self-hosted builds must not report to the production site. */
 export function revnuTagAllowed(host: string, protocol: string): boolean {
-  return protocol === "https:" && (host === "infrawrench.com" || host.endsWith(".infrawrench.com"));
+  return protocol === "https:" && parentDomainFor(host) !== null;
 }
 
 /** The visitor id in a `document.cookie` string. */
@@ -67,12 +78,14 @@ export function revnuParentCookie(
   host: string,
   protocol: string,
 ): string | null {
-  if (!revnuTagAllowed(host, protocol)) return null;
+  if (protocol !== "https:") return null;
+  const domain = parentDomainFor(host);
+  if (!domain) return null;
   if (consent === "pending") return null;
   if (consent === "denied") {
-    return "revnu_aid=; Domain=.infrawrench.com; Path=/; Max-Age=0; SameSite=Lax; Secure";
+    return `revnu_aid=; Domain=${domain}; Path=/; Max-Age=0; SameSite=Lax; Secure`;
   }
   const id = revnuAnonymousId(anonymousId);
   if (!id) return null;
-  return `revnu_aid=${encodeURIComponent(id)}; Domain=.infrawrench.com; Path=/; Max-Age=31536000; SameSite=Lax; Secure`;
+  return `revnu_aid=${encodeURIComponent(id)}; Domain=${domain}; Path=/; Max-Age=31536000; SameSite=Lax; Secure`;
 }

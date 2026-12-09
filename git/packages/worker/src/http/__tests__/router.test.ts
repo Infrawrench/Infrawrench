@@ -134,7 +134,13 @@ describe("serve", () => {
   it("gives a page the page's policy and data the closed one", async () => {
     const page = await serve(request("/acme/infra"), { ...env, ASSETS: assets() }, ctx, routes);
     const policy = page.headers.get("content-security-policy") ?? "";
-    expect(policy).toContain("script-src 'self';");
+    expect(policy).toContain(
+      "script-src 'self' https://hedgehogs.infrawrench.com https://revnu.com/v1.js;",
+    );
+    expect(policy).toContain(
+      "connect-src 'self' https://hedgehogs.infrawrench.com https://revnu.com;",
+    );
+    expect(policy).toContain("img-src 'self' data: blob:;");
     expect(policy).toContain("object-src 'none'");
     expect(policy).toContain("base-uri 'none'");
     expect(policy).not.toMatch(/script-src[^;]*'unsafe-(inline|eval)'/);

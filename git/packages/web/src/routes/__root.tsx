@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { Outlet, createRootRoute, useLocation } from "@tanstack/react-router";
+import { identifyUser } from "@infrawrench/analytics";
 import { useGo } from "../components/AppLink";
 import { ErrorState } from "../components/states";
 import { SidebarShell } from "../layout/SidebarShell";
@@ -24,6 +25,11 @@ function Root() {
   useUsernameOnboarding();
   useDocumentTitle();
   const session = useSession();
+  const userId = session.data?.user?.id;
+  const userEmail = session.data?.user?.email;
+  useEffect(() => {
+    if (userId) identifyUser(userId, { email: userEmail });
+  }, [userId, userEmail]);
   const pathname = useLocation({ select: (location) => location.pathname });
   // Not one sidebar and then the other: nothing is drawn until the reader is known.
   if (session.data === undefined) {

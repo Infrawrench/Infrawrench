@@ -3,11 +3,15 @@ import { createRoot } from "react-dom/client";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createRouter } from "@tanstack/react-router";
 import { queryClient } from "./api/queries";
+import { AnalyticsConsent } from "./components/AnalyticsConsent";
 import { Page } from "./components/Panel";
 import { EmptyState } from "./components/states";
 import { ButtonLink } from "./components/Button";
+import { startAnalytics } from "./lib/analytics";
 import { routeTree } from "./routeTree.gen";
 import "./globals.css";
+
+startAnalytics();
 
 // The dev mock answers the API in the browser. The check is a build-time
 // constant, so a production build drops the import and everything behind it.
@@ -42,6 +46,7 @@ if (root) {
     <StrictMode>
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />
+        <AnalyticsConsent />
       </QueryClientProvider>
     </StrictMode>,
   );

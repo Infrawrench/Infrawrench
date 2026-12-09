@@ -12,6 +12,7 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { useLocation } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
+import { analyticsEnabled, openConsentPrompt } from "@infrawrench/analytics";
 import type { SessionUser } from "@infrawrench/git-contract";
 import { api } from "../api/client";
 import { queries } from "../api/queries";
@@ -91,27 +92,48 @@ export function InfrawrenchMark({ size = 14 }: { size?: number }) {
   );
 }
 
-/** Quiet attribution at the foot of the sidebar: links to Infrawrench and the Ombud docs. */
+/** Quiet attribution at the foot of the sidebar: links to Infrawrench, docs, privacy and cookies. */
 function SidebarAttribution() {
   return (
-    <div className="mt-2 flex items-center justify-between gap-2 px-1.5 text-[11px] text-on-surface-faint">
-      <a
-        href="https://infrawrench.com"
-        target="_blank"
-        rel="noopener noreferrer"
-        className="inline-flex items-center gap-1.5 hover:text-on-surface-muted"
-      >
-        <InfrawrenchMark size={12} />
-        <span>Ombud by Infrawrench</span>
-      </a>
-      <a
-        href="https://docs.ombud.io"
-        target="_blank"
-        rel="noopener noreferrer"
-        className="hover:text-on-surface-muted"
-      >
-        Docs
-      </a>
+    <div className="mt-2 space-y-1 px-1.5 text-[11px] text-on-surface-faint">
+      <div className="flex items-center justify-between gap-2">
+        <a
+          href="https://infrawrench.com"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1.5 hover:text-on-surface-muted"
+        >
+          <InfrawrenchMark size={12} />
+          <span>Ombud by Infrawrench</span>
+        </a>
+        <a
+          href="https://docs.ombud.io"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="hover:text-on-surface-muted"
+        >
+          Docs
+        </a>
+      </div>
+      <div className="flex items-center justify-between gap-2">
+        <a
+          href="https://infrawrench.com/privacy"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="hover:text-on-surface-muted"
+        >
+          Privacy
+        </a>
+        {analyticsEnabled() ? (
+          <button
+            type="button"
+            onClick={openConsentPrompt}
+            className="cursor-pointer hover:text-on-surface-muted"
+          >
+            Cookie preferences
+          </button>
+        ) : null}
+      </div>
     </div>
   );
 }

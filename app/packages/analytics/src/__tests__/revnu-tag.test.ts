@@ -167,7 +167,21 @@ describe("bindRevnuToAnalyticsConsent", () => {
     win.revnu = { consent: vi.fn(), anonymousId: ANON };
     scripts[0]?.load();
     expect(onChange).toHaveBeenLastCalledWith({ consentState: "granted", anonymousId: ANON });
-    expect(cookies.some((cookie) => cookie.includes(`revnu_aid=${ANON}; Domain=`))).toBe(true);
+    expect(
+      cookies.some((cookie) => cookie.includes(`revnu_aid=${ANON}; Domain=.infrawrench.com`)),
+    ).toBe(true);
+  });
+
+  it("loads the tag on ombud.io and copies the visitor id onto .ombud.io", async () => {
+    status = "granted";
+    const { analytics, scripts, cookies, win } = await page({ host: "ombud.io", path: "/explore" });
+    analytics.bindRevnuToAnalyticsConsent();
+    expect(scripts).toHaveLength(1);
+    win.revnu = { consent: vi.fn(), anonymousId: ANON };
+    scripts[0]?.load();
+    expect(cookies.some((cookie) => cookie.includes(`revnu_aid=${ANON}; Domain=.ombud.io`))).toBe(
+      true,
+    );
   });
 
   it("clears the stored visitor on a page that never loaded the tag", async () => {

@@ -17,8 +17,8 @@ export { revnuAnonymousId, revnuConsentForAnalytics, revnuParentCookie } from ".
 export { countryNeedsConsent, parseTraceCountry } from "./region";
 
 /**
- * PostHog for the browser surfaces (web app, website, instances site): product
- * analytics, web analytics and session replay, behind one consent model.
+ * PostHog for the browser surfaces (web app, website, instances site, Ombud):
+ * product analytics, web analytics and session replay, behind one consent model.
  *
  * Every surface uses the same project key, and the consent answer is a cookie
  * on the registrable domain, so a visitor who answers on infrawrench.com is not
@@ -411,8 +411,8 @@ function referrerPathname(): string | null {
  * Follow the analytics answer with the Revnu tag. The tag is only added to the
  * page once consent is granted, so before that nothing contacts revnu.com, and
  * a slow revnu.com can never hold up the page. Without a PostHog key nobody has
- * been asked, so the tag stays out. Call this only from the website and the web
- * app, and after `initAnalytics`. The instances site does not.
+ * been asked, so the tag stays out. Call this from the website, the web app and
+ * Ombud, after `initAnalytics`. The instances site does not.
  *
  * `holdPath` names paths the tag must never see: it sends the current path, and
  * its own redaction only knows a few labels. Client-side navigation onto one

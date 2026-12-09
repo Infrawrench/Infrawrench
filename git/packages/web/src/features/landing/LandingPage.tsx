@@ -4,6 +4,7 @@
  * explore public repositories or read the Ombud docs.
  */
 import { useState } from "react";
+import { analyticsEnabled, openConsentPrompt } from "@infrawrench/analytics";
 import { AppLink } from "../../components/AppLink";
 import { buttonClass } from "../../components/Button";
 import { Icon, type IconName } from "../../components/icons";
@@ -523,6 +524,23 @@ export function LandingPage({ appUrl }: { appUrl: string }) {
             >
               Cloud app
             </a>
+            <a
+              href={`${INFRAWRENCH_URL}/privacy`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-on-surface"
+            >
+              Privacy
+            </a>
+            {analyticsEnabled() ? (
+              <button
+                type="button"
+                onClick={openConsentPrompt}
+                className="cursor-pointer hover:text-on-surface"
+              >
+                Cookie preferences
+              </button>
+            ) : null}
             <a href={signInHref()} className="hover:text-on-surface">
               Sign in
             </a>
