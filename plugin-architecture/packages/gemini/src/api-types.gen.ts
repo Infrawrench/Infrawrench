@@ -225,6 +225,7 @@ export interface components {
             sampleRate?: number;
         };
         AudioTranscription: {
+            languageCode?: string;
             speakerLabel?: string;
             text: string;
             words?: components["schemas"]["WordInfo"][];
@@ -523,6 +524,7 @@ export interface components {
             readonly responsesFile?: string;
         };
         GenerateContentRequest: {
+            cacheControl?: components["schemas"]["RequestCacheControl"];
             cachedContent?: string;
             contents: components["schemas"]["Content"][];
             /** Format: byte */
@@ -667,7 +669,15 @@ export interface components {
         };
         ImageConfig: {
             aspectRatio?: string;
+            /** @enum {string} */
+            background?: "BACKGROUND_UNSPECIFIED" | "AUTO" | "TRANSPARENT" | "OPAQUE";
             imageSize?: string;
+            /** @enum {string} */
+            task?: "TASK_UNSPECIFIED" | "UPSCALE" | "SVG_LAYERING";
+        };
+        ImageMetadata: {
+            /** @enum {string} */
+            referenceType?: "REFERENCE_TYPE_UNSPECIFIED" | "BASE_IMAGE" | "MASK";
         };
         ImageResponseFormat: {
             /** @enum {string} */
@@ -677,7 +687,7 @@ export interface components {
             /** @enum {string} */
             imageSize?: "IMAGE_SIZE_UNSPECIFIED" | "IMAGE_SIZE_FIVE_TWELVE" | "IMAGE_SIZE_ONE_K" | "IMAGE_SIZE_TWO_K" | "IMAGE_SIZE_FOUR_K";
             /** @enum {string} */
-            mimeType?: "MIME_TYPE_UNSPECIFIED" | "IMAGE_JPEG";
+            mimeType?: "MIME_TYPE_UNSPECIFIED" | "IMAGE_JPEG" | "IMAGE_PNG";
         };
         ImageSearch: Record<string, never>;
         ImportFileMetadata: Record<string, never>;
@@ -835,6 +845,7 @@ export interface components {
             fileData?: components["schemas"]["FileData"];
             functionCall?: components["schemas"]["FunctionCall"];
             functionResponse?: components["schemas"]["FunctionResponse"];
+            imageMetadata?: components["schemas"]["ImageMetadata"];
             inline_data?: {
                 /** Format: byte */
                 data?: string;
@@ -867,6 +878,10 @@ export interface components {
             /** @enum {string} */
             blockReason?: "BLOCK_REASON_UNSPECIFIED" | "SAFETY" | "OTHER" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "IMAGE_SAFETY";
             safetyRatings?: components["schemas"]["SafetyRating"][];
+        };
+        RequestCacheControl: {
+            /** @enum {string} */
+            mode: "MODE_UNSPECIFIED" | "OFF";
         };
         ResponseFormatConfig: {
             audio?: components["schemas"]["AudioResponseFormat"];
