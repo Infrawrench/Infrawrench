@@ -4849,6 +4849,11 @@ export interface components {
             /** @default false */
             isolated_workers?: boolean;
             maintenance_policy?: components["schemas"]["maintenance_policy"];
+            /**
+             * @default 110
+             * @enum {integer}
+             */
+            max_pods_per_node?: 110 | 220 | 450;
             name: string;
             nfs_csi_plugin?: components["schemas"]["nfs_csi_plugin"];
             node_pools: components["schemas"]["kubernetes_node_pool"][];
@@ -4907,6 +4912,11 @@ export interface components {
             /** @default false */
             isolated_workers?: boolean;
             maintenance_policy?: components["schemas"]["maintenance_policy"];
+            /**
+             * @default 110
+             * @enum {integer}
+             */
+            max_pods_per_node?: 110 | 220 | 450;
             name: string;
             nfs_csi_plugin?: components["schemas"]["nfs_csi_plugin"];
             node_pools: components["schemas"]["kubernetes_node_pool"][];
@@ -5497,6 +5507,8 @@ export interface components {
             min_nodes?: number;
             name?: string;
             readonly nodes?: components["schemas"]["node"][];
+            /** Format: date-time */
+            readonly spot_reclaimed_at?: string;
             tags?: string[];
             taints?: components["schemas"]["kubernetes_node_pool_taint"][];
         };
