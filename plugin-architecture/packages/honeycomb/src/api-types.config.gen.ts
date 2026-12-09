@@ -621,7 +621,7 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /** @enum {string} */
-        AnomalySignal: "error_rate" | "presence";
+        AnomalySignal: "error_rate" | "presence" | "event_rate" | "request_rate" | "latency";
         AnomalySignalSensitivity: string;
         /** @enum {string} */
         AnomalySignalStatus: "onboarding" | "normal" | "anomalous" | "off" | "ineligible";
@@ -1110,6 +1110,7 @@ export interface components {
                 order?: "ascending" | "descending";
             }[];
             start_time?: number;
+            time_basis?: string;
             /** @default 7200 */
             time_range?: number;
             /** @default false */
