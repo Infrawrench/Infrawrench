@@ -314,6 +314,7 @@ job prints or reports (`ci-runner/README.md`, "Secrets and variables").
   that will not open (the key was changed) stops the run with a `500` naming
   it, rather than starting the run with an empty value.
 - Variables are stored as written and are not secret.
+- **Moved forge owners.** For an `ombud.io-<namespace>` owner, runs, concurrency/schedule reads and `GET /v1/orgs/...` also read values stored under `git.infrawrench.com-<namespace>` before the domain move (each legacy secret opened with its own owner as associated data, and anything set under `ombud.io-<namespace>` winning on the same name). `PUT` under `ombud.io-<namespace>` re-seals under the current owner and removes the legacy row; `DELETE` removes both.
 
 ## Schedules
 

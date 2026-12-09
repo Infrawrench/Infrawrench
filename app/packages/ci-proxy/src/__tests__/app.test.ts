@@ -4,7 +4,7 @@ import type { ArtifactBody, ArtifactBucket } from "../artifacts";
 import { Pool } from "../pool";
 import { MemoryRunnerList } from "../runners";
 import { MemoryStore } from "../store";
-import { MemoryValues, open, secretsKey } from "../values";
+import { legacyOwnersOf, MAX_PER_SCOPE, MemoryValues, open, secretsKey } from "../values";
 
 /** A fixed test key; 32 bytes of 7, not a real secret. */
 const TEST_SECRETS_KEY = btoa(String.fromCharCode(...new Array<number>(32).fill(7)));
@@ -729,6 +729,154 @@ describe("secrets and variables", () => {
       event: "schedule",
       secrets: { TOKEN: "nightly" },
     });
+  });
+
+  it("reads legacy git.infrawrench.com secrets and vars for ombud.io runs, respecting scope precedence", async () => {
+    const runner = new FakeRunner("http://a.test", 8, 8);
+    const { call, values } = await setup([runner]);
+    const ombudRepo = "https://ombud.io/Acme/web.git";
+
+    // Stored before the domain move under git.infrawrench.com-acme.
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/secrets/A", { value: "legacy-org" });
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/secrets/B", { value: "legacy-org" });
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/secrets/C", { value: "legacy-org" });
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/repos/web/secrets/C", {
+      value: "legacy-repo",
+    });
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/repos/web/secrets/D", {
+      value: "legacy-repo",
+    });
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/vars/ENV", { value: "legacy-org" });
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/repos/web/vars/ONLY_REPO", {
+      value: "legacy-repo",
+    });
+    // A corrupted legacy row that the canonical owner overrides must not break the run.
+    await values.put("secret", "git.infrawrench.com-acme", "", "CORRUPT", "v1.bad.data", 1);
+
+    // Canonical ombud.io-acme values override legacy ones in the same scope,
+    // while repo scope still overrides org scope.
+    await call("PUT", "/v1/orgs/ombud.io-acme/secrets/B", { value: "current-org" });
+    await call("PUT", "/v1/orgs/ombud.io-acme/secrets/CORRUPT", { value: "fixed" });
+    await call("PUT", "/v1/orgs/ombud.io-acme/repos/web/secrets/D", { value: "current-repo" });
+    await call("PUT", "/v1/orgs/ombud.io-acme/vars/ENV", { value: "current-org" });
+
+    expect(
+      (
+        await call("POST", "/v1/runs", {
+          repo: ombudRepo,
+          owner: "ombud.io-acme",
+          "repo-id": "web",
+          branch: "main",
+          event: "schedule",
+        })
+      ).status,
+    ).toBe(202);
+    expect(runner.runs[0]?.body).toMatchObject({
+      secrets: {
+        A: "legacy-org",
+        B: "current-org",
+        C: "legacy-repo",
+        D: "current-repo",
+        CORRUPT: "fixed",
+      },
+      vars: {
+        ENV: "current-org",
+        ONLY_REPO: "legacy-repo",
+      },
+    });
+
+    // Untrusted pull requests still receive legacy vars, never legacy secrets.
+    await call("POST", "/v1/runs", { repo: ombudRepo, branch: "pr", event: "pull-request" });
+    expect(runner.runs[1]?.body.secrets).toBeUndefined();
+    expect(runner.runs[1]?.body.vars).toEqual({ ENV: "current-org", ONLY_REPO: "legacy-repo" });
+
+    // Concurrency and schedule reads also see legacy vars, never secrets.
+    await call("POST", "/v1/concurrency", { repo: ombudRepo, branch: "main" });
+    expect(runner.resolved[0]?.vars).toEqual({ ENV: "current-org", ONLY_REPO: "legacy-repo" });
+    expect(runner.resolved[0]?.secrets).toBeUndefined();
+
+    // A GitHub repository of the same name never reads forge secrets or vars.
+    await call("POST", "/v1/runs", { repo: "https://github.com/acme/web", branch: "main" });
+    expect(runner.runs[2]?.body.secrets).toBeUndefined();
+    expect(runner.runs[2]?.body.vars).toBeUndefined();
+  });
+
+  it("merges legacy git.infrawrench.com values on GET, migrates on PUT, and removes on DELETE", async () => {
+    const { call, values, deps } = await setup([new FakeRunner("http://a.test", 4, 4)]);
+    const key = deps.secretsKey;
+    if (key === null) throw new Error("no key");
+
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/secrets/R2_ACCESS_KEY_ID", {
+      value: "old-key",
+    });
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/secrets/LEGACY_ONLY", {
+      value: "still-legacy",
+    });
+    await call("PUT", "/v1/orgs/git.infrawrench.com-acme/vars/SOCIAL_POST", { value: "1" });
+
+    // GET under ombud.io-acme lists legacy values without exposing secret values.
+    const listedSecrets = await (await call("GET", "/v1/orgs/ombud.io-acme/secrets")).text();
+    expect(listedSecrets).not.toContain("old-key");
+    expect(JSON.parse(listedSecrets)).toMatchObject({
+      owner: "ombud.io-acme",
+      secrets: [{ name: "LEGACY_ONLY" }, { name: "R2_ACCESS_KEY_ID" }],
+    });
+    const listedVars = (await (await call("GET", "/v1/orgs/ombud.io-acme/vars")).json()) as {
+      vars: Array<{ name: string; value: string }>;
+    };
+    expect(listedVars.vars).toMatchObject([{ name: "SOCIAL_POST", value: "1" }]);
+
+    // PUT under ombud.io-acme seals under the canonical owner and removes the legacy row.
+    expect(
+      (
+        await call("PUT", "/v1/orgs/ombud.io-acme/secrets/R2_ACCESS_KEY_ID", {
+          value: "new-key",
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (await values.list("secret", "git.infrawrench.com-acme", "")).map((r) => r.name),
+    ).toEqual(["LEGACY_ONLY"]);
+    const canonicalRow = (await values.list("secret", "ombud.io-acme", ""))[0];
+    expect(canonicalRow?.name).toBe("R2_ACCESS_KEY_ID");
+    expect(
+      await open(key, "ombud.io-acme", "", "R2_ACCESS_KEY_ID", canonicalRow?.value ?? ""),
+    ).toBe("new-key");
+
+    // DELETE under ombud.io-acme removes legacy-only values too.
+    expect((await call("DELETE", "/v1/orgs/ombud.io-acme/secrets/LEGACY_ONLY")).status).toBe(200);
+    expect((await call("DELETE", "/v1/orgs/ombud.io-acme/secrets/LEGACY_ONLY")).status).toBe(404);
+    expect(await values.list("secret", "git.infrawrench.com-acme", "")).toEqual([]);
+  });
+
+  it("enforces MAX_PER_SCOPE across legacy and canonical owners while allowing updates", async () => {
+    const { call, values } = await setup([new FakeRunner("http://a.test", 4, 4)]);
+    for (let i = 0; i < MAX_PER_SCOPE; i++) {
+      await values.put("var", "git.infrawrench.com-acme", "", `V_${i}`, String(i), 1);
+    }
+    // Adding a brand-new variable over the combined cap is refused.
+    expect(
+      (await call("PUT", "/v1/orgs/ombud.io-acme/vars/ONE_TOO_MANY", { value: "x" })).status,
+    ).toBe(409);
+    // Updating an existing legacy variable succeeds and migrates it to ombud.io-acme.
+    expect(
+      (await call("PUT", "/v1/orgs/ombud.io-acme/vars/V_0", { value: "updated" })).status,
+    ).toBe(200);
+    expect((await values.list("var", "git.infrawrench.com-acme", "")).length).toBe(
+      MAX_PER_SCOPE - 1,
+    );
+    expect(await values.list("var", "ombud.io-acme", "")).toMatchObject([
+      { name: "V_0", value: "updated" },
+    ]);
+  });
+
+  it("maps only valid ombud.io-<namespace> owners to legacy git.infrawrench.com owners", () => {
+    expect(legacyOwnersOf("ombud.io-infrawrench")).toEqual(["git.infrawrench.com-infrawrench"]);
+    expect(legacyOwnersOf("ombud.io-")).toEqual([]);
+    expect(legacyOwnersOf("github.com-infrawrench")).toEqual([]);
+    expect(legacyOwnersOf("git.infrawrench.com-infrawrench")).toEqual([]);
+    // Over-long owner whose legacy form would exceed 128 chars is ignored.
+    expect(legacyOwnersOf(`ombud.io-${"a".repeat(115)}`)).toEqual([]);
   });
 });
 

@@ -5,6 +5,30 @@
 // name or repository; they are never returned by the API, only their names.
 
 import type { D1Database } from "@cloudflare/workers-types/index";
+import { isId } from "./identity";
+
+/**
+ * Previous hostnames of the forge (`server-core/src/ci/source.ts`
+ * `LEGACY_GIT_HOSTS`). Values stored before the move to `ombud.io` live
+ * under `git.infrawrench.com-<namespace>`, and each secret's AES-GCM
+ * associated data names that owner, so reads fall back to it and writes
+ * replace it under the current owner.
+ */
+const CURRENT_FORGE_PREFIX = "ombud.io-";
+const LEGACY_FORGE_PREFIXES: readonly string[] = ["git.infrawrench.com-"];
+
+/** Legacy owner keys whose stored values also belong to `owner`, oldest first. */
+export function legacyOwnersOf(owner: string): string[] {
+  if (!owner.toLowerCase().startsWith(CURRENT_FORGE_PREFIX)) return [];
+  const suffix = owner.slice(CURRENT_FORGE_PREFIX.length);
+  if (suffix.length === 0) return [];
+  return LEGACY_FORGE_PREFIXES.map((prefix) => `${prefix}${suffix}`).filter(isId);
+}
+
+/** The owners to read for `owner`, lowest precedence first (`owner` last). */
+export function ownerReadOrder(owner: string): string[] {
+  return [...legacyOwnersOf(owner), owner];
+}
 
 export type Kind = "secret" | "var";
 
@@ -205,9 +229,30 @@ export interface RunValues {
   unreadable: string[];
 }
 
+/** Lists `owner`'s values merged with any legacy owners' (canonical wins). */
+export async function listValues(
+  store: ValueStore,
+  kind: Kind,
+  owner: string,
+  repoId: string,
+): Promise<StoredValue[]> {
+  const owners = ownerReadOrder(owner);
+  if (owners.length === 1) return store.list(kind, owner, repoId);
+  const byName = new Map<string, StoredValue>();
+  for (const candidate of owners) {
+    for (const row of await store.list(kind, candidate, repoId)) {
+      byName.set(row.name, row);
+    }
+  }
+  return [...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 /**
  * The variables and (when `withSecrets`) secrets a run of `owner`'s
  * `repoId` gets: the organisation's, overridden by the repository's.
+ * For a moved forge owner (`ombud.io-<namespace>`), values still stored
+ * under a legacy owner (`git.infrawrench.com-<namespace>`) are included in
+ * each scope, overridden by anything set under the current owner.
  */
 export async function forRun(
   store: ValueStore,
@@ -217,13 +262,23 @@ export async function forRun(
   withSecrets: boolean,
 ): Promise<RunValues> {
   const out: RunValues = { vars: {}, secrets: {}, unreadable: [] };
-  for (const scope of ["", repoId]) {
-    for (const v of await store.list("var", owner, scope)) out.vars[v.name] = v.value;
+  const owners = ownerReadOrder(owner);
+  const scopes = repoId ? ["", repoId] : [""];
+  for (const scope of scopes) {
+    for (const candidate of owners) {
+      for (const v of await store.list("var", candidate, scope)) out.vars[v.name] = v.value;
+    }
     if (!withSecrets || key === null) continue;
-    for (const s of await store.list("secret", owner, scope)) {
-      const value = await open(key, owner, scope, s.name, s.value);
-      if (value === null) out.unreadable.push(s.name);
-      else out.secrets[s.name] = value;
+    const winners = new Map<string, { owner: string; value: string }>();
+    for (const candidate of owners) {
+      for (const s of await store.list("secret", candidate, scope)) {
+        winners.set(s.name, { owner: candidate, value: s.value });
+      }
+    }
+    for (const [name, entry] of winners) {
+      const value = await open(key, entry.owner, scope, name, entry.value);
+      if (value === null) out.unreadable.push(name);
+      else out.secrets[name] = value;
     }
   }
   return out;
