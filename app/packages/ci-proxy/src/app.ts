@@ -45,8 +45,11 @@ import type { ScheduleRow, ScheduledPipeline, ScheduleStore } from "./store";
 import {
   forRun,
   isName,
+  legacyOwnersOf,
+  listValues,
   MAX_PER_SCOPE,
   MAX_VALUE_BYTES,
+  ownerReadOrder,
   seal,
   type Kind,
   type SecretsKey,
@@ -868,7 +871,7 @@ async function values(request: Request, deps: Deps, parts: string[]): Promise<Re
 
   if (name === undefined) {
     if (method !== "GET") return error(405, "list with GET; set or remove one by name");
-    const listed = await deps.values.list(kind, owner, repoId);
+    const listed = await listValues(deps.values, kind, owner, repoId);
     return json(200, {
       ...scope,
       [plural]: listed.map((v) =>
@@ -882,7 +885,11 @@ async function values(request: Request, deps: Deps, parts: string[]): Promise<Re
     return error(400, "names are letters, digits and `_`, not starting with a digit, up to 128");
   }
   if (method === "DELETE") {
-    return (await deps.values.remove(kind, owner, repoId, name))
+    let removed = false;
+    for (const candidate of ownerReadOrder(owner)) {
+      if (await deps.values.remove(kind, candidate, repoId, name)) removed = true;
+    }
+    return removed
       ? json(200, { ...scope, deleted: name })
       : error(404, `no ${kind} named ${name}`);
   }
@@ -900,12 +907,22 @@ async function values(request: Request, deps: Deps, parts: string[]): Promise<Re
   if (new TextEncoder().encode(value).length > MAX_VALUE_BYTES || value.includes("\0")) {
     return error(400, `the value is over ${MAX_VALUE_BYTES >> 10} KiB or contains a NUL byte`);
   }
+  const legacy = legacyOwnersOf(owner);
+  if (legacy.length > 0) {
+    const existing = await listValues(deps.values, kind, owner, repoId);
+    if (!existing.some((v) => v.name === name) && existing.length >= MAX_PER_SCOPE) {
+      return error(409, `this scope already has ${MAX_PER_SCOPE} ${plural}`);
+    }
+  }
   const stored =
     kind === "secret" && deps.secretsKey !== null
       ? await seal(deps.secretsKey, owner, repoId, name, value)
       : value;
   if (!(await deps.values.put(kind, owner, repoId, name, stored, deps.now()))) {
     return error(409, `this scope already has ${MAX_PER_SCOPE} ${plural}`);
+  }
+  for (const candidate of legacy) {
+    await deps.values.remove(kind, candidate, repoId, name);
   }
   return json(200, { ...scope, name, "updated-at": deps.now() });
 }
