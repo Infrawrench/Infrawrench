@@ -584,13 +584,14 @@ export interface RepoReader {
   /**
    * A directory at a ref. `not_a_directory` when the path is a file. With
    * `lastCommits: false` every entry's `lastCommit` is null and no history is
-   * walked; otherwise as many as the budget allows, and
-   * `lastCommitsComplete` says whether that was all.
+   * walked; with `lastCommits: "cached"`, commits are filled immediately when
+   * indexed or cached without walking history; otherwise as many as the budget
+   * allows, and `lastCommitsComplete` says whether that was all.
    */
   tree(input: {
     readonly ref: RefInput;
     readonly path: string;
-    readonly lastCommits: boolean;
+    readonly lastCommits: boolean | "cached";
   }): Promise<TreeListing>;
 
   /** The last commit of each entry of a directory, continuing where `tree` stopped. */
@@ -607,8 +608,8 @@ export interface RepoReader {
   blob(input: {
     readonly ref: RefInput;
     readonly path: string;
-    /** `false`: no history walk, `lastCommit` null (ask `latestCommit`). Default true. */
-    readonly lastCommit?: boolean;
+    /** `false`: no history walk, `lastCommit` null; `"cached"`: return when indexed/cached. Default true. */
+    readonly lastCommit?: boolean | "cached";
   }): Promise<FileBlob>;
 
   /** Bytes of each language at a ref, most first (`queries/content.ts` `languages`). */

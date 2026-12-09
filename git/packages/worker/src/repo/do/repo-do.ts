@@ -48,6 +48,7 @@ import { ARCHIVE_URL, type ArchiveCall, CALL_HEADER, type GitCall, SERVE_URL } f
 import { type ReaderReply, ReaderState, callReader, localRepoReader } from "../queries";
 import { REPO_LOCATION } from "./client";
 import type { Bucket, RepoStorage } from "./platform";
+import { doShards } from "./shard-do";
 import {
   type ForkManifest,
   type InitOptions,
@@ -93,6 +94,7 @@ export class RepoDO extends DurableObject<Env> {
       peer: (repoId) => this.peer(repoId),
       sealer: SEALER,
       hookEnv: { loader: env.LOADER, ciTools: env.CI_TOOLS, objects: env.OBJECTS },
+      shards: doShards(env),
     });
   }
 

@@ -48,7 +48,7 @@ import {
 } from "../../src/terraform/route";
 
 // The classes production exports: stand-ins that load the real ones on first use.
-export { RepoDO, TerraformStateDO } from "../../src/durable-objects";
+export { RepoDO, RepoShardDO, TerraformStateDO } from "../../src/durable-objects";
 
 export interface Fixture {
   /** Personal access tokens: the secret, and whose it is. */

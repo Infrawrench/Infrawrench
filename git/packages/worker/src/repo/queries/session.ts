@@ -28,6 +28,8 @@ import {
   messageSubject,
 } from "@infrawrench/git-core";
 import {
+  type CommitGraphSource,
+  type CommitNode,
   type FileChange,
   type DiffHunk as OpsHunk,
   type Limits,
@@ -144,12 +146,33 @@ export const TAG = "refs/tags/";
 export const unavailable = (): RepoReaderError =>
   new RepoReaderError("unavailable", "This repository's storage is not there");
 
+/**
+ * Graph source combining in-memory `ReaderState.graph` with persistent SQLite
+ * `commit_meta`, so a woken Durable Object never re-reads indexed commits from R2.
+ */
+function graphOf(cx: ReaderContext): CommitGraphSource {
+  const mem = cx.state.graph;
+  const index = cx.repo.commitIndex;
+  return {
+    get(oid: ObjectId): CommitNode | undefined {
+      const hit = mem.get(oid);
+      if (hit) return hit;
+      const stored = index.getGraphNode(oid);
+      if (stored) mem.set(stored);
+      return stored;
+    },
+    set(node: CommitNode): void {
+      mem.set(node);
+    },
+  };
+}
+
 /** A cache over the same packs and graph with other bounds (a walk with its own budget). */
 export const boundedCache = (session: Session, limits: Partial<Limits>): ObjectCache =>
   new ObjectCache(
     session.objects,
     { maxMessageBytes: session.cx.limits.shownMessageBytes, ...limits },
-    { graph: session.cx.state.graph },
+    { graph: graphOf(session.cx) },
   );
 
 export async function openSession(cx: ReaderContext): Promise<Session> {
@@ -162,7 +185,7 @@ export async function openSession(cx: ReaderContext): Promise<Session> {
     cache: new ObjectCache(
       objects,
       { maxMessageBytes: cx.limits.shownMessageBytes },
-      { graph: cx.state.graph },
+      { graph: graphOf(cx) },
     ),
     refs: cx.repo.listRefs(),
     head: cx.repo.head(),
@@ -178,8 +201,9 @@ export const hasBranches = (session: Session): boolean =>
 /** The commit a ref leads to (a tag peeled), or null when it leads to a tree or a blob. */
 export async function commitOf(session: Session, oid: ObjectId): Promise<ObjectId | null> {
   let current = oid;
+  const graph = graphOf(session.cx);
   for (let depth = 0; depth < 32; depth++) {
-    const known = session.cx.state.graph.get(current);
+    const known = graph.get(current);
     if (known) return current;
     const object = await session.cache.read(current);
     if (!object) return null;
@@ -364,20 +388,51 @@ export const commitShape = (oid: ObjectId, commit: GitCommit): Commit => ({
 
 export { signatureOf };
 
-/** Summaries of several commits, each read once. Ids that are not commits here are left out. */
+/**
+ * Summaries of several commits, each read once. Checks persistent `commit_meta`
+ * first (zero R2 reads for indexed commits), fetches any remaining misses in
+ * parallel, and persists newly read summaries so they are never read from R2 again.
+ */
 export async function summaries(
   session: Session,
   oids: Iterable<ObjectId>,
 ): Promise<Map<ObjectId, CommitSummary>> {
-  const out = new Map<ObjectId, CommitSummary>();
-  for (const oid of oids) {
-    if (out.has(oid)) continue;
-    try {
-      out.set(oid, summaryOf(oid, await session.cache.commit(oid)));
-    } catch (error) {
-      if (!(error instanceof GitError)) throw error;
-    }
-  }
+  const unique = [...new Set(oids)];
+  if (unique.length === 0) return new Map();
+  const commitIndex = session.cx.repo.commitIndex;
+  const out = commitIndex.getSummaries(unique);
+  const missing = unique.filter((oid) => !out.has(oid));
+  if (missing.length === 0) return out;
+  const discovered: Array<{
+    readonly node: {
+      readonly oid: ObjectId;
+      readonly tree: ObjectId;
+      readonly parents: readonly ObjectId[];
+      readonly time: number;
+    };
+    readonly summary: CommitSummary;
+  }> = [];
+  await Promise.all(
+    missing.map(async (oid) => {
+      try {
+        const commit = await session.cache.commit(oid);
+        const summary = summaryOf(oid, commit);
+        out.set(oid, summary);
+        discovered.push({
+          node: {
+            oid,
+            tree: commit.tree,
+            parents: commit.parents,
+            time: commit.committer.timestamp,
+          },
+          summary,
+        });
+      } catch (error) {
+        if (!(error instanceof GitError)) throw error;
+      }
+    }),
+  );
+  if (discovered.length > 0) commitIndex.saveSummaries(discovered);
   return out;
 }
 

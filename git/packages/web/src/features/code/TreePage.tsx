@@ -143,7 +143,7 @@ export function TreePage({ refName, path }: { refName: string | null; path: stri
   );
 }
 
-/** Requests the last-commit column may take to fill in (250 ms apart) before the table stops asking. */
+/** Requests the last-commit column may take to fill in (40 ms apart) before the table stops asking. */
 const MAX_LAST_COMMIT_STEPS = 240;
 const SKELETON_WIDTHS = ["62%", "48%", "71%", "55%", "66%", "40%"];
 
@@ -166,12 +166,18 @@ function FileTable({
       query.state.data !== undefined &&
       !query.state.data.complete &&
       query.state.dataUpdateCount < MAX_LAST_COMMIT_STEPS
-        ? 250
+        ? 40
         : false,
   });
   const walking = !listing.lastCommitsComplete && rest.data?.complete !== true && !rest.isError;
-  // The header's commit and the root's count arrive after the listing.
-  const latest = useQuery(latestCommitQuery(repo, listing.ref.commitOid, listing.path));
+  // The header's commit and the root's count arrive in the listing when indexed;
+  // only fall back to `latestCommit` when missing.
+  const needsLatest =
+    listing.lastCommit === null || (listing.path === "" && listing.commitCount === null);
+  const latest = useQuery({
+    ...latestCommitQuery(repo, listing.ref.commitOid, listing.path),
+    enabled: needsLatest,
+  });
   const headCommit = listing.lastCommit ?? latest.data?.commit ?? null;
   const commitCount = listing.commitCount ?? latest.data?.count ?? null;
   const history = (

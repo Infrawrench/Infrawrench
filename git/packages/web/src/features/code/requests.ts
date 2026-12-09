@@ -14,15 +14,19 @@ import type { RepoRef } from "../../lib/paths";
 export const refsQuery = (repo: RepoRef) =>
   queries.contents.listRefs({ params: repo, query: { limit: 100 } });
 
-/** A folder at `ref`; at `null`, the default branch, which needs no repository read first. */
+/**
+ * A folder at `ref`; at `null`, the default branch, which needs no repository read first.
+ * `lastCommits: "cached"` fills every entry's commit, the header commit and root count
+ * immediately when indexed/cached without ever walking unindexed history.
+ */
 export const treeQuery = (repo: RepoRef, ref: string | null, path: string) =>
   queries.contents.tree({
     params: repo,
-    query: ref === null ? { path, lastCommits: "false" } : { ref, path, lastCommits: "false" },
+    query: ref === null ? { path, lastCommits: "cached" } : { ref, path, lastCommits: "cached" },
   });
 
 export const blobQuery = (repo: RepoRef, ref: string, path: string) =>
-  queries.contents.blob({ params: repo, query: { ref, path, lastCommit: "false" } });
+  queries.contents.blob({ params: repo, query: { ref, path, lastCommit: "cached" } });
 
 /** The per-entry commits the listing left out. Asked by commit id: the answer never changes. */
 export const treeLastCommitsQuery = (repo: RepoRef, commitOid: string, path: string) => ({
@@ -48,8 +52,20 @@ export function prefetchEntry(
   ref: string,
   entry: { readonly type: "tree" | "blob" | "symlink" | "submodule"; readonly path: string },
 ): void {
-  if (entry.type === "tree") void queryClient.prefetchQuery(treeQuery(repo, ref, entry.path));
-  else if (entry.type === "blob" || entry.type === "symlink") {
+  if (entry.type === "tree") {
+    void queryClient
+      .fetchQuery(treeQuery(repo, ref, entry.path))
+      .then((listing) => {
+        const commitOid = listing.ref.commitOid;
+        if (listing.lastCommit === null || (listing.path === "" && listing.commitCount === null)) {
+          void queryClient.prefetchQuery(latestCommitQuery(repo, commitOid, listing.path));
+        }
+        if (!listing.lastCommitsComplete) {
+          void queryClient.prefetchQuery(treeLastCommitsQuery(repo, commitOid, listing.path));
+        }
+      })
+      .catch(() => undefined);
+  } else if (entry.type === "blob" || entry.type === "symlink") {
     void queryClient.prefetchQuery(blobQuery(repo, ref, entry.path));
   }
 }

@@ -92,8 +92,11 @@ export function BlobPage({ refName, path }: { refName: string; path: string }) {
 
 function BlobView({ repo, blob }: { repo: RepoRef; blob: FileBlob }) {
   const refName = blob.ref.name;
-  // The file shows first; the commit that last changed it follows.
-  const latest = useQuery(latestCommitQuery(repo, blob.ref.commitOid, blob.path));
+  // The file carries `lastCommit` directly when indexed; only ask `latestCommit` when missing.
+  const latest = useQuery({
+    ...latestCommitQuery(repo, blob.ref.commitOid, blob.path),
+    enabled: blob.lastCommit === null,
+  });
   const lastCommit = blob.lastCommit ?? latest.data?.commit ?? null;
   // What merged branch pages' reviews left on this path: one read, by the path's index.
   const history = useQuery(

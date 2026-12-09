@@ -40,7 +40,9 @@ export function warmRepositoryHome(repo: RepoRef): void {
   void (async () => {
     const listing = await queryClient.fetchQuery(treeQuery(repo, null, ""));
     const commitOid = listing.ref.commitOid;
-    void queryClient.prefetchQuery(latestCommitQuery(repo, commitOid, listing.path));
+    if (listing.lastCommit === null || (listing.path === "" && listing.commitCount === null)) {
+      void queryClient.prefetchQuery(latestCommitQuery(repo, commitOid, listing.path));
+    }
     if (!listing.lastCommitsComplete) {
       void queryClient.prefetchQuery(treeLastCommitsQuery(repo, commitOid, listing.path));
     }
@@ -65,7 +67,17 @@ export function warmCodePage(repo: RepoRef, kind: "tree" | "blob", splat: string
     const names = [...refs.branches, ...refs.tags].map((ref) => ref.name);
     const { ref, path } = splitRefPath(splat, names);
     if (ref === "") return;
-    if (kind === "tree") void queryClient.prefetchQuery(treeQuery(repo, ref, path));
-    else void queryClient.prefetchQuery(blobQuery(repo, ref, path));
+    if (kind === "tree") {
+      const listing = await queryClient.fetchQuery(treeQuery(repo, ref, path));
+      const commitOid = listing.ref.commitOid;
+      if (listing.lastCommit === null || (listing.path === "" && listing.commitCount === null)) {
+        void queryClient.prefetchQuery(latestCommitQuery(repo, commitOid, listing.path));
+      }
+      if (!listing.lastCommitsComplete) {
+        void queryClient.prefetchQuery(treeLastCommitsQuery(repo, commitOid, listing.path));
+      }
+    } else {
+      void queryClient.prefetchQuery(blobQuery(repo, ref, path));
+    }
   })().catch(() => undefined);
 }

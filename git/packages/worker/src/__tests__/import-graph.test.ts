@@ -81,8 +81,12 @@ const GATEWAY_ONLY = fileURLToPath(
  * per module leaves out the namespace objects the single bundle kept for
  * barrels nothing reads (most of `effect`'s index, for one), and the bound
  * moved to 7 750 000.
+ * Sharded commit-change indexing (`commit-index.ts`, `RepoShardDO`, `shard-worker.ts`,
+ * and `git-ops`'s `commit-index.ts` binary codecs and snapshot materialiser)
+ * added about 153 kB of the forge's own code (measured at 7 791 869), and the
+ * bound moved to 7 900 000.
  */
-const MAX_BUNDLE_BYTES = 7_750_000;
+const MAX_BUNDLE_BYTES = 7_900_000;
 
 /**
  * What an isolate compiles before its first request: the entry and the

@@ -1,7 +1,13 @@
 /** History: lists of commits, ranges of them, and blame. */
 import type { Blame, BlameRange, Commit, CommitSummary } from "@infrawrench/git-contract";
 import { GitError, type ObjectId, isObjectId } from "@infrawrench/git-core";
-import { type LogOptions, blame as opsBlame, log, splitPath } from "@infrawrench/git-ops";
+import {
+  type LogOptions,
+  blame as opsBlame,
+  log,
+  logPathFromIndex,
+  splitPath,
+} from "@infrawrench/git-ops";
 import {
   type CompareInput,
   type ListCommitsInput,
@@ -56,6 +62,31 @@ export async function listCommits(
   const deadline = Date.now() + cx.limits.logScanMillis;
   const items: CommitSummary[] = [];
   let offset = offsetOf(input.cursor);
+
+  // Fast path: path-limited history without `--follow` or author/date filters reads
+  // directly from `commit_changes` + `commit_meta` (zero Git tree reads).
+  if (path !== "" && input.follow !== true && !filtered) {
+    const index = cx.repo.commitIndex;
+    const indexed = await logPathFromIndex(
+      ref.commitOid,
+      path,
+      async (oid) => index.getChange(oid),
+      {
+        skip: offset,
+        limit: input.limit,
+        maxCommits: cx.limits.logScanCommits,
+        existsInTree: async (treeOid, parts) => (await cache.entryAt(treeOid, parts)) !== null,
+      },
+    );
+    if (indexed !== null) {
+      const found = await summaries(session, indexed.oids);
+      const list = indexed.oids.flatMap((oid) => found.get(oid) ?? []);
+      return {
+        items: list,
+        nextCursor: indexed.hasMore ? String(offset + list.length) : null,
+      };
+    }
+  }
 
   for (;;) {
     const options: LogOptions = {

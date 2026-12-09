@@ -104,6 +104,34 @@ const MIGRATIONS: readonly string[] = [
      adds BLOB NOT NULL,
      PRIMARY KEY (oid, part)
    ) WITHOUT ROWID;`,
+  // Commit graph + compact summaries (`commit_meta`), exact per-commit
+  // directory/entry change records (`commit_changes`, `@infrawrench/git-ops`
+  // `commit-index.ts`), sharded R2 directory last-commit snapshots
+  // (`commit_snapshots`), and cached blob sizes (`blob_sizes`) so browsing a
+  // repository's directories and files never walks history or re-reads commits
+  // and size headers from R2.
+  `CREATE TABLE commit_meta (
+     oid TEXT PRIMARY KEY,
+     tree TEXT NOT NULL,
+     parents TEXT NOT NULL,
+     committer_time INTEGER NOT NULL,
+     summary_json TEXT NOT NULL
+   ) WITHOUT ROWID;
+   CREATE TABLE commit_changes (
+     oid TEXT PRIMARY KEY,
+     flags INTEGER NOT NULL DEFAULT 0,
+     data BLOB NOT NULL
+   ) WITHOUT ROWID;
+   CREATE TABLE commit_snapshots (
+     commit_oid TEXT PRIMARY KEY,
+     snapshot_id TEXT NOT NULL,
+     shard_count INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID;
+   CREATE TABLE blob_sizes (
+     oid TEXT PRIMARY KEY,
+     size INTEGER NOT NULL
+   ) WITHOUT ROWID;`,
 ];
 
 /** Brings the schema up to date. Synchronous, so it runs in the constructor. */

@@ -126,6 +126,12 @@ export interface Env {
   readonly CI_TOOLS?: R2Bucket;
   /** One Durable Object per repository, `idFromName(repoId)`. Class `RepoDO`. */
   readonly REPO: DurableObjectNamespace;
+  /**
+   * Stateless read/index shards per repository, `idFromName("${repoId}:s${shard}")`.
+   * Class `RepoShardDO`. Parallelizes commit-change indexing and cold walks across
+   * independent isolates and R2 connection pools. Optional: falls back to in-DO work.
+   */
+  readonly REPO_SHARD?: DurableObjectNamespace;
   /** One Durable Object per Terraform workspace (state lock and serial). Class `TerraformStateDO`. */
   readonly TERRAFORM_STATE: DurableObjectNamespace;
   /**

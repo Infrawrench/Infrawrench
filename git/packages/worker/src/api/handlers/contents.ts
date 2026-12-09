@@ -218,10 +218,12 @@ export const ContentsHandlers = HttpApiBuilder.group(GitApi, "contents", (handle
     .handle(
       "tree",
       repoOp(async (cx, { query }) => {
+        const lastCommits =
+          query.lastCommits === "false" ? false : query.lastCommits === "cached" ? "cached" : true;
         const listing = await cx.git.tree({
           ref: query.ref,
           path: query.path ?? "",
-          lastCommits: query.lastCommits !== "false",
+          lastCommits,
         });
         const decorate = await commitDecorator(
           cx.repo.repository.id,
@@ -258,13 +260,18 @@ export const ContentsHandlers = HttpApiBuilder.group(GitApi, "contents", (handle
     )
     .handle(
       "blob",
-      repoOp((cx, { query }) =>
-        cx.git.blob({
+      repoOp(async (cx, { query }) => {
+        const lastCommit =
+          query.lastCommit === "false" ? false : query.lastCommit === "cached" ? "cached" : true;
+        const file = await cx.git.blob({
           ref: query.ref,
           path: query.path,
-          lastCommit: query.lastCommit !== "false",
-        }),
-      ),
+          lastCommit,
+        });
+        if (lastCommit !== "cached" || file.lastCommit === null) return file;
+        const decorate = await commitDecorator(cx.repo.repository.id, [file.lastCommit]);
+        return { ...file, lastCommit: decorate(file.lastCommit) };
+      }),
     )
     .handle(
       "latestCommit",

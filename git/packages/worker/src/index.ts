@@ -262,4 +262,4 @@ export default {
 // current version and its catalogue), and one per chat (the container the
 // chat runs commands in). The first two load their code on first use
 // (`durable-objects.ts`).
-export { ChatSandboxDO, RepoDO, TerraformStateDO } from "./durable-objects";
+export { ChatSandboxDO, RepoDO, RepoShardDO, TerraformStateDO } from "./durable-objects";
