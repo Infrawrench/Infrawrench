@@ -61,6 +61,8 @@ import { checkSecretPush } from "./secret-push";
 import type { HookEnv } from "../../hooks/checks";
 import { runPushHooks } from "../../hooks/push";
 import { type SecretSealer, SecretStore } from "./secrets";
+import { CommitIndexStore } from "./commit-index";
+import type { CommitIndexShards } from "./shard-worker";
 import {
   type StoredVersion,
   dropVersions,
@@ -160,6 +162,8 @@ const GENERATION = "generation";
  * (`recordPending`). Absent while nothing has asked.
  */
 const RECORD_HISTORY = "record_history";
+/** `meta` key: when the alarm is to build/refresh the commit-change index & sharded snapshot. */
+const INDEX_COMMITS = "index_commits";
 /** How long after it is asked the history is recorded: the clone that asked has finished by then. */
 const RECORD_DELAY_MS = 60_000;
 /**
@@ -209,6 +213,11 @@ export interface RepositoryDeps {
    * buckets their code comes from. Without it a push runs no hooks.
    */
   readonly hookEnv?: HookEnv;
+  /**
+   * Optional parallel shards (`RepoShardDO` in production, `localShards` in
+   * Node tests) for sharded commit-change indexing and parallel cold walks.
+   */
+  readonly shards?: CommitIndexShards | undefined;
 }
 
 export interface InitOptions {
@@ -285,6 +294,7 @@ export class Repository {
   private readonly now: () => number;
   private store: PackStore | null = null;
   private secretStore: SecretStore | null = null;
+  private commitIndexStore: CommitIndexStore | null = null;
   private repacking: Promise<boolean> | null = null;
 
   constructor(private readonly deps: RepositoryDeps) {
@@ -365,6 +375,63 @@ export class Repository {
       );
     }
     return this.secretStore;
+  }
+
+  /** The commit-change index and sharded directory snapshot store (`commit-index.ts`). */
+  get commitIndex(): CommitIndexStore {
+    const repoId = this.packs.repoId;
+    if (this.commitIndexStore?.repoId !== repoId) {
+      this.commitIndexStore = new CommitIndexStore(
+        repoId,
+        this.deps.bucket,
+        this.deps.storage,
+        this.deps.shards,
+        this.now,
+      );
+    }
+    return this.commitIndexStore;
+  }
+
+  /** The live pack handles currently backing this repository. */
+  livePacks(): Promise<readonly PackHandle[]> {
+    return this.packs.live();
+  }
+
+  /**
+   * Starts indexing commits and building a sharded directory snapshot in the
+   * background when `commitOid` is not yet covered. Safe to call on every cold
+   * read; work is deduplicated and retried by the alarm if the object sleeps first.
+   */
+  ensureCommitIndexInBackground(commitOid: ObjectId): void {
+    const index = this.commitIndex;
+    if (index.hasSnapshot(commitOid) || (index.hasAnySnapshot() && index.getChange(commitOid))) {
+      return;
+    }
+    if (getMeta(this.sql, INDEX_COMMITS) === null) {
+      setMeta(this.sql, INDEX_COMMITS, String(this.now() + 30_000));
+      void this.scheduleMaintenance().catch(() => undefined);
+    }
+    const job = (async () => {
+      const packs = await this.packs.live();
+      await index.ensureIndexed(this.reader(packs), packs, commitOid, {
+        newOnly: index.hasAnySnapshot(),
+      });
+      this.sql.exec("DELETE FROM meta WHERE key = ?", INDEX_COMMITS);
+    })().catch(() => undefined);
+    this.background(job);
+  }
+
+  /** Builds or refreshes the commit-change index and sharded snapshot immediately. */
+  async indexCommitsNow(
+    commitOid?: ObjectId,
+    options: { readonly forceSnapshot?: boolean } = {},
+  ): Promise<void> {
+    const target =
+      commitOid ?? this.listRefs().find((ref) => ref.name === this.head())?.oid ?? null;
+    if (!target) return;
+    const packs = await this.packs.live();
+    await this.commitIndex.ensureIndexed(this.reader(packs), packs, target, options);
+    this.sql.exec("DELETE FROM meta WHERE key = ?", INDEX_COMMITS);
   }
 
   /** Another repository, as this one was given the means to reach it. */
@@ -1082,7 +1149,9 @@ export class Repository {
       .map((update) => update.newOid);
     if (tips.length === 0) return;
     const walk = (async () => {
-      const graph = new CommitGraph(this.reader(await this.packs.live()));
+      const packs = await this.packs.live();
+      const reader = this.reader(packs);
+      const graph = new CommitGraph(reader);
       const commits: ObjectId[] = [];
       for (const tip of tips) if (await graph.get(tip)) commits.push(tip);
       await selectObjects(graph, { commits, edges: [], tags: [], trees: [], blobs: [] });
@@ -1093,6 +1162,19 @@ export class Repository {
         maxUnknown: MAX_UNKNOWN_COMMITS,
       });
       if (recorded === null) await this.recordLater();
+      // Index the new commits for instant directory/file commit info, refreshing the
+      // default branch's sharded snapshot when due.
+      const headRef = this.head();
+      const headTip = this.listRefs().find((ref) => ref.name === headRef)?.oid;
+      const indexTips =
+        headTip && commits.includes(headTip)
+          ? [headTip, ...commits.filter((c) => c !== headTip)]
+          : commits;
+      for (const tip of indexTips) {
+        await this.commitIndex.ensureIndexed(reader, packs, tip, {
+          newOnly: this.commitIndex.hasAnySnapshot(),
+        });
+      }
     })().catch(() => undefined);
     this.background(walk);
   }
@@ -1623,7 +1705,7 @@ export class Repository {
       sooner(row.created_at + this.limits.incomingStaleMs);
     const secretExpiry = this.secrets.nextExpiry();
     if (secretExpiry !== null) sooner(secretExpiry);
-    for (const key of [RECORD_HISTORY, SEPARATE]) {
+    for (const key of [RECORD_HISTORY, SEPARATE, INDEX_COMMITS]) {
       const at = getMeta(this.sql, key);
       if (at !== null) sooner(Number(at));
     }
@@ -1662,6 +1744,10 @@ export class Repository {
     deleted += await this.secrets.collect();
     // A failure stays asked for, a while later rather than at once.
     await this.recordPending().catch(() => this.retryLater(RECORD_HISTORY));
+    const indexDue = getMeta(this.sql, INDEX_COMMITS);
+    if (indexDue !== null && Number(indexDue) <= now) {
+      await this.indexCommitsNow().catch(() => this.retryLater(INDEX_COMMITS));
+    }
     const separated = await this.separateLeftovers().catch(() => {
       this.retryLater(SEPARATE);
       return false;
@@ -1965,8 +2051,10 @@ export class Repository {
     // The tables went with the data, secret_objects and the secret key among them; the
     // object may be asked to hold a new repository at once.
     migrate(this.deps.storage);
+    this.commitIndexStore?.clearMemory();
     this.store = null;
     this.secretStore = null;
+    this.commitIndexStore = null;
     return { deletedFiles };
   }
 

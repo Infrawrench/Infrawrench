@@ -24,6 +24,7 @@ import {
 } from "../../src/repo/do/repository";
 import { SEALER } from "../../src/repo/do/sealer";
 import type { SecretSealer } from "../../src/repo/do/secrets";
+import type { CommitIndexShards } from "../../src/repo/do/shard-worker";
 import { MemoryBucket, type NodeStorage, nodeStorage } from "./node-platform";
 
 /** A master key for the tests' sealing, the way the Durable Object has `ENCRYPTION_MASTER_KEY`. */
@@ -55,6 +56,7 @@ export async function startNodeRepo(
     peer?: (repoId: string) => PeerRepository;
     sealer?: SecretSealer;
     hookEnv?: HookEnv;
+    shards?: (bucket: MemoryBucket) => CommitIndexShards;
   } = {},
 ): Promise<NodeRepo> {
   const bucket = options.bucket ?? new MemoryBucket();
@@ -71,6 +73,7 @@ export async function startNodeRepo(
     ...(options.peer ? { peer: options.peer } : {}),
     sealer: options.sealer ?? testSealer(),
     ...(options.hookEnv ? { hookEnv: options.hookEnv } : {}),
+    ...(options.shards ? { shards: options.shards(bucket) } : {}),
   });
   repository.open(repoId);
   const state: { policy: PushPolicy | null } = { policy: null };

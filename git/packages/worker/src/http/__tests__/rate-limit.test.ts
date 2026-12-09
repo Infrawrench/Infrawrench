@@ -25,6 +25,7 @@ describe("classify", () => {
     expect(classify("GET", at(`${repo}/blob?path=README.md`))).toBe("read");
     expect(classify("GET", at(`${repo}/commits`))).toBe("read");
     expect(classify("GET", at(`${repo}/tree?lastCommits=false`))).toBe("read");
+    expect(classify("GET", at(`${repo}/tree?lastCommits=cached`))).toBe("read");
     expect(classify("GET", at(`${repo}/tree`))).toBe("heavy");
     expect(classify("GET", at(`${repo}/tree/last-commits`))).toBe("heavy");
     expect(classify("GET", at(`${repo}/commits?path=main.tf`))).toBe("heavy");

@@ -28,6 +28,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState } from "@cloudflare/workers-types/index";
 import type { Env } from "./env";
 import type { RepoDO as RepoObject } from "./repo/do/repo-do";
+import type { RepoShardDO as RepoShardObject } from "./repo/do/shard-do";
 import type { TerraformStateDO as TerraformStateObject } from "./terraform/state-do";
 
 export { ChatSandboxDO } from "./chat/sandbox-do";
@@ -116,6 +117,15 @@ export const RepoDO = lazyObject<RepoObject>(
     mirrorPlan: true,
     mirrorPack: true,
     reader: true,
+  },
+);
+
+export const RepoShardDO = lazyObject<RepoShardObject>(
+  "RepoShardDO",
+  async () => (await import("./repo/do/shard-do")).RepoShardDO,
+  {
+    indexCommitSlice: true,
+    walkDirSlice: true,
   },
 );
 

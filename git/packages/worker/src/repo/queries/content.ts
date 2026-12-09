@@ -21,6 +21,7 @@ import {
   aheadBehind,
   isBinary,
   lastCommitsForEntries,
+  lastCommitsFromIndex,
   log,
   splitLines,
   splitPath,
@@ -65,19 +66,36 @@ const ROOT_README_PATHS = [".infrawrench/README.md", "docs/README.md"];
 
 const SIZE_PROBES_AT_ONCE = 24;
 
-/** Sizes of blobs, each a small read of its pack entry's header, several at a time. */
+/** Sizes of blobs, checked in memory and SQLite `blob_sizes` before probing pack headers. */
 export async function sizesOf(
   session: Session,
   oids: readonly ObjectId[],
 ): Promise<Map<ObjectId, number>> {
   const { sizes } = session.cx.state;
+  const commitIndex = (
+    session.cx.repo as { readonly commitIndex?: typeof session.cx.repo.commitIndex }
+  ).commitIndex;
   const out = new Map<ObjectId, number>();
-  const todo: ObjectId[] = [];
+  const missingMem: ObjectId[] = [];
   for (const oid of new Set(oids)) {
     const known = sizes.get(oid);
     if (known !== undefined) out.set(oid, known);
-    else todo.push(oid);
+    else missingMem.push(oid);
   }
+  if (missingMem.length === 0) return out;
+  const fromSql = commitIndex ? commitIndex.getBlobSizes(missingMem) : new Map<ObjectId, number>();
+  const todo: ObjectId[] = [];
+  for (const oid of missingMem) {
+    const stored = fromSql.get(oid);
+    if (stored !== undefined) {
+      sizes.set(oid, stored);
+      out.set(oid, stored);
+    } else {
+      todo.push(oid);
+    }
+  }
+  if (todo.length === 0) return out;
+  const discovered: Array<readonly [ObjectId, number]> = [];
   let next = 0;
   const worker = async (): Promise<void> => {
     while (next < todo.length) {
@@ -86,9 +104,11 @@ export async function sizesOf(
       if (size === null) continue;
       sizes.set(oid, size);
       out.set(oid, size);
+      discovered.push([oid, size]);
     }
   };
   await Promise.all(Array.from({ length: Math.min(SIZE_PROBES_AT_ONCE, todo.length) }, worker));
+  if (commitIndex && discovered.length > 0) commitIndex.saveBlobSizes(discovered);
   return out;
 }
 
@@ -128,14 +148,108 @@ async function readmePathOf(
   return null;
 }
 
-/** The newest commit that changed a path, or null when the bounded walk did not find it. */
+/**
+ * Tries to resolve the last commit of every name in `dirPath` purely from
+ * `reader_cache`, `commit_changes` and sharded R2 snapshots — zero tree walks.
+ */
+async function tryFastLastCommits(
+  session: Session,
+  commit: ObjectId,
+  path: string,
+  names: readonly string[],
+  options: { readonly cacheWalk?: boolean } = {},
+): Promise<{
+  readonly resolved: Map<string, ObjectId>;
+  readonly complete: boolean;
+  readonly pending: ReadonlyArray<readonly [ObjectId, readonly string[]]>;
+}> {
+  const { state, repo } = session.cx;
+  const sql = repo.database;
+  const stored = state.answers(sql, commit, path);
+  if (stored) return { resolved: stored, complete: true, pending: [] };
+  const progress = state.walk(commit, path);
+  if (progress && !progress.continuation) {
+    return { resolved: progress.resolved, complete: true, pending: [] };
+  }
+  const index = (repo as { readonly commitIndex?: typeof repo.commitIndex }).commitIndex;
+  if (!index) {
+    return { resolved: progress?.resolved ?? new Map(), complete: false, pending: [] };
+  }
+  const snapExact = await index.loadSnapshotDir(commit, path);
+  if (snapExact) {
+    const resolved = new Map<string, ObjectId>();
+    let allFound = true;
+    for (const name of names) {
+      const oid = snapExact.entries.get(name);
+      if (oid !== undefined) resolved.set(name, oid);
+      else allFound = false;
+    }
+    if (allFound) {
+      if (options.cacheWalk) state.setWalk(commit, path, { resolved });
+      return { resolved, complete: true, pending: [] };
+    }
+  }
+  if (!index.getChange(commit)) {
+    return { resolved: progress?.resolved ?? new Map(), complete: false, pending: [] };
+  }
+  const indexed = await lastCommitsFromIndex(
+    commit,
+    path,
+    names,
+    {
+      getChange: async (oid) => index.getChange(oid),
+      getSnapshotDir: async (at, dir) => {
+        const cached = state.answers(sql, at, dir);
+        if (cached) return cached;
+        return (await index.loadSnapshotDir(at, dir))?.entries;
+      },
+    },
+    { maxCommits: session.cx.limits.lastCommitsCommits },
+  );
+  if (indexed.complete && options.cacheWalk) {
+    state.setWalk(commit, path, { resolved: indexed.resolved });
+  }
+  return {
+    resolved: indexed.resolved,
+    complete: indexed.complete,
+    pending: indexed.pending,
+  };
+}
+
+/** The newest commit that changed a path, or null when not found within budget (or when `fastOnly` misses). */
 async function lastChange(
   session: Session,
   commit: ObjectId,
   path: string,
+  options: { readonly fastOnly?: boolean } = {},
 ): Promise<CommitSummary | null> {
-  if (path === "") return summaryOf(commit, await session.cache.commit(commit));
-  return session.cx.state.remember(`last:${commit}:${path}`, async () => {
+  if (path === "") {
+    const found = await summaries(session, [commit]);
+    return found.get(commit) ?? summaryOf(commit, await session.cache.commit(commit));
+  }
+  const cacheKey = `last:${commit}:${path}`;
+  const memoized = session.cx.state.memo.get(cacheKey) as Promise<CommitSummary | null> | undefined;
+  if (memoized !== undefined) return memoized;
+
+  // Fast path: look up `(parentDir, name)` in the commit-change index / sharded snapshot (0 tree reads).
+  const slash = path.lastIndexOf("/");
+  const parentDir = slash < 0 ? "" : path.slice(0, slash);
+  const entryName = slash < 0 ? path : path.slice(slash + 1);
+  const fast = await tryFastLastCommits(session, commit, parentDir, [entryName]);
+  const hitOid = fast.resolved.get(entryName);
+  if (hitOid !== undefined) {
+    const found = (await summaries(session, [hitOid])).get(hitOid) ?? null;
+    if (found !== null) {
+      session.cx.state.memo.set(cacheKey, Promise.resolve(found));
+      return found;
+    }
+  }
+  if (options.fastOnly) {
+    session.cx.repo.ensureCommitIndexInBackground(commit);
+    return null;
+  }
+  session.cx.repo.ensureCommitIndexInBackground(commit);
+  return session.cx.state.remember(cacheKey, async () => {
     const found = await log(
       boundedCache(session, { maxCommits: session.cx.limits.lastChangeCommits }),
       commit,
@@ -147,13 +261,15 @@ async function lastChange(
 }
 
 /**
- * How many commits the ref reaches. Counting is a walk of every commit, so
- * the answer is written down by commit, and a ref that has moved forward is
- * the last count plus what it added. Null while a first count of a long
- * history is still under way: each call gets further, because the commits it
- * read stay in the graph, and the listing is not held up for it.
+ * How many commits the ref reaches. Uses `reader_cache`, then `commit_meta`
+ * (zero R2 reads when indexed), then incremental `aheadBehind`, and only walks
+ * packs when unindexed.
  */
-async function countCommits(session: Session, commit: ObjectId): Promise<number | null> {
+async function countCommits(
+  session: Session,
+  commit: ObjectId,
+  options: { readonly fastOnly?: boolean } = {},
+): Promise<number | null> {
   const { state, limits, repo, now } = session.cx;
   const key = `count:${commit}`;
   const known = state.memo.get(key) as number | undefined;
@@ -171,6 +287,33 @@ async function countCommits(session: Session, commit: ObjectId): Promise<number 
       return count;
     }
   }
+  // Instant SQLite count when `commit_meta` holds the commit graph (0 R2 reads).
+  const index = (repo as { readonly commitIndex?: typeof repo.commitIndex }).commitIndex;
+  const parentsMap = index ? index.loadAllParents() : new Map<ObjectId, readonly ObjectId[]>();
+  if (parentsMap.has(commit)) {
+    const seen = new Set<ObjectId>([commit]);
+    const stack = [commit];
+    let complete = true;
+    while (stack.length > 0) {
+      const parents = parentsMap.get(stack.pop()!);
+      if (parents === undefined) {
+        complete = false;
+        break;
+      }
+      for (const parent of parents) {
+        if (seen.has(parent)) continue;
+        if (seen.size >= limits.countCommits) {
+          complete = false;
+          break;
+        }
+        seen.add(parent);
+        stack.push(parent);
+      }
+      if (!complete) break;
+    }
+    if (complete) return done(seen.size);
+  }
+  if (options.fastOnly) return null;
   for (const [at, count] of stored.slice(0, 2)) {
     if (!(await session.objects.has(at))) continue;
     try {
@@ -197,7 +340,7 @@ async function countCommits(session: Session, commit: ObjectId): Promise<number 
   return done(seen.size);
 }
 
-/** Carries a directory's walk on within a budget, and writes it down once it is whole. */
+/** Carries a directory's walk on within a budget, using the sharded commit index first. */
 async function advanceWalk(
   session: Session,
   commit: ObjectId,
@@ -215,6 +358,23 @@ async function advanceWalk(
   if (stored) return { resolved: stored };
   let progress = state.walk(commit, path);
   if (progress && !progress.continuation) return progress;
+
+  // Try the persistent commit-change index & sharded snapshots first (0 tree reads).
+  const fast = await tryFastLastCommits(session, commit, path, names, { cacheWalk: true });
+  if (fast.complete) return { resolved: fast.resolved };
+
+  // Kick off sharded background indexing so subsequent browsing is instant.
+  repo.ensureCommitIndexInBackground(commit);
+
+  // If the index partially resolved some commits before hitting unindexed history,
+  // carry on from there; otherwise resume any existing in-memory walk continuation.
+  if (!progress && fast.resolved.size > 0 && fast.pending.length > 0) {
+    progress = {
+      resolved: new Map(fast.resolved),
+      continuation: { dirPath: path, pending: fast.pending },
+    };
+  }
+
   const result = await lastCommitsForEntries(
     session.cache,
     progress?.continuation ?? commit,
@@ -277,36 +437,56 @@ function listedOf(cx: ReaderContext, entries: readonly TreeEntry[]): readonly Tr
 
 export async function tree(
   cx: ReaderContext,
-  input: { readonly ref: RefInput; readonly path: string; readonly lastCommits: boolean },
+  input: {
+    readonly ref: RefInput;
+    readonly path: string;
+    readonly lastCommits: boolean | "cached";
+  },
 ): Promise<TreeListing> {
   const session = await openSession(cx);
   const dir = await directory(session, input.ref, input.path);
   const { limits } = cx;
   const listed = listedOf(cx, dir.entries);
-  const sizes = await sizesOf(
-    session,
-    listed
-      .filter((entry) => entry.mode !== "040000" && entry.mode !== "160000")
-      .map((entry) => entry.oid),
-  );
+  const listedNames = listed.map((entry) => entry.name);
+  const blobOids = listed
+    .filter((entry) => entry.mode !== "040000" && entry.mode !== "160000")
+    .map((entry) => entry.oid);
 
-  let resolved = new Map<string, ObjectId>();
-  let complete = false;
-  if (input.lastCommits) {
-    const progress = await advanceWalk(
-      session,
-      dir.ref.commitOid,
-      dir.path,
-      listed.map((entry) => entry.name),
-      {
-        maxCommits: limits.treeWalkCommits,
-        maxMillis: limits.treeWalkMillis,
-        maxEntries: limits.treeWalkEntries,
-      },
-    );
-    resolved = progress.resolved;
-    complete = !progress.continuation;
-  }
+  const walkWork = async (): Promise<{
+    readonly resolved: Map<string, ObjectId>;
+    readonly complete: boolean;
+  }> => {
+    if (input.lastCommits === false) return { resolved: new Map(), complete: false };
+    if (input.lastCommits === "cached") {
+      const fast = await tryFastLastCommits(session, dir.ref.commitOid, dir.path, listedNames, {
+        cacheWalk: true,
+      });
+      if (!fast.complete) cx.repo.ensureCommitIndexInBackground(dir.ref.commitOid);
+      return { resolved: fast.resolved, complete: fast.complete };
+    }
+    const progress = await advanceWalk(session, dir.ref.commitOid, dir.path, listedNames, {
+      maxCommits: limits.treeWalkCommits,
+      maxMillis: limits.treeWalkMillis,
+      maxEntries: limits.treeWalkEntries,
+    });
+    return { resolved: progress.resolved, complete: !progress.continuation };
+  };
+
+  const [sizes, walkResult, dirLastCommit, commitCount, readmePath] = await Promise.all([
+    sizesOf(session, blobOids),
+    walkWork(),
+    input.lastCommits === false
+      ? Promise.resolve(null)
+      : lastChange(session, dir.ref.commitOid, dir.path, {
+          fastOnly: input.lastCommits === "cached",
+        }),
+    dir.path === ""
+      ? countCommits(session, dir.ref.commitOid, { fastOnly: input.lastCommits === "cached" })
+      : Promise.resolve(null),
+    readmePathOf(session, dir.rootTree, dir.path, dir.entries),
+  ]);
+
+  const { resolved, complete } = walkResult;
   const commits = await summaries(
     session,
     listed.flatMap((entry) => resolved.get(entry.name) ?? []),
@@ -329,10 +509,10 @@ export async function tree(
       })),
     ),
     truncated: dir.entries.length > listed.length,
-    lastCommit: input.lastCommits ? await lastChange(session, dir.ref.commitOid, dir.path) : null,
+    lastCommit: dirLastCommit,
     lastCommitsComplete: complete,
-    commitCount: dir.path === "" ? await countCommits(session, dir.ref.commitOid) : null,
-    readmePath: await readmePathOf(session, dir.rootTree, dir.path, dir.entries),
+    commitCount,
+    readmePath,
   };
 }
 
@@ -375,7 +555,7 @@ async function fileAt(
   session: Session,
   ref: ResolvedRef,
   path: string,
-  options: { readonly lastCommit: boolean },
+  options: { readonly lastCommit: boolean | "cached" },
 ): Promise<FileBlob> {
   const { limits, locator } = session.cx;
   const rootTree = (await session.cache.node(ref.commitOid)).tree;
@@ -411,6 +591,12 @@ async function fileAt(
       if (pointer) lfs = { oid: pointer[1]!, size: Number(pointer[2]) };
     }
   }
+  const [fileLastCommit, secret] = await Promise.all([
+    options.lastCommit === false
+      ? Promise.resolve(null)
+      : lastChange(session, ref.commitOid, path, { fastOnly: options.lastCommit === "cached" }),
+    new SecretMarks(session).of(rootTree, path, entry, bytes),
+  ]);
   return {
     ref,
     path,
@@ -424,8 +610,8 @@ async function fileAt(
     lineCount,
     lfs,
     rawUrl: rawUrl(locator, ref.commitOid, path),
-    lastCommit: options.lastCommit ? await lastChange(session, ref.commitOid, path) : null,
-    secret: await new SecretMarks(session).of(rootTree, path, entry, bytes),
+    lastCommit: fileLastCommit,
+    secret,
   };
 }
 
@@ -435,13 +621,17 @@ export const blobIn = (session: Session, ref: ResolvedRef, path: string): Promis
 
 export async function blob(
   cx: ReaderContext,
-  input: { readonly ref: RefInput; readonly path: string; readonly lastCommit?: boolean },
+  input: {
+    readonly ref: RefInput;
+    readonly path: string;
+    readonly lastCommit?: boolean | "cached";
+  },
 ): Promise<FileBlob> {
   const session = await openSession(cx);
   const path = cleanPath(input.path);
   if (path === "") throw new RepoReaderError("not_a_file", "The root is a directory");
   return fileAt(session, await resolve(session, input.ref), path, {
-    lastCommit: input.lastCommit !== false,
+    lastCommit: input.lastCommit ?? true,
   });
 }
 
@@ -575,10 +765,11 @@ export async function latestCommit(
   const session = await openSession(cx);
   const ref = await resolve(session, input.ref);
   const path = cleanPath(input.path);
-  return {
-    commit: await lastChange(session, ref.commitOid, path),
-    count: path === "" ? await countCommits(session, ref.commitOid) : null,
-  };
+  const [commit, count] = await Promise.all([
+    lastChange(session, ref.commitOid, path),
+    path === "" ? countCommits(session, ref.commitOid) : Promise.resolve(null),
+  ]);
+  return { commit, count };
 }
 
 export async function readme(

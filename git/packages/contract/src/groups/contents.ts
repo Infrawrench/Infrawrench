@@ -148,9 +148,9 @@ export class ContentsGroup extends HttpApiGroup.make("contents")
         ref: RefQuery,
         path: PathQuery,
         lastCommits: Schema.optionalKey(
-          QueryFlag.annotate({
+          Schema.Literals(["true", "false", "cached"]).annotate({
             description:
-              "`false` skips the per-entry history walk, for callers that only need names. Default `true`.",
+              "`false` skips the per-entry history walk; `cached` returns indexed/cached commits immediately without walking history. Default `true`.",
           }),
         ),
       },
@@ -196,9 +196,9 @@ export class ContentsGroup extends HttpApiGroup.make("contents")
         ref: RefQuery,
         path: Schema.String,
         lastCommit: Schema.optionalKey(
-          QueryFlag.annotate({
+          Schema.Literals(["true", "false", "cached"]).annotate({
             description:
-              "`false` leaves `lastCommit` null and walks no history; ask `latestCommit` for it. Default `true`.",
+              "`false` leaves `lastCommit` null and walks no history; `cached` returns it immediately when indexed/cached. Default `true`.",
           }),
         ),
       },

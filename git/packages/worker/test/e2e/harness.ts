@@ -139,12 +139,14 @@ export async function startWorker(
     durable_objects: {
       bindings: [
         { name: "REPO", class_name: "RepoDO" },
+        { name: "REPO_SHARD", class_name: "RepoShardDO" },
         { name: "TERRAFORM_STATE", class_name: "TerraformStateDO" },
       ],
     },
     migrations: [
       { tag: "v1", new_sqlite_classes: ["RepoDO"] },
       { tag: "v2", new_sqlite_classes: ["TerraformStateDO"] },
+      { tag: "v3", new_sqlite_classes: ["RepoShardDO"] },
     ],
     queues: {
       producers: [{ binding: "EVENTS", queue: "infrawrench-git-events-test" }],

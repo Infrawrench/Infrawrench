@@ -138,7 +138,8 @@ export function classify(method: string, url: URL): RateClass {
     if (rest === "/commits" && WALKING_HISTORY.some((key) => url.searchParams.has(key))) {
       return "heavy";
     }
-    if (rest === "/tree" && url.searchParams.get("lastCommits") !== "false") return "heavy";
+    const lastCommits = url.searchParams.get("lastCommits");
+    if (rest === "/tree" && lastCommits !== "false" && lastCommits !== "cached") return "heavy";
     return "read";
   }
   // `/<owner>/<repo>/archive/...` and `/<owner>/<repo>/raw/...`: whole objects, or all of them.

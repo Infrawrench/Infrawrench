@@ -53,7 +53,7 @@ describe("warming a repository's front page", () => {
     expect(names()).toEqual(["repositories.get", "contents.tree"]);
     expect(calls[1]?.request).toEqual({
       params: repo,
-      query: { path: "", lastCommits: "false" },
+      query: { path: "", lastCommits: "cached" },
     });
   });
 
@@ -71,17 +71,25 @@ describe("warming a repository's front page", () => {
     ]);
     expect(calls.find((call) => call.endpoint === "blob")?.request).toEqual({
       params: repo,
-      query: { ref: COMMIT, path: "README.md", lastCommit: "false" },
+      query: { ref: COMMIT, path: "README.md", lastCommit: "cached" },
     });
   });
 
-  it("asks for no README and no entries' commits when the listing has them", async () => {
+  it("asks for no README, no entries' commits and no latestCommit when the listing has them", async () => {
     const { names, answer } = recorder();
     warmRepositoryHome(repo);
     await settle();
-    answer("contents.tree", listing({ readmePath: null, lastCommitsComplete: true }));
+    answer(
+      "contents.tree",
+      listing({
+        readmePath: null,
+        lastCommitsComplete: true,
+        lastCommit: { oid: COMMIT } as TreeListing["lastCommit"],
+        commitCount: 42,
+      }),
+    );
     await settle();
-    expect(names()).toEqual(["contents.tree", "contents.latestCommit"]);
+    expect(names()).toEqual(["contents.tree"]);
   });
 
   it("asks for a repository already in the cache no more", async () => {
@@ -112,7 +120,7 @@ describe("warming a folder's or a file's page", () => {
       endpoint: "blob",
       request: {
         params: repo,
-        query: { ref: "feature/vpc", path: "modules/network/main.tf", lastCommit: "false" },
+        query: { ref: "feature/vpc", path: "modules/network/main.tf", lastCommit: "cached" },
       },
     });
   });
@@ -125,7 +133,7 @@ describe("warming a folder's or a file's page", () => {
     await settle();
     expect(calls.at(-1)).toMatchObject({
       endpoint: "tree",
-      request: { query: { ref: "v1.0", path: "modules", lastCommits: "false" } },
+      request: { query: { ref: "v1.0", path: "modules", lastCommits: "cached" } },
     });
   });
 
