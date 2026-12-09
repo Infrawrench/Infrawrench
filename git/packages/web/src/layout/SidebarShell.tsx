@@ -92,48 +92,52 @@ export function InfrawrenchMark({ size = 14 }: { size?: number }) {
   );
 }
 
-/** Quiet attribution at the foot of the sidebar: links to Infrawrench, docs, privacy and cookies. */
+/** Quiet single-line footer at the foot of the sidebar: Infrawrench, docs, privacy and cookies. */
 function SidebarAttribution() {
   return (
-    <div className="mt-2 space-y-1 px-1.5 text-[11px] text-on-surface-faint">
-      <div className="flex items-center justify-between gap-2">
-        <a
-          href="https://infrawrench.com"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1.5 hover:text-on-surface-muted"
-        >
-          <InfrawrenchMark size={12} />
-          <span>Ombud by Infrawrench</span>
-        </a>
-        <a
-          href="https://docs.ombud.io"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="hover:text-on-surface-muted"
-        >
-          Docs
-        </a>
-      </div>
-      <div className="flex items-center justify-between gap-2">
-        <a
-          href="https://infrawrench.com/privacy"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="hover:text-on-surface-muted"
-        >
-          Privacy
-        </a>
-        {analyticsEnabled() ? (
+    <div className="mt-2 flex items-center gap-1 px-1.5 text-[10px] leading-none text-on-surface-faint">
+      <a
+        href="https://infrawrench.com"
+        target="_blank"
+        rel="noopener noreferrer"
+        title="Ombud by Infrawrench"
+        className="inline-flex shrink-0 items-center gap-1 hover:text-on-surface-muted"
+      >
+        <InfrawrenchMark size={10} />
+        <span>Infrawrench</span>
+      </a>
+      <span aria-hidden="true">·</span>
+      <a
+        href="https://docs.ombud.io"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="shrink-0 hover:text-on-surface-muted"
+      >
+        Docs
+      </a>
+      <span aria-hidden="true">·</span>
+      <a
+        href="https://infrawrench.com/privacy"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="shrink-0 hover:text-on-surface-muted"
+      >
+        Privacy
+      </a>
+      {analyticsEnabled() ? (
+        <>
+          <span aria-hidden="true">·</span>
           <button
             type="button"
             onClick={openConsentPrompt}
-            className="cursor-pointer hover:text-on-surface-muted"
+            aria-label="Cookie preferences"
+            title="Cookie preferences"
+            className="shrink-0 cursor-pointer hover:text-on-surface-muted"
           >
-            Cookie preferences
+            Cookies
           </button>
-        ) : null}
-      </div>
+        </>
+      ) : null}
     </div>
   );
 }
