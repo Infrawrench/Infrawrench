@@ -534,7 +534,7 @@ export interface components {
             backupTime?: string;
             /**
              * Format: int32
-             * @default 2
+             * @default 7
              */
             retentionPeriod?: number;
         };
