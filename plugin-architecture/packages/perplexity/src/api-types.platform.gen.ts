@@ -112,6 +112,14 @@ export interface components {
             always?: components["schemas"]["ApprovalFilter"] | null;
             never?: components["schemas"]["ApprovalFilter"] | null;
         };
+        BrowserTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "browser";
+        };
         BuiltinSkill: {
             /** @enum {string} */
             name: "office" | "office/docx" | "office/pdf" | "office/pptx" | "office/xlsx";
@@ -903,7 +911,7 @@ export interface components {
              */
             type: "response.output_text.done";
         };
-        Tool: components["schemas"]["WebSearchTool"] | components["schemas"]["ImageSearchTool"] | components["schemas"]["FinanceSearchTool"] | components["schemas"]["PeopleSearchTool"] | components["schemas"]["FetchUrlTool"] | components["schemas"]["FunctionTool"] | components["schemas"]["SandboxTool"] | components["schemas"]["McpTool"] | components["schemas"]["ConnectorTool"] | components["schemas"]["ProgrammaticToolCallingTool"];
+        Tool: components["schemas"]["WebSearchTool"] | components["schemas"]["ImageSearchTool"] | components["schemas"]["FinanceSearchTool"] | components["schemas"]["PeopleSearchTool"] | components["schemas"]["FetchUrlTool"] | components["schemas"]["FunctionTool"] | components["schemas"]["SandboxTool"] | components["schemas"]["McpTool"] | components["schemas"]["ConnectorTool"] | components["schemas"]["ProgrammaticToolCallingTool"] | components["schemas"]["BrowserTool"];
         ToolCallDetails: {
             /** Format: double */
             cost_usd?: number;
