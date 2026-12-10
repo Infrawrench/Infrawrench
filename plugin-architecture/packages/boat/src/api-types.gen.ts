@@ -526,6 +526,8 @@ export interface components {
             safeForThirdParties?: boolean;
         };
         CreateSandboxRequest: {
+            /** @default false */
+            ci?: boolean;
             /** @default 1 */
             count?: number;
             env?: {
@@ -713,6 +715,14 @@ export interface components {
             } & {
                 [key: string]: unknown;
             };
+            features?: {
+                available: boolean;
+                kept: boolean;
+                key: string;
+                label: string;
+                minPlanDollars: number;
+                newAccountMinPlanDollars: number;
+            }[];
             giftLimit?: {
                 line?: string | null;
                 maxActiveSandboxes?: number | null;
@@ -1018,6 +1028,7 @@ export interface components {
             };
             id: string;
             ip?: string | null;
+            keyLocked?: boolean;
             labels?: {
                 [key: string]: string;
             };
@@ -1161,7 +1172,16 @@ export interface components {
         };
         SandboxUsageResponse: components["schemas"]["SuccessBase"] & {
             billingMultiplier: number;
+            /** Format: date-time */
+            deletedAt?: string | null;
             dollars: number;
+            labels?: {
+                [key: string]: string;
+            };
+            oomKills?: number;
+            peakCpu?: number | null;
+            /** Format: int64 */
+            peakMemoryBytes?: number | null;
             running: boolean;
             sandboxId: string;
             /** @enum {string} */
@@ -1218,6 +1238,8 @@ export interface components {
             type?: "snapshot.saved.list";
         };
         SavedSnapshotSaveRequest: {
+            /** @default false */
+            exact?: boolean;
             name: string;
             sandboxId: string;
         };
@@ -1268,9 +1290,11 @@ export interface components {
             /** Format: date-time */
             requestedAt: string | null;
             /** @enum {string} */
-            status: "pending" | "failing" | "completed" | "superseded";
+            status: "pending" | "failing" | "completed" | "superseded" | "failed";
         };
         StopRequest: {
+            /** @default false */
+            exact?: boolean;
             /** @default false */
             force?: boolean;
         };
@@ -1456,6 +1480,7 @@ export interface components {
         Cursor: string | null;
         IdempotencyKey: string;
         IncludeCaller: "caller"[];
+        IncludeFeatures: "features"[];
         IncludeInboundAllow: "inboundAllow"[];
         Limit: number;
         OrgHeader: string;
@@ -1695,6 +1720,7 @@ export interface operations {
     limits: {
         parameters: {
             query?: {
+                include?: components["parameters"]["IncludeFeatures"];
                 org?: components["parameters"]["OrgId"];
                 teamId?: string;
             };
@@ -1819,7 +1845,9 @@ export interface operations {
     };
     get: {
         parameters: {
-            query?: never;
+            query?: {
+                include?: string;
+            };
             header?: never;
             path: {
                 sandboxId: components["parameters"]["SandboxId"];
@@ -2174,6 +2202,7 @@ export interface operations {
     usage: {
         parameters: {
             query?: {
+                include?: string;
                 since?: string;
                 until?: string;
             };
