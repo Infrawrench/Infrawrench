@@ -59,6 +59,7 @@ export const CHAT_EVENT_KINDS = [
   "version_pushed",
   "checks_finished",
   "review_done",
+  "deploy_steps_added",
   "ready_for_review",
   "merged",
   "closed",
@@ -101,6 +102,16 @@ export const ChatEvent = Schema.Struct({
   ),
   shouldFix: Schema.optionalKey(Schema.Int),
   notes: Schema.optionalKey(Schema.Int),
+  deployStepsTotal: Schema.optionalKey(
+    Schema.Int.annotate({
+      description: "`deploy_steps_added`: total before-merging steps on the page.",
+    }),
+  ),
+  deployStepsDone: Schema.optionalKey(
+    Schema.Int.annotate({
+      description: "`deploy_steps_added`: before-merging steps already ticked off.",
+    }),
+  ),
 }).annotate({ identifier: "ChatEvent" });
 export type ChatEvent = typeof ChatEvent.Type;
 
@@ -132,6 +143,14 @@ export const chatEventSummary = (event: ChatEvent): string => {
         `${event.shouldFix ?? 0} should-fix`,
         counted(event.notes ?? 0, "note"),
       ].join(", ")} open`;
+    case "deploy_steps_added": {
+      const total = event.deployStepsTotal ?? 0;
+      const done = event.deployStepsDone ?? 0;
+      const remaining = Math.max(0, total - done);
+      return remaining > 0
+        ? `${counted(remaining, "before-merging step")} remaining (${done} of ${total} done)`
+        : "its before-merging steps were updated";
+    }
     case "ready_for_review":
       return "it was marked ready for review";
     case "merged":

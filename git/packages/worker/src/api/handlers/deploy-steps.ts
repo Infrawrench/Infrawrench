@@ -41,6 +41,7 @@ import { maskValues, valuesToMaskWith } from "../../review/secret-values";
 import { prepareAgent } from "../../review/trace";
 import { agentRefOf } from "../agent-token";
 import { pageOr404 } from "../branch-page";
+import { tellChats } from "../../chat/events";
 import { type RepoCx, repoOp } from "../context";
 import { iso, isoOrNull, peopleById } from "../views/repositories";
 
@@ -137,7 +138,15 @@ export const DeployStepsHandlers = HttpApiBuilder.group(GitApi, "deploySteps", (
           agent: agent ?? null,
           bodies,
         });
-        return { steps: await deployStepViews(await listDeploySteps(found.pull.issueId)) };
+        const steps = await listDeploySteps(found.pull.issueId);
+        const done = steps.filter((step) => step.doneAt !== null).length;
+        await tellChats(cx.env, {
+          pullRequestId: found.pull.issueId,
+          kind: "deploy_steps_added",
+          detail: { deployStepsTotal: steps.length, deployStepsDone: done },
+          ...(writer.agent ? {} : { byUserId: writer.userId }),
+        });
+        return { steps: await deployStepViews(steps) };
       }),
     )
     .handle(

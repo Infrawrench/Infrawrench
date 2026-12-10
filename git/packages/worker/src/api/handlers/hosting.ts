@@ -991,12 +991,29 @@ export const HostingHandlers = HttpApiBuilder.group(GitApi, "hosting", (handlers
             "Environment variable key must contain letters, digits, or underscores",
           );
         }
+        let value: string;
+        if (payload.generate) {
+          const byteCount = payload.generate === "hex_64" ? 64 : 32;
+          const bytes = new Uint8Array(byteCount);
+          crypto.getRandomValues(bytes);
+          if (payload.generate === "base64_32") {
+            let binary = "";
+            for (const b of bytes) binary += String.fromCharCode(b);
+            value = btoa(binary);
+          } else {
+            value = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+          }
+        } else if (payload.value !== undefined) {
+          value = payload.value;
+        } else {
+          throw unprocessable("Provide either a value or a secret generator format");
+        }
         const row = await upsertEnvVar({
           projectId: project.id,
           environment: payload.environment ?? "all",
           key,
-          value: payload.value,
-          isSecret: payload.isSecret ?? true,
+          value,
+          isSecret: payload.generate ? true : (payload.isSecret ?? true),
         });
         return {
           id: row.id,

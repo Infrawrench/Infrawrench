@@ -3327,6 +3327,135 @@ const removeBlocker: ToolDefinition = {
   },
 };
 
+const getHosting: ToolDefinition = {
+  name: "get_hosting",
+  title: "Read Ombud Hosting status",
+  description:
+    "Reads a repository's Ombud Hosting configuration: whether hosting is enabled, its production URL, branch previews, recent deployments, databases, custom domains, and configured environment variable keys (secret values are never returned). Call it before setting hosting secrets or triggering a deploy.",
+  inputSchema: object({ repository: REPOSITORY }, ["repository"]),
+  outputSchema: output({ hosting: ANY_OBJECT }, ["hosting"]),
+  readOnly: true,
+  idempotent: true,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    return {
+      hosting: record(
+        expectOk(await cx.api("GET", `${repo}/hosting`), "Reading Ombud Hosting status"),
+      ),
+    };
+  },
+};
+
+const setHostingEnvVar: ToolDefinition = {
+  name: "set_hosting_env_var",
+  title: "Set an Ombud Hosting environment variable or secret",
+  description:
+    "Creates or updates an encrypted environment variable or secret on Ombud Hosting for a repository (`all`, `production`, or `preview`). For random secrets (such as `BETTER_AUTH_SECRET`, session keys, or signing keys), pass `generate` (`base64_32`, `hex_32`, or `hex_64`) instead of `value` so the forge generates and encrypts the secret server-side without it ever entering chat text. Needs admin access to the repository.",
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      key: {
+        type: "string",
+        minLength: 1,
+        maxLength: 128,
+        description:
+          "Environment variable name (letters, digits, underscores), e.g. `BETTER_AUTH_SECRET`.",
+      },
+      environment: {
+        type: "string",
+        enum: ["all", "production", "preview"],
+        description:
+          "Which hosting environments receive this variable. Defaults to `all` (production and branch previews).",
+      },
+      value: {
+        type: "string",
+        maxLength: 32_000,
+        description:
+          "Plain value for non-secret config or computed values. Omit when using `generate`.",
+      },
+      generate: {
+        type: "string",
+        enum: ["base64_32", "hex_32", "hex_64"],
+        description:
+          "Generate a cryptographically random secret on the server (`base64_32` = `openssl rand -base64 32`, `hex_32` = 32 random bytes as hex, `hex_64` = 64 random bytes as hex). Preferred for random secrets so no value enters chat history.",
+      },
+      is_secret: {
+        type: "boolean",
+        description: "Mark as secret (default true; always true when `generate` is set).",
+      },
+    },
+    ["repository", "key"],
+  ),
+  outputSchema: output({ envVar: ANY_OBJECT }, ["envVar"]),
+  readOnly: false,
+  idempotent: true,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const key = string(input["key"]);
+    if (!key) throw new ToolFailure("Give `key`.");
+    const generate = string(input["generate"]);
+    const value = typeof input["value"] === "string" ? input["value"] : undefined;
+    if (!generate && value === undefined) {
+      throw new ToolFailure("Give either `generate` (for a random secret) or `value`.");
+    }
+    const environment = string(input["environment"]) ?? "all";
+    const isSecret = typeof input["is_secret"] === "boolean" ? input["is_secret"] : true;
+    return {
+      envVar: record(
+        expectOk(
+          await cx.api("POST", `${repo}/hosting/env`, {
+            body: {
+              key,
+              environment,
+              isSecret: generate ? true : isSecret,
+              ...(generate ? { generate } : { value }),
+            },
+          }),
+          "Setting Ombud Hosting environment variable",
+        ),
+      ),
+    };
+  },
+};
+
+const triggerHostingDeploy: ToolDefinition = {
+  name: "trigger_hosting_deploy",
+  title: "Trigger an Ombud Hosting deployment",
+  description:
+    "Queues a fresh Ombud Hosting deployment for a branch (or the repository's default branch when omitted), for example after setting new hosting secrets or environment variables so the running preview or production worker picks them up. Needs write access to the repository.",
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      branch: {
+        type: "string",
+        minLength: 1,
+        maxLength: 255,
+        description: "Branch name to deploy. Uses the repository's default branch when omitted.",
+      },
+    },
+    ["repository"],
+  ),
+  outputSchema: output({ deployment: ANY_OBJECT }, ["deployment"]),
+  readOnly: false,
+  idempotent: false,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const branch = string(input["branch"]);
+    return {
+      deployment: record(
+        expectOk(
+          await cx.api("POST", `${repo}/hosting/deploy`, {
+            body: {
+              ...(branch === undefined ? {} : { branch: shortBranch(branch) }),
+            },
+          }),
+          "Triggering Ombud Hosting deployment",
+        ),
+      ),
+    };
+  },
+};
+
 /** Every tool, in the order `tools/list` gives them. */
 export const TOOLS: readonly ToolDefinition[] = [
   whoami,
@@ -3387,4 +3516,8 @@ export const TOOLS: readonly ToolDefinition[] = [
   disconnectBranchAgent,
   // What a repository uses, read off its default branch with no model.
   listCryptoAssets,
+  // Ombud Hosting: inspect status, set encrypted env vars/secrets, and redeploy.
+  getHosting,
+  setHostingEnvVar,
+  triggerHostingDeploy,
 ];

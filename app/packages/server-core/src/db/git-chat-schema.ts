@@ -177,7 +177,13 @@ export interface GitChatMessageEvents {
 
 /** What happened to a page. */
 export type GitChatEventKind =
-  "version_pushed" | "checks_finished" | "review_done" | "ready_for_review" | "merged" | "closed";
+  | "version_pushed"
+  | "checks_finished"
+  | "review_done"
+  | "deploy_steps_added"
+  | "ready_for_review"
+  | "merged"
+  | "closed";
 
 /** What an event says beyond its kind. Numbers and flags only: nothing a person wrote. */
 export interface GitChatEventDetail {
@@ -191,6 +197,9 @@ export interface GitChatEventDetail {
   readonly mustFix?: number;
   readonly shouldFix?: number;
   readonly notes?: number;
+  /** `deploy_steps_added`: total and completed before-merging steps on the page. */
+  readonly deployStepsTotal?: number;
+  readonly deployStepsDone?: number;
 }
 
 /** An event as a message keeps it: with the page as it was named when the chat was told. */

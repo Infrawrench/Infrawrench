@@ -458,6 +458,7 @@ const EVENT_ICON: Record<ChatEvent["kind"], IconName> = {
   version_pushed: "upload",
   checks_finished: "listChecks",
   review_done: "eye",
+  deploy_steps_added: "listChecks",
   ready_for_review: "circleDot",
   merged: "gitMerge",
   closed: "circleSlash",
@@ -468,6 +469,11 @@ const eventTone = (event: ChatEvent): string => {
   if (event.kind === "checks_finished")
     return event.passed === true ? "text-success" : "text-danger";
   if (event.kind === "review_done" && (event.mustFix ?? 0) > 0) return "text-danger";
+  if (
+    event.kind === "deploy_steps_added" &&
+    (event.deployStepsTotal ?? 0) > (event.deployStepsDone ?? 0)
+  )
+    return "text-warning";
   if (event.kind === "merged") return "text-success";
   return "text-on-surface-muted";
 };

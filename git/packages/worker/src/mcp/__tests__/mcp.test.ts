@@ -240,6 +240,9 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "set_branch_agent",
       "disconnect_branch_agent",
       "list_crypto_assets",
+      "get_hosting",
+      "set_hosting_env_var",
+      "trigger_hosting_deploy",
     ]);
     for (const tool of tools) {
       expect(tool.name).toMatch(/^[a-z][a-z0-9_]*$/);
@@ -269,6 +272,7 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "list_t3_models",
       "list_t3_threads",
       "list_crypto_assets",
+      "get_hosting",
     ]);
     // What cannot simply be put back says so, and nothing else does.
     const destructive = tools

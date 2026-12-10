@@ -1091,8 +1091,10 @@ describe("chatTools", () => {
       "send_instruction",
       "set_branch_agent",
       "set_draft",
+      "set_hosting_env_var",
       "start_work",
       "submit_review",
+      "trigger_hosting_deploy",
       "update_branch_from_base",
       "update_branch_page",
       "update_deploy_step",
@@ -1188,6 +1190,15 @@ describe("forgeEventsText", () => {
     expect(said({ kind: "review_done", at, page, mustFix: 1, shouldFix: 2, notes: 1 })).toBe(
       "a review of it finished: 1 must-fix, 2 should-fix, 1 note open",
     );
+    expect(
+      said({ kind: "deploy_steps_added", at, page, deployStepsTotal: 1, deployStepsDone: 0 }),
+    ).toBe("1 before-merging step remaining (0 of 1 done)");
+    expect(
+      said({ kind: "deploy_steps_added", at, page, deployStepsTotal: 3, deployStepsDone: 1 }),
+    ).toBe("2 before-merging steps remaining (1 of 3 done)");
+    expect(
+      said({ kind: "deploy_steps_added", at, page, deployStepsTotal: 1, deployStepsDone: 1 }),
+    ).toBe("its before-merging steps were updated");
     expect(said({ kind: "ready_for_review", at, page })).toBe("it was marked ready for review");
     expect(said({ kind: "merged", at, page })).toBe("it was merged");
     expect(said({ kind: "closed", at, page })).toBe("it was closed without merging");

@@ -238,5 +238,10 @@ describe("the project's system prompt", () => {
     expect(systemPrompt).toContain("`.infrawrench/deploy.yml`");
     expect(systemPrompt).not.toContain("CLOUDFLARE_API_TOKEN");
     expect(systemPrompt).not.toContain("NEON_API_KEY");
+    expect(systemPrompt).toContain("list_deploy_steps");
+    expect(systemPrompt).toContain("set_hosting_env_var");
+    expect(systemPrompt).toContain("trigger_hosting_deploy");
+    expect(systemPrompt).toContain("start_container");
+    expect(systemPrompt).toContain("update_deploy_step");
   });
 });

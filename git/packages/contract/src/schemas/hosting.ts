@@ -362,10 +362,14 @@ export const HostingDomainCreateInput = Schema.Struct({
   branchName: Schema.optionalKey(Schema.NullOr(Schema.String)),
 }).annotate({ identifier: "HostingDomainCreateInput" });
 
+export const HOSTING_SECRET_GENERATORS = ["base64_32", "hex_32", "hex_64"] as const;
+export type HostingSecretGenerator = (typeof HOSTING_SECRET_GENERATORS)[number];
+
 export const HostingEnvVarSetInput = Schema.Struct({
   environment: Schema.optionalKey(Schema.Literals(["all", "production", "preview"])),
   key: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
-  value: Schema.String.check(Schema.isMaxLength(32_000)),
+  value: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(32_000))),
+  generate: Schema.optionalKey(Schema.Literals(HOSTING_SECRET_GENERATORS)),
   isSecret: Schema.optionalKey(Schema.Boolean),
 }).annotate({ identifier: "HostingEnvVarSetInput" });
 
