@@ -760,7 +760,7 @@ export interface components {
         };
         AccessTokenRole: {
             /** @enum {string} */
-            defaultIdentifier: "member" | "admin" | "billing-manager" | "reader" | "builder" | "maintainer" | "stack-read" | "stack-write" | "stack-admin" | "environment-read" | "environment-write" | "environment-admin" | "environment-open" | "insights-account-read" | "insights-account-write" | "insights-account-admin";
+            defaultIdentifier: "member" | "admin" | "billing-manager" | "reader" | "builder" | "maintainer" | "stack-read" | "stack-write" | "stack-admin" | "environment-read" | "environment-write" | "environment-admin" | "environment-open" | "insights-account-read" | "insights-account-write" | "insights-account-admin" | "org-settings-billing" | "org-settings-standard" | "org-settings-read-only";
             id: string;
             name: string;
         };
@@ -1309,8 +1309,12 @@ export interface components {
             /** Format: int64 */
             replacement: number;
         };
+        EnvironmentSecretRotationSettings: {
+            servicePrincipal?: components["schemas"]["AssignmentPrincipal"];
+        };
         EnvironmentSettings: {
             deletionProtected: boolean;
+            secretRotation?: components["schemas"]["EnvironmentSecretRotationSettings"];
         };
         EnvironmentStackReferrer: {
             project: string;
