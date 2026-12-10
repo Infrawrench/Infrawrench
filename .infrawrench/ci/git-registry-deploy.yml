@@ -1,0 +1,66 @@
+# yaml-language-server: $schema=../../ci-runner/schema/ci.schema.json
+#
+# Automated build, test, and deployment of the Ombud Managed OCI Container
+# Registry (`git/packages/registry`, registry.ombud.io).
+name: Deploy Ombud container registry
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - git/packages/registry/**
+      - app/packages/server-core/src/db/git-hosting-schema.ts
+      - app/packages/client-core/src/hosting.ts
+      - pnpm-lock.yaml
+      - .infrawrench/ci/git-registry-deploy.yml
+  pull-request:
+    paths: *inputs
+
+concurrency:
+  group: git-registry-deploy-${{ commit.branch }}
+  cancel-in-progress: true
+
+workspace:
+  deps:
+    - pnpm:
+        only:
+          - "."
+          - git/packages/registry
+          - app/packages/client-core
+          - app/packages/server-core
+          - plugin-architecture/packages/plugin-base
+
+jobs:
+  test:
+    name: Test container registry
+    using: env:bash-node@24.0.18
+    cwd: /app/git/packages/registry
+    env:
+      NODE_OPTIONS: --require /app/.infrawrench/ci/node-preload.cjs
+    run: node node_modules/vitest/vitest.mjs run --maxWorkers=2
+    network: false
+    memory: 3GiB
+    timeout: 15m
+
+  dry-run:
+    name: Build registry Worker (dry run)
+    if: event == 'pull-request'
+    needs: [test]
+    using: env:bash-node@24.0.18
+    tools: [builtin:wrangler@4]
+    cwd: /app/git/packages/registry
+    run: wrangler deploy --dry-run
+    memory: 2GiB
+    timeout: 10m
+
+  deploy:
+    name: Deploy registry.ombud.io to Cloudflare
+    if: event == 'push'
+    needs: [test]
+    using: env:bash-node@24.0.18
+    tools: [builtin:wrangler@4]
+    connections: [Infrawrench CF]
+    cwd: /app/git/packages/registry
+    run: wrangler deploy
+    memory: 2GiB
+    timeout: 10m

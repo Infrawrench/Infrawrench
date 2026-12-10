@@ -19,6 +19,7 @@
     "@infrawrench/client-core": "workspace:*",
     "@infrawrench/git-contract": "workspace:*",
     "@infrawrench/git-core": "workspace:*",
+    "@infrawrench/git-hosting": "workspace:*",
     "@infrawrench/git-ops": "workspace:*",
     "@infrawrench/git-protocol": "workspace:*",
     "@infrawrench/git-ssh": "workspace:*",

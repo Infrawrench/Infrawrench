@@ -23,6 +23,7 @@
 import { runCiStatusPass, runCiUpkeepPass } from "@infrawrench/server-core/ci/pass";
 import { runCiCloudPass } from "@infrawrench/server-core/ci/cloud-jobs";
 import { runGitStoragePass } from "@infrawrench/server-core/git/billing";
+import { runHostingBillingPass } from "@infrawrench/server-core/hosting/billing";
 import { runGitCommitEmailPass } from "@infrawrench/server-core/git/commit-emails";
 import { runGitTerraformPass } from "@infrawrench/server-core/git-terraform/pass";
 import { runOpenSourcePass } from "@infrawrench/server-core/open-source/program";
@@ -1132,6 +1133,16 @@ export const PASSES: readonly Pass[] = [
     name: "fx-rate-feed",
     runtime: "edge",
     run: guarded("[fx-feed] feed tick failed:", () => runFxRateFeedPass()),
+  },
+
+  // Ombud managed hosting & container registry billing outbox: samples hourly
+  // managed registry storage and custom domains, settles Stripe Billing Meters,
+  // and prunes old samples. Edge-safe: touches only Postgres and Stripe HTTPS.
+  {
+    kind: "periodic",
+    name: "hosting-billing",
+    runtime: "edge",
+    run: guarded("[hosting-billing] tick failed:", () => runHostingBillingPass()),
   },
 ];
 

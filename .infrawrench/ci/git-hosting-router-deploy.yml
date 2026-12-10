@@ -1,0 +1,72 @@
+# yaml-language-server: $schema=../../ci-runner/schema/ci.schema.json
+#
+# Automated build, test, and deployment of the Ombud Hosting Edge Router
+# (`git/packages/hosting-router`, *.ombudpreviews.com + Cloudflare for SaaS
+# custom domains fallback origin).
+name: Deploy Ombud hosting router
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - git/packages/hosting/**
+      - git/packages/hosting-router/**
+      - app/packages/server-core/src/hosting/**
+      - app/packages/server-core/src/db/git-hosting-schema.ts
+      - app/packages/client-core/src/hosting.ts
+      - pnpm-lock.yaml
+      - .infrawrench/ci/git-hosting-router-deploy.yml
+  pull-request:
+    paths: *inputs
+
+concurrency:
+  group: git-hosting-router-deploy-${{ commit.branch }}
+  cancel-in-progress: true
+
+workspace:
+  deps:
+    - pnpm:
+        only:
+          - "."
+          - git/packages/hosting
+          - git/packages/hosting-router
+          - app/packages/client-core
+          - app/packages/server-core
+          - plugin-architecture/packages/plugin-base
+
+jobs:
+  test:
+    name: Test hosting core and edge router
+    using: env:bash-node@24.0.18
+    cwd: /app/git/packages/hosting-router
+    env:
+      NODE_OPTIONS: --require /app/.infrawrench/ci/node-preload.cjs
+    run: |
+      node ../hosting/node_modules/vitest/vitest.mjs run --root /app/git/packages/hosting --maxWorkers=2
+      node node_modules/vitest/vitest.mjs run --maxWorkers=2
+    network: false
+    memory: 3GiB
+    timeout: 15m
+
+  dry-run:
+    name: Build hosting router Worker (dry run)
+    if: event == 'pull-request'
+    needs: [test]
+    using: env:bash-node@24.0.18
+    tools: [builtin:wrangler@4]
+    cwd: /app/git/packages/hosting-router
+    run: wrangler deploy --dry-run
+    memory: 2GiB
+    timeout: 10m
+
+  deploy:
+    name: Deploy *.ombudpreviews.com router to Cloudflare
+    if: event == 'push'
+    needs: [test]
+    using: env:bash-node@24.0.18
+    tools: [builtin:wrangler@4]
+    connections: [Infrawrench CF]
+    cwd: /app/git/packages/hosting-router
+    run: wrangler deploy
+    memory: 2GiB
+    timeout: 10m

@@ -1,0 +1,19 @@
+// Ombud Managed OCI Container Registry (`registry.ombud.io`)
+// First-party Cloudflare Worker + R2 implementation of the OCI Distribution
+// Spec v1.1 (inspired by cloudflare/serverless-registry), integrated with
+// Ombud repository access control. Always managed by Ombud (never ejected).
+{
+  "name": "infrawrench-git-registry",
+  "main": "src/worker.ts",
+  "compatibility_date": "2025-02-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "routes": [{ "pattern": "registry.ombud.io", "custom_domain": true }],
+  "r2_buckets": [
+    { "binding": "REGISTRY", "bucket_name": "infrawrench-git-registry" }
+  ],
+  "vars": {
+    "REGISTRY_HOST": "registry.ombud.io",
+    "OMBUD_ORIGIN": "https://ombud.io"
+  }
+}
