@@ -75,6 +75,14 @@ export interface GitChatPendingAction extends GitChatToolCall {
  * every thread it starts is given. The worker's `chat/bootstrap.ts` checks
  * it on the way in; contract `ChatBootstrap` is its shape on the wire.
  */
+export interface GitChatBootstrapHosting {
+  readonly enabled: true;
+  readonly runtime: "auto" | "static" | "worker" | "hybrid";
+  readonly database: boolean;
+  readonly hyperdrive: boolean;
+  readonly previewProtection: "auto" | "public" | "repo_members" | "password";
+}
+
 export interface GitChatBootstrap {
   /** What to build, in the person's words. */
   readonly brief: string;
@@ -84,6 +92,8 @@ export interface GitChatBootstrap {
   readonly license: string | null;
   /** Deploy target ids (contract `DEPLOY_TARGETS`). */
   readonly targets: readonly string[];
+  /** Present when "Host on Ombud (one-click deploy & branch previews)" was enabled. */
+  readonly hosting?: GitChatBootstrapHosting;
   /** The T3 Code environment its threads run on. Null when none was chosen. */
   readonly t3EnvironmentId: string | null;
   /** The model its threads run, as `t3.listModels` names it. */

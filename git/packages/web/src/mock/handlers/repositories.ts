@@ -167,7 +167,7 @@ export default defineMockHandlers({
       });
       const targets = (payload.targets ?? []).flatMap((id) => deployTarget(id)?.name ?? []);
       const hostingLine = payload.hosting?.enabled
-        ? `Ombud Hosting: enabled (runtime=${payload.hosting.runtime ?? "auto"}, database=${payload.hosting.database === false ? "none" : "neon+hyperdrive"}, previews=${payload.hosting.previewProtection ?? "auto"})`
+        ? `Host on Ombud (one-click deploy & branch previews): enabled (runtime=${payload.hosting.runtime ?? "auto"}, database=${payload.hosting.database === false ? "none" : payload.hosting.hyperdrive === false ? "neon" : "neon+hyperdrive"}, previews=${payload.hosting.previewProtection ?? "auto"})`
         : null;
       return {
         repository: toRepository(record),

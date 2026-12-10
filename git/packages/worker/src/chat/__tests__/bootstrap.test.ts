@@ -199,4 +199,44 @@ describe("the project's system prompt", () => {
     expect(ask).toContain("The person asked to approve each action.");
     expect(ask).not.toContain("without asking them first");
   });
+
+  it("tells the AI when Host on Ombud (one-click deploy & branch previews) is enabled", () => {
+    const saved = bootstrapSettings({
+      owner: "acme",
+      name: "notes",
+      visibility: "private",
+      brief: "A notes app.",
+      targets: ["cloudflare", "neon"],
+      hosting: {
+        enabled: true,
+        runtime: "hybrid",
+        database: true,
+        hyperdrive: true,
+        previewProtection: "repo_members",
+      },
+    });
+    expect(saved.hosting).toEqual({
+      enabled: true,
+      runtime: "hybrid",
+      database: true,
+      hyperdrive: true,
+      previewProtection: "repo_members",
+    });
+
+    const firstMessage = bootstrapFirstMessage("acme/notes", saved);
+    expect(firstMessage).toContain(
+      "Host on Ombud (one-click deploy & branch previews): enabled (runtime=hybrid, database=neon+hyperdrive, previews=repo_members)",
+    );
+
+    const systemPrompt = bootstrapSystemPrompt(input, { bootstrap: saved, autonomy: "full" });
+    expect(systemPrompt).toContain(
+      'The person turned on "Host on Ombud (one-click deploy & branch previews)" for this repository.',
+    );
+    expect(systemPrompt).toContain("Runtime: `hybrid`");
+    expect(systemPrompt).toContain("Neon Postgres with Cloudflare Hyperdrive");
+    expect(systemPrompt).toContain("`*.ombudpreviews.com`");
+    expect(systemPrompt).toContain("`.infrawrench/deploy.yml`");
+    expect(systemPrompt).not.toContain("CLOUDFLARE_API_TOKEN");
+    expect(systemPrompt).not.toContain("NEON_API_KEY");
+  });
 });

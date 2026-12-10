@@ -23,12 +23,22 @@ import type { GitChatBootstrap } from "@infrawrench/server-core/db/schema";
 /** The request's fields as the chat keeps them. */
 export const bootstrapSettings = (payload: RepositoryBootstrap): GitChatBootstrap => {
   const stack = payload.stack?.trim() ?? "";
+  const hosting = payload.hosting?.enabled
+    ? {
+        enabled: true as const,
+        runtime: payload.hosting.runtime ?? ("auto" as const),
+        database: payload.hosting.database !== false,
+        hyperdrive: payload.hosting.hyperdrive ?? payload.hosting.database !== false,
+        previewProtection: payload.hosting.previewProtection ?? ("auto" as const),
+      }
+    : undefined;
   return {
     brief: payload.brief.trim(),
     stack: stack === "" ? null : stack,
     license: payload.license ?? null,
     // Each once, in the order the list has them.
     targets: [...new Set(payload.targets ?? [])],
+    ...(hosting !== undefined ? { hosting } : {}),
     t3EnvironmentId: payload.t3EnvironmentId ?? null,
     t3Model: payload.t3EnvironmentId === undefined ? null : (payload.t3Model ?? null),
   };
@@ -59,6 +69,10 @@ export const descriptionFromBrief = (brief: string): string => {
  */
 export const bootstrapFirstMessage = (repository: string, bootstrap: GitChatBootstrap): string => {
   const targets = targetsOf(bootstrap);
+  const hosting = bootstrap.hosting;
+  const hostingLine = hosting?.enabled
+    ? `Host on Ombud (one-click deploy & branch previews): enabled (runtime=${hosting.runtime}, database=${hosting.database ? (hosting.hyperdrive ? "neon+hyperdrive" : "neon") : "none"}, previews=${hosting.previewProtection})`
+    : null;
   return [
     `Build this project in ${repository}.`,
     "",
@@ -67,6 +81,7 @@ export const bootstrapFirstMessage = (repository: string, bootstrap: GitChatBoot
     `Stack: ${bootstrap.stack ?? "your choice"}`,
     `Licence: ${bootstrap.license ?? "none"}`,
     `Deploy targets: ${targets.length === 0 ? "none" : targets.map((target) => target.name).join(", ")}`,
+    ...(hostingLine !== null ? [hostingLine] : []),
     "",
     "Tell me the stack and the plan, then start on the scaffold.",
   ].join("\n");

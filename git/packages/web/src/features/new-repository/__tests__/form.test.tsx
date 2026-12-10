@@ -241,7 +241,9 @@ describe("the new-repository page", () => {
       const message = (turns[0] as { message: string }).message;
       expect(message).toContain("Build this project in mara/notes-app.");
       expect(message).toContain("\nDeploy targets: Cloudflare Workers and Pages, Neon\n");
-      expect(message).toContain("Ombud Hosting: enabled (runtime=hybrid");
+      expect(message).toContain(
+        "Host on Ombud (one-click deploy & branch previews): enabled (runtime=hybrid",
+      );
 
       const log = await screen.findByRole("log", { name: "Messages" }, wait);
       expect(within(log).getByText(/Build this project in mara\/notes-app\./)).toBeTruthy();

@@ -81,20 +81,54 @@ export const stackPrompt = (stack: string | null): string[] =>
         "Say which stack you picked and why in your first answer. If the person names a language or stack later, theirs wins.",
       ];
 
-const deployPrompt = (targets: ReadonlyArray<DeployTarget>): string[] =>
-  targets.length === 0
-    ? [
+const OMBUD_MANAGED_TARGET_IDS = new Set(["cloudflare", "neon"]);
+
+const deployPrompt = (
+  targets: ReadonlyArray<DeployTarget>,
+  hosting: GitChatBootstrap["hosting"],
+): string[] => {
+  const lines: string[] = [];
+  if (hosting?.enabled) {
+    const dbText = hosting.database
+      ? hosting.hyperdrive
+        ? "Neon Postgres with Cloudflare Hyperdrive edge pooling and per-branch preview databases"
+        : "Neon Postgres with per-branch preview databases"
+      : "none";
+    lines.push(
+      'The person turned on "Host on Ombud (one-click deploy & branch previews)" for this repository.',
+      `- Runtime: \`${hosting.runtime}\` (Cloudflare Workers by default, with automatic AWS Lambda SnapStart container fallback for native Node modules).`,
+      `- Database: ${dbText}.`,
+      `- Branch previews: automatic on \`*.ombudpreviews.com\` with access set to \`${hosting.previewProtection}\` (\`auto\` makes previews public for public repositories and private for private repositories).`,
+      "Include a `.infrawrench/deploy.yml` in the scaffold matching these settings (install/build/output, runtime, database/Hyperdrive binding and migration command when using a database, skew protection, and preview protection).",
+      "Ombud Hosting builds, runs migrations, manages skew protection, and deploys production and branch previews automatically on push; do not add manual Cloudflare/Neon deploy workflows or ask the person for Cloudflare or Neon API secrets unless they eject.",
+    );
+  }
+
+  const externalTargets = hosting?.enabled
+    ? targets.filter((target) => !OMBUD_MANAGED_TARGET_IDS.has(target.id))
+    : targets;
+
+  if (externalTargets.length === 0) {
+    if (!hosting?.enabled) {
+      lines.push(
         "The person chose no deploy target. Have the scaffold's CI build and test, with no deploy job, and ask before adding one.",
-      ]
-    : [
-        "The person chose where it is deployed. For each target, have its CI and deploy configuration written (a deploy job in `.infrawrench/ci/`, and the target's own files), and name the secrets it reads by key only:",
-        ...targets.map(
-          (target) => `- ${target.name}: ${target.secrets.map((name) => `\`${name}\``).join(", ")}`,
-        ),
-        "These are the names each target's own tools usually read; use what the configuration you have written actually needs.",
-        "For every secret the person must set, and every thing they must do by hand at a provider (create the project, connect a domain, turn a service on), add a deploy step to the page that needs it (add_deploy_steps), one step per action, in order. A secret's step names the key and where to set it (the repository's Settings > CI, Secrets and variables).",
-        "Never ask for a secret's value, and never accept, store or repeat one. If the person pastes one into this chat, tell them to set it as a CI secret and to rotate it, and do not use it.",
-      ];
+      );
+    }
+    return lines;
+  }
+
+  if (lines.length > 0) lines.push("");
+  lines.push(
+    "The person chose where it is deployed. For each target, have its CI and deploy configuration written (a deploy job in `.infrawrench/ci/`, and the target's own files), and name the secrets it reads by key only:",
+    ...externalTargets.map(
+      (target) => `- ${target.name}: ${target.secrets.map((name) => `\`${name}\``).join(", ")}`,
+    ),
+    "These are the names each target's own tools usually read; use what the configuration you have written actually needs.",
+    "For every secret the person must set, and every thing they must do by hand at a provider (create the project, connect a domain, turn a service on), add a deploy step to the page that needs it (add_deploy_steps), one step per action, in order. A secret's step names the key and where to set it (the repository's Settings > CI, Secrets and variables).",
+    "Never ask for a secret's value, and never accept, store or repeat one. If the person pastes one into this chat, tell them to set it as a CI secret and to rotate it, and do not use it.",
+  );
+  return lines;
+};
 
 const threadsPrompt = (bootstrap: GitChatBootstrap): string[] => {
   if (bootstrap.t3EnvironmentId === null) {
@@ -154,7 +188,7 @@ export const bootstrapSystemPrompt = (
     "4. Say the plan in your first answer, as a short list of the pages you intend, then open the scaffold page.",
     "",
     "### Deploying",
-    ...deployPrompt(targetsOf(bootstrap)),
+    ...deployPrompt(targetsOf(bootstrap), bootstrap.hosting),
     "",
     "### Threads",
     ...threadsPrompt(bootstrap),
