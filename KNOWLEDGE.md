@@ -7729,3 +7729,25 @@ The surfaces of quantum readiness outside the tab. Each reads the same inventory
 - An update sends `enabled` always and host, port and protocol **only when one changed**. Any of the three in the body is a retarget, which the route refuses for a discovered endpoint even with unchanged values, and a host without a port resets the port; so an imported discovered endpoint can still be turned off, and a retarget carries all three.
 - Destroying an imported discovered endpoint is the route's 409, shown as the server wrote it.
 - The six `Crypto*` schemas are in `schemasKnownAbsent` until `openapi.json` is regenerated; the comment there has the `specChecks` lines to move them to.
+
+## Ombud one-click hosting, branch previews & managed container registry
+
+Ombud repositories can be deployed in one click with automatic branch previews on `*.ombudpreviews.com`, Cloudflare Workers + Neon Postgres + Cloudflare Hyperdrive by default, automatic AWS Lambda SnapStart container fallback for native Node modules, skew protection across both Workers and Lambda, Cloudflare for SaaS custom domains, an in-settings SQL console (when the database is not ejected), and ejection to connected Infrawrench accounts.
+
+**Packages & boundaries:**
+
+- `app/packages/client-core/src/hosting.ts`: shared hosting types, `HOSTING_PRICING_LIST`, `DEFAULT_HOSTING_LIMITS`, `clampRepoLimitsToOrg`, and DNS hostname helpers (`*.ombudpreviews.com`, `d-<shortId>--<slug>`). Keeps `desktop` and `ui` completely decoupled from `git/*`.
+- `git/packages/hosting` (`@infrawrench/git-hosting`): pure hosting core (`.infrawrench/deploy.yml` YAML schema/parser, static + AI repository analyzer detecting native Node modules and ORM migrations, SnapStart Dockerfile + CI pipeline generator, Workers & Lambda skew protection resolver, preview host parser & WebCrypto HMAC/PBKDF2 protection, and ejection planner).
+- `git/packages/registry` (`@infrawrench/git-registry`): standalone Cloudflare Worker + R2 OCI Distribution v2 container registry (`registry.ombud.io/<owner>/<repo>/<image>`). Never ejected (`CONTAINER_REGISTRY_RETAINED_NOTE`): images stay on Ombud R2 with $0 egress even after compute and databases eject.
+- `git/packages/hosting-router` (`@infrawrench/git-hosting-router`): edge router Worker serving `*.ombudpreviews.com` and Cloudflare for SaaS custom hostnames with skew protection (`__ombud_dpl` cookie / `X-Ombud-Deployment-Id`), preview auth (`auto` = public for public repos, `repo_members` for private repos, plus explicit `public`/`repo_members`/`password`), and dynamic Cloudflare Worker -> AWS Lambda SnapStart fallback.
+- `app/packages/server-core/src/db/git-hosting-schema.ts` (migration `0235_git_hosting.sql`) & `src/hosting/{provider-clients,credentials,settings,usage-record,billing}.ts`: edge-pure `fetch` + WebCrypto SigV4 provider clients, managed-vs-ejected credential resolution decrypting `accounts` rows with `buildAad("account", id, "credentials")`, org limits CRUD, edge-safe usage recording (`usage-record.ts` kept separate from `billing.ts` so Workers never transitively pull `plugin-registry`), and Stripe Billing Meter outbox run in `poller/src/passes.ts` (`hosting-billing`).
+
+**External contributor opt-in & automated deployment:**
+
+- `git/packages/worker/src/events/consumer.ts` auto-deploys pushes to production and branch previews and tears down branch previews on branch delete.
+- When `externalPreviewsRequireApproval` is enabled, branches pushed by contributors outside the organization wait in `awaiting_approval` bound to their exact `commitSha` until a maintainer approves via `POST /api/repos/:owner/:repo/hosting/deployments/:deploymentId/approve`.
+- `.infrawrench/ci/git-registry-deploy.yml` and `.infrawrench/ci/git-hosting-router-deploy.yml` build shared deps (`plugin-base`, `client-core`), test, dry-run on PRs, and deploy on pushes to `main`. `infra/hosting/setup.mjs` handles one-time Cloudflare resource provisioning.
+
+**Org limits settings & web/desktop parity:**
+
+- `app/packages/api-contract/src/domains/hosting.ts` (`OrgHostingApi`, `/api/org/:orgId/hosting/*`, `git:read`/`git:admin`), `app/packages/web/src/http/domains/hosting/index.ts`, `app/packages/ui/src/settings/HostingSection.tsx`, `app/packages/web/src/routes/org.$orgId.settings.hosting.tsx`, and desktop `cloud-allowlist.ts` + `cloud-apis.ts` expose Neon & AWS compute ceilings, monthly spend caps, usage breakdown, and hosted projects identically on web and desktop.

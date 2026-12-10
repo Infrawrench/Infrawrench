@@ -479,6 +479,35 @@ app_env = {
   # function URL) are merged into the edge-env secret by terraform for the
   # edge Worker, and INFRAWRENCH_APP_ENV_SECRET_ARN is set on the functions
   # themselves.
+
+  # Ombud Hosting & Managed Container Registry (OPTIONAL). Forwarded into the
+  # forge Worker via edge-env (`.github/workflows/git-deploy.yml`) and read by
+  # the poller's `hosting-billing` pass. Run `node infra/hosting/setup.mjs`
+  # once to create the Cloudflare dispatch namespace and R2 registry bucket.
+  # HOSTING_PREVIEW_DOMAIN        = "ombudpreviews.com"
+  # HOSTING_REGISTRY_HOST         = "registry.ombud.io"
+  # HOSTING_PREVIEW_SIGNING_KEY   = "<openssl rand -base64 32>"
+  # HOSTING_CF_API_TOKEN          = "..."
+  # HOSTING_CF_ACCOUNT_ID         = "..."
+  # HOSTING_CF_SAAS_ZONE_ID       = "..."
+  # HOSTING_CF_DISPATCH_NAMESPACE = "ombud-hosting"
+  # HOSTING_NEON_API_KEY          = "..."
+  # HOSTING_AWS_ACCESS_KEY_ID     = "..."
+  # HOSTING_AWS_SECRET_ACCESS_KEY = "..."
+  # HOSTING_AWS_REGION            = "us-east-2"
+  # HOSTING_AWS_LAMBDA_ROLE_ARN   = "arn:aws:iam::...:role/ombud-hosting-lambda"
+  # HOSTING_AWS_ECR_REGISTRY      = "123456789012.dkr.ecr.us-east-2.amazonaws.com"
+  # Optional Stripe Billing Meter event names for managed hosting components:
+  # INFRAWRENCH_STRIPE_HOSTING_WORKERS_REQUESTS_METER        = "hosting_workers_requests"
+  # INFRAWRENCH_STRIPE_HOSTING_WORKERS_CPU_METER             = "hosting_workers_cpu_ms"
+  # INFRAWRENCH_STRIPE_HOSTING_LAMBDA_REQUESTS_METER         = "hosting_lambda_requests"
+  # INFRAWRENCH_STRIPE_HOSTING_LAMBDA_GB_SECONDS_METER       = "hosting_lambda_gb_seconds"
+  # INFRAWRENCH_STRIPE_HOSTING_LAMBDA_SNAPSTART_CACHE_METER  = "hosting_lambda_snapstart_cache"
+  # INFRAWRENCH_STRIPE_HOSTING_LAMBDA_SNAPSTART_RESTORE_METER = "hosting_lambda_snapstart_restore"
+  # INFRAWRENCH_STRIPE_HOSTING_NEON_CU_METER                 = "hosting_neon_cu_hours"
+  # INFRAWRENCH_STRIPE_HOSTING_NEON_STORAGE_METER            = "hosting_neon_storage_gib_hours"
+  # INFRAWRENCH_STRIPE_HOSTING_REGISTRY_STORAGE_METER        = "hosting_registry_storage_gib_hours"
+  # INFRAWRENCH_STRIPE_HOSTING_CUSTOM_DOMAINS_METER          = "hosting_custom_domains"
 }
 
 # AWS Lambda gateway (lambda.tf). OPTIONAL: false creates nothing in AWS and

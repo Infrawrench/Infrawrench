@@ -170,6 +170,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
   // new repository starts as, usage against the plan). Beside Billing, which
   // its usage card links to. Claiming and renaming need `git:admin`.
   { key: "git", group: "org", label: msg("Git"), requiresPermission: "git:read" },
+  { key: "hosting", group: "org", label: msg("Hosting"), requiresPermission: "git:read" },
   { key: "billing", group: "org", label: msg("Billing") },
   { key: "audit-log", group: "org", label: msg("Audit Log") },
 ];

@@ -103,6 +103,7 @@ import { Route as OrgOrgIdSettingsCustomCostSourcesRouteImport } from './routes/
 import { Route as OrgOrgIdSettingsFreezesRouteImport } from './routes/org.$orgId.settings.freezes'
 import { Route as OrgOrgIdSettingsGitRouteImport } from './routes/org.$orgId.settings.git'
 import { Route as OrgOrgIdSettingsGithubIssuesRouteImport } from './routes/org.$orgId.settings.github-issues'
+import { Route as OrgOrgIdSettingsHostingRouteImport } from './routes/org.$orgId.settings.hosting'
 import { Route as OrgOrgIdSettingsJiraRouteImport } from './routes/org.$orgId.settings.jira'
 import { Route as OrgOrgIdSettingsJitAccessRouteImport } from './routes/org.$orgId.settings.jit-access'
 import { Route as OrgOrgIdSettingsLinearRouteImport } from './routes/org.$orgId.settings.linear'
@@ -619,6 +620,11 @@ const OrgOrgIdSettingsGithubIssuesRoute =
     path: '/github-issues',
     getParentRoute: () => OrgOrgIdSettingsRoute,
   } as any)
+const OrgOrgIdSettingsHostingRoute = OrgOrgIdSettingsHostingRouteImport.update({
+  id: '/hosting',
+  path: '/hosting',
+  getParentRoute: () => OrgOrgIdSettingsRoute,
+} as any)
 const OrgOrgIdSettingsJiraRoute = OrgOrgIdSettingsJiraRouteImport.update({
   id: '/jira',
   path: '/jira',
@@ -806,6 +812,7 @@ export interface FileRoutesByFullPath {
   '/org/$orgId/settings/freezes': typeof OrgOrgIdSettingsFreezesRoute
   '/org/$orgId/settings/git': typeof OrgOrgIdSettingsGitRoute
   '/org/$orgId/settings/github-issues': typeof OrgOrgIdSettingsGithubIssuesRoute
+  '/org/$orgId/settings/hosting': typeof OrgOrgIdSettingsHostingRoute
   '/org/$orgId/settings/jira': typeof OrgOrgIdSettingsJiraRoute
   '/org/$orgId/settings/jit-access': typeof OrgOrgIdSettingsJitAccessRoute
   '/org/$orgId/settings/linear': typeof OrgOrgIdSettingsLinearRoute
@@ -916,6 +923,7 @@ export interface FileRoutesByTo {
   '/org/$orgId/settings/freezes': typeof OrgOrgIdSettingsFreezesRoute
   '/org/$orgId/settings/git': typeof OrgOrgIdSettingsGitRoute
   '/org/$orgId/settings/github-issues': typeof OrgOrgIdSettingsGithubIssuesRoute
+  '/org/$orgId/settings/hosting': typeof OrgOrgIdSettingsHostingRoute
   '/org/$orgId/settings/jira': typeof OrgOrgIdSettingsJiraRoute
   '/org/$orgId/settings/jit-access': typeof OrgOrgIdSettingsJitAccessRoute
   '/org/$orgId/settings/linear': typeof OrgOrgIdSettingsLinearRoute
@@ -1030,6 +1038,7 @@ export interface FileRoutesById {
   '/org/$orgId/settings/freezes': typeof OrgOrgIdSettingsFreezesRoute
   '/org/$orgId/settings/git': typeof OrgOrgIdSettingsGitRoute
   '/org/$orgId/settings/github-issues': typeof OrgOrgIdSettingsGithubIssuesRoute
+  '/org/$orgId/settings/hosting': typeof OrgOrgIdSettingsHostingRoute
   '/org/$orgId/settings/jira': typeof OrgOrgIdSettingsJiraRoute
   '/org/$orgId/settings/jit-access': typeof OrgOrgIdSettingsJitAccessRoute
   '/org/$orgId/settings/linear': typeof OrgOrgIdSettingsLinearRoute
@@ -1145,6 +1154,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/settings/freezes'
     | '/org/$orgId/settings/git'
     | '/org/$orgId/settings/github-issues'
+    | '/org/$orgId/settings/hosting'
     | '/org/$orgId/settings/jira'
     | '/org/$orgId/settings/jit-access'
     | '/org/$orgId/settings/linear'
@@ -1255,6 +1265,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/settings/freezes'
     | '/org/$orgId/settings/git'
     | '/org/$orgId/settings/github-issues'
+    | '/org/$orgId/settings/hosting'
     | '/org/$orgId/settings/jira'
     | '/org/$orgId/settings/jit-access'
     | '/org/$orgId/settings/linear'
@@ -1368,6 +1379,7 @@ export interface FileRouteTypes {
     | '/org/$orgId/settings/freezes'
     | '/org/$orgId/settings/git'
     | '/org/$orgId/settings/github-issues'
+    | '/org/$orgId/settings/hosting'
     | '/org/$orgId/settings/jira'
     | '/org/$orgId/settings/jit-access'
     | '/org/$orgId/settings/linear'
@@ -2060,6 +2072,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OrgOrgIdSettingsGithubIssuesRouteImport
       parentRoute: typeof OrgOrgIdSettingsRoute
     }
+    '/org/$orgId/settings/hosting': {
+      id: '/org/$orgId/settings/hosting'
+      path: '/hosting'
+      fullPath: '/org/$orgId/settings/hosting'
+      preLoaderRoute: typeof OrgOrgIdSettingsHostingRouteImport
+      parentRoute: typeof OrgOrgIdSettingsRoute
+    }
     '/org/$orgId/settings/jira': {
       id: '/org/$orgId/settings/jira'
       path: '/jira'
@@ -2362,6 +2381,7 @@ interface OrgOrgIdSettingsRouteChildren {
   OrgOrgIdSettingsFreezesRoute: typeof OrgOrgIdSettingsFreezesRoute
   OrgOrgIdSettingsGitRoute: typeof OrgOrgIdSettingsGitRoute
   OrgOrgIdSettingsGithubIssuesRoute: typeof OrgOrgIdSettingsGithubIssuesRoute
+  OrgOrgIdSettingsHostingRoute: typeof OrgOrgIdSettingsHostingRoute
   OrgOrgIdSettingsJiraRoute: typeof OrgOrgIdSettingsJiraRoute
   OrgOrgIdSettingsJitAccessRoute: typeof OrgOrgIdSettingsJitAccessRoute
   OrgOrgIdSettingsLinearRoute: typeof OrgOrgIdSettingsLinearRoute
@@ -2402,6 +2422,7 @@ const OrgOrgIdSettingsRouteChildren: OrgOrgIdSettingsRouteChildren = {
   OrgOrgIdSettingsFreezesRoute: OrgOrgIdSettingsFreezesRoute,
   OrgOrgIdSettingsGitRoute: OrgOrgIdSettingsGitRoute,
   OrgOrgIdSettingsGithubIssuesRoute: OrgOrgIdSettingsGithubIssuesRoute,
+  OrgOrgIdSettingsHostingRoute: OrgOrgIdSettingsHostingRoute,
   OrgOrgIdSettingsJiraRoute: OrgOrgIdSettingsJiraRoute,
   OrgOrgIdSettingsJitAccessRoute: OrgOrgIdSettingsJitAccessRoute,
   OrgOrgIdSettingsLinearRoute: OrgOrgIdSettingsLinearRoute,

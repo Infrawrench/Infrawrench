@@ -665,4 +665,9 @@
 // (`RevokeApiKeyByPossessionRequest` -> `RevokeApiKeyByPossessionResult`)
 // takes no credentials: the `iwk_` key in the body is the authorization, and
 // the key is revoked whichever organization owns it. Additive.
-export const API_VERSION = "1.139.0";
+// 1.140.0: Ombud Hosting organization settings and usage. The `hosting` domain
+// under `/org/{orgId}/hosting`: `GET` and `PUT /settings` (Neon Postgres and
+// AWS Lambda SnapStart limits, skew protection defaults, monthly budgets, and
+// price catalog), `GET /usage` (monthly managed usage summary), and
+// `GET /projects` (hosted repositories). Additive.
+export const API_VERSION = "1.140.0";

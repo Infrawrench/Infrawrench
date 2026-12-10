@@ -77,6 +77,7 @@ import { jiraDomain } from "./domains/jira/index";
 import { linearDomain } from "./domains/linear/index";
 import { githubIssuesDomain } from "./domains/github-issues/index";
 import { gitDomain } from "./domains/git/index";
+import { hostingDomain } from "./domains/hosting/index";
 import { workflowsDomain } from "./domains/workflows/index";
 import { workflowApprovalsDomain } from "./domains/workflow-approvals/index";
 import { workflowSecretsDomain } from "./domains/workflow-secrets/index";
@@ -255,6 +256,7 @@ export const DOMAINS: readonly Domain[] = [
   linearDomain,
   githubIssuesDomain,
   gitDomain,
+  hostingDomain,
   workflowsDomain,
   workflowApprovalsDomain,
   workflowSecretsDomain,

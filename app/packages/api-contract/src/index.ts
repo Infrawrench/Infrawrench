@@ -118,6 +118,7 @@ export * from "./domains/git-username-checkout";
 export * from "./domains/git-workspace-checkout";
 export * from "./domains/github";
 export * from "./domains/git";
+export * from "./domains/hosting";
 export * from "./domains/github-issues";
 export * from "./domains/iac";
 export * from "./domains/idle-findings";
@@ -286,6 +287,7 @@ import { GitUsernameCheckoutApi } from "./domains/git-username-checkout";
 import { GitWorkspaceCheckoutApi } from "./domains/git-workspace-checkout";
 import { GithubApi } from "./domains/github";
 import { GitForgeApi } from "./domains/git";
+import { OrgHostingApi } from "./domains/hosting";
 import { GithubIssuesApi } from "./domains/github-issues";
 import { IacApi } from "./domains/iac";
 import { IdleFindingsApi } from "./domains/idle-findings";
@@ -460,6 +462,7 @@ export const API_DEFINITIONS = {
   "git-workspace-checkout": GitWorkspaceCheckoutApi,
   github: GithubApi,
   git: GitForgeApi,
+  hosting: OrgHostingApi,
   "github-issues": GithubIssuesApi,
   heartbeats: HeartbeatsApi,
   iac: IacApi,

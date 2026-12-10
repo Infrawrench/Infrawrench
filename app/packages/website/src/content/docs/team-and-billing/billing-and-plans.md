@@ -142,3 +142,23 @@ Someone who signs up on ombud.io without belonging to an organization can [set u
 A personal [username](https://docs.ombud.io/getting-started/get-started#sign-in-and-choose-a-username) of 6 characters or fewer costs $50, paid once by card by the person who claims it. It is not part of any organization's plan and appears on no organization's invoice. Longer usernames are free, and so is every organization's name. If the name is taken before the payment goes through, the payment is refunded automatically.
 
 **Self-hosting:** storage is only billed when `INFRAWRENCH_STRIPE_GIT_STORAGE_METER_EVENT` and `STRIPE_GIT_STORAGE_PRICE_ID` are set. The limits apply either way. Short usernames are charged at the one-time Stripe price whose lookup key is `git_short_username` (or the one `STRIPE_GIT_SHORT_USERNAME_PRICE_ID` names); without such a price, or without the forge and the app sharing `GIT_JOB_TOKEN_KEY`, short usernames cannot be claimed. A platform admin can still [give someone a short username at no charge](https://docs.ombud.io/getting-started/get-started#usernames-given-by-an-operator).
+
+## Hosting
+
+[Ombud Hosting](../features/hosting.md) charges transparent, per-component usage rates for managed resources. Ejected providers (Cloudflare, Neon, or AWS connected to your own Infrawrench accounts) carry **$0 Infrawrench markup**.
+
+| Component                            | Included monthly   | Price above included            | Ejectable     |
+| ------------------------------------ | ------------------ | ------------------------------- | ------------- |
+| Cloudflare Workers requests          | 1,000,000 requests | $0.35 per 1M requests           | Yes           |
+| Cloudflare Workers CPU time          | 1,000,000 CPU-ms   | $0.025 per 1M CPU-ms            | Yes           |
+| AWS Lambda SnapStart invocations     | 100,000 requests   | $0.25 per 1M requests           | Yes           |
+| AWS Lambda SnapStart compute         | 50,000 GB-s        | $0.000020 per GB-s              | Yes           |
+| AWS Lambda SnapStart cache           | 100,000 GB-s       | $0.0000020 per GB-s             | Yes           |
+| AWS Lambda SnapStart restore         | 50 GB              | $0.00018 per GB                 | Yes           |
+| Neon Postgres compute                | 25 CU-hours        | $0.19 per CU-hour               | Yes           |
+| Neon Postgres storage                | 1 GiB-month        | $0.40 per GiB-month             | Yes           |
+| Cloudflare Hyperdrive                | Included           | $0 (included with hosting)      | Yes           |
+| Managed Container Registry (R2)      | 5 GiB-month        | $0.05 per GiB-month ($0 egress) | Stays managed |
+| Custom domains (Cloudflare for SaaS) | 5 domains          | $0.15 per domain / month        | Yes           |
+
+Configure organization-wide Neon compute/storage limits, AWS Lambda memory/concurrency ceilings, and optional monthly spend caps in **Settings > Hosting**. Complimentary organizations are never billed for managed hosting.

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Infrawrench API",
-    "version": "1.139.0",
+    "version": "1.140.0",
     "description": "REST API for the Infrawrench cloud SaaS. Plugin and resource type IDs are enumerated from the live plugin registry at spec-build time, so this document always matches what the running server actually accepts.",
     "license": {
       "name": "BUSL-1.1",
@@ -444,6 +444,9 @@
     },
     {
       "name": "Git"
+    },
+    {
+      "name": "Hosting"
     },
     {
       "name": "IaC"
@@ -46372,6 +46375,610 @@
           "privateStorageBytes",
           "includedStorageBytes"
         ],
+        "additionalProperties": false
+      },
+      "OrgHostingProjectList": {
+        "type": "object",
+        "properties": {
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrgHostingProjectSummary"
+            }
+          }
+        },
+        "required": [
+          "projects"
+        ],
+        "additionalProperties": false
+      },
+      "OrgHostingProjectSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "repositoryId": {
+            "type": "string"
+          },
+          "repositoryFullName": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "static",
+              "worker",
+              "hybrid"
+            ]
+          },
+          "productionUrl": {
+            "type": "string"
+          },
+          "ejectStatus": {
+            "type": "string",
+            "enum": [
+              "managed",
+              "ejecting",
+              "partial",
+              "ejected"
+            ]
+          },
+          "cloudflareEjected": {
+            "type": "boolean"
+          },
+          "neonEjected": {
+            "type": "boolean"
+          },
+          "awsEjected": {
+            "type": "boolean"
+          },
+          "previewProtection": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "public",
+              "repo_members",
+              "password"
+            ]
+          },
+          "activePreviewBranches": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "customDomainCount": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "lastDeployedAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "repositoryId",
+          "repositoryFullName",
+          "slug",
+          "runtime",
+          "productionUrl",
+          "ejectStatus",
+          "cloudflareEjected",
+          "neonEjected",
+          "awsEjected",
+          "previewProtection",
+          "activePreviewBranches",
+          "customDomainCount",
+          "lastDeployedAt"
+        ],
+        "additionalProperties": false
+      },
+      "OrgHostingUsageSummary": {
+        "type": "object",
+        "properties": {
+          "month": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrgHostingUsageLine"
+            }
+          },
+          "totalEstimatedCostMicros": {
+            "type": "number"
+          },
+          "activeProjects": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "managedProjects": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "ejectedProjects": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "activePreviewBranches": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "customDomains": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "month",
+          "lines",
+          "totalEstimatedCostMicros",
+          "activeProjects",
+          "managedProjects",
+          "ejectedProjects",
+          "activePreviewBranches",
+          "customDomains"
+        ],
+        "additionalProperties": false
+      },
+      "OrgHostingUsageLine": {
+        "type": "object",
+        "properties": {
+          "component": {
+            "type": "string",
+            "enum": [
+              "workers_requests",
+              "workers_cpu_ms",
+              "lambda_requests",
+              "lambda_gb_seconds",
+              "lambda_snapstart_cache_gb_seconds",
+              "lambda_snapstart_restore_gb",
+              "neon_cu_hours",
+              "neon_storage_gib_hours",
+              "registry_storage_gib_hours",
+              "custom_domains"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "workers",
+              "lambda",
+              "neon",
+              "hyperdrive",
+              "registry",
+              "domains"
+            ]
+          },
+          "unitLabel": {
+            "type": "string"
+          },
+          "totalUnits": {
+            "type": "number"
+          },
+          "includedUnits": {
+            "type": "number"
+          },
+          "billableUnits": {
+            "type": "number"
+          },
+          "estimatedCostMicros": {
+            "type": "number"
+          },
+          "rateSummary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "component",
+          "label",
+          "category",
+          "unitLabel",
+          "totalUnits",
+          "includedUnits",
+          "billableUnits",
+          "estimatedCostMicros",
+          "rateSummary"
+        ],
+        "additionalProperties": false
+      },
+      "OrgHostingSettings": {
+        "type": "object",
+        "properties": {
+          "organizationId": {
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/OrgHostingLimits"
+          },
+          "previewDomain": {
+            "type": "string"
+          },
+          "registryHost": {
+            "type": "string"
+          },
+          "pricing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrgHostingComponentPrice"
+            }
+          },
+          "updatedAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "organizationId",
+          "limits",
+          "previewDomain",
+          "registryHost",
+          "pricing",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "OrgHostingComponentPrice": {
+        "type": "object",
+        "properties": {
+          "component": {
+            "type": "string",
+            "enum": [
+              "workers_requests",
+              "workers_cpu_ms",
+              "lambda_requests",
+              "lambda_gb_seconds",
+              "lambda_snapstart_cache_gb_seconds",
+              "lambda_snapstart_restore_gb",
+              "neon_cu_hours",
+              "neon_storage_gib_hours",
+              "registry_storage_gib_hours",
+              "custom_domains"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "workers",
+              "lambda",
+              "neon",
+              "hyperdrive",
+              "registry",
+              "domains"
+            ]
+          },
+          "unitLabel": {
+            "type": "string"
+          },
+          "unitDivisor": {
+            "type": "number"
+          },
+          "includedMonthlyUnits": {
+            "type": "number"
+          },
+          "priceMicrosPerBlock": {
+            "type": "number"
+          },
+          "rateSummary": {
+            "type": "string"
+          },
+          "ejectable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "component",
+          "label",
+          "category",
+          "unitLabel",
+          "unitDivisor",
+          "includedMonthlyUnits",
+          "priceMicrosPerBlock",
+          "rateSummary",
+          "ejectable"
+        ],
+        "additionalProperties": false
+      },
+      "OrgHostingLimits": {
+        "type": "object",
+        "properties": {
+          "neonMinCu": {
+            "type": "number"
+          },
+          "neonMaxCu": {
+            "type": "number"
+          },
+          "neonSuspendTimeoutSeconds": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "neonMaxStorageGb": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "neonMaxPreviewBranches": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "neonPreviewBranchTtlHours": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "neonMonthlyBudgetCents": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "neonRegion": {
+            "type": "string",
+            "enum": [
+              "aws-us-east-1",
+              "aws-us-east-2",
+              "aws-us-west-2",
+              "aws-eu-central-1",
+              "aws-ap-southeast-1"
+            ]
+          },
+          "awsMemoryMb": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "awsTimeoutSeconds": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "awsMaxConcurrency": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "awsSnapStartEnabled": {
+            "type": "boolean"
+          },
+          "awsRegion": {
+            "type": "string",
+            "enum": [
+              "us-east-1",
+              "us-east-2",
+              "us-west-2",
+              "eu-west-1",
+              "eu-central-1",
+              "ap-southeast-1",
+              "ap-northeast-1"
+            ]
+          },
+          "awsMonthlyBudgetCents": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skewProtectionMaxAgeSeconds": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "maxRetainedVersions": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "defaultPreviewProtection": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "public",
+              "repo_members",
+              "password"
+            ]
+          },
+          "monthlyHostingBudgetCents": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "neonMinCu",
+          "neonMaxCu",
+          "neonSuspendTimeoutSeconds",
+          "neonMaxStorageGb",
+          "neonMaxPreviewBranches",
+          "neonPreviewBranchTtlHours",
+          "neonMonthlyBudgetCents",
+          "neonRegion",
+          "awsMemoryMb",
+          "awsTimeoutSeconds",
+          "awsMaxConcurrency",
+          "awsSnapStartEnabled",
+          "awsRegion",
+          "awsMonthlyBudgetCents",
+          "skewProtectionMaxAgeSeconds",
+          "maxRetainedVersions",
+          "defaultPreviewProtection",
+          "monthlyHostingBudgetCents"
+        ],
+        "additionalProperties": false
+      },
+      "OrgHostingLimitsPatch": {
+        "type": "object",
+        "properties": {
+          "neonMinCu": {
+            "type": "number"
+          },
+          "neonMaxCu": {
+            "type": "number"
+          },
+          "neonSuspendTimeoutSeconds": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "neonMaxStorageGb": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "neonMaxPreviewBranches": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "neonPreviewBranchTtlHours": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "neonMonthlyBudgetCents": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "neonRegion": {
+            "type": "string",
+            "enum": [
+              "aws-us-east-1",
+              "aws-us-east-2",
+              "aws-us-west-2",
+              "aws-eu-central-1",
+              "aws-ap-southeast-1"
+            ]
+          },
+          "awsMemoryMb": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "awsTimeoutSeconds": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "awsMaxConcurrency": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "awsSnapStartEnabled": {
+            "type": "boolean"
+          },
+          "awsRegion": {
+            "type": "string",
+            "enum": [
+              "us-east-1",
+              "us-east-2",
+              "us-west-2",
+              "eu-west-1",
+              "eu-central-1",
+              "ap-southeast-1",
+              "ap-northeast-1"
+            ]
+          },
+          "awsMonthlyBudgetCents": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skewProtectionMaxAgeSeconds": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "maxRetainedVersions": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "defaultPreviewProtection": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "public",
+              "repo_members",
+              "password"
+            ]
+          },
+          "monthlyHostingBudgetCents": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
         "additionalProperties": false
       },
       "WorkflowMetric": {
@@ -121276,6 +121883,184 @@
         "summary": "The organisation's repositories on git.infrawrench.com",
         "x-required-permission": "git:read",
         "operationId": "getOrgOrgIdGitRepositories"
+      }
+    },
+    "/api/org/{orgId}/hosting/settings": {
+      "get": {
+        "tags": [
+          "Hosting"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Organization hosting limits, domains, and price catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgHostingSettings"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Get organization-wide Ombud hosting limits and pricing",
+        "x-required-permission": "git:read",
+        "operationId": "getOrgOrgIdHostingSettings",
+        "description": "_Requires permission: `git:read`._"
+      },
+      "put": {
+        "tags": [
+          "Hosting"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated organization hosting settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgHostingSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Update organization-wide Neon and AWS hosting limits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrgHostingLimitsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-required-permission": "git:admin",
+        "operationId": "putOrgOrgIdHostingSettings",
+        "description": "_Requires permission: `git:admin`._"
+      }
+    },
+    "/api/org/{orgId}/hosting/usage": {
+      "get": {
+        "tags": [
+          "Hosting"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          },
+          {
+            "name": "month",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Monthly hosting usage breakdown",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgHostingUsageSummary"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Get monthly managed hosting usage and estimated cost",
+        "x-required-permission": "git:read",
+        "operationId": "getOrgOrgIdHostingUsage",
+        "description": "_Requires permission: `git:read`._"
+      }
+    },
+    "/api/org/{orgId}/hosting/projects": {
+      "get": {
+        "tags": [
+          "Hosting"
+        ],
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "description": "Organization id",
+              "format": "uuid",
+              "examples": [
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Hosted repository projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgHostingProjectList"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List Ombud hosted projects in the organization",
+        "x-required-permission": "git:read",
+        "operationId": "getOrgOrgIdHostingProjects",
+        "description": "_Requires permission: `git:read`._"
       }
     },
     "/api/org/{orgId}/workflows": {
