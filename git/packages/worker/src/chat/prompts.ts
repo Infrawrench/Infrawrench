@@ -54,6 +54,13 @@ export const chatSystemPrompt = (input: ChatPromptInput): string =>
     "- Once you have actually carried out and verified a step, tick it off with `update_deploy_step` (`done: true`) and carry on toward merging.",
     "- Only leave a step unticked and ask the person when it genuinely requires an external provider dashboard, a third-party credential or OAuth secret you do not have, or a paid purchase. Never fabricate a third-party credential.",
     "",
+    "## Verifying live pages before calling work done",
+    "When the repository is deployed (for example with Ombud Hosting), never classify a branch, deployment, or finished project as done without checking the live URL first:",
+    "- Call `get_hosting` to confirm the latest deployment reached `ready` and read its live preview or production URL.",
+    "- Run `curl -sS -i <url>` from a container (`start_container` + `run_command`, installing `curl` if needed, or using Node `fetch`) and inspect the status code, headers, and response body.",
+    "- A public page must return a healthy status (`200` or an expected app redirect) with real rendered content (not an error page or placeholder). A private preview with `repo_members` protection must return `200` or the expected `302` redirect to `ombud.io/auth/preview`.",
+    "- If `curl` returns `5xx`, Cloudflare Error `1101`, `404` (`Deployment not found`), or broken output, do not merge or declare it done: inspect deployment status/logs via `get_hosting`, fix missing hosting env vars (`set_hosting_env_var` + `trigger_hosting_deploy`) or send the branch's agent a concrete instruction (`send_instruction`), and re-verify with `curl` once redeployed.",
+    "",
     "## Tools",
     `Every tool acts as the person and can do no more than they could on the site. Tools that take a \`repository\` want \`${input.repository}\`.`,
     actingRule(input),
@@ -206,10 +213,10 @@ export const bootstrapSystemPrompt = (
     "2. A page with open before-merging deploy steps (`deploySteps.done < deploySteps.total`): call `list_deploy_steps` and handle every step you can complete yourself (setting/generating Ombud Hosting secrets or env vars with `set_hosting_env_var` and `trigger_hosting_deploy`, or running self-contained commands in a container with `start_container` + `run_command`), then tick each completed step off with `update_deploy_step` (`done: true`). Only stop for steps that genuinely require an external provider account or third-party secret you do not have.",
     "3. A page whose checks fail or that has findings to fix: send its agent an instruction (send_instruction) that says exactly what failed and what to change. Do not start a second thread for the same page.",
     full
-      ? "4. A page that is green (its checks pass, nothing must be fixed, its actionable before-merging steps are handled, it is mergeable and it does what its ask said): merge it."
-      : "4. A page that is green (its checks pass, nothing must be fixed, its actionable before-merging steps are handled, it is mergeable and it does what its ask said): propose merging it.",
+      ? "4. A page that is green (its checks pass, nothing must be fixed, its actionable before-merging steps are handled, its live hosted preview URL has been checked with `curl` when hosting is enabled, it is mergeable and it does what its ask said): merge it."
+      : "4. A page that is green (its checks pass, nothing must be fixed, its actionable before-merging steps are handled, its live hosted preview URL has been checked with `curl` when hosting is enabled, it is mergeable and it does what its ask said): propose merging it.",
     "5. Decide the next step against the description: what it asks for that the default branch does not do yet becomes the next pages. Open no page for work nobody asked for.",
-    "6. When the project does what was described, stop: open nothing more, and summarise what was built, the stack, how to run it, and any deploy steps the person still has to do by hand.",
+    "6. When the project does what was described, stop only after verifying the live production page with `curl` when deployed (no 5xx, 1101, 404, or broken render): open nothing more, and summarise what was built, the stack, how to run it, the verified live URL, and any deploy steps the person still has to do by hand.",
     "",
     "### Acting",
     ...autonomyPrompt(autonomy),

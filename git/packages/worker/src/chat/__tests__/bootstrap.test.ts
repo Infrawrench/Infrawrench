@@ -243,5 +243,7 @@ describe("the project's system prompt", () => {
     expect(systemPrompt).toContain("trigger_hosting_deploy");
     expect(systemPrompt).toContain("start_container");
     expect(systemPrompt).toContain("update_deploy_step");
+    expect(systemPrompt).toContain("curl -sS -i");
+    expect(systemPrompt).toContain("verifying the live production page with `curl`");
   });
 });
