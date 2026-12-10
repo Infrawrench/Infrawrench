@@ -157,6 +157,7 @@ export class ChatSandboxDO extends DurableObject<Env> {
     seconds: number,
     outputChars: number,
     onOutput?: OutputListener,
+    env?: Readonly<Record<string, string>>,
   ): Promise<CommandResult> {
     const container = this.container;
     if (!container.running) {
@@ -168,6 +169,7 @@ export class ChatSandboxDO extends DurableObject<Env> {
         cwd: WORKSPACE,
         stdout: "pipe",
         stderr: "ignore",
+        ...(env ? { env: { ...env } } : {}),
         // `timeout` ends it first; this is for a container that stopped answering.
         signal: AbortSignal.timeout((seconds + 30) * 1000) as never,
       },
@@ -208,6 +210,35 @@ export class ChatSandboxDO extends DurableObject<Env> {
     return result.exitCode === 0
       ? { ok: true, message: "written" }
       : { ok: false, message: decoder.decode(result.stderr).slice(-500) };
+  }
+
+  /** Reads a UTF-8 file from the container up to `maxBytes` (default 32 MiB). */
+  async readFile(
+    path: string,
+    maxBytes = 32 * 1024 * 1024,
+  ): Promise<{ readonly ok: boolean; readonly text?: string; readonly message?: string }> {
+    const container = this.container;
+    if (!container.running) return { ok: false, message: "the container is not running" };
+    const process = await container.exec(["cat", "--", path], {
+      cwd: WORKSPACE,
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(60_000) as never,
+    });
+    const result = await process.output();
+    if (result.exitCode !== 0) {
+      return {
+        ok: false,
+        message: decoder.decode(result.stderr).slice(-500) || `cat exited with ${result.exitCode}`,
+      };
+    }
+    if (result.stdout.byteLength > maxBytes) {
+      return {
+        ok: false,
+        message: `artifact ${path} exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit (${result.stdout.byteLength} bytes)`,
+      };
+    }
+    return { ok: true, text: decoder.decode(result.stdout) };
   }
 
   /** Destroys the container and everything in it. */

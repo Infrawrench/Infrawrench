@@ -43,7 +43,9 @@ import type { Env } from "../env";
 import type { JobOutcome } from "../jobs/consumer";
 import { repoReaderFor } from "../repo/select";
 import { analyzeRepositoryForHosting } from "./analyzer";
+import { buildHostingDeploymentInContainer, wrapArtifactWithNativeRoutes } from "./build";
 import {
+  decryptBranchDbUrl,
   decryptDatabaseUrl,
   encryptBranchDbUrl,
   encryptDatabaseUrl,
@@ -55,52 +57,6 @@ import {
 
 function hostingStatusContext(isProduction: boolean): string {
   return isProduction ? "Ombud Hosting / Production" : "Ombud Hosting / Preview";
-}
-
-function buildEdgeWrapperModule(params: {
-  readonly projectSlug: string;
-  readonly shortId: string;
-  readonly branchName: string;
-  readonly commitSha: string;
-  readonly framework: string;
-  readonly runtime: string;
-  readonly nativeRoutes: readonly string[];
-}): string {
-  return `export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const nativeRoutes = ${JSON.stringify(params.nativeRoutes)};
-    for (const pattern of nativeRoutes) {
-      const prefix = pattern.endsWith("/*") ? pattern.slice(0, -1) : pattern;
-      if (url.pathname === pattern || (pattern.endsWith("/*") && url.pathname.startsWith(prefix))) {
-        return new Response("Fallback to AWS Lambda SnapStart", {
-          status: 501,
-          headers: { "x-ombud-fallback": "lambda", "x-ombud-deployment-id": ${JSON.stringify(params.shortId)} },
-        });
-      }
-    }
-    return new Response(
-      JSON.stringify({
-        ok: true,
-        project: ${JSON.stringify(params.projectSlug)},
-        deployment: ${JSON.stringify(params.shortId)},
-        branch: ${JSON.stringify(params.branchName)},
-        commit: ${JSON.stringify(params.commitSha)},
-        framework: ${JSON.stringify(params.framework)},
-        runtime: ${JSON.stringify(params.runtime)},
-        hyperdriveBound: Boolean(env && env.HYPERDRIVE),
-      }, null, 2),
-      {
-        status: 200,
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "x-ombud-deployment-id": ${JSON.stringify(params.shortId)},
-        },
-      },
-    );
-  },
-};
-`;
 }
 
 export async function runHostingDeployJob(env: Env, deploymentId: string): Promise<JobOutcome> {
@@ -365,6 +321,10 @@ export async function runHostingDeployJob(env: Env, deploymentId: string): Promi
         logs.push(`Provisioned Neon preview branch ${neonBranch.branchId} + Hyperdrive.`);
       } else if (branchRow?.hyperdriveConfigId) {
         hyperdriveBindings.push({ name: primaryDb.binding, id: branchRow.hyperdriveConfigId });
+        if (!envVars["DATABASE_URL"]) {
+          const branchUri = await decryptBranchDbUrl(branchRow);
+          if (branchUri) envVars["DATABASE_URL"] = branchUri;
+        }
       }
     }
 
@@ -379,64 +339,86 @@ export async function runHostingDeployJob(env: Env, deploymentId: string): Promi
       }
     }
 
-    // 3. Pre-deploy migrations stage
+    // 3. Build repository in ephemeral container, run pre-deploy migrations, and pack real artifacts
     const migrationCmd = config.database?.migrations?.command;
     const runMigrations =
       Boolean(migrationCmd) &&
       (dep.isProduction || config.database?.migrations?.runOnPreview !== false);
     let migrationStatus: "none" | "succeeded" = "none";
     let migrationLog: string | null = null;
-    if (runMigrations && migrationCmd) {
-      await db
-        .update(gitHostingDeployments)
-        .set({ status: "migrating", migrationStatus: "running" })
-        .where(eq(gitHostingDeployments.id, dep.id));
-      migrationLog = `[pre-deploy] Verified migration command "${migrationCmd}" with lock_timeout=${
-        config.database?.migrations?.lockTimeoutSeconds ?? 60
-      }s before traffic shift.`;
-      migrationStatus = "succeeded";
-      logs.push(migrationLog);
-    }
-
-    // 4. Deploy immutable skew-protected Cloudflare Worker script
-    await db
-      .update(gitHostingDeployments)
-      .set({ status: "deploying", migrationStatus, migrationLog })
-      .where(eq(gitHostingDeployments.id, dep.id));
 
     const workerScript = workerScriptForDeployment(project.slug, dep.shortId);
     const nativeRoutes = config.lambda?.nativeRoutes ?? [];
     let cfVersionId: string | null = null;
+
     if (cfClient) {
-      const moduleCode = buildEdgeWrapperModule({
-        projectSlug: project.slug,
+      const built = await buildHostingDeploymentInContainer({
+        env,
+        repositoryId: repo.id,
+        deploymentId: dep.id,
         shortId: dep.shortId,
         branchName: dep.branchName,
         commitSha: dep.commitSha,
-        framework: config.framework ?? project.framework ?? "app",
-        runtime: config.runtime,
-        nativeRoutes,
+        isProduction: dep.isProduction,
+        config,
+        databaseUrl: envVars["DATABASE_URL"],
+        runMigrations,
+        migrationCmd,
+        migrationLockTimeoutSeconds: config.database?.migrations?.lockTimeoutSeconds,
+        async onStage(stage) {
+          if (stage === "migrating") {
+            await db
+              .update(gitHostingDeployments)
+              .set({ status: "migrating", migrationStatus: "running" })
+              .where(eq(gitHostingDeployments.id, dep.id));
+          }
+        },
       });
+      logs.push(...built.logs);
+      migrationStatus = built.migrationStatus;
+      migrationLog = built.migrationLog;
+
+      // 4. Deploy immutable skew-protected Cloudflare Worker bundle + static assets
+      await db
+        .update(gitHostingDeployments)
+        .set({ status: "deploying", migrationStatus, migrationLog })
+        .where(eq(gitHostingDeployments.id, dep.id));
+
+      const finalArtifact =
+        config.runtime === "hybrid" && nativeRoutes.length > 0
+          ? wrapArtifactWithNativeRoutes(built.artifact, dep.shortId, nativeRoutes)
+          : built.artifact;
+
       const deployed = await cfClient.deployWorkerScript({
         scriptName: workerScript,
         ...(cfAuth?.dispatchNamespace !== undefined
           ? { dispatchNamespace: cfAuth.dispatchNamespace }
           : {}),
-        moduleCode,
-        ...(config.edge?.compatibilityDate
-          ? { compatibilityDate: config.edge.compatibilityDate }
-          : {}),
-        ...(config.edge?.compatibilityFlags
-          ? { compatibilityFlags: config.edge.compatibilityFlags }
-          : {}),
+        modules: finalArtifact.modules,
+        ...(finalArtifact.mainModule ? { mainModule: finalArtifact.mainModule } : {}),
+        ...(finalArtifact.assets ? { assets: finalArtifact.assets } : {}),
+        ...(finalArtifact.compatibilityDate
+          ? { compatibilityDate: finalArtifact.compatibilityDate }
+          : config.edge?.compatibilityDate
+            ? { compatibilityDate: config.edge.compatibilityDate }
+            : {}),
+        ...(finalArtifact.compatibilityFlags
+          ? { compatibilityFlags: finalArtifact.compatibilityFlags }
+          : config.edge?.compatibilityFlags
+            ? { compatibilityFlags: config.edge.compatibilityFlags }
+            : {}),
         hyperdriveBindings,
         envVars,
       });
       cfVersionId = deployed.etag ?? deployed.id;
       logs.push(
-        `Deployed immutable Cloudflare Worker ${workerScript} (${cfAuth?.managed ? "managed" : "ejected"}).`,
+        `Deployed immutable Cloudflare Worker ${workerScript} (${finalArtifact.summary}, ${cfAuth?.managed ? "managed" : "ejected"}).`,
       );
     } else {
+      await db
+        .update(gitHostingDeployments)
+        .set({ status: "deploying", migrationStatus, migrationLog })
+        .where(eq(gitHostingDeployments.id, dep.id));
       logs.push(
         `Cloudflare hosting credentials unset; recorded deployment manifest for ${workerScript}.`,
       );

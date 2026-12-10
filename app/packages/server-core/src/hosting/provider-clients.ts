@@ -43,6 +43,36 @@ export interface HyperdriveOriginInput {
   readonly password: string;
 }
 
+export interface WorkerModulePart {
+  readonly name: string;
+  readonly contentBase64: string;
+  readonly contentType: string;
+}
+
+export interface WorkerStaticAssetFile {
+  /** Leading-slash URL path, e.g. `/index.html` or `/assets/app.js`. */
+  readonly path: string;
+  readonly contentBase64: string;
+  readonly size: number;
+  readonly contentType: string;
+}
+
+export interface WorkerStaticAssetsInput {
+  readonly files: ReadonlyArray<WorkerStaticAssetFile>;
+  readonly binding?: string | undefined;
+  readonly notFoundHandling?: "none" | "404-page" | "single-page-application" | undefined;
+  readonly htmlHandling?:
+    "auto-trailing-slash" | "force-trailing-slash" | "drop-trailing-slash" | "none" | undefined;
+  readonly runWorkerFirst?: boolean | readonly string[] | undefined;
+}
+
+function decodeBase64Bytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 export interface HyperdriveConfigResult {
   readonly id: string;
   readonly name: string;
@@ -198,44 +228,210 @@ export class CloudflareHostingClient {
   }
 
   /**
-   * Upload an immutable Worker script into a Workers for Platforms dispatch
-   * namespace (or standard Workers script when `dispatchNamespace` is omitted
-   * for ejected single-tenant accounts), binding Hyperdrive and env vars.
+   * Upload static assets via Cloudflare's Workers Static Assets direct-upload
+   * session API (`assets-upload-session` + `/workers/assets/upload?base64=true`),
+   * returning the completion JWT to attach to the Worker deployment metadata.
+   */
+  async uploadStaticAssets(params: {
+    readonly scriptName: string;
+    readonly dispatchNamespace?: string | null;
+    readonly files: ReadonlyArray<WorkerStaticAssetFile>;
+  }): Promise<string> {
+    const accountId = await this.getAccountId();
+    const manifest: Record<string, { hash: string; size: number }> = {};
+    const byHash = new Map<string, WorkerStaticAssetFile>();
+
+    for (const file of params.files) {
+      const normalizedPath = file.path.startsWith("/") ? file.path : `/${file.path}`;
+      const dot = normalizedPath.lastIndexOf(".");
+      const slash = normalizedPath.lastIndexOf("/");
+      const ext = dot > slash ? normalizedPath.slice(dot + 1) : "";
+      const hash = (await sha256Hex(file.contentBase64 + ext)).slice(0, 32);
+      manifest[normalizedPath] = { hash, size: file.size };
+      byHash.set(hash, file);
+    }
+
+    const sessionPath = params.dispatchNamespace
+      ? `/accounts/${accountId}/workers/dispatch/namespaces/${encodeURIComponent(params.dispatchNamespace)}/scripts/${encodeURIComponent(params.scriptName)}/assets-upload-session`
+      : `/accounts/${accountId}/workers/scripts/${encodeURIComponent(params.scriptName)}/assets-upload-session`;
+
+    const session = await this.request<{ jwt?: string; buckets?: string[][] }>(sessionPath, {
+      method: "POST",
+      body: JSON.stringify({ manifest }),
+    });
+
+    const uploadJwt = session?.jwt;
+    if (!uploadJwt) {
+      throw new HostingProviderError(
+        "cloudflare",
+        500,
+        "Cloudflare assets upload session returned no JWT",
+      );
+    }
+
+    const buckets = (session.buckets ?? []).filter((b) => b.length > 0);
+    if (buckets.length === 0) {
+      return uploadJwt;
+    }
+
+    let completionJwt = "";
+    for (const bucket of buckets) {
+      const form = new FormData();
+      for (const hash of bucket) {
+        const file = byHash.get(hash);
+        if (!file) {
+          throw new HostingProviderError(
+            "cloudflare",
+            500,
+            `Cloudflare requested unknown asset hash ${hash}`,
+          );
+        }
+        form.append(
+          hash,
+          new Blob([file.contentBase64], { type: file.contentType || "application/null" }),
+          hash,
+        );
+      }
+
+      const res = await fetch(
+        `${this.baseUrl}/accounts/${accountId}/workers/assets/upload?base64=true`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${uploadJwt}` },
+          body: form,
+        },
+      );
+      const data = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        result?: { jwt?: string };
+        errors?: Array<{ message?: string }>;
+      } | null;
+      if (!res.ok || data?.success === false) {
+        const msg =
+          data?.errors
+            ?.map((e) => e.message)
+            .filter(Boolean)
+            .join("; ") || `Cloudflare asset bucket upload failed (${res.status})`;
+        throw new HostingProviderError("cloudflare", res.status, msg);
+      }
+      if (data?.result?.jwt) {
+        completionJwt = data.result.jwt;
+      }
+    }
+
+    if (!completionJwt) {
+      throw new HostingProviderError(
+        "cloudflare",
+        500,
+        "Cloudflare asset upload did not return a completion JWT",
+      );
+    }
+    return completionJwt;
+  }
+
+  /**
+   * Upload an immutable Worker script (single-file, multi-module, and/or
+   * Workers Static Assets) into a Workers for Platforms dispatch namespace (or
+   * standard Workers script when `dispatchNamespace` is omitted for ejected
+   * single-tenant accounts), binding Hyperdrive and env vars.
    */
   async deployWorkerScript(params: {
     readonly scriptName: string;
     readonly dispatchNamespace?: string | null;
-    readonly moduleCode: string;
+    readonly moduleCode?: string | undefined;
+    readonly modules?: ReadonlyArray<WorkerModulePart> | undefined;
+    readonly mainModule?: string | undefined;
+    readonly assets?: WorkerStaticAssetsInput | undefined;
     readonly compatibilityDate?: string;
     readonly compatibilityFlags?: readonly string[];
     readonly hyperdriveBindings?: ReadonlyArray<{ readonly name: string; readonly id: string }>;
     readonly envVars?: Readonly<Record<string, string>>;
   }): Promise<{ readonly id: string; readonly etag?: string }> {
     const accountId = await this.getAccountId();
+    const hasModules = Boolean(
+      (params.modules && params.modules.length > 0) || params.moduleCode !== undefined,
+    );
+    const hasAssets = Boolean(params.assets && params.assets.files.length > 0);
+    if (!hasModules && !hasAssets) {
+      throw new HostingProviderError(
+        "cloudflare",
+        400,
+        "Worker deploy requires at least one module or static asset",
+      );
+    }
+
+    let assetsMetadata: Record<string, unknown> | undefined;
+    if (hasAssets && params.assets) {
+      const jwt = await this.uploadStaticAssets({
+        scriptName: params.scriptName,
+        ...(params.dispatchNamespace !== undefined
+          ? { dispatchNamespace: params.dispatchNamespace }
+          : {}),
+        files: params.assets.files,
+      });
+      const config: Record<string, unknown> = {};
+      if (params.assets.notFoundHandling !== undefined) {
+        config["not_found_handling"] = params.assets.notFoundHandling;
+      }
+      if (params.assets.htmlHandling !== undefined) {
+        config["html_handling"] = params.assets.htmlHandling;
+      }
+      if (params.assets.runWorkerFirst !== undefined) {
+        config["run_worker_first"] = params.assets.runWorkerFirst;
+      }
+      assetsMetadata = {
+        jwt,
+        ...(Object.keys(config).length > 0 ? { config } : {}),
+      };
+    }
+
     const bindings: Array<Record<string, unknown>> = [];
+    if (hasModules && hasAssets && params.assets?.binding) {
+      bindings.push({ type: "assets", name: params.assets.binding });
+    }
     for (const hd of params.hyperdriveBindings ?? []) {
       bindings.push({ type: "hyperdrive", name: hd.name, id: hd.id });
     }
     for (const [name, text] of Object.entries(params.envVars ?? {})) {
       bindings.push({ type: "plain_text", name, text });
     }
-    const metadata = {
-      main_module: "index.js",
+
+    const mainModule =
+      params.mainModule ??
+      (params.modules && params.modules.length > 0 ? params.modules[0]!.name : "index.js");
+
+    const metadata: Record<string, unknown> = {
       compatibility_date: params.compatibilityDate ?? "2025-02-01",
       compatibility_flags: params.compatibilityFlags ?? ["nodejs_compat"],
-      bindings,
+      ...(assetsMetadata ? { assets: assetsMetadata } : {}),
     };
+    if (hasModules) {
+      metadata["main_module"] = mainModule;
+      metadata["bindings"] = bindings;
+    }
+
     const form = new FormData();
     form.append(
       "metadata",
       new Blob([JSON.stringify(metadata)], { type: "application/json" }),
       "metadata.json",
     );
-    form.append(
-      "index.js",
-      new Blob([params.moduleCode], { type: "application/javascript+module" }),
-      "index.js",
-    );
+
+    if (params.modules && params.modules.length > 0) {
+      for (const mod of params.modules) {
+        form.append(
+          mod.name,
+          new Blob([decodeBase64Bytes(mod.contentBase64)], { type: mod.contentType }),
+          mod.name,
+        );
+      }
+    } else if (params.moduleCode !== undefined) {
+      form.append(
+        mainModule,
+        new Blob([params.moduleCode], { type: "application/javascript+module" }),
+        mainModule,
+      );
+    }
 
     const path = params.dispatchNamespace
       ? `/accounts/${accountId}/workers/dispatch/namespaces/${encodeURIComponent(params.dispatchNamespace)}/scripts/${encodeURIComponent(params.scriptName)}`
