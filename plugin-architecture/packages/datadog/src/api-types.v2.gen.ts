@@ -473,6 +473,7 @@ export interface components {
             mute_first_recovery_notification?: components["schemas"]["DowntimeMuteFirstRecoveryNotification"];
             notify_end_states?: components["schemas"]["DowntimeNotifyEndStates"];
             notify_end_types?: components["schemas"]["DowntimeNotifyEndTypes"];
+            run_as?: components["schemas"]["DowntimeRunAs"];
             schedule?: components["schemas"]["DowntimeScheduleCreateRequest"];
             scope: components["schemas"]["DowntimeScope"];
         };
@@ -577,14 +578,8 @@ export interface components {
         DowntimeResponseIncludedItem: components["schemas"]["User"] | components["schemas"]["DowntimeMonitorIncludedItem"];
         DowntimeRunAs: components["schemas"]["DowntimeRunAsItem"][];
         DowntimeRunAsItem: {
-            principals?: components["schemas"]["DowntimeRunAsPrincipal"][];
+            principals: string[];
         };
-        DowntimeRunAsPrincipal: {
-            id: string;
-            type: components["schemas"]["DowntimeRunAsPrincipalType"];
-        };
-        /** @enum {string} */
-        DowntimeRunAsPrincipalType: "user" | "role" | "team";
         DowntimeScheduleCreateRequest: components["schemas"]["DowntimeScheduleRecurrencesCreateRequest"] | components["schemas"]["DowntimeScheduleOneTimeCreateUpdateRequest"];
         DowntimeScheduleCurrentDowntimeResponse: {
             /** Format: date-time */
@@ -649,6 +644,7 @@ export interface components {
             mute_first_recovery_notification?: components["schemas"]["DowntimeMuteFirstRecoveryNotification"];
             notify_end_states?: components["schemas"]["DowntimeNotifyEndStates"];
             notify_end_types?: components["schemas"]["DowntimeNotifyEndTypes"];
+            run_as?: components["schemas"]["DowntimeRunAs"];
             schedule?: components["schemas"]["DowntimeScheduleUpdateRequest"];
             scope?: components["schemas"]["DowntimeScope"];
         };
@@ -708,6 +704,35 @@ export interface components {
             count?: number;
             order?: components["schemas"]["QuerySortOrder"];
         };
+        GeneratedMetric: {
+            id: components["schemas"]["MetricName"];
+            relationships?: components["schemas"]["GeneratedMetricRelationships"];
+            type: components["schemas"]["GeneratedMetricType"];
+        };
+        GeneratedMetricAttributesRelationship: {
+            data?: components["schemas"]["GeneratedMetricAttributesRelationshipData"];
+            links?: components["schemas"]["GeneratedMetricAttributesRelationshipLinks"];
+        };
+        GeneratedMetricAttributesRelationshipData: {
+            id?: components["schemas"]["MetricName"];
+            type?: components["schemas"]["GeneratedMetricAttributesType"];
+        };
+        GeneratedMetricAttributesRelationshipLinks: {
+            related?: string;
+        };
+        /**
+         * @default generated_metric_attributes
+         * @enum {string}
+         */
+        GeneratedMetricAttributesType: "generated_metric_attributes";
+        GeneratedMetricRelationships: {
+            generated_metric_attributes?: components["schemas"]["GeneratedMetricAttributesRelationship"];
+        };
+        /**
+         * @default generated_metric
+         * @enum {string}
+         */
+        GeneratedMetricType: "generated_metric";
         GroupTags: string[];
         HourlyUsage: {
             attributes?: components["schemas"]["HourlyUsageAttributes"];
@@ -739,6 +764,24 @@ export interface components {
         HourlyUsageResponse: {
             data?: components["schemas"]["HourlyUsage"][];
             meta?: components["schemas"]["HourlyUsageMetadata"];
+        };
+        JSONAPIErrorItem: {
+            code?: string;
+            detail?: string;
+            meta?: {
+                [key: string]: unknown;
+            };
+            source?: components["schemas"]["JSONAPIErrorItemSource"];
+            status?: string;
+            title?: string;
+        };
+        JSONAPIErrorItemSource: {
+            header?: string;
+            parameter?: string;
+            pointer?: string;
+        };
+        JSONAPIErrorResponse: {
+            errors: components["schemas"]["JSONAPIErrorItem"][];
         };
         LeakedKey: {
             attributes: components["schemas"]["LeakedKeyAttributes"];
@@ -830,7 +873,7 @@ export interface components {
         MetricRelationships: {
             metric_volumes?: components["schemas"]["MetricVolumesRelationship"];
         };
-        MetricsAndMetricTagConfigurations: components["schemas"]["Metric"] | components["schemas"]["MetricTagConfiguration"];
+        MetricsAndMetricTagConfigurations: components["schemas"]["Metric"] | components["schemas"]["MetricTagConfiguration"] | components["schemas"]["GeneratedMetric"];
         MetricsAndMetricTagConfigurationsResponse: {
             data?: components["schemas"]["MetricsAndMetricTagConfigurations"][];
             included?: components["schemas"]["MetricIngestedIndexedVolume"][];
@@ -1286,7 +1329,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": components["schemas"]["APIErrorResponse"];
+                "application/json": components["schemas"]["JSONAPIErrorResponse"];
             };
         };
         UnauthorizedResponse: {
