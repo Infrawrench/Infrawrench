@@ -91,7 +91,7 @@ async function main() {
     });
     console.log(`   Created dispatch namespace ${options.namespace}`);
   } catch (err) {
-    if (String(err).includes("already exists") || String(err).includes("10000")) {
+    if (String(err).includes("already exist") || String(err).includes("10000")) {
       console.log(`   Dispatch namespace ${options.namespace} already exists`);
     } else {
       throw err;

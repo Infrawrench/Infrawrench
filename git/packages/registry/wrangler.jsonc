@@ -8,10 +8,19 @@
   "compatibility_date": "2025-02-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true, "redact_query_string": true },
+  "placement": { "region": "aws:us-east-2" },
   "routes": [{ "pattern": "registry.ombud.io", "custom_domain": true }],
+  // Uses the forge's uncached Hyperdrive (`infrawrench-git-db`) so newly
+  // pushed manifests, tags, and repository access changes are visible immediately.
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "0cd6725dd92e4ea4966237ee1f503780" }],
   "r2_buckets": [{ "binding": "REGISTRY", "bucket_name": "infrawrench-git-registry" }],
   "vars": {
     "REGISTRY_HOST": "registry.ombud.io",
     "OMBUD_ORIGIN": "https://ombud.io",
+  },
+  "secrets": {
+    "required": ["GIT_JOB_TOKEN_KEY", "ENCRYPTION_MASTER_KEY"],
   },
 }

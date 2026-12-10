@@ -8,13 +8,29 @@
   "compatibility_date": "2025-02-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true, "redact_query_string": true },
+  "placement": { "region": "aws:us-east-2" },
   "routes": [
     { "pattern": "*.ombudpreviews.com/*", "zone_name": "ombudpreviews.com" },
     { "pattern": "fallback.ombudpreviews.com/*", "zone_name": "ombudpreviews.com" },
   ],
+  // Uses the forge's uncached Hyperdrive (`infrawrench-git-db`) so newly
+  // deployed versions and preview protection changes are visible immediately.
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "0cd6725dd92e4ea4966237ee1f503780" }],
   "dispatch_namespaces": [{ "binding": "DISPATCHER", "namespace": "ombud-hosting" }],
   "vars": {
     "HOSTING_PREVIEW_DOMAIN": "ombudpreviews.com",
     "OMBUD_ORIGIN": "https://ombud.io",
+    "HOSTING_AWS_REGION": "us-east-2",
+  },
+  "secrets": {
+    "required": [
+      "HOSTING_PREVIEW_SIGNING_KEY",
+      "GIT_JOB_TOKEN_KEY",
+      "ENCRYPTION_MASTER_KEY",
+      "HOSTING_AWS_ACCESS_KEY_ID",
+      "HOSTING_AWS_SECRET_ACCESS_KEY",
+    ],
   },
 }

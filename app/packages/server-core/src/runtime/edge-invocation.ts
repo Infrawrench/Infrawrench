@@ -48,6 +48,11 @@ export async function withEdgeInvocation<T>(
   options: EdgeInvocationOptions = {},
 ): Promise<T> {
   initEdgeRuntime();
+  if (!env.HYPERDRIVE?.connectionString) {
+    throw new Error(
+      "Missing HYPERDRIVE binding on Cloudflare Worker env. Declare a `hyperdrive` binding for `HYPERDRIVE` in wrangler.jsonc.",
+    );
+  }
   const { db, close } = createDb(env.HYPERDRIVE.connectionString, {
     max: options.maxConnections ?? 3,
     // Hyperdrive caches prepared statements; the type round-trip only matters
