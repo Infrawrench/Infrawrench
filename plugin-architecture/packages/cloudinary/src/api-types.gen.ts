@@ -368,7 +368,7 @@ export interface components {
         /** @enum {string} */
         direction_enum: "asc" | "desc";
         /** @enum {string} */
-        event_type: "all" | "access_control_changed" | "bulk_refresh_auto_fetch" | "create_folder" | "delete" | "delete_by_token" | "delete_folder" | "eager" | "error" | "explode" | "generate_archive" | "info" | "invalidate_custom_cdn" | "moderation" | "moderation_summary" | "move" | "move_or_rename_asset_folder" | "multi" | "publish" | "rename" | "report" | "resource_context_changed" | "resource_display_name_changed" | "resource_metadata_changed" | "resource_tags_changed" | "restore_asset_version" | "sprite" | "upload";
+        event_type: "all" | "access_control_changed" | "bulk_refresh_auto_fetch" | "collection_assets_changed" | "collection_status_changed" | "create_folder" | "delete" | "delete_by_token" | "delete_folder" | "eager" | "error" | "explode" | "generate_archive" | "info" | "invalidate_custom_cdn" | "moderation" | "moderation_summary" | "move" | "move_or_rename_asset_folder" | "multi" | "publish" | "rename" | "report" | "resource_context_changed" | "resource_display_name_changed" | "resource_metadata_changed" | "resource_tags_changed" | "restore_asset_version" | "sprite" | "upload";
         faces_response: number[][] | null;
         /** @enum {string} */
         fetch_delivery_type: "fetch" | "url2png";
