@@ -55,6 +55,16 @@ export const runJob = async (
   if (message.type === "chat-wake") {
     return (await import("../chat/wake")).runChatWakeJob(env, ctx, message.chatId);
   }
+  if (message.type === "hosting-deploy") {
+    return (await import("../hosting/job")).runHostingDeployJob(env, message.deploymentId);
+  }
+  if (message.type === "hosting-cleanup") {
+    return (await import("../hosting/job")).runHostingCleanupJob(
+      env,
+      message.projectId,
+      message.branchName,
+    );
+  }
   return (await import("../import/job")).runIssueImportJob(env, message.importId);
 };
 
@@ -70,7 +80,11 @@ const nameOf = (message: GitJobMessage): string =>
           ? `T3 Code settle for ${message.pullRequestId}`
           : message.type === "chat-wake"
             ? `chat wake for ${message.chatId}`
-            : `issue import ${message.importId}`;
+            : message.type === "hosting-deploy"
+              ? `hosting deploy ${message.deploymentId}`
+              : message.type === "hosting-cleanup"
+                ? `hosting cleanup ${message.projectId}:${message.branchName}`
+                : `issue import ${message.importId}`;
 
 /**
  * Send a job. False where the queue is not bound (tests, a Worker deployed

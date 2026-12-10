@@ -89,8 +89,12 @@ const GATEWAY_ONLY = fileURLToPath(
  * 14 kB together by the metafile (`chat/events.ts`, `chat/wake.ts` and
  * server-core's `git/chat-events.ts`) and the calls to them from the push
  * consumer, the status, findings and branch handlers, staying within 7 900 000.
+ * One-click hosting (`@infrawrench/git-hosting`, `hosting/`, `api/handlers/hosting.ts`,
+ * server-core's `hosting/{provider-clients,credentials,settings}.ts`, and the
+ * `yaml` parser for `.infrawrench/deploy.yml`) added ~290 kB together (measured
+ * at 8 098 128) with zero plugin or gateway-only reach, moving the bound to 8 200 000.
  */
-const MAX_BUNDLE_BYTES = 7_900_000;
+const MAX_BUNDLE_BYTES = 8_200_000;
 
 /**
  * What an isolate compiles before its first request: the entry and the

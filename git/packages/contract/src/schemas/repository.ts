@@ -5,6 +5,7 @@ import { Schema } from "effect";
 import { REPO_ACCESS_LEVELS } from "../http/annotations";
 import { REPOSITORY_LIST_TYPES, REPOSITORY_SORTS } from "../repository-lists";
 import { IsoDateTime, Visibility } from "./common";
+import { NewRepoHostingConfig } from "./hosting";
 import { NamespaceRef } from "./people";
 
 export const MERGE_METHODS = ["merge", "squash", "rebase"] as const;
@@ -111,6 +112,11 @@ export const Repository = Schema.Struct({
     description:
       "It has Terraform workspaces, or a scan found Terraform roots in it: show the Infrastructure tab.",
   }),
+  hasHosting: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description: "Whether Ombud one-click hosting is enabled for this repository.",
+    }),
+  ),
   languages: Schema.Array(
     Schema.Struct({ name: Schema.String, bytes: Schema.Int }).annotate({
       identifier: "RepositoryLanguage",
@@ -145,6 +151,7 @@ export const RepositoryCreate = Schema.Struct({
       description: "Start it with one commit. Omitted: empty, ready for a first push.",
     }),
   ),
+  hosting: Schema.optionalKey(NewRepoHostingConfig),
 }).annotate({ identifier: "RepositoryCreate" });
 export type RepositoryCreate = typeof RepositoryCreate.Type;
 

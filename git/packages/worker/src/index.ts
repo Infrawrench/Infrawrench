@@ -70,6 +70,10 @@ const routes: Routes = {
       database(),
       import("./db/users"),
     ]);
+    if (route.action === "preview") {
+      const { handlePreviewAuth } = await import("./hosting/preview-auth");
+      return withDb(env, ctx, () => handlePreviewAuth(request, env));
+    }
     // GitHub's redirect after a person authorizes the forge's GitHub App (`github/callback.ts`).
     if (route.action === "github-callback") {
       const [{ handleGithubCallback }, { authenticateRequest }] = await Promise.all([

@@ -271,6 +271,16 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
       });
     }
     await branchDeleted(cx, branch);
+    // Clean up Neon preview branch, Hyperdrive config, and Worker/Lambda aliases when a branch is deleted
+    const { getHostingProjectByRepo } = await import("../hosting/store");
+    const hostingProject = await getHostingProjectByRepo(repository.id);
+    if (hostingProject && branch !== repository.defaultBranch) {
+      await enqueueJob(cx.env, {
+        type: "hosting-cleanup",
+        projectId: hostingProject.id,
+        branchName: branch,
+      });
+    }
     return;
   }
 
@@ -351,6 +361,41 @@ const handleBranch = async (cx: PushContext, update: Update, branch: string): Pr
     userId: cx.userId,
     reader: cx.reader,
   });
+
+  // Automated Ombud hosting deployments (production on default branch, preview on feature branches).
+  // External contributors outside the owning org pause in `awaiting_approval` until a maintainer opts in.
+  const {
+    createDeploymentRecord,
+    getHostingProjectByRepo,
+    isExternalContributor,
+    previewDomainOf,
+  } = await import("../hosting/store");
+  const hostingProject = await getHostingProjectByRepo(repository.id);
+  if (hostingProject && hostingProject.enabled) {
+    const isProduction = branch === repository.defaultBranch;
+    const shouldDeploy = isProduction
+      ? hostingProject.autoDeployProduction
+      : hostingProject.autoDeployPreviews;
+    if (shouldDeploy) {
+      const external = await isExternalContributor({
+        organizationId: hostingProject.organizationId,
+        userId: cx.userId,
+      });
+      const deployment = await createDeploymentRecord({
+        project: hostingProject,
+        branchName: branch,
+        isProduction,
+        isExternal: external,
+        commitSha: update.newOid,
+        runtime: hostingProject.runtime,
+        previewDomain: previewDomainOf(cx.env),
+        triggeredByUserId: cx.userId,
+      });
+      if (deployment.status === "queued") {
+        await enqueueJob(cx.env, { type: "hosting-deploy", deploymentId: deployment.id });
+      }
+    }
+  }
 };
 
 /**

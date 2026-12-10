@@ -88,7 +88,9 @@ export type GitJobMessage =
   | { readonly type: "issue-import"; readonly importId: string }
   | { readonly type: "t3-launch"; readonly pullRequestId: string }
   | { readonly type: "t3-settle"; readonly pullRequestId: string }
-  | { readonly type: "chat-wake"; readonly chatId: string };
+  | { readonly type: "chat-wake"; readonly chatId: string }
+  | { readonly type: "hosting-deploy"; readonly deploymentId: string }
+  | { readonly type: "hosting-cleanup"; readonly projectId: string; readonly branchName: string };
 
 /**
  * What waits on `infrawrench-git-static` (`static-checks/queue.ts`): a
@@ -250,6 +252,21 @@ export interface Env {
   readonly INFRAWRENCH_PLATFORM_ADMIN_EMAILS?: string;
   /** The Infrawrench app's origin, for links back. */
   readonly APP_ORIGIN?: string;
+
+  // Ombud managed hosting & OCI container registry bindings/secrets (optional).
+  readonly HOSTING_CF_API_TOKEN?: string;
+  readonly HOSTING_CF_ACCOUNT_ID?: string;
+  readonly HOSTING_CF_SAAS_ZONE_ID?: string;
+  readonly HOSTING_CF_DISPATCH_NAMESPACE?: string;
+  readonly HOSTING_NEON_API_KEY?: string;
+  readonly HOSTING_AWS_ACCESS_KEY_ID?: string;
+  readonly HOSTING_AWS_SECRET_ACCESS_KEY?: string;
+  readonly HOSTING_AWS_REGION?: string;
+  readonly HOSTING_AWS_LAMBDA_ROLE_ARN?: string;
+  readonly HOSTING_AWS_ECR_REGISTRY?: string;
+  readonly HOSTING_PREVIEW_SIGNING_KEY?: string;
+  readonly HOSTING_PREVIEW_DOMAIN?: string;
+  readonly HOSTING_REGISTRY_HOST?: string;
 }
 
 export const DEFAULT_SITE_ORIGIN = "https://ombud.io";

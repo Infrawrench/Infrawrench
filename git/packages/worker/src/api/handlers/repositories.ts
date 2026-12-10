@@ -272,6 +272,22 @@ export const RepositoryListsHandlers = HttpApiBuilder.group(GitApi, "repositoryL
           defaultBranch,
           initialize: payload.initialize,
         });
+        if (payload.hosting?.enabled) {
+          const { createHostingProject } = await import("../../hosting/store");
+          await createHostingProject({
+            repositoryId: row.id,
+            organizationId: namespace.organizationId,
+            owner: namespace.slug,
+            repo: row.name,
+            framework: null,
+            runtime:
+              payload.hosting.runtime && payload.hosting.runtime !== "auto"
+                ? payload.hosting.runtime
+                : "worker",
+            previewProtection: payload.hosting.previewProtection ?? "auto",
+            createdByUserId: cx.userId,
+          });
+        }
         return reload(cx, row.id);
       }),
     )
@@ -329,6 +345,22 @@ export const RepositoryListsHandlers = HttpApiBuilder.group(GitApi, "repositoryL
           await storage.destroy().catch(() => undefined);
           await deleteRepository(row.id);
           throw error;
+        }
+        if (payload.hosting?.enabled) {
+          const { createHostingProject } = await import("../../hosting/store");
+          await createHostingProject({
+            repositoryId: row.id,
+            organizationId: namespace.organizationId,
+            owner: namespace.slug,
+            repo: row.name,
+            framework: null,
+            runtime:
+              payload.hosting.runtime && payload.hosting.runtime !== "auto"
+                ? payload.hosting.runtime
+                : "worker",
+            previewProtection: payload.hosting.previewProtection ?? "auto",
+            createdByUserId: cx.userId,
+          });
         }
         return {
           repository: await reload(cx, row.id),

@@ -82,13 +82,16 @@ jobs:
   libraries:
     name: Test git-${{ matrix }}
     platform: linux
-    matrix: [core, ops, protocol, ssh, terraform, contract]
+    matrix: [core, ops, protocol, ssh, terraform, hosting, registry, hosting-router, contract]
     paths:
       - git/packages/core/**
       - git/packages/ops/**
       - git/packages/protocol/**
       - git/packages/ssh/**
       - git/packages/terraform/**
+      - git/packages/hosting/**
+      - git/packages/registry/**
+      - git/packages/hosting-router/**
       - git/packages/contract/**
       - app/packages/client-core/**
       - plugin-architecture/packages/plugin-base/**
@@ -138,11 +141,12 @@ jobs:
       pnpm install --frozen-lockfile --store-dir /root/.cache/pnpm-store \
         --filter @infrawrench/git-core --filter @infrawrench/git-ops \
         --filter @infrawrench/git-protocol --filter @infrawrench/git-ssh \
-        --filter @infrawrench/git-terraform --filter @infrawrench/git-contract \
+        --filter @infrawrench/git-terraform --filter @infrawrench/git-hosting \
+        --filter @infrawrench/git-registry --filter @infrawrench/git-hosting-router \
+        --filter @infrawrench/git-contract \
         --filter . --filter @infrawrench/client-core --filter @infrawrench/plugin-base
-      # The contract imports client-core's built output (the name rules and
-      # limits the app and the forge share), and client-core plugin-base's.
-      if [ "${{ matrix }}" = contract ]; then
+      # The contract and hosting packages import client-core's built output.
+      if [ "${{ matrix }}" = contract ] || [ "${{ matrix }}" = hosting ] || [ "${{ matrix }}" = registry ] || [ "${{ matrix }}" = hosting-router ]; then
         pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
       fi
 

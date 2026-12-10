@@ -70,7 +70,8 @@ export type Route =
     }
   | {
       readonly kind: "auth";
-      readonly action: "sign-in" | "callback" | "sign-out" | "t3-callback" | "github-callback";
+      readonly action:
+        "sign-in" | "callback" | "sign-out" | "t3-callback" | "github-callback" | "preview";
     }
   | ({ readonly kind: "smart-http" } & RepoPath)
   | ({ readonly kind: "raw" } & RepoPath)
@@ -144,6 +145,7 @@ export const routeOf = (pathname: string): Route => {
     if (pathname === AUTH_PATHS.signOut) return { kind: "auth", action: "sign-out" };
     if (pathname === AUTH_PATHS.t3Callback) return { kind: "auth", action: "t3-callback" };
     if (pathname === AUTH_PATHS.githubCallback) return { kind: "auth", action: "github-callback" };
+    if (pathname === "/auth/preview") return { kind: "auth", action: "preview" };
     return { kind: "not-found" };
   }
   // A namespace cannot be called `.well-known`, `mcp` or `oauth` (client-core

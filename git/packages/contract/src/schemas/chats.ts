@@ -21,6 +21,7 @@ import {
   REPOSITORY_LICENSE_IDS,
 } from "../bootstrap";
 import { IsoDateTime, Visibility } from "./common";
+import { NewRepoHostingConfig } from "./hosting";
 import { Repository } from "./repository";
 import { T3ModelChoice } from "./review";
 
@@ -284,6 +285,7 @@ export const RepositoryBootstrap = Schema.Struct({
   t3Model: Schema.optionalKey(
     T3ModelChoice.annotate({ description: "With `t3EnvironmentId`: the model its threads run." }),
   ),
+  hosting: Schema.optionalKey(NewRepoHostingConfig),
 }).annotate({ identifier: "RepositoryBootstrap" });
 export type RepositoryBootstrap = typeof RepositoryBootstrap.Type;
 

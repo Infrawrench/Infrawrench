@@ -14,6 +14,7 @@ import {
 } from "@infrawrench/git-contract";
 import {
   ciRuns,
+  gitHostingProjects,
   gitTerraformScans,
   gitTerraformWorkspaces,
 } from "@infrawrench/server-core/db/schema";
@@ -112,7 +113,7 @@ export const repositoryDetail = async (
 ): Promise<Repository> => {
   const { repository, owner } = found;
   const [summary] = await repositorySummaries(cx, [found]);
-  const [hasCi, hasTerraform] = await Promise.all([
+  const [hasCi, hasTerraform, hasHosting] = await Promise.all([
     exists(sql`select 1 from ${ciRuns} where ${ciRuns.gitRepositoryId} = ${repository.id}`),
     // Workspaces, or a scan that found a root: Terraform nobody runs here yet still shows.
     exists(
@@ -120,6 +121,9 @@ export const repositoryDetail = async (
           union all
           select 1 from ${gitTerraformScans} where ${gitTerraformScans.repositoryId} = ${repository.id}
             and jsonb_array_length(${gitTerraformScans.summary}->'roots') > 0`,
+    ),
+    exists(
+      sql`select 1 from ${gitHostingProjects} where ${gitHostingProjects.repositoryId} = ${repository.id} and ${gitHostingProjects.enabled} = true`,
     ),
   ]);
   const ref = { owner: owner.slug, repo: repository.name };
@@ -142,6 +146,7 @@ export const repositoryDetail = async (
     tagCount: repository.tagsCount,
     hasCi,
     hasTerraform,
+    hasHosting,
     viewer: {
       access: level.access,
       canAdminister: accessAtLeast(level.unarchived, "admin"),

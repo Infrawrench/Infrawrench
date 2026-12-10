@@ -37,6 +37,7 @@ import { IssueImportsHandlers } from "./handlers/imports";
 import { InstructionsHandlers } from "./handlers/instructions";
 import { IssuesHandlers, LabelsHandlers, MilestonesHandlers } from "./handlers/issues";
 import { HooksHandlers } from "./handlers/hooks";
+import { HostingHandlers } from "./handlers/hosting";
 import { MirrorsHandlers } from "./handlers/mirrors";
 import { GithubAccountHandlers, GithubLinkHandlers } from "./handlers/github";
 import { SecretsHandlers } from "./handlers/secrets";
@@ -96,6 +97,7 @@ export const HandlersLive = Layer.mergeAll(
   CiHandlers,
   TerraformHandlers,
   UsernamesHandlers,
+  HostingHandlers,
 );
 
 /** An `/api` path no endpoint routes: the API's own 404, never the SPA's shell. */

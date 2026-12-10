@@ -9,6 +9,7 @@ import { ContentsGroup } from "./groups/contents";
 import { IssueImportsGroup } from "./groups/imports";
 import { IssuesGroup, LabelsGroup, MilestonesGroup } from "./groups/issues";
 import { HooksGroup } from "./groups/hooks";
+import { HostingGroup } from "./groups/hosting";
 import { MirrorsGroup } from "./groups/mirrors";
 import { GithubAccountGroup, GithubLinkGroup } from "./groups/github";
 import { SecretsGroup } from "./groups/secrets";
@@ -76,6 +77,7 @@ export const GIT_API_GROUPS = [
   CiGroup,
   TerraformGroup,
   UsernamesGroup,
+  HostingGroup,
 ] as const;
 
 /** `git.infrawrench.com/api`: every group. */
@@ -116,7 +118,8 @@ export class GitApi extends withApiDefaults(
     .add(StatusesGroup)
     .add(CiGroup)
     .add(TerraformGroup)
-    .add(UsernamesGroup),
+    .add(UsernamesGroup)
+    .add(HostingGroup),
 ) {}
 
 export class SessionApi extends withApiDefaults(HttpApi.make("git-session").add(SessionGroup)) {}
@@ -172,3 +175,4 @@ export class TerraformApi extends withApiDefaults(
 export class UsernamesApi extends withApiDefaults(
   HttpApi.make("git-usernames").add(UsernamesGroup),
 ) {}
+export class HostingApi extends withApiDefaults(HttpApi.make("git-hosting").add(HostingGroup)) {}
