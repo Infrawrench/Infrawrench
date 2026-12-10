@@ -9,11 +9,9 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "routes": [{ "pattern": "registry.ombud.io", "custom_domain": true }],
-  "r2_buckets": [
-    { "binding": "REGISTRY", "bucket_name": "infrawrench-git-registry" }
-  ],
+  "r2_buckets": [{ "binding": "REGISTRY", "bucket_name": "infrawrench-git-registry" }],
   "vars": {
     "REGISTRY_HOST": "registry.ombud.io",
-    "OMBUD_ORIGIN": "https://ombud.io"
-  }
+    "OMBUD_ORIGIN": "https://ombud.io",
+  },
 }

@@ -116,6 +116,14 @@ function tabsFor(repository: Repository, repo: RepoRef): LinkTab[] {
     icon: <Icon name="listChecks" />,
     match: section("ci"),
   });
+  if (repository.hasHosting || repository.viewer.canAdminister) {
+    tabs.push({
+      label: "Hosting",
+      href: paths.hosting(repo),
+      icon: <Icon name="globe" />,
+      match: section("hosting"),
+    });
+  }
   if (repository.hasTerraform || repository.viewer.canAdminister) {
     tabs.push({
       label: "Infrastructure",

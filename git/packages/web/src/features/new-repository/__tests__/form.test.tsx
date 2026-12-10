@@ -8,7 +8,6 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory, createRouter } from "@tanstack/react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { DEPLOY_TARGETS } from "@infrawrench/git-contract";
 import { ApiError, setTransport, type Transport } from "../../../api/client";
 import { queryClient } from "../../../api/queries";
 import { mockChatTurn } from "../../../mock/chats-data";
@@ -117,7 +116,9 @@ describe("the new-repository page", () => {
   it("shows the agent's fields when it is turned on, fully autonomous to begin with", async () => {
     await withAgent("fields");
     expect(screen.getByLabelText("What to build")).toBeTruthy();
-    expect(screen.getByLabelText(/^Language or stack/)).toBeTruthy();
+    const stackInput = screen.getByLabelText(/^Language or stack/) as HTMLInputElement;
+    expect(stackInput).toBeTruthy();
+    expect(stackInput.placeholder).toContain("TanStack Router");
     // The agent's repository always starts with a README.
     expect(screen.queryByLabelText("Initialise with a README")).toBeNull();
 
@@ -129,12 +130,18 @@ describe("the new-repository page", () => {
       "Apache License 2.0",
     ]);
 
-    const targets = screen.getByRole("group", { name: "Deploy targets" });
-    const boxes = within(targets).getAllByRole("checkbox") as HTMLInputElement[];
-    expect(boxes).toHaveLength(DEPLOY_TARGETS.length);
-    // TODO in the page: none is chosen for the person yet.
-    expect(boxes.every((box) => !box.checked)).toBe(true);
-    for (const target of DEPLOY_TARGETS) expect(within(targets).getByLabelText(target.name));
+    // Multi-provider deploy target checkboxes were replaced with a single hosting checkbox.
+    expect(screen.queryByRole("group", { name: "Deploy targets" })).toBeNull();
+    const hostingToggle = screen.getByLabelText(/Host on Ombud/) as HTMLInputElement;
+    expect(hostingToggle.checked).toBe(false);
+    expect(screen.queryByLabelText("Runtime")).toBeNull();
+    fireEvent.click(hostingToggle);
+    expect(screen.getByLabelText("Runtime")).toBeTruthy();
+    expect(screen.getByLabelText("Branch preview access")).toBeTruthy();
+    expect(
+      screen.getByLabelText(/Provision Neon Postgres with Cloudflare Hyperdrive/),
+    ).toBeTruthy();
+    fireEvent.click(hostingToggle);
 
     const autonomy = screen.getByRole("group", { name: "Autonomy" });
     expect(
@@ -187,10 +194,8 @@ describe("the new-repository page", () => {
         target: { value: "Rust + Axum" },
       });
       fireEvent.change(screen.getByLabelText("Licence"), { target: { value: "Apache-2.0" } });
-      fireEvent.click(screen.getByLabelText("Fly.io"));
-      fireEvent.click(screen.getByLabelText("Neon"));
-      fireEvent.click(screen.getByLabelText("Vercel"));
-      fireEvent.click(screen.getByLabelText("Vercel"));
+      fireEvent.click(screen.getByLabelText(/Host on Ombud/));
+      fireEvent.change(screen.getByLabelText("Runtime"), { target: { value: "hybrid" } });
       fireEvent.change(screen.getByLabelText("Environment"), { target: { value: "t3env_mini" } });
       // Another environment has its own models: they are asked for again.
       await modelsListed();
@@ -213,7 +218,14 @@ describe("the new-repository page", () => {
           brief: "A notes app people can share.\nMarkdown and tags.",
           stack: "Rust + Axum",
           license: "Apache-2.0",
-          targets: ["fly", "neon"],
+          targets: ["cloudflare", "neon"],
+          hosting: {
+            enabled: true,
+            runtime: "hybrid",
+            database: true,
+            hyperdrive: true,
+            previewProtection: "auto",
+          },
           autonomy: "full",
           t3EnvironmentId: "t3env_mini",
           t3Model: {
@@ -228,7 +240,8 @@ describe("the new-repository page", () => {
       expect(turns).toHaveLength(1);
       const message = (turns[0] as { message: string }).message;
       expect(message).toContain("Build this project in mara/notes-app.");
-      expect(message).toContain("\nDeploy targets: Fly.io, Neon\n");
+      expect(message).toContain("\nDeploy targets: Cloudflare Workers and Pages, Neon\n");
+      expect(message).toContain("Ombud Hosting: enabled (runtime=hybrid");
 
       const log = await screen.findByRole("log", { name: "Messages" }, wait);
       expect(within(log).getByText(/Build this project in mara\/notes-app\./)).toBeTruthy();

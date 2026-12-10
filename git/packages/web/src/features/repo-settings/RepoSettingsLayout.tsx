@@ -97,6 +97,11 @@ export function RepoSettingsLayout({ children }: { children: ReactNode }) {
               href: paths.repoSettings(repo, "ci"),
               icon: <Icon name="listChecks" size={13} />,
             },
+            {
+              label: "Hosting",
+              href: paths.repoSettings(repo, "hosting"),
+              icon: <Icon name="globe" size={13} />,
+            },
           ]}
         />
       }

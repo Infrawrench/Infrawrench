@@ -10,13 +10,11 @@
   "workers_dev": false,
   "routes": [
     { "pattern": "*.ombudpreviews.com/*", "zone_name": "ombudpreviews.com" },
-    { "pattern": "fallback.ombudpreviews.com/*", "zone_name": "ombudpreviews.com" }
+    { "pattern": "fallback.ombudpreviews.com/*", "zone_name": "ombudpreviews.com" },
   ],
-  "dispatch_namespaces": [
-    { "binding": "DISPATCHER", "namespace": "ombud-hosting" }
-  ],
+  "dispatch_namespaces": [{ "binding": "DISPATCHER", "namespace": "ombud-hosting" }],
   "vars": {
     "HOSTING_PREVIEW_DOMAIN": "ombudpreviews.com",
-    "OMBUD_ORIGIN": "https://ombud.io"
-  }
+    "OMBUD_ORIGIN": "https://ombud.io",
+  },
 }

@@ -28,6 +28,7 @@ import { Route as SettingsTokensRouteImport } from './routes/settings.tokens'
 import { Route as SettingsUsernamesRouteImport } from './routes/settings.usernames'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
 import { Route as OwnerRepoCryptographyRouteImport } from './routes/$owner/$repo/cryptography'
+import { Route as OwnerRepoHostingRouteImport } from './routes/$owner/$repo/hosting'
 import { Route as OwnerRepoSettingsRouteImport } from './routes/$owner/$repo/settings'
 import { Route as OwnerRepoStartRouteImport } from './routes/$owner/$repo/start'
 import { Route as OwnerRepoTagsRouteImport } from './routes/$owner/$repo/tags'
@@ -58,6 +59,7 @@ import { Route as OwnerRepoSettingsCiRouteImport } from './routes/$owner/$repo/s
 import { Route as OwnerRepoSettingsCollaboratorsRouteImport } from './routes/$owner/$repo/settings.collaborators'
 import { Route as OwnerRepoSettingsGithubRouteImport } from './routes/$owner/$repo/settings.github'
 import { Route as OwnerRepoSettingsHooksRouteImport } from './routes/$owner/$repo/settings.hooks'
+import { Route as OwnerRepoSettingsHostingRouteImport } from './routes/$owner/$repo/settings.hosting'
 import { Route as OwnerRepoSettingsImportRouteImport } from './routes/$owner/$repo/settings.import'
 import { Route as OwnerRepoSettingsKeysRouteImport } from './routes/$owner/$repo/settings.keys'
 import { Route as OwnerRepoSettingsLabelsRouteImport } from './routes/$owner/$repo/settings.labels'
@@ -170,6 +172,11 @@ const OwnerRepoIndexRoute = OwnerRepoIndexRouteImport.update({
 const OwnerRepoCryptographyRoute = OwnerRepoCryptographyRouteImport.update({
   id: '/cryptography',
   path: '/cryptography',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoHostingRoute = OwnerRepoHostingRouteImport.update({
+  id: '/hosting',
+  path: '/hosting',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
 const OwnerRepoSettingsRoute = OwnerRepoSettingsRouteImport.update({
@@ -326,6 +333,12 @@ const OwnerRepoSettingsHooksRoute = OwnerRepoSettingsHooksRouteImport.update({
   path: '/hooks',
   getParentRoute: () => OwnerRepoSettingsRoute,
 } as any)
+const OwnerRepoSettingsHostingRoute =
+  OwnerRepoSettingsHostingRouteImport.update({
+    id: '/hosting',
+    path: '/hosting',
+    getParentRoute: () => OwnerRepoSettingsRoute,
+  } as any)
 const OwnerRepoSettingsImportRoute = OwnerRepoSettingsImportRouteImport.update({
   id: '/import',
   path: '/import',
@@ -447,6 +460,7 @@ export interface FileRoutesByFullPath {
   '/$owner/': typeof OwnerIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
+  '/$owner/$repo/hosting': typeof OwnerRepoHostingRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRouteWithChildren
   '/$owner/$repo/start': typeof OwnerRepoStartRoute
   '/$owner/$repo/tags': typeof OwnerRepoTagsRoute
@@ -469,6 +483,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
   '/$owner/$repo/settings/github': typeof OwnerRepoSettingsGithubRoute
   '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
+  '/$owner/$repo/settings/hosting': typeof OwnerRepoSettingsHostingRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
   '/$owner/$repo/settings/labels': typeof OwnerRepoSettingsLabelsRoute
@@ -514,6 +529,7 @@ export interface FileRoutesByTo {
   '/$owner': typeof OwnerIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
+  '/$owner/$repo/hosting': typeof OwnerRepoHostingRoute
   '/$owner/$repo/start': typeof OwnerRepoStartRoute
   '/$owner/$repo/tags': typeof OwnerRepoTagsRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
@@ -534,6 +550,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
   '/$owner/$repo/settings/github': typeof OwnerRepoSettingsGithubRoute
   '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
+  '/$owner/$repo/settings/hosting': typeof OwnerRepoSettingsHostingRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
   '/$owner/$repo/settings/labels': typeof OwnerRepoSettingsLabelsRoute
@@ -582,6 +599,7 @@ export interface FileRoutesById {
   '/$owner/': typeof OwnerIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/$owner/$repo/cryptography': typeof OwnerRepoCryptographyRoute
+  '/$owner/$repo/hosting': typeof OwnerRepoHostingRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRouteWithChildren
   '/$owner/$repo/start': typeof OwnerRepoStartRoute
   '/$owner/$repo/tags': typeof OwnerRepoTagsRoute
@@ -604,6 +622,7 @@ export interface FileRoutesById {
   '/$owner/$repo/settings/collaborators': typeof OwnerRepoSettingsCollaboratorsRoute
   '/$owner/$repo/settings/github': typeof OwnerRepoSettingsGithubRoute
   '/$owner/$repo/settings/hooks': typeof OwnerRepoSettingsHooksRoute
+  '/$owner/$repo/settings/hosting': typeof OwnerRepoSettingsHostingRoute
   '/$owner/$repo/settings/import': typeof OwnerRepoSettingsImportRoute
   '/$owner/$repo/settings/keys': typeof OwnerRepoSettingsKeysRoute
   '/$owner/$repo/settings/labels': typeof OwnerRepoSettingsLabelsRoute
@@ -653,6 +672,7 @@ export interface FileRouteTypes {
     | '/$owner/'
     | '/settings/'
     | '/$owner/$repo/cryptography'
+    | '/$owner/$repo/hosting'
     | '/$owner/$repo/settings'
     | '/$owner/$repo/start'
     | '/$owner/$repo/tags'
@@ -675,6 +695,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/collaborators'
     | '/$owner/$repo/settings/github'
     | '/$owner/$repo/settings/hooks'
+    | '/$owner/$repo/settings/hosting'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
     | '/$owner/$repo/settings/labels'
@@ -720,6 +741,7 @@ export interface FileRouteTypes {
     | '/$owner'
     | '/settings'
     | '/$owner/$repo/cryptography'
+    | '/$owner/$repo/hosting'
     | '/$owner/$repo/start'
     | '/$owner/$repo/tags'
     | '/$owner/$repo'
@@ -740,6 +762,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/collaborators'
     | '/$owner/$repo/settings/github'
     | '/$owner/$repo/settings/hooks'
+    | '/$owner/$repo/settings/hosting'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
     | '/$owner/$repo/settings/labels'
@@ -787,6 +810,7 @@ export interface FileRouteTypes {
     | '/$owner/'
     | '/settings/'
     | '/$owner/$repo/cryptography'
+    | '/$owner/$repo/hosting'
     | '/$owner/$repo/settings'
     | '/$owner/$repo/start'
     | '/$owner/$repo/tags'
@@ -809,6 +833,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/settings/collaborators'
     | '/$owner/$repo/settings/github'
     | '/$owner/$repo/settings/hooks'
+    | '/$owner/$repo/settings/hosting'
     | '/$owner/$repo/settings/import'
     | '/$owner/$repo/settings/keys'
     | '/$owner/$repo/settings/labels'
@@ -984,6 +1009,13 @@ declare module '@tanstack/react-router' {
       path: '/cryptography'
       fullPath: '/$owner/$repo/cryptography'
       preLoaderRoute: typeof OwnerRepoCryptographyRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/hosting': {
+      id: '/$owner/$repo/hosting'
+      path: '/hosting'
+      fullPath: '/$owner/$repo/hosting'
+      preLoaderRoute: typeof OwnerRepoHostingRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/$owner/$repo/settings': {
@@ -1196,6 +1228,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoSettingsHooksRouteImport
       parentRoute: typeof OwnerRepoSettingsRoute
     }
+    '/$owner/$repo/settings/hosting': {
+      id: '/$owner/$repo/settings/hosting'
+      path: '/hosting'
+      fullPath: '/$owner/$repo/settings/hosting'
+      preLoaderRoute: typeof OwnerRepoSettingsHostingRouteImport
+      parentRoute: typeof OwnerRepoSettingsRoute
+    }
     '/$owner/$repo/settings/import': {
       id: '/$owner/$repo/settings/import'
       path: '/import'
@@ -1355,6 +1394,7 @@ interface OwnerRepoSettingsRouteChildren {
   OwnerRepoSettingsCollaboratorsRoute: typeof OwnerRepoSettingsCollaboratorsRoute
   OwnerRepoSettingsGithubRoute: typeof OwnerRepoSettingsGithubRoute
   OwnerRepoSettingsHooksRoute: typeof OwnerRepoSettingsHooksRoute
+  OwnerRepoSettingsHostingRoute: typeof OwnerRepoSettingsHostingRoute
   OwnerRepoSettingsImportRoute: typeof OwnerRepoSettingsImportRoute
   OwnerRepoSettingsKeysRoute: typeof OwnerRepoSettingsKeysRoute
   OwnerRepoSettingsLabelsRoute: typeof OwnerRepoSettingsLabelsRoute
@@ -1371,6 +1411,7 @@ const OwnerRepoSettingsRouteChildren: OwnerRepoSettingsRouteChildren = {
   OwnerRepoSettingsCollaboratorsRoute: OwnerRepoSettingsCollaboratorsRoute,
   OwnerRepoSettingsGithubRoute: OwnerRepoSettingsGithubRoute,
   OwnerRepoSettingsHooksRoute: OwnerRepoSettingsHooksRoute,
+  OwnerRepoSettingsHostingRoute: OwnerRepoSettingsHostingRoute,
   OwnerRepoSettingsImportRoute: OwnerRepoSettingsImportRoute,
   OwnerRepoSettingsKeysRoute: OwnerRepoSettingsKeysRoute,
   OwnerRepoSettingsLabelsRoute: OwnerRepoSettingsLabelsRoute,
@@ -1413,6 +1454,7 @@ const OwnerRepoInfrastructureWorkspaceRouteWithChildren =
 
 interface OwnerRepoRouteRouteChildren {
   OwnerRepoCryptographyRoute: typeof OwnerRepoCryptographyRoute
+  OwnerRepoHostingRoute: typeof OwnerRepoHostingRoute
   OwnerRepoSettingsRoute: typeof OwnerRepoSettingsRouteWithChildren
   OwnerRepoStartRoute: typeof OwnerRepoStartRoute
   OwnerRepoTagsRoute: typeof OwnerRepoTagsRoute
@@ -1448,6 +1490,7 @@ interface OwnerRepoRouteRouteChildren {
 
 const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoCryptographyRoute: OwnerRepoCryptographyRoute,
+  OwnerRepoHostingRoute: OwnerRepoHostingRoute,
   OwnerRepoSettingsRoute: OwnerRepoSettingsRouteWithChildren,
   OwnerRepoStartRoute: OwnerRepoStartRoute,
   OwnerRepoTagsRoute: OwnerRepoTagsRoute,

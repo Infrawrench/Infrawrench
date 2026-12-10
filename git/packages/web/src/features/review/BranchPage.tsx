@@ -22,6 +22,7 @@ import { ThreadBlocksSection } from "../issues/ThreadBlocks";
 import { LockControl, TriageFields } from "../issues/ThreadSidebar";
 import { Timeline } from "../issues/Timeline";
 import { ReviewEntry, Reviewers } from "../branch-page/Reviews";
+import { HostingPreviewBox } from "../branch-page/HostingPreviewBox";
 import { InfrastructureBox } from "../branch-page/InfrastructureBox";
 import { MergeBox } from "../branch-page/MergeBox";
 import { refreshBranchPage, showBranchPage, useBranchPage } from "../branch-page/BranchLayout";
@@ -317,6 +318,7 @@ export function BranchPage({
               />
             ) : null}
 
+            <HostingPreviewBox headRef={page.headRef} headOid={page.headOid} />
             <InfrastructureBox branchKey={key} />
             <MergeBox
               page={page}

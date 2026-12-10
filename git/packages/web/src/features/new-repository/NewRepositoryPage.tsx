@@ -1,19 +1,17 @@
 /**
- * Create a repository: where, its name, who can see it, and how it starts:
- * empty, with a README, or with an agent. Started with an agent, the form
- * also takes what to build and what the chat that builds it is given, and
- * lands on that chat as its first turn begins.
+ * Create a repository: where, its name, who can see it, whether to enable
+ * Ombud one-click hosting, and how it starts (empty, README, or with an agent).
  */
 import { useState, type FormEvent } from "react";
 import { useMutation } from "@tanstack/react-query";
 import {
   BOOTSTRAP_BRIEF_MAX_CHARS,
   BOOTSTRAP_STACK_MAX_CHARS,
-  DEPLOY_TARGETS,
   REPOSITORY_LICENSES,
   REPOSITORY_NAME_MAX_LENGTH,
   type ChatAutonomy,
-  type DeployTargetId,
+  type HostingPreviewProtectionSchema,
+  type NewRepoHostingConfig,
   type RepositoryLicenseId,
   type Visibility,
 } from "@infrawrench/git-contract";
@@ -71,7 +69,6 @@ function NewRepositoryForm({
 }: {
   owners: ReadonlyArray<Owner>;
   initialOwner: string | undefined;
-  /** The names of organisations the person can claim a name for, which are not owners yet. */
   unclaimed: ReadonlyArray<string>;
 }) {
   const go = useGo();
@@ -80,26 +77,42 @@ function NewRepositoryForm({
   );
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  // Null until the person chooses: until then each namespace shows its own default.
   const [visibility, setVisibility] = useState<Visibility | null>(null);
   const [readme, setReadme] = useState(true);
   const [touched, setTouched] = useState(false);
+
+  // One-click Ombud hosting checkbox + compact inline configuration
+  const [hostingEnabled, setHostingEnabled] = useState(false);
+  const [hostingRuntime, setHostingRuntime] = useState<"auto" | "static" | "worker" | "hybrid">(
+    "auto",
+  );
+  const [hostingDatabase, setHostingDatabase] = useState(true);
+  const [hostingProtection, setHostingProtection] =
+    useState<HostingPreviewProtectionSchema>("auto");
+
   const [agent, setAgent] = useState(false);
   const [brief, setBrief] = useState("");
   const [briefTouched, setBriefTouched] = useState(false);
-  // Set by the button, not by leaving a field: a model is not owed until then.
   const [asked, setAsked] = useState(false);
   const [stack, setStack] = useState("");
   const [license, setLicense] = useState<RepositoryLicenseId | "">("");
-  // TODO: start with the targets of the providers connected to the person's
-  // Infrawrench workspace. The forge does not read them today.
-  const [targets, setTargets] = useState<ReadonlyArray<DeployTargetId>>([]);
   const [autonomy, setAutonomy] = useState<ChatAutonomy>("full");
   const threads = useT3EnvironmentFields({ enabled: agent, repo: null });
 
   const owner = owners.find((o) => o.slug === ownerSlug) ?? owners[0]!;
   const effectiveVisibility = visibilityFor(owner, visibility);
   const availability = useNewNameAvailability(owner.slug, name);
+
+  const hostingPayload: NewRepoHostingConfig | undefined = hostingEnabled
+    ? {
+        enabled: true,
+        runtime: hostingRuntime,
+        database: hostingDatabase,
+        hyperdrive: hostingDatabase,
+        previewProtection: hostingProtection,
+      }
+    : undefined;
+
   const create = useMutation({
     mutationFn: async () => {
       const shared = {
@@ -107,6 +120,7 @@ function NewRepositoryForm({
         name,
         visibility: effectiveVisibility,
         ...(description.trim() === "" ? {} : { description: description.trim() }),
+        ...(hostingPayload ? { hosting: hostingPayload } : {}),
       };
       if (!agent) {
         const repository = await api.repositoryLists.create({
@@ -121,7 +135,11 @@ function NewRepositoryForm({
           brief: brief.trim(),
           ...(stack.trim() === "" ? {} : { stack: stack.trim() }),
           ...(license === "" ? {} : { license }),
-          targets,
+          targets: hostingEnabled
+            ? hostingDatabase
+              ? ["cloudflare", "neon"]
+              : ["cloudflare"]
+            : [],
           autonomy,
           ...(chosen === undefined
             ? {}
@@ -140,7 +158,6 @@ function NewRepositoryForm({
         go(paths.repo(repo));
         return;
       }
-      // As a new chat's first message: shown empty while its first turn streams.
       queryClient.setQueryData(
         queries.chats.get({ params: { ...repo, chatId: chat.chat.id } }).queryKey,
         { ...chat.chat, items: [] },
@@ -165,7 +182,6 @@ function NewRepositoryForm({
 
   const briefError =
     agent && briefTouched && brief.trim() === "" ? "Say what the agent is to build" : null;
-  // Its threads run in parallel and unattended: the model is the person's to pick, not a default's.
   const modelMissing = agent && asked && !threads.ready;
 
   const submit = (event: FormEvent) => {
@@ -174,7 +190,6 @@ function NewRepositoryForm({
     setBriefTouched(true);
     setAsked(true);
     if (agent && (brief.trim() === "" || !threads.ready)) return;
-    // A name still being checked is the server's to refuse.
     if (mayUseName(availability) || availability.state === "checking") create.mutate();
   };
 
@@ -285,6 +300,67 @@ function NewRepositoryForm({
               onChange={(event) => setReadme(event.target.checked)}
             />
           )}
+
+          {/* One-click hosting toggle: replaces multi-provider checkboxes with a compact inline setup */}
+          <Checkbox
+            label="Host on Ombud (one-click deploy & branch previews)"
+            checked={hostingEnabled}
+            onChange={(event) => setHostingEnabled(event.target.checked)}
+          />
+          {hostingEnabled ? (
+            <div className="space-y-3 rounded border border-border bg-surface-inset/40 p-3">
+              <p className="text-xs text-on-surface-muted">
+                Deploys automatically to Cloudflare Workers and Neon Postgres (with Hyperdrive & AWS
+                Lambda SnapStart fallback for native modules) on{" "}
+                <code className="font-mono text-on-surface">*.ombudpreviews.com</code>. Eject to
+                your own Infrawrench accounts anytime.
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Runtime">
+                  {(control) => (
+                    <Select
+                      {...control}
+                      value={hostingRuntime}
+                      onChange={(event) =>
+                        setHostingRuntime(
+                          event.target.value as "auto" | "static" | "worker" | "hybrid",
+                        )
+                      }
+                    >
+                      <option value="auto">Auto-detect (.infrawrench/deploy.yml)</option>
+                      <option value="worker">Cloudflare Workers</option>
+                      <option value="hybrid">Hybrid (Workers + Lambda SnapStart)</option>
+                      <option value="static">Static site</option>
+                    </Select>
+                  )}
+                </Field>
+                <Field label="Branch preview access">
+                  {(control) => (
+                    <Select
+                      {...control}
+                      value={hostingProtection}
+                      onChange={(event) =>
+                        setHostingProtection(event.target.value as HostingPreviewProtectionSchema)
+                      }
+                    >
+                      <option value="auto">
+                        Auto ({effectiveVisibility === "public" ? "public" : "repo members only"})
+                      </option>
+                      <option value="public">Public</option>
+                      <option value="repo_members">Repository members only</option>
+                      <option value="password">Password protected</option>
+                    </Select>
+                  )}
+                </Field>
+              </div>
+              <Checkbox
+                label="Provision Neon Postgres with Cloudflare Hyperdrive & preview DB branches"
+                checked={hostingDatabase}
+                onChange={(event) => setHostingDatabase(event.target.checked)}
+              />
+            </div>
+          ) : null}
+
           <Checkbox
             label="Start with an agent"
             checked={agent}
@@ -315,7 +391,7 @@ function NewRepositoryForm({
                     {...control}
                     autoComplete="off"
                     maxLength={BOOTSTRAP_STACK_MAX_CHARS}
-                    placeholder="Rust + Axum"
+                    placeholder="TanStack Router"
                     value={stack}
                     onChange={(event) => setStack(event.target.value)}
                   />
@@ -338,26 +414,6 @@ function NewRepositoryForm({
                 )}
               </Field>
             </div>
-
-            <fieldset className="space-y-1">
-              <legend className="mb-1 text-xs font-medium text-on-surface">Deploy targets</legend>
-              <div className="grid gap-x-3 gap-y-1.5 sm:grid-cols-2">
-                {DEPLOY_TARGETS.map((target) => (
-                  <Checkbox
-                    key={target.id}
-                    label={target.name}
-                    checked={targets.includes(target.id)}
-                    onChange={(event) =>
-                      setTargets((chosen) =>
-                        event.target.checked
-                          ? [...chosen, target.id]
-                          : chosen.filter((id) => id !== target.id),
-                      )
-                    }
-                  />
-                ))}
-              </div>
-            </fieldset>
 
             <RadioCards
               legend="Autonomy"

@@ -434,6 +434,7 @@ interface Seed {
   archived?: boolean;
   hasCi?: boolean;
   hasTerraform?: boolean;
+  hasHosting?: boolean;
   issues?: number;
   pages?: number;
   starredByMe?: boolean;
@@ -614,6 +615,7 @@ function makeRecord(seed: Seed): RepositoryRecord {
     tagCount: fixture ? Object.keys(fixture.tags).length : 0,
     hasCi: seed.hasCi ?? false,
     hasTerraform: seed.hasTerraform ?? false,
+    hasHosting: seed.hasHosting ?? false,
     fixture: seed.fixture,
     stars,
   };
@@ -800,6 +802,7 @@ export function toRepository(repo: RepositoryRecord): Repository {
     tagCount: fixture ? Object.keys(fixture.tags).length : 0,
     hasCi: repo.hasCi,
     hasTerraform: repo.hasTerraform,
+    hasHosting: repo.hasHosting ?? false,
     viewer: {
       access: repo.archived || access === "none" ? "read" : access,
       canAdminister: admin,

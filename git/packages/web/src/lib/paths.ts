@@ -97,6 +97,8 @@ export const paths = {
   issue: (repo: RepoRef, number: number) => `${repositoryPath(repo)}/issues/${number}`,
   newIssue: (repo: RepoRef) => `${repositoryPath(repo)}/issues/new`,
   ci: (repo: RepoRef) => `${repositoryPath(repo)}/ci`,
+  /** One-click hosting, branch previews, and managed container registry. */
+  hosting: (repo: RepoRef) => `${repositoryPath(repo)}/hosting`,
   /** The Chat tab: a new chat, or one of the reader's chats by its id. */
   chat: (repo: RepoRef, chatId?: string) => chatPagePath(repo, chatId),
   /**

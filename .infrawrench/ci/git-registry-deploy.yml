@@ -31,8 +31,24 @@ workspace:
           - plugin-architecture/packages/plugin-base
 
 jobs:
+  build-deps:
+    name: Build shared libraries
+    using: env:bash-node@24.0.18
+    env:
+      NODE_OPTIONS: --require /app/.infrawrench/ci/node-preload.cjs
+    run: |
+      (cd /app/plugin-architecture/packages/plugin-base && node node_modules/tsdown/dist/run.mjs --no-dts)
+      (cd /app/app/packages/client-core && node node_modules/tsdown/dist/run.mjs --no-dts)
+    artifacts:
+      - plugin-architecture/packages/plugin-base/dist
+      - app/packages/client-core/dist
+    network: false
+    memory: 3GiB
+    timeout: 10m
+
   test:
     name: Test container registry
+    needs: [build-deps]
     using: env:bash-node@24.0.18
     cwd: /app/git/packages/registry
     env:
@@ -45,7 +61,7 @@ jobs:
   dry-run:
     name: Build registry Worker (dry run)
     if: event == 'pull-request'
-    needs: [test]
+    needs: [build-deps, test]
     using: env:bash-node@24.0.18
     tools: [builtin:wrangler@4]
     cwd: /app/git/packages/registry
@@ -56,7 +72,7 @@ jobs:
   deploy:
     name: Deploy registry.ombud.io to Cloudflare
     if: event == 'push'
-    needs: [test]
+    needs: [build-deps, test]
     using: env:bash-node@24.0.18
     tools: [builtin:wrangler@4]
     connections: [Infrawrench CF]

@@ -216,7 +216,8 @@ jobs:
       pnpm install --frozen-lockfile --store-dir /root/.cache/pnpm-store --filter . \
         --filter @infrawrench/git-core --filter @infrawrench/git-ops \
         --filter @infrawrench/git-protocol --filter @infrawrench/git-ssh \
-        --filter @infrawrench/git-terraform --filter @infrawrench/git-contract \
+        --filter @infrawrench/git-terraform --filter @infrawrench/git-hosting \
+        --filter @infrawrench/git-contract \
         --filter @infrawrench/git-worker --filter @infrawrench/server-core \
         --filter @infrawrench/client-core --filter @infrawrench/plugin-base \
         --filter @infrawrench/web

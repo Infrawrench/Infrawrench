@@ -708,7 +708,7 @@ export async function updateOrgHostingSettings(
 ): Promise<OrgHostingSettings> {
   const res = await api.org<OrgHostingSettings>(orgId, "/hosting/settings", {
     method: "PUT",
-    body: limits,
+    body: JSON.stringify(limits),
   });
   if (!res) throw new Error("The server sent no hosting settings");
   return res;

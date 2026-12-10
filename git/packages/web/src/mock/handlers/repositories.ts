@@ -117,6 +117,7 @@ export default defineMockHandlers({
         // uninitialised one is empty and shows the push instructions.
         fixture: payload.initialize?.readme === true ? "edge-router" : null,
         language: payload.initialize?.readme === true ? "TypeScript" : null,
+        hasHosting: payload.hosting?.enabled === true,
       });
       return toRepository(record);
     },
@@ -142,6 +143,7 @@ export default defineMockHandlers({
         visibility: payload.visibility,
         fixture: "edge-router",
         language: "TypeScript",
+        hasHosting: payload.hosting?.enabled === true,
       });
       const stack = payload.stack?.trim() ?? "";
       const now = new Date().toISOString();
@@ -164,6 +166,9 @@ export default defineMockHandlers({
         },
       });
       const targets = (payload.targets ?? []).flatMap((id) => deployTarget(id)?.name ?? []);
+      const hostingLine = payload.hosting?.enabled
+        ? `Ombud Hosting: enabled (runtime=${payload.hosting.runtime ?? "auto"}, database=${payload.hosting.database === false ? "none" : "neon+hyperdrive"}, previews=${payload.hosting.previewProtection ?? "auto"})`
+        : null;
       return {
         repository: toRepository(record),
         chat: toChatSummary(chat),
@@ -176,6 +181,7 @@ export default defineMockHandlers({
           `Stack: ${stack === "" ? "your choice" : stack}`,
           `Licence: ${payload.license ?? "none"}`,
           `Deploy targets: ${targets.length === 0 ? "none" : targets.join(", ")}`,
+          ...(hostingLine ? [hostingLine] : []),
           "",
           "Tell me the stack and the plan, then start on the scaffold.",
         ].join("\n"),
