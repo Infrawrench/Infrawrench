@@ -308,16 +308,22 @@ const redirectedWrangler = redirectedCandidates.map(readWranglerConfig).find(Boo
 const rootWrangler = rootCandidates.map(readWranglerConfig).find(Boolean) || null;
 const activeWrangler = redirectedWrangler || rootWrangler;
 
-const compatDate =
-  CFG.edge?.compatibilityDate ||
-  activeWrangler?.data?.compatibility_date ||
-  rootWrangler?.data?.compatibility_date ||
-  "2025-02-01";
-const compatFlags =
-  CFG.edge?.compatibilityFlags ||
-  activeWrangler?.data?.compatibility_flags ||
-  rootWrangler?.data?.compatibility_flags ||
-  ["nodejs_compat"];
+const DEFAULT_COMPAT_DATE = "2026-11-20";
+const compatDateCandidates = [
+  DEFAULT_COMPAT_DATE,
+  activeWrangler?.data?.compatibility_date,
+  rootWrangler?.data?.compatibility_date,
+  CFG.edge?.compatibilityDate,
+].filter((d) => typeof d === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(d));
+const compatDate = compatDateCandidates.sort().at(-1) || DEFAULT_COMPAT_DATE;
+const compatFlags = [
+  ...new Set([
+    "nodejs_compat",
+    ...(Array.isArray(activeWrangler?.data?.compatibility_flags) ? activeWrangler.data.compatibility_flags : []),
+    ...(Array.isArray(rootWrangler?.data?.compatibility_flags) ? rootWrangler.data.compatibility_flags : []),
+    ...(Array.isArray(CFG.edge?.compatibilityFlags) ? CFG.edge.compatibilityFlags : []),
+  ]),
+];
 
 // Resolve candidate Worker entry
 let workerEntry = null;

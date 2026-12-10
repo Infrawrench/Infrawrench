@@ -401,7 +401,7 @@ export class CloudflareHostingClient {
       (params.modules && params.modules.length > 0 ? params.modules[0]!.name : "index.js");
 
     const metadata: Record<string, unknown> = {
-      compatibility_date: params.compatibilityDate ?? "2025-02-01",
+      compatibility_date: params.compatibilityDate ?? "2026-11-20",
       compatibility_flags: params.compatibilityFlags ?? ["nodejs_compat"],
       ...(assetsMetadata ? { assets: assetsMetadata } : {}),
     };

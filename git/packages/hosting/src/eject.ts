@@ -293,7 +293,7 @@ export function exportEjectedTerraform(params: {
       `resource "cloudflare_workers_script" "${safeId}" {`,
       `  account_id         = var.cloudflare_account_id`,
       `  script_name        = "${projectSlug}"`,
-      `  compatibility_date = "2025-02-01"`,
+      `  compatibility_date = "2026-11-20"`,
       `  compatibility_flags = ["nodejs_compat"]`,
       `}`,
       "",

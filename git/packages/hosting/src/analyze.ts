@@ -331,7 +331,7 @@ export function analyzeRepository(snapshot: RepoSnapshot): RepoAnalysis {
     ...(runtime !== "static"
       ? {
           edge: {
-            compatibilityDate: "2025-02-01",
+            compatibilityDate: "2026-11-20",
             compatibilityFlags: ["nodejs_compat"],
             assetsDir: output,
           },
