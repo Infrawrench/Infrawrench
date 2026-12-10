@@ -655,6 +655,10 @@ export const T3_REFS = {
   modelPickedBy: "modelPickedBy",
   /** Why the last instruction did not reach the thread. Gone once one does. */
   sendError: "sendError",
+  /** Live thread status read from T3 Code (`running`, `idle`, `failed`, ...). Never stored. */
+  threadStatus: "threadStatus",
+  /** Why the latest model invocation failed, read from T3 Code's activity timeline. Never stored. */
+  threadError: "threadError",
 } as const;
 
 /** The refs only the forge writes: never taken from what a client sends. */
@@ -667,7 +671,8 @@ export const FORGE_REFS: readonly string[] = [
   T3_REFS.modelPickedBy,
   T3_REFS.sendError,
   "startUrl",
-  "threadStatus",
+  T3_REFS.threadStatus,
+  T3_REFS.threadError,
 ];
 
 export const environmentOfLink = async (link: {
@@ -784,6 +789,7 @@ const sendToThread = async (
       clientRequestId: `infrawrench-git:instruction:${instruction.id}`,
     }),
   );
+  clearThreadStateCache(row.id, threadId);
 };
 
 /**
@@ -801,32 +807,118 @@ export const settleThread = (
   );
 
 /** How long a thread's state is kept. A cache per isolate: nothing depends on it being shared. */
-const STATE_TTL_MS = 15_000;
-const stateCache = new Map<string, { at: number; state: string | null }>();
+const STATE_TTL_MS = 10_000;
+
+/** What T3 Code reports for a connected thread on `t3_thread_read`. */
+export interface T3ThreadState {
+  readonly status: string;
+  /** Why the latest model invocation failed, when T3 Code gave a reason. */
+  readonly error: string | null;
+  /** The provider and model the thread is configured with, when reported. */
+  readonly providerId: string | null;
+  readonly modelId: string | null;
+}
+
+const stateCache = new Map<string, { at: number; state: T3ThreadState | null }>();
+
+const stateCacheKey = (environmentId: string | null, threadId: string): string =>
+  `${environmentId}\0${threadId}`;
+
+/** Drop a cached thread state so the next read asks the environment fresh. */
+export const clearThreadStateCache = (environmentId: string | null, threadId: string): void => {
+  stateCache.delete(stateCacheKey(environmentId, threadId));
+};
+
+const MAX_THREAD_ERROR = 500;
+
+const clipError = (value: string | null): string | null => {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed.slice(0, MAX_THREAD_ERROR);
+};
 
 /**
- * What a branch's T3 Code thread is doing: `idle`, or its run's status
- * (`running`, `waiting`, `completed`, ...). Null when it cannot be asked;
- * that is never an error for the page that wants it.
+ * Read a `t3_thread_read` answer (with `view: "activity"`): the thread's
+ * status, whether its latest model invocation failed (and the error message
+ * from its `error` activity item), and its configured provider/model.
  */
-export const threadState = async (env: Env, pullRequestId: string): Promise<string | null> => {
+export const parseThreadState = (read: unknown): T3ThreadState | null => {
+  const body = rec(read);
+  const thread = rec(body["thread"]);
+  const rawStatus = str(thread["status"]);
+  const latestRunId = str(thread["latestRunId"]);
+  const runs = list(body["recentRuns"]);
+  const latestRun =
+    (latestRunId === null ? undefined : runs.find((run) => str(run["runId"]) === latestRunId)) ??
+    runs[0] ??
+    null;
+  const latestRunStatus = latestRun === null ? null : str(latestRun["status"]);
+
+  const failed =
+    rawStatus === "failed" ||
+    ((rawStatus === null || rawStatus === "idle") && latestRunStatus === "failed");
+  const status = failed ? "failed" : (rawStatus ?? latestRunStatus);
+  if (status === null) return null;
+
+  let error: string | null = null;
+  if (failed) {
+    error =
+      clipError(str(thread["lastError"])) ??
+      clipError(str(thread["error"])) ??
+      clipError(latestRun === null ? null : str(latestRun["error"]));
+    if (error === null) {
+      const failedRunId = latestRunId ?? (latestRun === null ? null : str(latestRun["runId"]));
+      const items = list(body["items"]);
+      for (let i = items.length - 1; i >= 0; i--) {
+        const item = items[i]!;
+        if (str(item["type"]) !== "error") continue;
+        const itemRunId = str(item["runId"]);
+        if (failedRunId !== null && itemRunId !== null && itemRunId !== failedRunId) continue;
+        error = clipError(str(item["text"])) ?? clipError(str(item["title"]));
+        if (error !== null) break;
+      }
+    }
+  }
+
+  return {
+    status,
+    error,
+    providerId: str(thread["providerInstanceId"]),
+    modelId: str(thread["model"]),
+  };
+};
+
+/**
+ * What a branch's T3 Code thread is doing: `idle`, `running`, `waiting`,
+ * `completed`, `failed` (with its error message when T3 Code recorded one),
+ * and its configured provider/model. Null when it cannot be asked; that is
+ * never an error for the page that wants it.
+ */
+export const threadState = async (
+  env: Env,
+  pullRequestId: string,
+): Promise<T3ThreadState | null> => {
   const link = await getAgentLink(pullRequestId);
   const threadId = link?.kind === "t3" ? link.externalRefs[T3_REFS.thread] : undefined;
   if (!link || !threadId) return null;
   const deps = t3Deps(env);
-  const key = `${link.t3EnvironmentId}\0${threadId}`;
+  const key = stateCacheKey(link.t3EnvironmentId, threadId);
   const kept = stateCache.get(key);
   const now = deps.now().getTime();
   if (kept && now - kept.at < STATE_TTL_MS) return kept.state;
-  let state: string | null = null;
+  let state: T3ThreadState | null = null;
   try {
     const row = await environmentOfLink(link);
-    const read = rec(
-      await withEnvironment(deps, row, (client) =>
-        client.callTool("t3_thread_read", { threadId, limit: 1 }),
-      ),
+    const read = await withEnvironment(deps, row, (client) =>
+      client.callTool("t3_thread_read", {
+        threadId,
+        view: "activity",
+        limit: 20,
+        runLimit: 5,
+        maxCharsPerItem: 1000,
+      }),
     );
-    state = str(rec(read["thread"])["status"]);
+    state = parseThreadState(read);
   } catch {
     state = null;
   }
@@ -834,3 +926,74 @@ export const threadState = async (env: Env, pullRequestId: string): Promise<stri
   stateCache.set(key, { at: now, state });
   return state;
 };
+
+/** The model a thread was configured to run, in the words a page shows. */
+export interface ConfiguredModel {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly name: string;
+  readonly reasoningLevel: string | null;
+}
+
+const RESUME_AFTER_FAILURE_MESSAGE =
+  "The previous model invocation failed. Continue where you left off.";
+
+/**
+ * Change a T3 Code thread's provider, model and reasoning level via
+ * `t3_thread_configure`. With `resume: true`, also sends a message to
+ * continue the thread after a failed model invocation.
+ */
+export const configureModel = async (
+  client: ToolCaller,
+  threadId: string,
+  choice: T3ModelChoice,
+  options: {
+    readonly resume?: boolean;
+    readonly onConfigured?: (configured: ConfiguredModel) => Promise<void>;
+  } = {},
+): Promise<{ model: ConfiguredModel; status: string | null }> => {
+  await client.callTool("t3_thread_configure", {
+    threadId,
+    modelSelection: selectionOf(choice),
+  });
+  const capabilities = await client.callTool("orchestrator_capabilities", {}).catch(() => null);
+  const configured: ConfiguredModel = {
+    providerId: choice.providerId,
+    modelId: choice.model,
+    name: choiceName(choice, providersOf(capabilities)),
+    reasoningLevel: choice.reasoning?.level ?? null,
+  };
+  await options.onConfigured?.(configured);
+  if (!options.resume) return { model: configured, status: null };
+  const sent = rec(
+    await client.callTool("t3_thread_send", {
+      threadId,
+      message: RESUME_AFTER_FAILURE_MESSAGE,
+      mode: "auto",
+    }),
+  );
+  return { model: configured, status: str(sent["status"]) };
+};
+
+/** {@link configureModel}, in an environment, clearing the thread's cached state. */
+export const configureThreadModel = async (
+  deps: T3Deps,
+  row: EnvironmentRow,
+  threadId: string,
+  choice: T3ModelChoice,
+  options: {
+    readonly resume?: boolean;
+    readonly onConfigured?: (configured: ConfiguredModel) => Promise<void>;
+  } = {},
+): Promise<{ model: ConfiguredModel; status: string | null }> =>
+  withEnvironment(deps, row, async (client) => {
+    const result = await configureModel(client, threadId, choice, {
+      ...options,
+      onConfigured: async (configured) => {
+        clearThreadStateCache(row.id, threadId);
+        await options.onConfigured?.(configured);
+      },
+    });
+    clearThreadStateCache(row.id, threadId);
+    return result;
+  });

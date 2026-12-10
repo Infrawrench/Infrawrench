@@ -42,7 +42,7 @@ import {
   visibleRepositories,
   type RepositoryRecord,
 } from "../db";
-import { launchT3Thread, t3Environments } from "../t3-data";
+import { launchT3Thread, t3Environments, t3ModelRefs } from "../t3-data";
 import { ancestors, diffCommits, flatten, mergeBase, statsOf, summarize, summaryOf } from "../git";
 import { fakeOid, writeCommit } from "../git-write";
 import {
@@ -496,6 +496,7 @@ const FORGE_REFS = [
   "sendError",
   "startUrl",
   "threadStatus",
+  "threadError",
 ];
 
 /** A link's refs as the forge keeps them: a T3 Code thread is started when none is named. */
@@ -1049,6 +1050,35 @@ export default defineMockHandlers({
         createdAt: state.agent?.createdAt ?? at,
         updatedAt: at,
       };
+      return { agent: state.agent };
+    },
+    setModel: ({ params, payload }) => {
+      const { repo, state } = open(params.owner, params.repo, params.branch);
+      requireWrite(repo);
+      if (state.agent === null || state.agent.kind !== "t3") {
+        throw unprocessable("This branch has no T3 Code agent");
+      }
+      if (state.agent.externalRefs["threadId"] === undefined) {
+        throw unprocessable("The branch's T3 Code thread has not started yet");
+      }
+      if (state.agent.t3EnvironmentId === null) {
+        throw unprocessable("The branch's T3 Code environment was removed");
+      }
+      const env = environmentAt(state.agent.t3EnvironmentId);
+      if (env.status !== "connected") {
+        throw unprocessable("Sign in to that T3 Code environment first");
+      }
+      const refs: Record<string, string> = {
+        ...state.agent.externalRefs,
+        ...t3ModelRefs(payload.model),
+      };
+      delete refs["modelPickedBy"];
+      if (payload.model.reasoning === undefined) delete refs["reasoningLevel"];
+      if (payload.resume) {
+        refs["threadStatus"] = "running";
+        delete refs["threadError"];
+      }
+      state.agent = { ...state.agent, externalRefs: refs, updatedAt: now() };
       return { agent: state.agent };
     },
     remove: ({ params }) => {

@@ -656,6 +656,90 @@ describe.skipIf(!configured)("T3 Code, against a real Postgres", () => {
       expect(t3.calls).toEqual([]);
     });
 
+    it("detects a failed model invocation on the thread and lets the owner switch models and retry", async () => {
+      t3.requireModel = true;
+      const started = await start(alice, {
+        kind: "t3",
+        displayName: "T3 Code",
+        t3EnvironmentId: environmentId,
+      });
+      const pull = pagePath(repo, started.body.page.key);
+      const thread = t3.threads[0]!;
+      thread.status = "failed";
+      thread.error = "Usage limit exceeded for Claude Opus 5.5";
+
+      const failed = await world.call("GET", `${pull}/agent`, { as: alice });
+      expect(failed.status).toBe(200);
+      expect(failed.body.agent.externalRefs).toMatchObject({
+        threadStatus: "failed",
+        threadError: "Usage limit exceeded for Claude Opus 5.5",
+        modelProviderId: "claudeAgent",
+        modelId: "claude-opus-5-5",
+      });
+      expect(t3.calls.at(-1)).toMatchObject({
+        tool: "t3_thread_read",
+        args: { threadId: thread.threadId, view: "activity" },
+      });
+
+      // Another collaborator cannot reconfigure Alice's T3 Code thread.
+      await world.call("PUT", `${repo}/collaborators/${bob.username}`, {
+        as: alice,
+        body: { role: "write" },
+      });
+      const forbiddenChange = await world.call("PUT", `${pull}/agent/model`, {
+        as: bob,
+        body: { model: { providerId: "codex", model: "gpt-6-astra" } },
+      });
+      expect(forbiddenChange.status).toBe(422);
+
+      // Alice switches to Codex and resumes the failed thread.
+      const switched = await world.call("PUT", `${pull}/agent/model`, {
+        as: alice,
+        body: {
+          model: {
+            providerId: "codex",
+            model: "gpt-6-astra",
+            reasoning: { optionId: "reasoningEffort", level: "high" },
+          },
+          resume: true,
+        },
+      });
+      expect(switched.status).toBe(200);
+      expect(switched.body.agent.externalRefs).toMatchObject({
+        modelProviderId: "codex",
+        modelId: "gpt-6-astra",
+        modelName: "Codex, GPT-6 Astra",
+        reasoningLevel: "high",
+        threadStatus: "running",
+      });
+      expect(switched.body.agent.externalRefs.modelPickedBy).toBeUndefined();
+      expect(switched.body.agent.externalRefs.threadError).toBeUndefined();
+
+      // The cached failure was cleared: GET /agent immediately reports the resumed running state.
+      const resumed = await world.call("GET", `${pull}/agent`, { as: alice });
+      expect(resumed.body.agent.externalRefs).toMatchObject({
+        threadStatus: "running",
+        modelProviderId: "codex",
+        modelId: "gpt-6-astra",
+        modelName: "Codex, GPT-6 Astra",
+        reasoningLevel: "high",
+      });
+      expect(resumed.body.agent.externalRefs.threadError).toBeUndefined();
+
+      // Switching to a model with no reasoning drops the old reasoningLevel.
+      const haiku = await world.call("PUT", `${pull}/agent/model`, {
+        as: alice,
+        body: { model: { providerId: "claudeAgent", model: "claude-haiku-5-5" } },
+      });
+      expect(haiku.status).toBe(200);
+      expect(haiku.body.agent.externalRefs).toMatchObject({
+        modelProviderId: "claudeAgent",
+        modelId: "claude-haiku-5-5",
+        modelName: "Claude Haiku 5.5",
+      });
+      expect(haiku.body.agent.externalRefs.reasoningLevel).toBeUndefined();
+    });
+
     it("sends an instruction to the thread, and catches up when the environment was away", async () => {
       const started = await start(alice, {
         kind: "t3",

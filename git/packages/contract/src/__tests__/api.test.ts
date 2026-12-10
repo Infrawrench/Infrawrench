@@ -3,6 +3,7 @@ import { HttpApi, OpenApi } from "effect/http-api";
 import { describe, expect, it } from "vitest";
 import {
   AgentLinkSet,
+  AgentModelUpdate,
   AllowedWhenArchived,
   Authentication,
   Diff,
@@ -235,6 +236,7 @@ describe("GitApi", () => {
       "instructions.markAnswered",
       "agents.startWork",
       "agents.set",
+      "agents.setModel",
       "t3.beginOAuth",
       "t3.listModels",
       "reviewSettings.update",
@@ -433,6 +435,36 @@ describe("the model a T3 Code thread runs", () => {
       ["low", "high"],
       null,
     ]);
+  });
+
+  it("validates a model change for an existing T3 Code thread", () => {
+    const endpoint = endpoints.find((e) => e.group === "agents" && e.name === "setModel")!;
+    expect(endpoint).toMatchObject({
+      method: "PUT",
+      path: "/api/repos/:owner/:repo/branches/:branch/agent/model",
+    });
+    expect(Context.get(endpoint.annotations, RequiredAccess)).toBe("write");
+    expect(Context.get(endpoint.annotations, RequiresUser)).toBe(true);
+
+    const decode = Schema.decodeUnknownSync(AgentModelUpdate);
+    expect(
+      decode({
+        model: {
+          providerId: "codex",
+          model: "gpt-6-astra",
+          reasoning: { optionId: "reasoningEffort", level: "high" },
+        },
+        resume: true,
+      }),
+    ).toEqual({
+      model: {
+        providerId: "codex",
+        model: "gpt-6-astra",
+        reasoning: { optionId: "reasoningEffort", level: "high" },
+      },
+      resume: true,
+    });
+    expect(() => decode({ model: { providerId: "", model: "m" } })).toThrow();
   });
 });
 

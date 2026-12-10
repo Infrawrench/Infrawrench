@@ -147,6 +147,7 @@ export const API_ROUTES = {
   agents: {
     get: ["GET", "/api/repos/:owner/:repo/branches/:branch/agent"],
     set: ["PUT", "/api/repos/:owner/:repo/branches/:branch/agent"],
+    setModel: ["PUT", "/api/repos/:owner/:repo/branches/:branch/agent/model"],
     remove: ["DELETE", "/api/repos/:owner/:repo/branches/:branch/agent"],
     token: ["POST", "/api/repos/:owner/:repo/branches/:branch/agent/token"],
     startWork: ["POST", "/api/repos/:owner/:repo/work"],

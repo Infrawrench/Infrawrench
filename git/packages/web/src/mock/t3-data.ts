@@ -155,6 +155,20 @@ export const t3LaunchRefusals: Record<string, string> = {
 
 let launched = 0;
 
+/** Model refs as the forge writes them on an agent link. */
+export const t3ModelRefs = (choice: T3ModelChoice): AgentLink["externalRefs"] => {
+  const provider = t3Providers.find((each) => each.id === choice.providerId);
+  const model = provider?.models.find((each) => each.id === choice.model);
+  const label = model?.label ?? choice.model;
+  const name = provider?.name ?? choice.providerId;
+  return {
+    modelProviderId: choice.providerId,
+    modelId: choice.model,
+    modelName: label.toLowerCase().startsWith(name.toLowerCase()) ? label : `${name}, ${label}`,
+    ...(choice.reasoning === undefined ? {} : { reasoningLevel: choice.reasoning.level }),
+  };
+};
+
 /**
  * What the forge leaves on a branch's agent after asking an environment to
  * start a thread: the thread and the model it got, or why there is none.
@@ -178,19 +192,12 @@ export const launchT3Thread = (
       model: picked.models[0]!.id,
       reasoning: { optionId: "effort", level: "high" },
     };
-  const provider = t3Providers.find((each) => each.id === choice.providerId);
-  const model = provider?.models.find((each) => each.id === choice.model);
-  const label = model?.label ?? choice.model;
-  const name = provider?.name ?? choice.providerId;
   const threadId = `t3thread_new${++launched}`;
   return {
     threadId,
     projectId: "t3project_new",
     threadUrl: `https://app.t3.codes/threads/${environmentId}/${threadId}`,
-    modelProviderId: choice.providerId,
-    modelId: choice.model,
-    modelName: label.toLowerCase().startsWith(name.toLowerCase()) ? label : `${name}, ${label}`,
-    ...(choice.reasoning === undefined ? {} : { reasoningLevel: choice.reasoning.level }),
+    ...t3ModelRefs(choice),
     ...(chosen === undefined && preset === undefined ? { modelPickedBy: "forge" } : {}),
   };
 };

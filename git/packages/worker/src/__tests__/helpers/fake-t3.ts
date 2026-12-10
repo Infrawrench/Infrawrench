@@ -110,6 +110,10 @@ export interface FakeT3Thread {
   launch: Record<string, unknown>;
   /** Settled (resolved) by `t3_thread_organize`. */
   settled?: boolean;
+  /** Failure message of the latest run, surfaced as an `error` activity item. */
+  error?: string | null;
+  /** Id of the latest run, when a test wants to pin it. */
+  latestRunId?: string | null;
 }
 
 export interface SeenRequest {
@@ -186,6 +190,7 @@ const TOOL_ARGUMENTS: Record<string, readonly string[]> = {
     "maxCharsPerItem",
   ],
   t3_thread_organize: ["environmentId", "threadId", "action", "snoozedUntil"],
+  t3_thread_configure: ["environmentId", "threadId", "modelSelection"],
 };
 
 /** Tools a read-only client is refused. */
@@ -195,6 +200,7 @@ const WRITES = new Set([
   "t3_thread_launch",
   "t3_thread_send",
   "t3_thread_organize",
+  "t3_thread_configure",
 ]);
 /** Tools that need full access. */
 const FULL = new Set(["t3_project_clone", "t3_project_create"]);
@@ -527,15 +533,47 @@ export const fakeT3 = (options: FakeT3Options = {}) => {
       const delivery = thread.status === "running" ? "steered" : "started";
       thread.messages.push(args["message"]);
       thread.status = "running";
+      thread.error = null;
+      const runId = next("run");
+      thread.latestRunId = runId;
       const answer = {
         threadId: thread.threadId,
         messageId: next("message"),
-        runId: "run-2",
+        runId,
         status: "running",
         delivery,
       };
       sends.set(key, answer);
       return answer;
+    },
+    t3_thread_configure: (args) => {
+      const thread = state.threads.find((each) => each.threadId === args["threadId"]);
+      if (!thread) throw new Failure("thread_not_found", "No such thread.");
+      const chosen = args["modelSelection"] as Record<string, any> | undefined;
+      if (chosen === undefined) {
+        return {
+          threadId: thread.threadId,
+          modelSelection: thread.launch["modelSelection"] ?? null,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        };
+      }
+      const provider = state.providers.find(
+        (each) => each.providerInstanceId === chosen["instanceId"],
+      );
+      const model = provider?.models.find((each) => each.id === chosen["model"]);
+      if (!provider || !model) {
+        throw new Failure("model_unavailable", `Model ${chosen["model"]} is not advertised.`);
+      }
+      for (const option of (chosen["options"] ?? []) as Array<Record<string, unknown>>) {
+        const known = model.options?.find((each) => each.id === option["id"]);
+        if (!known || !known.values.includes(option["value"] as string)) {
+          throw new Failure("invalid_request", `Option ${option["id"]} is not one of the model's.`);
+        }
+      }
+      thread.launch = { ...thread.launch, modelSelection: chosen };
+      thread.updatedAt = new Date(state.now()).toISOString();
+      return { sequence: ++counter };
     },
     t3_thread_organize: (args) => {
       const thread = state.threads.find((each) => each.threadId === args["threadId"]);
@@ -548,18 +586,60 @@ export const fakeT3 = (options: FakeT3Options = {}) => {
     t3_thread_read: (args) => {
       const thread = state.threads.find((each) => each.threadId === args["threadId"]);
       if (!thread) throw new Failure("thread_not_found", "No such thread.");
+      const selection = (thread.launch["modelSelection"] ?? {}) as Record<string, unknown>;
+      const providerInstanceId =
+        typeof selection["instanceId"] === "string" ? selection["instanceId"] : undefined;
+      const model = typeof selection["model"] === "string" ? selection["model"] : undefined;
+      const latestRunId = thread.latestRunId ?? "run-1";
+      const recentRuns =
+        thread.status === "idle"
+          ? []
+          : [
+              {
+                runId: latestRunId,
+                ordinal: 1,
+                status: thread.status,
+                ...(providerInstanceId ? { providerInstanceId } : {}),
+                ...(model ? { model } : {}),
+                requestedAt: thread.updatedAt,
+                startedAt: thread.updatedAt,
+                completedAt: thread.status === "running" ? null : thread.updatedAt,
+              },
+            ];
+      const items =
+        args["view"] === "activity" && thread.error
+          ? [
+              {
+                position: 1,
+                visibility: "local",
+                sourceThreadId: thread.threadId,
+                itemId: "item-error-1",
+                runId: latestRunId,
+                messageId: null,
+                type: "error",
+                status: "failed",
+                title: null,
+                text: thread.error,
+                textTruncated: false,
+                updatedAt: thread.updatedAt,
+              },
+            ]
+          : [];
       return {
         thread: {
           threadId: thread.threadId,
           projectId: thread.projectId,
           title: thread.title,
           status: thread.status,
+          latestRunId: recentRuns.length > 0 ? latestRunId : null,
+          ...(providerInstanceId ? { providerInstanceId } : {}),
+          ...(model ? { model } : {}),
           branch: null,
           worktreePath: null,
         },
-        recentRuns: [],
-        items: [],
-        nextPosition: null,
+        recentRuns,
+        items,
+        nextPosition: items.length > 0 ? 1 : null,
         hasMore: false,
       };
     },

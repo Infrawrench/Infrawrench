@@ -32,6 +32,7 @@ import { DiffQuery } from "../schemas/git";
 import {
   AgentLink,
   AgentLinkSet,
+  AgentModelUpdate,
   AgentToken,
   BranchPageState,
   BranchVersion,
@@ -445,6 +446,20 @@ export class AgentsGroup extends HttpApiGroup.make("agents")
       .annotate(RequiredAccess, "write")
       .annotate(OpenApi.Summary, "Name the agent that writes a branch")
       .annotate(SuccessDescription, "The agent"),
+    HttpApiEndpoint.put("setModel", "/branches/:branch/agent/model", {
+      params: BranchParams,
+      payload: AgentModelUpdate,
+      success: Schema.Struct({ agent: AgentLink }),
+      error: [BadRequest, UnprocessableEntity],
+    })
+      .annotate(RequiredAccess, "write")
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "Change the model of a branch's T3 Code thread")
+      .annotate(
+        OpenApi.Description,
+        "Configures the connected T3 Code thread to run the chosen model and reasoning level. Only the person whose environment the thread runs in can change it. With `resume: true`, also sends a message to continue the thread after a failed model invocation.",
+      )
+      .annotate(SuccessDescription, "The agent, with its updated model"),
     HttpApiEndpoint.delete("remove", "/branches/:branch/agent", {
       params: BranchParams,
       success: Ok,

@@ -99,11 +99,15 @@ export type Tone = "success" | "warning" | "danger" | "neutral" | "notice";
 
 /** One line on what the branch needs now. */
 export function needsNow(state: BranchPageState): { tone: Tone; text: string } {
+  if (state.state === "merged") return { tone: "neutral", text: "Merged" };
+  if (state.state === "closed") return { tone: "neutral", text: "Closed without merging" };
+  if (
+    isThreadFailed(state.agent) &&
+    (state.state === "agent_working" || state.state === "waiting")
+  ) {
+    return { tone: "danger", text: "Model invocation failed" };
+  }
   switch (state.state) {
-    case "merged":
-      return { tone: "neutral", text: "Merged" };
-    case "closed":
-      return { tone: "neutral", text: "Closed without merging" };
     case "agent_working":
       return {
         tone: "notice",
@@ -156,6 +160,7 @@ export const isLive = (state: BranchPageState | undefined): boolean =>
   state !== undefined &&
   (state.state === "agent_working" ||
     isLaunching(state.agent) ||
+    isThreadActive(state.agent) ||
     state.openInstructions > 0 ||
     state.reviewRun === "queued" ||
     state.reviewRun === "running");
@@ -569,3 +574,67 @@ export const isLaunching = (agent: AgentLink | null): boolean =>
   agent.kind === "t3" &&
   agent.externalRefs["launchPending"] !== undefined &&
   agent.externalRefs["threadId"] === undefined;
+
+const T3_ACTIVE_STATUSES: ReadonlySet<string> = new Set([
+  "preparing",
+  "queued",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+/** Whether a connected T3 Code thread's latest model invocation failed. */
+export const isThreadFailed = (agent: AgentLink | null): boolean =>
+  agent !== null &&
+  agent.kind === "t3" &&
+  agent.externalRefs["threadId"] !== undefined &&
+  agent.externalRefs["threadStatus"] === "failed";
+
+/** Whether a connected T3 Code thread is actively running a turn. */
+export const isThreadActive = (agent: AgentLink | null): boolean =>
+  agent !== null &&
+  agent.kind === "t3" &&
+  agent.externalRefs["threadId"] !== undefined &&
+  T3_ACTIVE_STATUSES.has(agent.externalRefs["threadStatus"] ?? "");
+
+/** The failure message T3 Code reported for a failed run, when present. */
+export const threadFailureReason = (agent: AgentLink | null): string | null =>
+  isThreadFailed(agent) ? (agent!.externalRefs["threadError"] ?? null) : null;
+
+/**
+ * Overlay live T3 Code thread refs (from `agents.get`) onto the agent carried
+ * by `branch-state` without dropping fields only the base snapshot holds.
+ */
+export const mergeLiveAgent = (
+  agent: AgentLink | null,
+  live: AgentLink | null | undefined,
+): AgentLink | null => {
+  if (agent === null || live === null || live === undefined) return agent;
+  if (
+    agent.kind !== live.kind ||
+    agent.externalRefs["threadId"] !== live.externalRefs["threadId"]
+  ) {
+    return agent;
+  }
+  const merged: Record<string, string> = { ...agent.externalRefs, ...live.externalRefs };
+  // If T3 Code reports a different model than what Postgres last stored, drop stale labels.
+  if (
+    live.externalRefs["modelId"] !== undefined &&
+    (live.externalRefs["modelId"] !== agent.externalRefs["modelId"] ||
+      live.externalRefs["modelProviderId"] !== agent.externalRefs["modelProviderId"])
+  ) {
+    if (live.externalRefs["modelName"] === undefined) delete merged["modelName"];
+    if (live.externalRefs["reasoningLevel"] === undefined) delete merged["reasoningLevel"];
+    if (live.externalRefs["modelPickedBy"] === undefined) delete merged["modelPickedBy"];
+  }
+  return { ...agent, externalRefs: merged };
+};
+
+/** A branch page state with live T3 Code thread refs overlaid on its agent. */
+export const withLiveAgent = (
+  state: BranchPageState,
+  live: AgentLink | null | undefined,
+): BranchPageState => {
+  const agent = mergeLiveAgent(state.agent, live);
+  return agent === state.agent ? state : { ...state, agent };
+};

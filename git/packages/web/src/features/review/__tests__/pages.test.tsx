@@ -716,6 +716,122 @@ describe("start work", () => {
     ).toBeTruthy();
   });
 
+  it("detects a failed T3 Code model invocation instead of spinning, and lets the owner switch models and retry", async () => {
+    serve();
+    const made = await api.agents.startWork({
+      params: { owner: "acme", repo: "infra" },
+      payload: {
+        ask: "Add retry jitter to the egress proxy",
+        base: "main",
+        agent: {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: "t3env_studio",
+          t3Model: {
+            providerId: "claudeAgent",
+            model: "claude-opus-5-5",
+            reasoning: { optionId: "effort", level: "high" },
+          },
+        },
+      },
+    });
+    let threadFailed = true;
+    setTransport(async (call: ApiCall) => {
+      if (call.group === "agents" && call.endpoint === "setModel") {
+        threadFailed = false;
+        return mock(call);
+      }
+      const answer = (await mock(call)) as {
+        state?: string;
+        workingOnVersion?: number | null;
+        agent?: { externalRefs: Record<string, string> } | null;
+      };
+      if (call.group === "versions" && call.endpoint === "branchState") {
+        // Simulate an open instruction leaving branch-state in agent_working while T3 failed.
+        answer.state = "agent_working";
+        answer.workingOnVersion = 2;
+      }
+      if (call.group === "agents" && call.endpoint === "get" && answer.agent && threadFailed) {
+        answer.agent = {
+          ...answer.agent,
+          externalRefs: {
+            ...answer.agent.externalRefs,
+            threadStatus: "failed",
+            threadError: "Usage limit exceeded for Claude Opus 5.5",
+          },
+        };
+      }
+      return answer;
+    });
+    open(`/acme/infra/branches/${made.page.key}`);
+    // Both the header and the Agent panel surface the failure instead of spinning on Working on v2.
+    const errors = await screen.findAllByText("Model invocation failed", {}, wait);
+    expect(errors.length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/Working on v2/)).toBeNull();
+    expect(screen.getByText("Usage limit exceeded for Claude Opus 5.5")).toBeTruthy();
+
+    const heading = screen.getByRole("heading", { name: "Agent" });
+    const panel = heading.closest("section") as HTMLElement;
+    const model = await modelField(within(panel), "Claude Opus 5.5");
+    // Unchanged model shows Retry; switching to Codex shows Switch model and retry.
+    expect(within(panel).getByRole("button", { name: "Retry" })).toBeTruthy();
+    fireEvent.change(model, { target: { value: "codex\ngpt-6-astra" } });
+    fireEvent.change(within(panel).getByLabelText("Reasoning"), { target: { value: "high" } });
+    const submit = within(panel).getByRole("button", { name: "Switch model and retry" });
+    fireEvent.click(submit);
+
+    expect(
+      await within(panel).findByText("Codex, GPT-6 Astra, high reasoning", {}, wait),
+    ).toBeTruthy();
+    expect(within(panel).queryByText("Model invocation failed")).toBeNull();
+    expect(within(panel).getByText("Working on v2")).toBeTruthy();
+  });
+
+  it("lets the owner change a healthy T3 Code thread's model from the agent panel", async () => {
+    serve();
+    const made = await api.agents.startWork({
+      params: { owner: "acme", repo: "infra" },
+      payload: {
+        ask: "Audit the bastion ingress rules",
+        base: "main",
+        agent: {
+          kind: "t3",
+          displayName: "T3 Code",
+          t3EnvironmentId: "t3env_studio",
+          t3Model: {
+            providerId: "claudeAgent",
+            model: "claude-opus-5-5",
+            reasoning: { optionId: "effort", level: "high" },
+          },
+        },
+      },
+    });
+    open(`/acme/infra/branches/${made.page.key}`);
+    expect(await screen.findByText("Claude Opus 5.5, high reasoning", {}, wait)).toBeTruthy();
+    const panel = screen.getByRole("heading", { name: "Agent" }).closest("section") as HTMLElement;
+    fireEvent.click(await within(panel).findByRole("button", { name: "Change model" }, wait));
+    const model = await modelField(within(panel), "Claude Opus 5.5");
+    const save = within(panel).getByRole("button", { name: "Save model" }) as HTMLButtonElement;
+    // Disabled until the model or reasoning level actually changes.
+    expect(save.disabled).toBe(true);
+    fireEvent.change(model, { target: { value: "claudeAgent\nclaude-haiku-5-5" } });
+    expect(within(panel).queryByLabelText("Reasoning")).toBeNull();
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+
+    expect(await within(panel).findByText("Claude Haiku 5.5", {}, wait)).toBeTruthy();
+    expect(within(panel).queryByLabelText("Model")).toBeNull();
+    const { agent } = await api.agents.get({
+      params: { owner: "acme", repo: "infra", branch: made.page.key },
+    });
+    expect(agent?.externalRefs).toMatchObject({
+      modelProviderId: "claudeAgent",
+      modelId: "claude-haiku-5-5",
+      modelName: "Claude Haiku 5.5",
+    });
+    expect(agent?.externalRefs["reasoningLevel"]).toBeUndefined();
+  });
+
   it("takes a title apart from the ask, and names the branch from it", async () => {
     serve();
     const router = open("/acme/infra/start");

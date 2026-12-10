@@ -36,6 +36,7 @@ import {
   getAgentLink,
   getReviewSettings,
   removeAgentLink,
+  updateAgentLinkRefs,
   updateReviewSettings,
 } from "../../db/review";
 import { connectAgent, prepareAgent } from "../../review/agent-connect";
@@ -46,7 +47,9 @@ import {
   isStaticCheckKind,
   staticCheckOptionsOf,
 } from "../../static-checks/index";
-import { threadState } from "../../t3/work";
+import { getEnvironment, t3Deps } from "../../t3/environments";
+import { T3_REFS, configureThreadModel, threadState } from "../../t3/work";
+import { refuseT3 } from "./t3";
 import { RepoReaderError } from "../../repo/reader";
 import { mintAgentToken } from "../agent-token";
 import { pageOr404 } from "../branch-page";
@@ -108,16 +111,29 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
         // What a T3 Code thread is doing, asked of its environment and kept a few
         // seconds. Only for somebody signed in: a visitor to a public repository
         // does not get to make this site call a person's machine.
-        const status =
+        const live =
           row.kind === "t3" && cx.userId !== null
             ? await threadState(cx.env, row.pullRequestId)
             : null;
-        return {
-          agent:
-            status === null
-              ? agent
-              : { ...agent, externalRefs: { ...agent.externalRefs, threadStatus: status } },
+        if (live === null) return { agent };
+        const refs: Record<string, string> = {
+          ...agent.externalRefs,
+          [T3_REFS.threadStatus]: live.status,
         };
+        if (live.error !== null) refs[T3_REFS.threadError] = live.error;
+        // Reflect a model change made directly in T3 Code, or a linked thread's model.
+        if (
+          live.providerId !== null &&
+          live.modelId !== null &&
+          (refs[T3_REFS.modelProvider] !== live.providerId || refs[T3_REFS.model] !== live.modelId)
+        ) {
+          refs[T3_REFS.modelProvider] = live.providerId;
+          refs[T3_REFS.model] = live.modelId;
+          delete refs[T3_REFS.modelName];
+          delete refs[T3_REFS.reasoning];
+          delete refs[T3_REFS.modelPickedBy];
+        }
+        return { agent: { ...agent, externalRefs: refs } };
       }),
     )
     .handle(
@@ -125,6 +141,72 @@ export const AgentsHandlers = HttpApiBuilder.group(GitApi, "agents", (handlers) 
       repoOp(async (cx, { params, payload }) => {
         const found = await pageOr404(cx, params.branch);
         return { agent: await agentLinkView(await connectAgent(cx, found, payload)) };
+      }),
+    )
+    .handle(
+      "setModel",
+      repoOp(async (cx, { params, payload }) => {
+        const found = await pageOr404(cx, params.branch);
+        const row = await getAgentLink(found.pull.issueId);
+        if (!row || row.kind !== "t3") {
+          throw unprocessable("This branch has no T3 Code agent");
+        }
+        const threadId = row.externalRefs[T3_REFS.thread];
+        if (!threadId) {
+          throw unprocessable("The branch's T3 Code thread has not started yet");
+        }
+        if (!row.t3EnvironmentId || cx.userId === null || row.connectedByUserId !== cx.userId) {
+          throw unprocessable(
+            "Only the person whose T3 Code environment this thread runs in can change its model",
+          );
+        }
+        const environment = await getEnvironment(cx.userId, row.t3EnvironmentId);
+        if (!environment) {
+          throw unprocessable("The branch's T3 Code environment was removed");
+        }
+        if (environment.status !== "connected") {
+          throw unprocessable("Sign in to that T3 Code environment first");
+        }
+        let updated = row;
+        let result: Awaited<ReturnType<typeof configureThreadModel>>;
+        try {
+          result = await configureThreadModel(
+            t3Deps(cx.env, cx.request),
+            environment,
+            threadId,
+            payload.model,
+            {
+              resume: payload.resume === true,
+              onConfigured: async (configured) => {
+                const set: Record<string, string> = {
+                  [T3_REFS.modelProvider]: configured.providerId,
+                  [T3_REFS.model]: configured.modelId,
+                  [T3_REFS.modelName]: configured.name,
+                  ...(configured.reasoningLevel === null
+                    ? {}
+                    : { [T3_REFS.reasoning]: configured.reasoningLevel }),
+                };
+                const drop = [
+                  T3_REFS.modelPickedBy,
+                  ...(configured.reasoningLevel === null ? [T3_REFS.reasoning] : []),
+                ];
+                updated = (await updateAgentLinkRefs(found.pull.issueId, set, drop)) ?? updated;
+              },
+            },
+          );
+        } catch (error) {
+          return refuseT3(error);
+        }
+        const agent = await agentLinkView(updated);
+        return {
+          agent:
+            result.status === null
+              ? agent
+              : {
+                  ...agent,
+                  externalRefs: { ...agent.externalRefs, [T3_REFS.threadStatus]: result.status },
+                },
+        };
       }),
     )
     .handle(

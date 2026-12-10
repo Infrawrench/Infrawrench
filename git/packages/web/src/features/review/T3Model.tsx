@@ -56,10 +56,20 @@ export function useT3ModelFields({
   environmentId,
   repo,
   enabled,
+  initial,
+  required = false,
 }: {
   environmentId: string | null;
   repo: { owner: string; repo: string };
   enabled: boolean;
+  /** The model a thread already runs, preselected when present in the environment's list. */
+  initial?: {
+    readonly providerId?: string | null;
+    readonly modelId?: string | null;
+    readonly reasoningLevel?: string | null;
+  } | null;
+  /** Require a chosen model: true when reconfiguring an existing thread. */
+  required?: boolean;
 }): T3ModelFields {
   // What the person picked, per environment: another environment has other models.
   const [picked, setPicked] = useState<{ environmentId: string; key: string } | null>(null);
@@ -70,17 +80,21 @@ export function useT3ModelFields({
     ),
     enabled: enabled && environmentId !== null,
   });
-  if (!enabled || environmentId === null) return { fields: null, choice: undefined, ready: true };
+  if (!enabled || environmentId === null) {
+    return { fields: null, choice: undefined, ready: !required };
+  }
   if (models.error !== null) {
     return {
       fields: (
         <p className="text-xs text-on-surface-muted sm:col-span-2">
-          This environment did not list its models ({models.error.message}). The thread starts with
-          the project's default model, or one picked for it.
+          This environment did not list its models ({models.error.message}).
+          {required
+            ? ""
+            : " The thread starts with the project's default model, or one picked for it."}
         </p>
       ),
       choice: undefined,
-      ready: true,
+      ready: !required,
     };
   }
   if (models.data === undefined) {
@@ -101,24 +115,30 @@ export function useT3ModelFields({
 
   const { providers } = models.data;
   const preset = models.data.default;
+  const initialKey =
+    initial?.providerId && initial?.modelId ? keyOf(initial.providerId, initial.modelId) : "";
   const presetKey = preset === null ? "" : keyOf(preset.providerId, preset.model);
   const key =
     picked !== null &&
     picked.environmentId === environmentId &&
     modelAt(providers, picked.key) !== null
       ? picked.key
-      : modelAt(providers, presetKey) !== null
-        ? presetKey
-        : "";
+      : initialKey !== "" && modelAt(providers, initialKey) !== null
+        ? initialKey
+        : modelAt(providers, presetKey) !== null
+          ? presetKey
+          : "";
   const found = modelAt(providers, key);
   const reasoning = found?.model.reasoning ?? null;
-  // The person's level for this model, else the project's, else the model's own.
+  // The person's level for this model, else the thread's, else the project's, else the model's own.
   const wanted =
     level !== null && level.key === key
       ? level.level
-      : key === presetKey && preset?.reasoning !== undefined
-        ? preset.reasoning.level
-        : (reasoning?.default ?? "");
+      : key === initialKey && initial?.reasoningLevel
+        ? initial.reasoningLevel
+        : key === presetKey && preset?.reasoning !== undefined
+          ? preset.reasoning.level
+          : (reasoning?.default ?? "");
   const chosenLevel = reasoning !== null && reasoning.levels.includes(wanted) ? wanted : "";
 
   const choice: T3ModelChoice | undefined =
@@ -180,6 +200,6 @@ export function useT3ModelFields({
       ) : null}
     </>
   );
-  // No provider can run anything: T3 Code says so itself when asked to start.
-  return { fields, choice, ready: choice !== undefined || providers.length === 0 };
+  // No provider can run anything: when starting, T3 Code says so itself; when changing, require a choice.
+  return { fields, choice, ready: choice !== undefined || (!required && providers.length === 0) };
 }

@@ -337,6 +337,20 @@ export const AgentLinkSet = Schema.Struct({
 }).annotate({ identifier: "AgentLinkSet" });
 export type AgentLinkSet = typeof AgentLinkSet.Type;
 
+export const AgentModelUpdate = Schema.Struct({
+  model: T3ModelChoice.annotate({
+    description:
+      "The provider, model and optional reasoning level for the branch's T3 Code thread.",
+  }),
+  resume: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        "Also tell the thread to continue where it left off, for recovering after a failed model invocation.",
+    }),
+  ),
+}).annotate({ identifier: "AgentModelUpdate" });
+export type AgentModelUpdate = typeof AgentModelUpdate.Type;
+
 // ---------------------------------------------------------------------------
 // Versions
 // ---------------------------------------------------------------------------

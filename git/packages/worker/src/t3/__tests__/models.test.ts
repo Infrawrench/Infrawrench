@@ -17,7 +17,13 @@ import {
   randomToken,
   registerClient,
 } from "../oauth";
-import { type WorkToStart, launchThread, modelsOf } from "../work";
+import {
+  type WorkToStart,
+  configureModel,
+  launchThread,
+  modelsOf,
+  parseThreadState,
+} from "../work";
 
 const SITE = ["git.example.test"];
 const SITE_ORIGIN = "https://git.example.test";
@@ -463,5 +469,210 @@ describe("launching a thread", () => {
     t3.failNext["orchestrator_capabilities"] = "Unable to read server settings.";
     const started = await launchThread(client, projectId, work, SITE_ORIGIN);
     expect(started.model).toMatchObject({ name: "codex, gpt-6-astra", picked: false });
+  });
+});
+
+describe("detecting failed model invocations from t3_thread_read", () => {
+  it("reads status, provider, model, and failure message from the latest run's error item", () => {
+    expect(
+      parseThreadState({
+        thread: {
+          status: "failed",
+          latestRunId: "run-2",
+          providerInstanceId: "claudeAgent",
+          model: "claude-opus-5-5",
+        },
+        recentRuns: [
+          { runId: "run-2", ordinal: 2, status: "failed" },
+          { runId: "run-1", ordinal: 1, status: "completed" },
+        ],
+        items: [
+          { type: "error", runId: "run-1", status: "failed", text: "Old error" },
+          { type: "assistant_message", runId: "run-2", status: "completed", text: "Thinking..." },
+          {
+            type: "error",
+            runId: "run-2",
+            status: "failed",
+            text: "Usage limit exceeded for Claude Opus 5.5",
+          },
+        ],
+      }),
+    ).toEqual({
+      status: "failed",
+      error: "Usage limit exceeded for Claude Opus 5.5",
+      providerId: "claudeAgent",
+      modelId: "claude-opus-5-5",
+    });
+  });
+
+  it("ignores error items from earlier runs and never reports an error when not failed", () => {
+    expect(
+      parseThreadState({
+        thread: { status: "failed", latestRunId: "run-3" },
+        recentRuns: [{ runId: "run-3", ordinal: 3, status: "failed" }],
+        items: [{ type: "error", runId: "run-1", status: "failed", text: "Old failure" }],
+      }),
+    ).toEqual({
+      status: "failed",
+      error: null,
+      providerId: null,
+      modelId: null,
+    });
+
+    expect(
+      parseThreadState({
+        thread: { status: "running", latestRunId: "run-3" },
+        recentRuns: [{ runId: "run-3", ordinal: 3, status: "running" }],
+        items: [{ type: "error", runId: "run-2", status: "failed", text: "Old failure" }],
+      }),
+    ).toEqual({
+      status: "running",
+      error: null,
+      providerId: null,
+      modelId: null,
+    });
+  });
+
+  it("treats an idle thread whose latest run failed as failed", () => {
+    expect(
+      parseThreadState({
+        thread: { status: "idle", latestRunId: "run-2" },
+        recentRuns: [{ runId: "run-2", ordinal: 2, status: "failed" }],
+        items: [{ type: "error", runId: "run-2", status: "failed", text: "Provider overloaded" }],
+      }),
+    ).toEqual({
+      status: "failed",
+      error: "Provider overloaded",
+      providerId: null,
+      modelId: null,
+    });
+  });
+
+  it("falls back to direct error fields and clips overly long failure messages", () => {
+    const long = "x".repeat(600);
+    expect(
+      parseThreadState({
+        thread: { status: "failed", lastError: long },
+        recentRuns: [],
+        items: [],
+      }),
+    ).toEqual({
+      status: "failed",
+      error: "x".repeat(500),
+      providerId: null,
+      modelId: null,
+    });
+    expect(parseThreadState(null)).toBeNull();
+  });
+});
+
+describe("changing a thread's model", () => {
+  it("configures the thread's model via t3_thread_configure and optionally resumes a failed run", async () => {
+    const t3 = fakeT3();
+    const client = await clientOf(t3);
+    const projectId = withProject(t3, { instanceId: "claudeAgent", model: "claude-opus-5-5" });
+    const started = await launchThread(client, projectId, work, SITE_ORIGIN);
+    t3.threads[0]!.status = "failed";
+    t3.threads[0]!.error = "Rate limit exceeded";
+
+    const persisted: unknown[] = [];
+    const changed = await configureModel(
+      client,
+      started.threadId,
+      {
+        providerId: "codex",
+        model: "gpt-6-astra",
+        reasoning: { optionId: "reasoningEffort", level: "high" },
+      },
+      {
+        resume: true,
+        onConfigured: async (configured) => {
+          persisted.push(configured);
+        },
+      },
+    );
+    expect(changed).toEqual({
+      model: {
+        providerId: "codex",
+        modelId: "gpt-6-astra",
+        name: "Codex, GPT-6 Astra",
+        reasoningLevel: "high",
+      },
+      status: "running",
+    });
+    expect(persisted).toEqual([changed.model]);
+    expect(t3.threads[0]!.launch["modelSelection"]).toEqual({
+      instanceId: "codex",
+      model: "gpt-6-astra",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    expect(t3.threads[0]!.status).toBe("running");
+    expect(t3.threads[0]!.error).toBeNull();
+    expect(t3.threads[0]!.messages.at(-1)).toContain("Continue where you left off");
+  });
+
+  it("changes the model without sending a message when resume is omitted", async () => {
+    const t3 = fakeT3();
+    const client = await clientOf(t3);
+    const started = await launchThread(client, withProject(t3), work, SITE_ORIGIN);
+    const messagesBefore = t3.threads[0]!.messages.length;
+
+    const changed = await configureModel(client, started.threadId, {
+      providerId: "claudeAgent",
+      model: "claude-haiku-5-5",
+    });
+    expect(changed).toEqual({
+      model: {
+        providerId: "claudeAgent",
+        modelId: "claude-haiku-5-5",
+        name: "Claude Haiku 5.5",
+        reasoningLevel: null,
+      },
+      status: null,
+    });
+    expect(t3.threads[0]!.messages).toHaveLength(messagesBefore);
+  });
+
+  it("refuses an unknown model without persisting or sending", async () => {
+    const t3 = fakeT3();
+    const client = await clientOf(t3);
+    const started = await launchThread(client, withProject(t3), work, SITE_ORIGIN);
+    let configured = false;
+    await expect(
+      configureModel(
+        client,
+        started.threadId,
+        { providerId: "codex", model: "gone" },
+        {
+          resume: true,
+          onConfigured: async () => {
+            configured = true;
+          },
+        },
+      ),
+    ).rejects.toThrow("Model gone is not advertised.");
+    expect(configured).toBe(false);
+  });
+
+  it("keeps the persisted model change even when resuming fails", async () => {
+    const t3 = fakeT3();
+    const client = await clientOf(t3);
+    const started = await launchThread(client, withProject(t3), work, SITE_ORIGIN);
+    t3.failNext["t3_thread_send"] = "Thread is archived.";
+    let persistedName: string | null = null;
+    await expect(
+      configureModel(
+        client,
+        started.threadId,
+        { providerId: "claudeAgent", model: "claude-haiku-5-5" },
+        {
+          resume: true,
+          onConfigured: async (model) => {
+            persistedName = model.name;
+          },
+        },
+      ),
+    ).rejects.toThrow("Thread is archived.");
+    expect(persistedName).toBe("Claude Haiku 5.5");
   });
 });

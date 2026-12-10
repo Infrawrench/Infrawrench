@@ -31,8 +31,16 @@ import { AgentPanel } from "./Agent";
 import { EMPTY_VIEW } from "./diff/focus";
 import { Ask } from "./Ask";
 import { DeploySteps } from "./DeploySteps";
-import { DIFF_MODES, isLive, pickVersion, showsFindings, type DiffMode } from "./branch";
-import { LIVE_MS, useBranchState } from "./BranchNeeds";
+import {
+  DIFF_MODES,
+  isLive,
+  isThreadFailed,
+  pickVersion,
+  showsFindings,
+  withLiveAgent,
+  type DiffMode,
+} from "./branch";
+import { LIVE_MS, useBranchState, useLiveAgent } from "./BranchNeeds";
 import { FindingsPanel } from "./Findings";
 import { InstructionsPanel, InstructionsProvider } from "./Instructions";
 import { isUnavailable } from "./optional";
@@ -81,7 +89,11 @@ export function BranchPage({
   const params = { ...repo, branch: key };
 
   const state = useBranchState(key);
-  const live = isLive(state.data);
+  const liveAgent = useLiveAgent(key, state.data);
+  const mergedState =
+    state.data === undefined ? undefined : withLiveAgent(state.data, liveAgent.data?.agent);
+  const threadFailed = isThreadFailed(mergedState?.agent ?? null);
+  const live = isLive(mergedState);
   // Asked for already by the route's loader (`warm.ts`), beside the page itself.
   const versions = useQuery(versionListQuery(repo, key));
   const traces = useQuery({
@@ -224,16 +236,18 @@ export function BranchPage({
 
         {list.versions.length === 0 ? (
           <EmptyState>
-            {state.data?.state === "agent_working"
-              ? "The agent has not pushed yet"
-              : "Nothing pushed to this branch yet"}
+            {threadFailed
+              ? "The agent's model invocation failed"
+              : mergedState?.state === "agent_working"
+                ? "The agent has not pushed yet"
+                : "Nothing pushed to this branch yet"}
           </EmptyState>
         ) : (
           <VersionRail
             versions={list.versions}
             selected={selected?.number ?? null}
             reviewed={lastReviewed}
-            workingOn={state.data?.workingOnVersion ?? null}
+            workingOn={threadFailed ? null : (mergedState?.workingOnVersion ?? null)}
             onSelect={(next) => pick({ v: next })}
           />
         )}
@@ -350,8 +364,8 @@ export function BranchPage({
           </div>
 
           <aside aria-label="Details">
-            {state.data !== undefined ? (
-              <AgentPanel state={state.data} branchKey={key} canEdit={canSend} />
+            {mergedState !== undefined ? (
+              <AgentPanel state={mergedState} branchKey={key} canEdit={canSend} />
             ) : null}
             <InstructionsPanel />
             <div className="flex flex-wrap items-center gap-2 py-3">

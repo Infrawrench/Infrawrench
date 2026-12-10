@@ -20,6 +20,7 @@ import {
   type AgentLink,
   type BranchPageState,
   type T3Environment,
+  type T3ModelChoice,
 } from "@infrawrench/git-contract";
 import { api } from "../../api/client";
 import { Button } from "../../components/Button";
@@ -33,7 +34,7 @@ import { useRepoRef } from "../../layout/RepoLayout";
 import { plural } from "../../lib/format";
 import { webUrl } from "../../lib/safe-url";
 import { useSession } from "../../lib/session";
-import { isLaunching } from "./branch";
+import { isLaunching, isThreadActive, isThreadFailed, threadFailureReason } from "./branch";
 import { optional } from "./optional";
 import { useT3AgentFields } from "./T3Agent";
 import { levelLabel, useT3ModelFields } from "./T3Model";
@@ -158,6 +159,7 @@ export function AgentPanel({
   const repo = useRepoRef();
   const session = useSession();
   const { agent } = state;
+  const [editingModel, setEditingModel] = useState(false);
   const environments = useQuery({
     ...optional(queries.t3.list()),
     enabled: agent?.kind === "t3" && session.data?.user != null,
@@ -191,12 +193,16 @@ export function AgentPanel({
   const hasThread = !isT3 || refs["threadId"] !== undefined;
   const launching = isLaunching(agent);
   const launchError = isT3 && !hasThread ? (refs["launchError"] ?? null) : null;
-  // Only the person whose environment it is can ask it again.
+  const threadFailed = isThreadFailed(agent);
+  const threadActive = isThreadActive(agent);
+  const threadError = threadFailureReason(agent);
+  // Only the person whose environment it is can ask it again or change its model.
   const ownEnvironment =
     (environments.data?.environments ?? []).find(
       (item) => item.id === agent?.t3EnvironmentId && item.status === "connected",
     ) ?? null;
   const canRetry = canEdit && isT3 && !hasThread && !launching && ownEnvironment !== null;
+  const canChangeModel = canEdit && isT3 && hasThread && !launching && ownEnvironment !== null;
   const model = useT3ModelFields({
     environmentId: ownEnvironment?.id ?? null,
     repo,
@@ -266,9 +272,19 @@ export function AgentPanel({
                 </form>
               ) : null}
             </div>
+          ) : threadFailed ? (
+            <div className="space-y-1.5">
+              <p role="status" className="flex items-center gap-1.5 font-medium text-danger">
+                <Icon name="alertCircle" size={12} />
+                Model invocation failed
+              </p>
+              {threadError !== null ? (
+                <p className="break-words text-on-surface-secondary">{threadError}</p>
+              ) : null}
+            </div>
           ) : (
             <p role="status" className="flex items-center gap-1.5 text-on-surface-secondary">
-              {working ? (
+              {working || threadActive ? (
                 <>
                   <Spinner size={12} className="text-notice" />
                   {state.workingOnVersion === null
@@ -283,14 +299,44 @@ export function AgentPanel({
               )}
             </p>
           )}
-          {hasThread && isT3 && modelName !== null ? (
-            <p className="text-on-surface-muted">
-              {modelName}
-              {refs["reasoningLevel"] !== undefined
-                ? `, ${levelLabel(refs["reasoningLevel"]).toLowerCase()} reasoning`
-                : ""}
-              {refs["modelPickedBy"] === "forge" ? " (picked automatically)" : ""}
-            </p>
+          {hasThread && isT3 && (modelName !== null || canChangeModel) ? (
+            <div className="space-y-1.5">
+              {modelName !== null || (canChangeModel && !editingModel && !threadFailed) ? (
+                <p className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-on-surface-muted">
+                  {modelName !== null ? (
+                    <span>
+                      {modelName}
+                      {refs["reasoningLevel"] !== undefined
+                        ? `, ${levelLabel(refs["reasoningLevel"]).toLowerCase()} reasoning`
+                        : ""}
+                      {refs["modelPickedBy"] === "forge" ? " (picked automatically)" : ""}
+                    </span>
+                  ) : null}
+                  {canChangeModel && !editingModel && !threadFailed ? (
+                    <button
+                      type="button"
+                      onClick={() => setEditingModel(true)}
+                      className="text-on-surface-secondary hover:text-on-surface hover:underline"
+                    >
+                      {modelName !== null ? "Change model" : "Set model"}
+                    </button>
+                  ) : null}
+                </p>
+              ) : null}
+              {canChangeModel && (editingModel || threadFailed) ? (
+                <T3ModelEditor
+                  environmentId={ownEnvironment!.id}
+                  branchKey={branchKey}
+                  failed={threadFailed}
+                  current={{
+                    providerId: refs["modelProviderId"] ?? null,
+                    modelId: refs["modelId"] ?? null,
+                    reasoningLevel: refs["reasoningLevel"] ?? null,
+                  }}
+                  onDone={() => setEditingModel(false)}
+                />
+              ) : null}
+            </div>
           ) : null}
           {hasThread && isT3 && refs["sendError"] !== undefined ? (
             <p className="break-words text-danger">
@@ -334,6 +380,120 @@ export function AgentPanel({
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * Change the model of a connected T3 Code thread, and optionally resume the
+ * thread after a failed model invocation.
+ */
+function T3ModelEditor({
+  environmentId,
+  branchKey,
+  failed,
+  current,
+  onDone,
+}: {
+  environmentId: string;
+  branchKey: string;
+  failed: boolean;
+  current: {
+    readonly providerId: string | null;
+    readonly modelId: string | null;
+    readonly reasoningLevel: string | null;
+  };
+  onDone: () => void;
+}) {
+  const repo = useRepoRef();
+  const model = useT3ModelFields({
+    environmentId,
+    repo,
+    enabled: true,
+    initial: current,
+    required: true,
+  });
+  const save = useMutation({
+    mutationFn: ({ choice, resume }: { choice: T3ModelChoice; resume: boolean }) =>
+      api.agents.setModel({
+        params: { ...repo, branch: branchKey },
+        payload: { model: choice, ...(resume ? { resume: true } : {}) },
+      }),
+    onSuccess: () => {
+      onDone();
+      void invalidate("agents");
+      void invalidate("versions", "branchState");
+    },
+  });
+  const changed =
+    model.choice !== undefined &&
+    (model.choice.providerId !== current.providerId ||
+      model.choice.model !== current.modelId ||
+      (model.choice.reasoning?.level ?? null) !== current.reasoningLevel);
+
+  return (
+    <form
+      className="space-y-1.5 pt-0.5"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (model.choice === undefined) return;
+        if (!failed && !changed) return;
+        save.mutate({ choice: model.choice, resume: failed });
+      }}
+    >
+      {model.fields}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {failed ? (
+          <>
+            <Button
+              type="submit"
+              size="sm"
+              variant="primary"
+              busy={save.isPending}
+              disabled={!model.ready}
+            >
+              {changed ? "Switch model and retry" : "Retry"}
+            </Button>
+            {changed ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={!model.ready || save.isPending}
+                onClick={() => {
+                  if (model.choice !== undefined) {
+                    save.mutate({ choice: model.choice, resume: false });
+                  }
+                }}
+              >
+                Save model
+              </Button>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <Button
+              type="submit"
+              size="sm"
+              variant="primary"
+              busy={save.isPending}
+              disabled={!model.ready || !changed}
+            >
+              Save model
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={save.isPending}
+              onClick={onDone}
+            >
+              Cancel
+            </Button>
+          </>
+        )}
+      </div>
+      <InlineError error={save.error} />
+    </form>
   );
 }
 

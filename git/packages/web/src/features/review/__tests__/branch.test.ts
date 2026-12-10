@@ -14,7 +14,10 @@ import {
   groupFindings,
   instructionFor,
   isLive,
+  isThreadActive,
+  isThreadFailed,
   lineKey,
+  mergeLiveAgent,
   needsNow,
   openBySeverity,
   pickPreviews,
@@ -26,6 +29,8 @@ import {
   showsFindings,
   sortFindings,
   staticCheckLabel,
+  threadFailureReason,
+  withLiveAgent,
 } from "../branch";
 
 const state = (fields: Partial<BranchPageState>): BranchPageState =>
@@ -140,6 +145,75 @@ describe("what a branch needs now", () => {
     expect(isLive(state({ openInstructions: 1 }))).toBe(true);
     expect(isLive(state({ reviewRun: "running" }))).toBe(true);
     expect(isLive(state({ reviewRun: "done" }))).toBe(false);
+  });
+
+  it("detects failed T3 Code model invocations and overlays live thread refs", () => {
+    const baseAgent = {
+      kind: "t3" as const,
+      displayName: "T3 Code",
+      externalRefs: {
+        threadId: "t-1",
+        modelProviderId: "claudeAgent",
+        modelId: "claude-opus-5-5",
+        modelName: "Claude Opus 5.5",
+        reasoningLevel: "high",
+        sendError: "The environment did not answer",
+      },
+      t3EnvironmentId: "t3env_studio",
+      connectedBy: null,
+      createdAt: "2026-11-20T00:00:00Z",
+      updatedAt: "2026-11-20T00:00:00Z",
+    };
+    const liveFailed = {
+      ...baseAgent,
+      externalRefs: {
+        threadId: "t-1",
+        modelProviderId: "claudeAgent",
+        modelId: "claude-opus-5-5",
+        modelName: "Claude Opus 5.5",
+        reasoningLevel: "high",
+        threadStatus: "failed",
+        threadError: "Usage limit exceeded",
+      },
+    };
+    const merged = mergeLiveAgent(baseAgent, liveFailed);
+    expect(isThreadFailed(merged)).toBe(true);
+    expect(isThreadActive(merged)).toBe(false);
+    expect(threadFailureReason(merged)).toBe("Usage limit exceeded");
+    // Keeps base-only refs like sendError intact.
+    expect(merged?.externalRefs["sendError"]).toBe("The environment did not answer");
+
+    expect(
+      needsNow(
+        withLiveAgent(
+          state({ state: "agent_working", workingOnVersion: 2, agent: baseAgent }),
+          liveFailed,
+        ),
+      ),
+    ).toEqual({ tone: "danger", text: "Model invocation failed" });
+    expect(
+      needsNow(withLiveAgent(state({ state: "waiting", agent: baseAgent }), liveFailed)),
+    ).toEqual({ tone: "danger", text: "Model invocation failed" });
+    // Merged and closed branches stay merged/closed.
+    expect(
+      needsNow(withLiveAgent(state({ state: "merged", agent: baseAgent }), liveFailed)),
+    ).toEqual({ tone: "neutral", text: "Merged" });
+
+    // An out-of-band model switch in T3 Code drops stale modelName/reasoningLevel.
+    const switchedInT3 = mergeLiveAgent(baseAgent, {
+      ...baseAgent,
+      externalRefs: {
+        threadId: "t-1",
+        modelProviderId: "codex",
+        modelId: "gpt-6-astra",
+        threadStatus: "running",
+      },
+    });
+    expect(isThreadActive(switchedInT3)).toBe(true);
+    expect(isLive(state({ agent: switchedInT3 }))).toBe(true);
+    expect(switchedInT3?.externalRefs["modelId"]).toBe("gpt-6-astra");
+    expect(switchedInT3?.externalRefs["modelName"]).toBeUndefined();
+    expect(switchedInT3?.externalRefs["reasoningLevel"]).toBeUndefined();
   });
 });
 

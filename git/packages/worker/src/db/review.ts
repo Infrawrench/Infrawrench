@@ -563,6 +563,31 @@ export const noteAgentLinkRef = async (
 };
 
 /**
+ * Update several of a link's refs in one statement: removes every key in
+ * `drop`, then merges `set`, leaving the rest as they are.
+ */
+export const updateAgentLinkRefs = async (
+  pullRequestId: string,
+  set: Record<string, string>,
+  drop: readonly string[] = [],
+): Promise<AgentLinkRow | null> => {
+  let next: SQL = sql`${gitAgentLinks.externalRefs}`;
+  for (const key of drop) next = sql`(${next} - ${key}::text)`;
+  if (Object.keys(set).length > 0) {
+    next = sql`(${next} || ${JSON.stringify(set)}::jsonb)`;
+  }
+  const [row] = await db
+    .update(gitAgentLinks)
+    .set({
+      externalRefs: next,
+      updatedAt: new Date(),
+    })
+    .where(eq(gitAgentLinks.pullRequestId, pullRequestId))
+    .returning();
+  return row ?? null;
+};
+
+/**
  * The refs that make a T3 Code thread's launch a job (`t3/launch-job.ts`):
  * it is owed while `pending` is there, `claim` is the run that holds it and
  * `claimedAt` when that run began. Kept in the link's refs, so the page and
