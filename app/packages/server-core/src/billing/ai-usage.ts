@@ -37,6 +37,7 @@ import {
 } from "../db/schema.js";
 import { activeCapacitySeats } from "./capacity-slots.js";
 import { computeCostMicros, type TokenUsage } from "./ai-pricing.js";
+import { isPaidSubscriptionRow } from "../entitlements.js";
 import { keepAlive } from "../runtime/request-scope";
 
 /** ISO timestamp of the first day of the current month (UTC). */
@@ -126,19 +127,19 @@ export async function getAiSpendStatus(
     .limit(1);
 
   const [sub] = await queryable
-    .select({ status: subscriptions.status })
+    .select({
+      status: subscriptions.status,
+      stripeSubscriptionId: subscriptions.stripeSubscriptionId,
+    })
     .from(subscriptions)
     .where(eq(subscriptions.organizationId, organizationId))
     .limit(1);
-  // Same definition of "paid" as the billing settings page: an org is free
-  // when it has no subscription row or the subscription never activated.
-  // Complimentary orgs count as paid everywhere without a Stripe subscription.
-  //
-  // A prepaid capacity slot counts too, and has to: it is a paid plan on its own
-  // (see `planAccess`), so an org holding one and no subscription would otherwise
-  // be handed the $5 free-tier chat cap after paying for two years of seats.
+  // Same definition of "paid" as planAccess: an org is free when it has no
+  // subscription row or only an unfinished/lapsed subscription. Active,
+  // trialing (with a real Stripe subscription), and past_due subscriptions
+  // all count as paid, as do complimentary orgs and active prepaid slots.
   const complimentary = org?.complimentary === true;
-  const subscriptionPaid = sub?.status === "active" || sub?.status === "past_due";
+  const subscriptionPaid = sub !== undefined && isPaidSubscriptionRow(sub);
   const hasPaidSubscription =
     complimentary ||
     subscriptionPaid ||

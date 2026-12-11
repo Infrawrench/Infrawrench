@@ -48,8 +48,8 @@ const wait = { timeout: 10_000 };
 vi.setConfig({ testTimeout: 20_000 });
 
 const OFFER = "Set up a workspace";
-const LINE = "CI and review agents run in it. Pro, $20 a month.";
-const PAY = "Continue to payment ($20 a month)";
+const LINE = "CI and review agents run in it. Pro, $50 a month with a 1-month free trial.";
+const PAY = "Continue to payment ($50 a month)";
 const RUNS_IN = "Run CI and review agents in";
 
 beforeAll(() => {

@@ -141,7 +141,9 @@ export async function applyStripeEvent(stripe: Stripe, event: Stripe.Event): Pro
           .set({
             currentPeriodStart: new Date(sub.current_period_start * 1000),
             currentPeriodEnd: new Date(sub.current_period_end * 1000),
-            status: "active",
+            // A $0 trial-start invoice fires while the subscription is still
+            // `trialing`; subsequent paid invoices carry `active`.
+            status: sub.status,
             updatedAt: new Date(),
           })
           .where(eq(subscriptions.stripeSubscriptionId, subscriptionId));

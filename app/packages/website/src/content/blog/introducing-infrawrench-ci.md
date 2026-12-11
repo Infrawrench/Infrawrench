@@ -173,7 +173,7 @@ jobs:
 
 ## Pricing
 
-CI is part of the paid plan (Pro, $20 per seat per month) and is billed by the second for what your jobs use, on the same invoice:
+CI is part of the paid plan (Pro, $50 per seat per month) and is billed by the second for what your jobs use, on the same invoice:
 
 - **vCPU time:** $0.00008 per vCPU-second ($0.0048 per vCPU-minute). Four jobs share a vCPU, so a job is charged a quarter of one for as long as it runs.
 - **Memory:** $0.000008 per GiB-second of the memory a job reserves.

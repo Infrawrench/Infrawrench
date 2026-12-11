@@ -40,7 +40,7 @@ const mockActiveCapacitySeats = vi.fn<() => Promise<number>>();
 const mockListCapacitySlots = vi.fn<() => Promise<unknown[]>>();
 vi.mock("@infrawrench/server-core/billing/capacity-slots", () => ({
   CAPACITY_SLOT_TERM_MONTHS: 24,
-  CAPACITY_SLOT_PRICE_USD: 200,
+  CAPACITY_SLOT_PRICE_USD: 400,
   activeCapacitySeats: () => mockActiveCapacitySeats(),
   listCapacitySlots: () => mockListCapacitySlots(),
 }));
@@ -95,7 +95,7 @@ const orgRow = (complimentary: boolean) => [{ complimentary }];
 const noCapacity = {
   purchasable: true,
   termMonths: 24,
-  priceUsd: 200,
+  priceUsd: 400,
   seats: 0,
   slots: [],
 };
@@ -135,6 +135,7 @@ describe("Billing routes", () => {
           seatCount: 5,
           currentPeriodEnd: null,
           stripeCustomerId: "cus_1",
+          stripeSubscriptionId: "sub_1",
         },
       ]);
       const res = await buildApp().request("/status");
@@ -142,6 +143,39 @@ describe("Billing routes", () => {
       expect(body).toMatchObject({
         complimentary: false,
         subscription: { status: "active", seatCount: 5, stripeCustomerId: "cus_1" },
+      });
+    });
+
+    it("hides an incomplete placeholder row as null subscription", async () => {
+      selectSequence(orgRow(false), [
+        {
+          status: "incomplete",
+          seatCount: 1,
+          currentPeriodEnd: null,
+          stripeCustomerId: "cus_placeholder",
+          stripeSubscriptionId: null,
+        },
+      ]);
+      const res = await buildApp().request("/status");
+      expect((await res.json()).subscription).toBeNull();
+    });
+
+    it("returns trialing status when backed by a real Stripe subscription", async () => {
+      selectSequence(orgRow(false), [
+        {
+          status: "trialing",
+          seatCount: 2,
+          currentPeriodEnd: "2027-01-10T00:00:00.000Z",
+          stripeCustomerId: "cus_trial",
+          stripeSubscriptionId: "sub_trial",
+        },
+      ]);
+      const res = await buildApp().request("/status");
+      expect((await res.json()).subscription).toEqual({
+        status: "trialing",
+        seatCount: 2,
+        currentPeriodEnd: "2027-01-10T00:00:00.000Z",
+        stripeCustomerId: "cus_trial",
       });
     });
 
@@ -209,30 +243,54 @@ describe("Billing routes", () => {
       expect((await res.json()).url).toBe("https://stripe/checkout");
       expect(mockCustomersCreate).toHaveBeenCalled();
       expect(values).toHaveBeenCalledWith(
-        expect.objectContaining({ stripeCustomerId: "cus_new", status: "trialing" }),
+        expect.objectContaining({ stripeCustomerId: "cus_new", status: "incomplete" }),
       );
       expect(mockCheckoutCreate).toHaveBeenCalledWith(
-        expect.objectContaining({ customer: "cus_new", mode: "subscription" }),
+        expect.objectContaining({
+          customer: "cus_new",
+          mode: "subscription",
+          subscription_data: { trial_period_days: 30 },
+        }),
       );
     });
 
     it("reuses an existing customer id without creating a new one", async () => {
-      selectSequence(orgRow(false), [{ stripeCustomerId: "cus_existing" }]);
+      selectSequence(orgRow(false), [
+        { stripeCustomerId: "cus_existing", stripeSubscriptionId: null },
+      ]);
       mockCheckoutCreate.mockResolvedValue({ id: "cs_test_1", url: "https://stripe/checkout2" });
       const res = await buildApp().request("/checkout", { method: "POST" });
       expect(res.status).toBe(200);
       expect(mockCustomersCreate).not.toHaveBeenCalled();
       expect(mockCheckoutCreate).toHaveBeenCalledWith(
-        expect.objectContaining({ customer: "cus_existing" }),
+        expect.objectContaining({
+          customer: "cus_existing",
+          subscription_data: { trial_period_days: 30 },
+        }),
       );
     });
 
-    it("re-opens checkout on a placeholder row without inserting a second one", async () => {
-      // An abandoned checkout leaves a "trialing" row with no Stripe
-      // subscription. Coming back to upgrade must reuse that row's customer,
-      // not create another customer or row.
+    it("omits the trial when the org already had a subscription", async () => {
       selectSequence(orgRow(false), [
-        { stripeCustomerId: "cus_placeholder", status: "trialing", stripeSubscriptionId: null },
+        {
+          stripeCustomerId: "cus_returning",
+          status: "canceled",
+          stripeSubscriptionId: "sub_old",
+        },
+      ]);
+      mockCheckoutCreate.mockResolvedValue({ id: "cs_test_1", url: "https://stripe/resub" });
+      const res = await buildApp().request("/checkout", { method: "POST" });
+      expect(res.status).toBe(200);
+      const args = mockCheckoutCreate.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(args["subscription_data"]).toBeUndefined();
+    });
+
+    it("re-opens checkout on a placeholder row without inserting a second one", async () => {
+      // An abandoned checkout leaves an "incomplete" row with no Stripe
+      // subscription. Coming back to upgrade must reuse that row's customer,
+      // not create another customer or row, and still grant the 30-day trial.
+      selectSequence(orgRow(false), [
+        { stripeCustomerId: "cus_placeholder", status: "incomplete", stripeSubscriptionId: null },
       ]);
       mockCheckoutCreate.mockResolvedValue({
         id: "cs_test_1",
@@ -253,7 +311,10 @@ describe("Billing routes", () => {
         }),
       );
       expect(mockCheckoutCreate).toHaveBeenCalledWith(
-        expect.objectContaining({ customer: "cus_placeholder" }),
+        expect.objectContaining({
+          customer: "cus_placeholder",
+          subscription_data: { trial_period_days: 30 },
+        }),
       );
     });
 
@@ -446,11 +507,14 @@ describe("Billing routes", () => {
       const res = await post();
       expect(res.status).toBe(200);
       expect(values).toHaveBeenCalledWith(
-        expect.objectContaining({ stripeCustomerId: "cus_new", status: "trialing" }),
+        expect.objectContaining({ stripeCustomerId: "cus_new", status: "incomplete" }),
       );
       expect(mockCheckoutCreate).toHaveBeenCalledWith(
         expect.objectContaining({ customer: "cus_new" }),
       );
+      expect(
+        (mockCheckoutCreate.mock.calls[0]?.[0] as Record<string, unknown>)["subscription_data"],
+      ).toBeUndefined();
     });
 
     it("returns 500 when Stripe yields no checkout url", async () => {

@@ -31,7 +31,7 @@ If all your seats are taken, you're asked to confirm adding one (billed pro-rata
 
 If all your capacity is prepaid slots, there's no monthly seat to add. The prompt sends you to **Settings > Billing** to buy another slot instead.
 
-<insert [Invite form showing the "All seats are in use. Add a seat for $20/month and send the invitation?" confirmation prompt] here>
+<insert [Invite form showing the "All seats are in use. Add a seat for $50/month and send the invitation?" confirmation prompt] here>
 
 ## Pending invitations
 

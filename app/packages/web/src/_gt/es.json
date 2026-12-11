@@ -24458,5 +24458,12 @@
   "edaf9dafcd5d825d": "Dominio de vista previa: *.{previewDomain} · Registro de contenedores: {registryHost}",
   "f72b63d209d0aebf": "Ningún repositorio ha activado Ombud Hosting todavía. Abre cualquier repositorio en Ombud y haz clic en Hosting para desplegar en un clic.",
   "41e717a1a791eaa6": "{previews} vistas previas · {domains} dominios personalizados",
-  "ed3dde2a5392e810": "Abrir sitio"
+  "ed3dde2a5392e810": "Abrir sitio",
+  "82b36c2fbd52a4fa": "{count} plaza{plural} mensual a $50 cada una",
+  "83dd319bd688cc9e": "La prueba termina: {date}",
+  "c9b58b4f2b81183f": "Actualizar a Pro - $50/plaza/mes",
+  "547016f511e09b3c": "Agregar plazas mensuales - $50/plaza/mes",
+  "1dac1b501c6d9f3f": "Incluye una prueba gratuita de 1 mes. Cancela en cualquier momento antes de que termine.",
+  "84e1844619cf2a0c": "Los {seatCount} asientos están en uso. ¿Agregar un asiento por $50/mes y enviar la invitación?",
+  "51203a217dcfb505": "Incluye una prueba gratuita de 1 mes"
 }

@@ -90,7 +90,7 @@ export function TeamSection() {
         if (
           !window.confirm(
             gt(
-              "All {seatCount} seats are in use. Add a seat for $20/month and send the invitation?",
+              "All {seatCount} seats are in use. Add a seat for $50/month and send the invitation?",
               {
                 seatCount,
               },

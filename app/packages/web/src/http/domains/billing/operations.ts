@@ -36,6 +36,13 @@ import { openSourceSummary } from "./open-source";
  */
 export const MAX_SLOTS_PER_PURCHASE = 25;
 
+/**
+ * Free trial length for new monthly Pro subscriptions, in days (1 month).
+ * Applied on first subscription checkout (both in-app and from ombud.io),
+ * never on one-time prepaid capacity slot purchases or re-subscriptions.
+ */
+export const PRO_TRIAL_PERIOD_DAYS = 30;
+
 /** The caller fields a checkout records: who opened it, and the customer's email. */
 export interface Buyer {
   readonly userId: string;
@@ -75,26 +82,38 @@ export async function createStripeCustomer(
  * One customer per org, shared by the monthly subscription and one-time capacity
  * slot purchases: a second customer would split the org's invoices and payment
  * methods across two portals. The customer id lives on the `subscriptions` row
- * even when there is no subscription yet: a row with no
- * `stripeSubscriptionId` grants nothing (see `isPaidRow` in entitlements), so
- * using it as the customer record is safe.
+ * even when there is no subscription yet: a row inserted with `status: "incomplete"`
+ * and no `stripeSubscriptionId` grants nothing (see `isPaidSubscriptionRow` in
+ * entitlements), so using it as the customer record is safe.
+ *
+ * Also reports whether this org has ever had a subscription (`hadSubscription`),
+ * so first-time subscribers get the 1-month trial while returning orgs that
+ * already had a subscription do not get a second trial.
  */
-async function ensureStripeCustomer(organizationId: string, email: string): Promise<string> {
+async function ensureStripeCustomer(
+  organizationId: string,
+  email: string,
+): Promise<{ customerId: string; hadSubscription: boolean }> {
   const [sub] = await db
     .select()
     .from(subscriptions)
     .where(eq(subscriptions.organizationId, organizationId));
-  if (sub) return sub.stripeCustomerId;
+  if (sub) {
+    return {
+      customerId: sub.stripeCustomerId,
+      hadSubscription: sub.stripeSubscriptionId != null,
+    };
+  }
 
   const customer = await createStripeCustomer(organizationId, email);
   await db.insert(subscriptions).values({
     id: uuid(),
     organizationId,
     stripeCustomerId: customer.id,
-    status: "trialing",
+    status: "incomplete",
     seatCount: 1,
   });
-  return customer.id;
+  return { customerId: customer.id, hadSubscription: false };
 }
 
 /** The Revnu measurement a checkout body carries, parsed leniently: anything invalid is dropped. */
@@ -117,10 +136,17 @@ export async function billingStatus(orgId: string) {
     listCapacitySlots(orgId),
   ]);
   const openSource = await openSourceSummary(orgId);
+  // Placeholder rows created before Checkout finishes (`status: "incomplete"`,
+  // or legacy rows with `stripeSubscriptionId === null`) are not subscriptions:
+  // exposing them would make clients show bogus seat counts or trial badges.
+  const hasRealSubscription =
+    sub != null &&
+    sub.status !== "incomplete" &&
+    !(sub.status === "trialing" && sub.stripeSubscriptionId === null);
   return {
     complimentary,
     openSource,
-    subscription: sub
+    subscription: hasRealSubscription
       ? {
           status: sub.status,
           seatCount: sub.seatCount,
@@ -151,6 +177,8 @@ export interface ProCheckoutInput {
   readonly metadata?: Readonly<Record<string, string>>;
   readonly successUrl: string;
   readonly cancelUrl: string;
+  /** Free trial length in days, when the org is eligible for a trial. */
+  readonly trialPeriodDays?: number;
   /** A repeat of the same request answers the same session, not a second one. */
   readonly idempotencyKey?: string;
 }
@@ -181,6 +209,9 @@ export async function createProCheckoutSession(
       ...ciPriceIds.map((price) => ({ price })),
       ...(gitStoragePriceId ? [{ price: gitStoragePriceId }] : []),
     ],
+    ...(input.trialPeriodDays && input.trialPeriodDays > 0
+      ? { subscription_data: { trial_period_days: input.trialPeriodDays } }
+      : {}),
     metadata: { ...input.metadata, organizationId: input.organizationId },
     success_url: input.successUrl,
     cancel_url: input.cancelUrl,
@@ -200,13 +231,14 @@ export async function openSubscriptionCheckout(
   buyer: Buyer,
   body: unknown,
 ): Promise<string | null> {
-  const customerId = await ensureStripeCustomer(orgId, buyer.email);
+  const { customerId, hadSubscription } = await ensureStripeCustomer(orgId, buyer.email);
   const measurement = measurementFromBody(body);
 
   const url = billingUrl(orgId);
   const checkoutSession = await createProCheckoutSession({
     customerId,
     organizationId: orgId,
+    ...(hadSubscription ? {} : { trialPeriodDays: PRO_TRIAL_PERIOD_DAYS }),
     // The Revnu visitor id is a spare field; consent is stored on our row, not here.
     ...(measurement.anonymousId
       ? { metadata: { revnu_anonymous_id: measurement.anonymousId } }
@@ -244,7 +276,7 @@ export async function openCapacityCheckout(
   body: unknown,
 ): Promise<string | null> {
   const stripe = getStripe();
-  const customerId = await ensureStripeCustomer(orgId, buyer.email);
+  const { customerId } = await ensureStripeCustomer(orgId, buyer.email);
 
   const url = billingUrl(orgId);
   const measurement = measurementFromBody(body);
@@ -261,7 +293,7 @@ export async function openCapacityCheckout(
         adjustable_quantity: { enabled: true, minimum: 1, maximum: MAX_SLOTS_PER_PURCHASE },
       },
     ],
-    // A $200 purchase needs a document for the org's own books; subscription
+    // A $400 purchase needs a document for the org's own books; subscription
     // invoices come for free, one-time payments do not unless asked for.
     invoice_creation: { enabled: true },
     // Promotion codes created in the Stripe Dashboard apply here with no code

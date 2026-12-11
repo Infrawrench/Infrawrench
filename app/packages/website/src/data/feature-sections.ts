@@ -137,7 +137,7 @@ export const featureSections: FeatureSection[] = [
       "Secure sign-in, no passwords stored or transmitted",
       "Bidirectional sync every 60 seconds: desktop ↔ cloud",
       "API keys for programmatic and CI pipeline access",
-      "Team management with per-seat billing ($20/seat/month)",
+      "Team management with per-seat billing ($50/seat/month)",
       "Full audit trail for all mutations in the cloud app",
     ],
   },

@@ -43,9 +43,9 @@ export const CAPACITY_SLOT_TERM_MONTHS = 24;
  * charged comes from the Stripe price named by `STRIPE_CAPACITY_SLOT_PRICE_ID`,
  * and what was charged is stored per row as `amountPaidCents`. Keep this in step
  * with that price object; it is quoted in the billing UI and the docs plan table
- * the same way the $20 monthly seat is.
+ * the same way the $50 monthly seat is.
  */
-export const CAPACITY_SLOT_PRICE_USD = 200;
+export const CAPACITY_SLOT_PRICE_USD = 400;
 
 // One purchase row, as the billing status reports it. The wire shape is the
 // client contract; client-core (`api-types.ts`) owns it.

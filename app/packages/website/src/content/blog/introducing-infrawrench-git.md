@@ -83,7 +83,7 @@ That is how we moved: the monorepo lives on Infrawrench Git now, and its old rep
 
 ## Pricing
 
-Your own repositories are free: unlimited public repositories, three private ones and 1 GiB of private storage. An organization's namespace is part of the paid plan (Pro, $20 per seat per month), with unlimited private repositories and 10 GiB of storage included. CI and review agents run on an organization's plan. A username of six characters or fewer is $50, paid once; longer usernames are free. [Git in the app](/docs/features/git) has the details.
+Your own repositories are free: unlimited public repositories, three private ones and 1 GiB of private storage. An organization's namespace is part of the paid plan (Pro, $50 per seat per month), with unlimited private repositories and 10 GiB of storage included. CI and review agents run on an organization's plan. A username of six characters or fewer is $50, paid once; longer usernames are free. [Git in the app](/docs/features/git) has the details.
 
 ## Try it
 

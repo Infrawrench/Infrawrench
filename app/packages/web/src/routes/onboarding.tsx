@@ -187,13 +187,14 @@ function OnboardingPage() {
                   {gt("Recommended")}
                 </span>
               </div>
-              <p className="text-2xl font-bold mt-1 mb-4">
-                $20
+              <p className="text-2xl font-bold mt-1 mb-1">
+                $50
                 <span className="text-sm font-normal text-on-surface-muted">
                   {" "}
                   {gt("/ seat / month")}
                 </span>
               </p>
+              <p className="text-xs text-info mb-4">{gt("Includes a 1-month free trial")}</p>
               <ul className="space-y-2 text-sm text-on-surface-tertiary mb-6 flex-1">
                 {PRO_FEATURES.map((feature) => (
                   <li key={feature}>{m(feature)}</li>

@@ -67,7 +67,17 @@ export default function BillingScreen() {
               <>
                 <Row
                   title="Status"
-                  right={<Text style={{ color: colors.text }}>{sub.status}</Text>}
+                  right={
+                    <Text style={{ color: colors.text }}>
+                      {sub.status === "trialing"
+                        ? "Trial"
+                        : sub.status === "active"
+                          ? "Active"
+                          : sub.status === "past_due"
+                            ? "Past due"
+                            : sub.status}
+                    </Text>
+                  }
                 />
                 <Row
                   title="Monthly seats"
@@ -75,7 +85,7 @@ export default function BillingScreen() {
                 />
                 {sub.currentPeriodEnd ? (
                   <Row
-                    title="Current period ends"
+                    title={sub.status === "trialing" ? "Trial ends" : "Current period ends"}
                     right={
                       <Text style={{ color: colors.text }}>
                         {new Date(sub.currentPeriodEnd).toLocaleDateString()}

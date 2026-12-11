@@ -65,7 +65,7 @@ The desktop app can put an `infrawrench` command on your `PATH`. To use the CLI 
 2. Sign in or create your account there. You come back to Infrawrench when it's done.
 3. On first sign-in you're asked to **Create your organization**. Pick a name you're happy with, since it shows in the workspace switcher.
 4. Next you're asked **Which apps will you use?** Every [app](../features/home.md) is ticked to begin with. Untick the ones you don't expect to use and they are turned off for the organization: hidden from Home, the sidebar and spotlight, and their tools kept from chat and MCP. Leaving everything ticked changes nothing. An owner or admin can change it later under **Settings > Apps**.
-5. Then **Choose your plan**: **Free** ($0) or **Pro** ($20 / seat / month). **Continue with Free** is fine. You can upgrade later from **Settings > Billing**. See [Billing and plans](../team-and-billing/billing-and-plans.md).
+5. Then **Choose your plan**: **Free** ($0) or **Pro** ($50 / seat / month, with a 1-month free trial). **Continue with Free** is fine. You can upgrade later from **Settings > Billing**. See [Billing and plans](../team-and-billing/billing-and-plans.md).
 
 Finish sign-up in the same browser you started in. Verifying your email can send you to your inbox and back, and if you land in a different browser (say, a link opened inside a mail app), you'll see a **Sign-in could not be completed** page and have to start again. Taking your time is fine. Switching browsers halfway isn't.
 
@@ -88,7 +88,7 @@ The free tier includes:
 - Up to 3 connected accounts
 - No audit log, no API keys
 
-Paid ($20 / seat / month) removes those limits and adds the [audit log](../team-and-billing/audit-log.md) and [API keys](../team-and-billing/api-keys.md). See [Billing and plans](../team-and-billing/billing-and-plans.md).
+Paid ($50 / seat / month, starting with a 1-month free trial) removes those limits and adds the [audit log](../team-and-billing/audit-log.md) and [API keys](../team-and-billing/api-keys.md). See [Billing and plans](../team-and-billing/billing-and-plans.md).
 
 ## Use both together
 

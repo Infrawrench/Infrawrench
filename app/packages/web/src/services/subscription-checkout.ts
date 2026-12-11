@@ -41,7 +41,9 @@ export async function applyCheckoutSubscription(
     .update(subscriptions)
     .set({
       stripeSubscriptionId: subscriptionId,
-      status: "active",
+      // Keep Stripe's reported status (`trialing` during the 1-month trial,
+      // `active` once billing starts) instead of overwriting trials to `active`.
+      status: sub.status,
       seatCount: seatQuantity(sub),
       currentPeriodStart: new Date(sub.current_period_start * 1000),
       currentPeriodEnd: new Date(sub.current_period_end * 1000),

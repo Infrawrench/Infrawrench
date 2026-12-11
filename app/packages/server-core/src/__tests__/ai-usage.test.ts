@@ -49,9 +49,10 @@ describe("getAiSpendStatus", () => {
     reservationTotal = "0",
     subStatus: string | null = "active",
     complimentary = false,
+    stripeSubscriptionId: string | null = subStatus ? "sub_live" : null,
   ) {
     pg.queueRows([{ cap, complimentary }]);
-    pg.queueRows(subStatus ? [{ status: subStatus }] : []);
+    pg.queueRows(subStatus ? [{ status: subStatus, stripeSubscriptionId }] : []);
     pg.queueRows([{ total: chatTotal }]);
     pg.queueRows([{ total: workflowTotal }]);
     pg.queueRows([{ total: reservationTotal }]);
@@ -97,6 +98,30 @@ describe("getAiSpendStatus", () => {
   it("blocks free-tier orgs at $5 even with no org cap", async () => {
     setup(null, "5000000", "0", "0", null);
     const s = await getAiSpendStatus("o1");
+    expect(s.exceeded).toBe(true);
+  });
+
+  it("treats a Stripe trial subscription as paid and uncapped", async () => {
+    setup(null, "6000000", "0", "0", "trialing", false, "sub_trial");
+    const s = await getAiSpendStatus("o1");
+    expect(s.monthlyCapMicros).toBeNull();
+    expect(s.freeTier).toBe(false);
+    expect(s.exceeded).toBe(false);
+  });
+
+  it("treats an incomplete checkout placeholder as free tier", async () => {
+    setup(null, "6000000", "0", "0", "incomplete", false, null);
+    const s = await getAiSpendStatus("o1");
+    expect(s.monthlyCapMicros).toBe(5_000_000);
+    expect(s.freeTier).toBe(true);
+    expect(s.exceeded).toBe(true);
+  });
+
+  it("treats a legacy trialing row without a Stripe subscription id as free tier", async () => {
+    setup(null, "6000000", "0", "0", "trialing", false, null);
+    const s = await getAiSpendStatus("o1");
+    expect(s.monthlyCapMicros).toBe(5_000_000);
+    expect(s.freeTier).toBe(true);
     expect(s.exceeded).toBe(true);
   });
 
@@ -229,7 +254,7 @@ describe("reserve / release AI spend", () => {
     pg.queueRows([]); // SELECT pg_advisory_xact_lock(...)
     pg.queueRows([]); // delete expired reservations
     pg.queueRows([{ cap, complimentary: false }]);
-    pg.queueRows([{ status: "active" }]);
+    pg.queueRows([{ status: "active", stripeSubscriptionId: "sub_live" }]);
     pg.queueRows([{ total: chatTotal }]);
     pg.queueRows([{ total: workflowTotal }]);
     pg.queueRows([{ total: reservationTotal }]);

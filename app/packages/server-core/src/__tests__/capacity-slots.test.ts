@@ -56,8 +56,9 @@ describe("capacitySlotExpiry", () => {
     );
   });
 
-  it("sells a two-year term by default", () => {
+  it("sells a two-year term at $400 by default", () => {
     expect(mod.CAPACITY_SLOT_TERM_MONTHS).toBe(24);
+    expect(mod.CAPACITY_SLOT_PRICE_USD).toBe(400);
   });
 });
 

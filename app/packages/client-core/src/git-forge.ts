@@ -227,7 +227,7 @@ export const GIT_WORKSPACE_CHECKOUT_PATH = "/api/git-workspace-checkout";
  */
 export const GIT_WORKSPACE_CHECKOUT_PARAM = "workspace";
 /** One Pro seat as the forge words the offer. The Stripe price is the amount charged. */
-export const GIT_WORKSPACE_PRICE_LABEL = "$20 a month";
+export const GIT_WORKSPACE_PRICE_LABEL = "$50 a month";
 /** How long an organisation's name may be when it is given on the forge. */
 export const GIT_WORKSPACE_NAME_MAX_LENGTH = 100;
 

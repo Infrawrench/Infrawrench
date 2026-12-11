@@ -24278,5 +24278,11 @@
   "edaf9dafcd5d825d": "Vorschaudomain: *.{previewDomain} · Container-Registry: {registryHost}",
   "f72b63d209d0aebf": "Noch kein Repository hat Ombud Hosting aktiviert. Öffne ein Repository auf Ombud und klicke auf Hosting, um mit einem Klick bereitzustellen.",
   "41e717a1a791eaa6": "{previews} Vorschauen · {domains} benutzerdefinierte Domains",
-  "ed3dde2a5392e810": "Website öffnen"
+  "ed3dde2a5392e810": "Website öffnen",
+  "82b36c2fbd52a4fa": "{count} monatlicher Platz{plural} zu je 50 $",
+  "83dd319bd688cc9e": "Testphase endet: {date}",
+  "c9b58b4f2b81183f": "Auf Pro upgraden – 50 $/Platz/Monat",
+  "547016f511e09b3c": "Monatliche Plätze hinzufügen – 50 $/Platz/Monat",
+  "1dac1b501c6d9f3f": "Enthält eine 1-monatige kostenlose Testphase. Kündigen Sie jederzeit vor Ablauf.",
+  "84e1844619cf2a0c": "Alle {seatCount} Plätze werden genutzt. Einen Platz für 50 $/Monat hinzufügen und die Einladung senden?"
 }

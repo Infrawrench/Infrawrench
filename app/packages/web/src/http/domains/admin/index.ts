@@ -48,7 +48,12 @@ const AdminHandlers = HttpApiBuilder.group(AdminApi, "admin", (handlers) =>
                 select count(*)::int from ${organizationMembers}
                 where ${organizationMembers.organizationId} = ${organizations.id}
               )`,
-              subscriptionStatus: subscriptions.status,
+              subscriptionStatus: sql<string | null>`
+                case when ${subscriptions.stripeSubscriptionId} is not null
+                  and ${subscriptions.status} <> 'incomplete'
+                then ${subscriptions.status}
+                else null end
+              `,
             })
             .from(organizations)
             .leftJoin(subscriptions, eq(subscriptions.organizationId, organizations.id))

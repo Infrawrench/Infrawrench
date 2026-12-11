@@ -20,7 +20,7 @@ import { organizations, subscriptions } from "./db/schema.js";
 import { activeCapacitySeats } from "./billing/capacity-slots.js";
 
 /**
- * Stripe statuses that still count as paid.
+ * Stripe statuses that count as paid.
  *
  * `past_due` is deliberately included. Stripe is still retrying the card, and
  * cutting off paid features the moment a payment bounces would take them away
@@ -28,23 +28,39 @@ import { activeCapacitySeats } from "./billing/capacity-slots.js";
  * mid-incident. Losing access should follow a cancellation, not a
  * transient billing failure.
  *
- * `trialing` is NOT here unconditionally: the checkout route stamps `trialing`
- * on the placeholder row it inserts before Stripe Checkout even opens, so a
- * status of `trialing` alone only proves someone clicked Upgrade. It counts as
- * paid only when the row carries a `stripeSubscriptionId`, i.e. Stripe itself
- * reported the subscription as being in a trial (see {@link isPaidRow}).
+ * `trialing` is the intermediate stage during a Stripe subscription trial: it
+ * acts the same as an active paid plan until the trial ends or is canceled.
+ * Checkout placeholder rows use `status: "incomplete"` (with no
+ * `stripeSubscriptionId`), and as defense-in-depth `isPaidSubscriptionRow`
+ * still requires a `stripeSubscriptionId` for `trialing` so an unbacked row
+ * can never grant access.
  */
 const PAID_STATUSES = new Set(["active", "past_due"]);
 
 /**
- * Whether one subscription row grants paid access. A `trialing` row without a
- * Stripe subscription behind it is an abandoned checkout, not a trial: it
- * must grant nothing, or starting checkout and closing the tab would be a
- * permanent free ride.
+ * Whether one subscription row grants paid access. `trialing` acts identically
+ * to an active paid plan once backed by a real Stripe subscription; an
+ * `incomplete` placeholder row (or any legacy `trialing` row with no
+ * `stripeSubscriptionId`) grants nothing.
  */
-function isPaidRow(row: { status: string; stripeSubscriptionId: string | null }): boolean {
+export function isPaidSubscriptionRow(row: {
+  status: string;
+  stripeSubscriptionId: string | null;
+}): boolean {
   if (PAID_STATUSES.has(row.status)) return true;
   return row.status === "trialing" && row.stripeSubscriptionId !== null;
+}
+
+/**
+ * Whether a subscription row is merely a customer-id placeholder from an
+ * unfinished checkout (never became a Stripe subscription).
+ */
+export function isPlaceholderSubscriptionRow(row: {
+  status: string;
+  stripeSubscriptionId: string | null;
+}): boolean {
+  if (row.stripeSubscriptionId !== null) return false;
+  return row.status === "incomplete" || row.status === "trialing";
 }
 
 /**
@@ -104,13 +120,13 @@ export async function planAccess(organizationId: string): Promise<PlanAccess> {
     })
     .from(subscriptions)
     .where(eq(subscriptions.organizationId, organizationId));
-  const paid = subs.find(isPaidRow);
+  const paid = subs.find(isPaidSubscriptionRow);
   if (paid) return { paid: true, reason: "subscription", status: paid.status };
 
   // A prepaid capacity slot is paid access on its own, checked before any
   // "no plan"/"lapsed" verdict below. It was bought outright for a fixed term,
   // so it has to keep granting the plan with no subscription row at all: an
-  // org that pays $200 for a seat and is then told to upgrade before it can use
+  // org that pays $400 for a seat and is then told to upgrade before it can use
   // one has been sold nothing.
   if ((await activeCapacitySeats(organizationId)) > 0) {
     return { paid: true, reason: "capacity_slot" };
@@ -120,7 +136,7 @@ export async function planAccess(organizationId: string): Promise<PlanAccess> {
   // Rows that never became a Stripe subscription are abandoned checkouts, not
   // lapsed plans: an org that only has those has never subscribed, so the
   // caller's message should say "upgrade", not "reactivate".
-  const lapsed = subs.find((s) => s.status !== "trialing" || s.stripeSubscriptionId !== null);
+  const lapsed = subs.find((s) => !isPlaceholderSubscriptionRow(s));
   if (!lapsed) return { paid: false, reason: "none" };
   return { paid: false, reason: "inactive", status: lapsed.status };
 }

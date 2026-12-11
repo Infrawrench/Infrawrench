@@ -47,11 +47,12 @@ describe("planAccess", () => {
     expect(await planAccess("org-1")).toEqual({ paid: false, reason: "none" });
   });
 
-  it("denies a placeholder trialing row from an abandoned checkout", async () => {
-    // The checkout route inserts status "trialing" with no Stripe subscription
-    // before payment; if checkout is abandoned that row lingers forever and
-    // must grant nothing, including the "reactivate" reason, since this org
-    // never subscribed.
+  it("denies an incomplete placeholder row from an abandoned checkout", async () => {
+    selectSequence(orgRow(false), [sub("incomplete", null)]);
+    expect(await planAccess("org-1")).toEqual({ paid: false, reason: "none" });
+  });
+
+  it("denies a legacy placeholder trialing row with no Stripe subscription", async () => {
     selectSequence(orgRow(false), [sub("trialing", null)]);
     expect(await planAccess("org-1")).toEqual({ paid: false, reason: "none" });
   });
@@ -113,7 +114,7 @@ describe("planAccess", () => {
   });
 
   it("prefers the lapsed row's status over a placeholder's when both exist", async () => {
-    selectSequence(orgRow(false), [sub("trialing", null), sub("canceled")]);
+    selectSequence(orgRow(false), [sub("incomplete", null), sub("canceled")]);
     expect(await planAccess("org-1")).toEqual({
       paid: false,
       reason: "inactive",
@@ -179,7 +180,7 @@ describe("requirePaidPlan", () => {
   });
 
   it("tells an abandoned-checkout org to upgrade, not to reactivate", async () => {
-    selectSequence(orgRow(false), [sub("trialing", null)]);
+    selectSequence(orgRow(false), [sub("incomplete", null)]);
     await expect(requirePaidPlan("org-1", "Custom graphs")).rejects.toThrow(
       /available on the paid plan/,
     );

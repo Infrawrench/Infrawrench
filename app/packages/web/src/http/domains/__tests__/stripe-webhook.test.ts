@@ -22,15 +22,19 @@ vi.mock("@/services/revnu-checkout", () => ({
   queuePaidCheckout: (...args: unknown[]) => mockReport(...args),
 }));
 
+const mockUpdateSet = vi.fn();
 vi.mock("@/db/client", () => ({
   db: {
     update: () => ({
-      set: () => ({
-        where: () => {
-          order.push("billing");
-          return Promise.resolve();
-        },
-      }),
+      set: (values: unknown) => {
+        mockUpdateSet(values);
+        return {
+          where: () => {
+            order.push("billing");
+            return Promise.resolve();
+          },
+        };
+      },
     }),
   },
 }));
@@ -69,6 +73,7 @@ describe("Stripe webhook", () => {
     vi.clearAllMocks();
     order.length = 0;
     mockRetrieve.mockResolvedValue({
+      status: "active",
       items: { data: [{ quantity: 2 }] },
       current_period_start: 1_700_000_000,
       current_period_end: 1_702_000_000,
@@ -193,6 +198,40 @@ describe("Stripe webhook", () => {
       expect.objectContaining({ stripeCheckoutSessionId: "cs_slot_free", amountPaidCents: 0 }),
     );
     expect(mockRetrieve).not.toHaveBeenCalled();
+  });
+
+  it("records a trialing subscription from checkout without overwriting it to active", async () => {
+    mockRetrieve.mockResolvedValueOnce({
+      status: "trialing",
+      items: { data: [{ quantity: 1 }] },
+      current_period_start: 1_700_000_000,
+      current_period_end: 1_702_592_000,
+    });
+    mockConstruct.mockReturnValue(
+      event("checkout.session.completed", {
+        ...paidSubscription,
+        payment_status: "no_payment_required",
+      }),
+    );
+    const res = await post("t=1,v1=ok");
+    expect(res.status).toBe(200);
+    expect(mockUpdateSet).toHaveBeenCalledWith(
+      expect.objectContaining({ stripeSubscriptionId: "sub_1", status: "trialing", seatCount: 1 }),
+    );
+    expect(mockReport).not.toHaveBeenCalled();
+  });
+
+  it("preserves trialing status on a $0 trial-start invoice.paid event", async () => {
+    mockRetrieve.mockResolvedValueOnce({
+      status: "trialing",
+      items: { data: [{ quantity: 1 }] },
+      current_period_start: 1_700_000_000,
+      current_period_end: 1_702_592_000,
+    });
+    mockConstruct.mockReturnValue(event("invoice.paid", { id: "in_trial", subscription: "sub_1" }));
+    const res = await post("t=1,v1=ok");
+    expect(res.status).toBe(200);
+    expect(mockUpdateSet).toHaveBeenCalledWith(expect.objectContaining({ status: "trialing" }));
   });
 
   it("does not report invoice.paid", async () => {

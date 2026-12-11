@@ -117,15 +117,16 @@ export async function provisionGitWorkspace(
   if (!organization.ok) return { status: "refused", reason: organization.reason };
 
   // The row billing finds the organization by (`subscriptions.stripeCustomerId`):
-  // the webhook's subscription writes land on it. A row with no
-  // `stripeSubscriptionId` grants nothing by itself.
+  // the webhook's subscription writes land on it. Inserted as `incomplete` with
+  // no `stripeSubscriptionId` so it grants nothing until `applyCheckoutSubscription`
+  // writes the real Stripe subscription state (`trialing` or `active`).
   await db
     .insert(subscriptions)
     .values({
       id: crypto.randomUUID(),
       organizationId: organization.id,
       stripeCustomerId: payment.stripeCustomerId,
-      status: "trialing",
+      status: "incomplete",
       seatCount: 1,
     })
     .onConflictDoNothing({ target: subscriptions.organizationId });

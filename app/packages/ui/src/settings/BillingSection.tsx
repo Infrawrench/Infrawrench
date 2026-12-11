@@ -105,10 +105,7 @@ export function BillingSection() {
   const capacity = status.capacity;
   const prepaidSeats = capacity.seats;
   const isActive = sub?.status === "active";
-  // "trialing" with no billing period is the placeholder row from a checkout
-  // that was never completed: that org is on the free plan. A trial Stripe
-  // itself reported (the webhooks set the period) is a paid plan mid-trial.
-  const isTrial = sub?.status === "trialing" && sub.currentPeriodEnd != null;
+  const isTrial = sub?.status === "trialing";
   const subscriptionPaid = !!sub && (isActive || isTrial || sub.status === "past_due");
   // Prepaid capacity is a paid plan on its own: an org can hold slots with no
   // subscription at all, and calling that "Free" would contradict both the
@@ -119,7 +116,7 @@ export function BillingSection() {
 
   const seatSummary = [
     monthlySeats > 0
-      ? gt("{count} monthly seat{plural} at $20 each", {
+      ? gt("{count} monthly seat{plural} at $50 each", {
           count: monthlySeats,
           plural: monthlySeats !== 1 ? "s" : "",
         })
@@ -170,11 +167,13 @@ export function BillingSection() {
             className={`text-xs font-medium px-2 py-1 rounded-md ${
               complimentary
                 ? "bg-purple-500/10 text-notice"
-                : isActive || isTrial || (!subscriptionPaid && prepaidSeats > 0)
-                  ? "bg-green-500/10 text-success"
-                  : sub?.status === "past_due"
-                    ? "bg-yellow-500/10 text-warning"
-                    : "bg-surface-overlay text-on-surface-tertiary"
+                : isTrial
+                  ? "bg-accent/10 text-info"
+                  : isActive || (!subscriptionPaid && prepaidSeats > 0)
+                    ? "bg-green-500/10 text-success"
+                    : sub?.status === "past_due"
+                      ? "bg-yellow-500/10 text-warning"
+                      : "bg-surface-overlay text-on-surface-tertiary"
             }`}
           >
             {openSource
@@ -195,9 +194,13 @@ export function BillingSection() {
 
         {!complimentary && sub?.currentPeriodEnd && subscriptionPaid && (
           <p className="text-xs text-on-surface-muted">
-            {gt("Current period ends: {date}", {
-              date: new Date(sub.currentPeriodEnd).toLocaleDateString(),
-            })}
+            {isTrial
+              ? gt("Trial ends: {date}", {
+                  date: new Date(sub.currentPeriodEnd).toLocaleDateString(),
+                })
+              : gt("Current period ends: {date}", {
+                  date: new Date(sub.currentPeriodEnd).toLocaleDateString(),
+                })}
           </p>
         )}
       </div>
@@ -223,36 +226,42 @@ export function BillingSection() {
       )}
 
       {!complimentary && (
-        <div className="flex gap-3">
-          {!subscriptionPaid && (
-            <button
-              type="button"
-              onClick={() => void handleUpgrade()}
-              disabled={loading}
-              className="px-4 py-2 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg transition-colors"
-            >
-              {loading
-                ? gt("Redirecting...")
-                : isFree
-                  ? gt("Upgrade to Pro - $20/seat/month")
-                  : gt("Add monthly seats - $20/seat/month")}
-            </button>
-          )}
-          {/* The portal is only offered once there is something in it. A free
-              org's placeholder row is an abandoned checkout, not a plan. */}
-          {(subscriptionPaid || prepaidSeats > 0) && (
-            <button
-              type="button"
-              onClick={() => void handleManage()}
-              disabled={loading}
-              className="px-4 py-2 text-sm font-medium border border-border-strong text-on-surface-secondary hover:text-on-surface hover:border-border-strong rounded-lg transition-colors"
-            >
-              {loading
-                ? gt("Redirecting...")
-                : subscriptionPaid
-                  ? gt("Manage subscription")
-                  : gt("Invoices & payment methods")}
-            </button>
+        <div>
+          <div className="flex gap-3">
+            {!subscriptionPaid && (
+              <button
+                type="button"
+                onClick={() => void handleUpgrade()}
+                disabled={loading}
+                className="px-4 py-2 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg transition-colors"
+              >
+                {loading
+                  ? gt("Redirecting...")
+                  : isFree
+                    ? gt("Upgrade to Pro - $50/seat/month")
+                    : gt("Add monthly seats - $50/seat/month")}
+              </button>
+            )}
+            {/* The portal is only offered once there is something in it. */}
+            {(subscriptionPaid || prepaidSeats > 0) && (
+              <button
+                type="button"
+                onClick={() => void handleManage()}
+                disabled={loading}
+                className="px-4 py-2 text-sm font-medium border border-border-strong text-on-surface-secondary hover:text-on-surface hover:border-border-strong rounded-lg transition-colors"
+              >
+                {loading
+                  ? gt("Redirecting...")
+                  : subscriptionPaid
+                    ? gt("Manage subscription")
+                    : gt("Invoices & payment methods")}
+              </button>
+            )}
+          </div>
+          {!subscriptionPaid && !sub && (
+            <p className="text-xs text-on-surface-muted mt-2">
+              {gt("Includes a 1-month free trial. Cancel any time before it ends.")}
+            </p>
           )}
         </div>
       )}

@@ -44,7 +44,7 @@ Usernames that were given stay listed under **Given**, with who received each an
 CI and review agents run in an Infrawrench organization. If you do not belong to one, the username page offers to create one for you, without leaving ombud.io:
 
 1. Under **Set up a workspace**, type an **Organisation name**. It starts as your own name followed by "workspace"; change it to whatever you like, up to 100 characters.
-2. Click **Continue to payment ($20 a month)**. You pay by card on Stripe's page for one seat of the [Pro plan](https://infrawrench.com/docs/team-and-billing/billing-and-plans).
+2. Click **Continue to payment ($50 a month)**. You confirm your card on Stripe's page for one seat of the [Pro plan](https://infrawrench.com/docs/team-and-billing/billing-and-plans), starting with a 1-month free trial.
 3. You come back to ombud.io with the organization created, you as its owner, your username claimed and your own repositories running in it.
 
 Nothing is created until the payment goes through. If you leave the payment page, you are back on the username page with the name you typed, no organization exists and nothing is charged. **Not now** skips the offer: you get your username and your repositories run nowhere until you connect them to an organization.

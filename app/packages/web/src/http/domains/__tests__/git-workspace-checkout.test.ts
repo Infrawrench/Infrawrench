@@ -88,8 +88,8 @@ vi.mock("@/db/client", () => ({
 }));
 
 vi.mock("@infrawrench/server-core/billing/capacity-slots", () => ({
-  CAPACITY_SLOT_PRICE_USD: 200,
-  CAPACITY_SLOT_TERM_MONTHS: 12,
+  CAPACITY_SLOT_PRICE_USD: 400,
+  CAPACITY_SLOT_TERM_MONTHS: 24,
   activeCapacitySeats: async () => 0,
   listCapacitySlots: async () => [],
   recordCapacitySlotPurchase: async () => ({ granted: false, expiresAt: new Date() }),
@@ -243,6 +243,7 @@ beforeEach(() => {
   sessionsCreate.mockResolvedValue({ id: "cs_test_workspace_1", url: SESSION_URL });
   subscriptionsRetrieve.mockResolvedValue({
     id: "sub_test_ada",
+    status: "active",
     current_period_start: 1_800_000_000,
     current_period_end: 1_802_592_000,
     items: { data: [{ quantity: 1 }, { quantity: null }] },
@@ -277,6 +278,7 @@ describe("GET /api/git-workspace-checkout", () => {
         { price: "price_test_ci_vcpu" },
         { price: "price_test_git_storage" },
       ],
+      subscription_data: { trial_period_days: 30 },
       metadata: METADATA,
       success_url:
         "https://app.example.test/api/git-workspace-checkout/return?session_id={CHECKOUT_SESSION_ID}",
@@ -404,6 +406,31 @@ describe("a workspace payment settling", () => {
     expect(organizations.size).toBe(1);
     // The redeliveries found it there: no second audit row.
     expect(logAudit).toHaveBeenCalledTimes(1);
+  });
+
+  it("provisions a trial workspace with trialing status when payment_status is no_payment_required", async () => {
+    subscriptionsRetrieve.mockResolvedValueOnce({
+      id: "sub_test_ada_trial",
+      status: "trialing",
+      current_period_start: 1_800_000_000,
+      current_period_end: 1_802_592_000,
+      items: { data: [{ quantity: 1 }, { quantity: null }] },
+    });
+    const trialSession = paidSession({
+      payment_status: "no_payment_required",
+      subscription: "sub_test_ada_trial",
+      amount_total: 0,
+    });
+    expect((await deliver(trialSession)).status).toBe(200);
+    expect(organizations.size).toBe(1);
+    expect(subscriptionWrites).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stripeSubscriptionId: "sub_test_ada_trial",
+        status: "trialing",
+        seatCount: 1,
+      }),
+    );
+    expect(queuePaidCheckout).not.toHaveBeenCalled();
   });
 
   it("creates it from the browser's return when the webhook has not arrived, and the webhook then finds it done", async () => {

@@ -2789,8 +2789,8 @@ export const subscriptions = pgTable(
     stripeCustomerId: text("stripe_customer_id").notNull(),
     stripeSubscriptionId: text("stripe_subscription_id"),
     stripePriceId: text("stripe_price_id"),
-    /** "active" | "past_due" | "canceled" | "unpaid" | "trialing" */
-    status: text("status").notNull().default("trialing"),
+    /** "incomplete" | "trialing" | "active" | "past_due" | "canceled" | "unpaid" */
+    status: text("status").notNull().default("incomplete"),
     currentPeriodStart: timestamp("current_period_start"),
     currentPeriodEnd: timestamp("current_period_end"),
     seatCount: integer("seat_count").notNull().default(1),

@@ -50,11 +50,11 @@ app_env = {
   # Stripe
   STRIPE_SECRET_KEY                   = "sk_live_..."
   STRIPE_WEBHOOK_SECRET               = "whsec_..."
-  STRIPE_PRICE_ID                     = "price_..." # $20/seat/mo licensed price
+  STRIPE_PRICE_ID                     = "price_..." # $50/seat/mo licensed price
   STRIPE_CHAT_PRICE_ID                = "price_..." # metered price bound to the chat meter
   INFRAWRENCH_STRIPE_CHAT_METER_EVENT = "..."
   # Optional: sell prepaid capacity slots — one seat bought outright for 2 years
-  # at $200 instead of rented monthly. Must be a ONE-TIME price (Checkout opens
+  # at $400 instead of rented monthly. Must be a ONE-TIME price (Checkout opens
   # in payment mode); a recurring price here fails at checkout. Unset = the
   # billing page hides the offer and the purchase route returns 503, which is
   # the right default for a monthly-only deployment. The term and the quoted

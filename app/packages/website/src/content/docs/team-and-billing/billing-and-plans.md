@@ -24,14 +24,14 @@ sidebar_order: 3
 | [Git](#git) organization namespace | No                     | Yes                        |
 | [Git](#git) public repositories    | Unlimited              | Unlimited                  |
 | [Git](#git) private repositories   | 3, up to 1 GiB         | Unlimited, 10 GiB included |
-| Price                              | $0                     | $20 / seat / mo            |
-| Prepaid capacity                   | Not available          | $200 / seat / 2 years      |
+| Price                              | $0                     | $50 / seat / mo            |
+| Prepaid capacity                   | Not available          | $400 / seat / 2 years      |
 
 On the free plan, inviting a teammate or connecting a fourth account is refused with a prompt to upgrade.
 
 Maintain a large open source project? [Infrawrench for Open Source](./open-source.md) gives your organization the paid plan free once you verify the GitHub organization that owns it.
 
-You can hold a paid seat two ways, and mix them: rent seats monthly at $20 each, or buy them outright as [prepaid capacity slots](#prepaid-capacity-slots) at $200 for two years. Either one puts your organization on the paid plan.
+You can hold a paid seat two ways, and mix them: rent seats monthly at $50 each (new subscriptions start with a 1-month free trial), or buy them outright as [prepaid capacity slots](#prepaid-capacity-slots) at $400 for two years. Either one puts your organization on the paid plan.
 
 ### AI usage
 
@@ -42,10 +42,10 @@ Paid organizations are billed for AI usage with no built-in limit. There's no se
 ## Upgrade
 
 1. Go to **Settings > Billing**.
-2. Click **Upgrade to Pro** ($20/seat/month). This opens Stripe Checkout.
+2. Click **Upgrade to Pro** ($50/seat/month). This opens Stripe Checkout with a 1-month free trial for first-time subscribers.
 3. Enter your card and set the number of seats. It starts at 1, and you change it in checkout, not on the Billing page.
 
-You're on the paid plan as soon as the payment is confirmed.
+You're on the paid plan as soon as checkout is confirmed. During the 1-month trial, the plan shows as **Trial** and works the same as an active paid plan.
 
 The Billing page shows your current plan (with a status badge and, on a paid plan, your seats), the upgrade button, a **Manage subscription** button that opens the Stripe portal, the **Prepaid capacity** card and the [**Open source**](./open-source.md) card. On the free plan it also lists what Pro includes, Infrawrench CI and an organization's name on ombud.io among them.
 
@@ -67,7 +67,7 @@ A seat is one user in your organization. A pending invitation also takes a seat.
 
 ## Prepaid capacity slots
 
-A **capacity slot** is a seat you buy outright instead of renting: **$200 once, and that seat is yours for two years**. Nothing renews, there's nothing to cancel, and there's no monthly invoice for it.
+A **capacity slot** is a seat you buy outright instead of renting: **$400 once, and that seat is yours for two years**. Nothing renews, there's nothing to cancel, and there's no monthly invoice for it. Because capacity slots are one-time purchases rather than subscriptions, they do not include a trial period.
 
 To buy slots:
 
@@ -83,7 +83,7 @@ Good to know:
 - **Slots add to monthly seats.** Mixing is fine: buy slots for people who'll definitely be around for two years, and rent monthly seats for everyone else.
 - **Each purchase has its own term.** Three slots bought today expire together in two years. One more bought next month gets its own end date. The Billing page lists every purchase with its expiry.
 - **When a term ends, that capacity stops counting.** Nothing is deleted and nobody is removed, but you're over capacity, so invites are refused until you buy more or remove people. If slots were your only paid seats, the organization drops back to the free plan and keeps read-only access to anything over the free limits, just like a cancelled subscription.
-- **If you're full on slots alone**, the invite prompt can't offer to add a $20/month seat, because there's no subscription to grow. It sends you to Billing to buy another slot or start a monthly subscription.
+- **If you're full on slots alone**, the invite prompt can't offer to add a $50/month seat, because there's no subscription to grow. It sends you to Billing to buy another slot or start a monthly subscription.
 - **Refunds take the seats back.** A refunded purchase stops counting immediately and stays in your purchase history.
 
 ![Billing page Prepaid capacity card showing the slot quantity selector, the buy button, and a purchase history list with one active slot and its expiry date](https://agent-assets.infrawrench.com/docs-screenshots/team-and-billing/billing-and-plans/prepaid-capacity-card.png)
@@ -102,9 +102,14 @@ Cancelling the monthly subscription doesn't affect [prepaid capacity slots](#pre
 
 ## Trial
 
-There's no time-limited trial. The free plan doesn't expire, so you can try Infrawrench for as long as you like and upgrade when you're ready. Starting checkout without finishing payment doesn't change your plan.
+New monthly Pro subscriptions include a **1-month (30-day) free trial** at checkout. During the trial, your organization is in a **Trial** state that works identically to an active paid plan: unlimited seats (up to your seat count), unlimited connected accounts, audit logs, custom graphs, API keys, CI, Git organization namespaces, and paid AI usage limits.
 
-If your subscription includes a trial period (for example a promotional offer), the plan shows as a trial and works like the paid plan until the trial ends.
+Good to know:
+
+- **One trial per organization.** If you cancel and re-subscribe later, billing starts immediately without a second trial.
+- **No trial on prepaid capacity.** Prepaid capacity slots are one-time purchases and are billed immediately.
+- **Abandoning checkout changes nothing.** Opening Stripe Checkout without completing it leaves your organization on the free plan.
+- **Free plan never expires.** If you'd rather stay on the free tier, it has no time limit and you can start your Pro trial whenever you're ready.
 
 ## CI
 

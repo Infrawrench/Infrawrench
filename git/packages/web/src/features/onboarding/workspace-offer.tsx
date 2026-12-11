@@ -18,7 +18,7 @@ import { useGo } from "../../components/AppLink";
 import { Field, Input } from "../../components/forms";
 
 /** What the offer says of itself, and all it says. */
-export const WORKSPACE_LINE = `CI and review agents run in it. Pro, ${WORKSPACE_PRICE_LABEL}.`;
+export const WORKSPACE_LINE = `CI and review agents run in it. Pro, ${WORKSPACE_PRICE_LABEL} with a 1-month free trial.`;
 
 /** The button that goes to the payment page. */
 export const WORKSPACE_CONTINUE = `Continue to payment (${WORKSPACE_PRICE_LABEL})`;

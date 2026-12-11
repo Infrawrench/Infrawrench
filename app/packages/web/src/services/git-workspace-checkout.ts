@@ -27,7 +27,11 @@ import {
   provisionGitWorkspace,
   type GitWorkspaceProvision,
 } from "@infrawrench/server-core/git/workspace-checkout";
-import { createProCheckoutSession, createStripeCustomer } from "../http/domains/billing/operations";
+import {
+  PRO_TRIAL_PERIOD_DAYS,
+  createProCheckoutSession,
+  createStripeCustomer,
+} from "../http/domains/billing/operations";
 import { logAudit } from "./audit";
 import { appUrl, gitForgeReturnUrl } from "./git-forge-return";
 import { getStripe } from "./stripe";
@@ -93,6 +97,7 @@ export async function openGitWorkspaceCheckout(token: string): Promise<string> {
   const session = await createProCheckoutSession({
     customerId: customer.id,
     organizationId,
+    trialPeriodDays: PRO_TRIAL_PERIOD_DAYS,
     // The webhook reads who, what and where to go back to from here: there is
     // no row of ours to read them from until the payment is complete.
     metadata: {

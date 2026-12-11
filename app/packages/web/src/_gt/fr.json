@@ -24457,5 +24457,12 @@
   "edaf9dafcd5d825d": "Domaine d’aperçu : *.{previewDomain} · Registre de conteneurs : {registryHost}",
   "f72b63d209d0aebf": "Aucun dépôt n’a encore activé Ombud Hosting. Ouvrez un dépôt sur Ombud et cliquez sur Hosting pour déployer en un clic.",
   "41e717a1a791eaa6": "{previews} aperçus · {domains} domaines personnalisés",
-  "ed3dde2a5392e810": "Ouvrir le site"
+  "ed3dde2a5392e810": "Ouvrir le site",
+  "82b36c2fbd52a4fa": "{count} siège{plural} mensuel à 50 $ chacun",
+  "83dd319bd688cc9e": "Fin de l'essai : {date}",
+  "c9b58b4f2b81183f": "Passer à Pro - 50 $/siège/mois",
+  "547016f511e09b3c": "Ajouter des sièges mensuels - 50 $/siège/mois",
+  "1dac1b501c6d9f3f": "Inclut un essai gratuit de 1 mois. Annulez à tout moment avant qu'il ne se termine.",
+  "84e1844619cf2a0c": "Les {seatCount} sièges sont tous utilisés. Ajouter un siège pour 50 $/mois et envoyer l'invitation ?",
+  "51203a217dcfb505": "Inclut un essai gratuit de 1 mois"
 }
