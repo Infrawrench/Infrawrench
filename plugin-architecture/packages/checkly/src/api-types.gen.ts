@@ -2306,7 +2306,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default null */
             setupSnippetId?: number | null;
             /** @default false */
@@ -2441,7 +2441,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default null */
             setupSnippetId?: number | null;
             /** @default false */
@@ -2590,7 +2590,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             script: string | null;
             /** @default false */
             shouldFail?: boolean;
@@ -2765,7 +2765,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -2907,7 +2907,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -3070,7 +3070,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             script?: string | null;
             scriptPath?: string | null;
             setupScriptDependencies?: components["schemas"]["ChecksV1DependencyList"];
@@ -3198,7 +3198,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -3713,7 +3713,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -3927,7 +3927,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             script: string | null;
             /** @default false */
             shouldFail?: boolean;
@@ -4066,7 +4066,7 @@ export interface components {
         ChecksV1SslConfigPatch: {
             alertDaysBeforeExpiry?: number;
             /** @enum {string} */
-            clientCertificateMode?: "auto" | "explicit";
+            clientCertificateMode?: "auto" | "explicit" | "none";
             handshakeTimeoutMs?: number;
             hostname: string;
             /** @enum {string} */
@@ -4079,7 +4079,7 @@ export interface components {
         ChecksV1SslConfigRead: {
             alertDaysBeforeExpiry?: number;
             /** @enum {string} */
-            clientCertificateMode?: "auto" | "explicit";
+            clientCertificateMode?: "auto" | "explicit" | "none";
             handshakeTimeoutMs?: number;
             hostname: string;
             /** @enum {string} */
@@ -4145,7 +4145,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4207,7 +4207,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4351,7 +4351,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4470,7 +4470,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4614,7 +4614,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4777,7 +4777,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4896,7 +4896,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4970,8 +4970,8 @@ export interface components {
         checkType: "AGENTIC" | "API" | "BROWSER" | "HEARTBEAT" | "ICMP" | "MULTI_STEP" | "TCP" | "PLAYWRIGHT" | "TRACEROUTE" | "URL" | "DNS" | "SSL" | "GRPC";
         commonPrivateLocationSchemaResponse: {
             /** Format: date */
-            created_at: string;
-            icon?: string;
+            created_at: string | null;
+            icon?: string | null;
             id: string;
             keys?: components["schemas"]["keys"];
             name: string;
@@ -5516,7 +5516,7 @@ export interface components {
         };
         privateLocationKeys: {
             /** Format: date */
-            created_at: string;
+            created_at: string | null;
             id: string;
             maskedKey: string;
             rawKey: string;
@@ -5533,8 +5533,8 @@ export interface components {
         privateLocationsSchema: {
             agentCount?: number | null;
             /** Format: date */
-            created_at: string;
-            icon?: string;
+            created_at: string | null;
+            icon?: string | null;
             id: string;
             keys?: components["schemas"]["keys"];
             /** Format: date */
@@ -5659,7 +5659,7 @@ export interface components {
         };
         runningAgents: components["schemas"]["RunningAgent"][];
         /** @enum {string|null} */
-        runtimeId: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+        runtimeId: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
         serviceIds: string[];
         silenceAlertsTags: string[];
         statusPageIds: string[];
