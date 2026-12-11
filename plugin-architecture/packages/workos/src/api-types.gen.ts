@@ -992,6 +992,11 @@ export interface components {
             endpoint_url: string;
             events: string[];
         };
+        DeprecatedEventsErrorBody: {
+            /** @constant */
+            code: "deprecated_events";
+            message: string;
+        };
         Directory: {
             /** Format: date-time */
             created_at: string;
@@ -1763,6 +1768,7 @@ export interface components {
                 grant_type: string;
                 issuer: string | null;
                 signature_verified?: boolean;
+                unverified_email?: string | null;
                 unverified_email_domain?: string | null;
             };
             /** @constant */
@@ -3862,6 +3868,12 @@ export interface components {
             code: "idp_metadata_fetch_failed";
             message: string;
         };
+        InsufficientScopeErrorBodyWithRequiredScope: {
+            /** @constant */
+            code: "insufficient_scope";
+            message: string;
+            required_scope?: string;
+        };
         InvalidEmailErrorBody: {
             /** @constant */
             code: "invalid_email";
@@ -4109,7 +4121,7 @@ export interface components {
             scopes: string[];
             /** @enum {string} */
             state: "connected" | "needs_reauthorization";
-            state_reason?: "establishing_member_membership_ended" | null;
+            state_reason?: ("establishing_member_membership_ended" | "client_rejected") | null;
             /** Format: date-time */
             updated_at: string;
             user_id: string | null;
@@ -4333,7 +4345,7 @@ export interface components {
             id: string;
             /** @constant */
             object: "webhook_endpoint";
-            secret: string;
+            secret?: string;
             /** @enum {string} */
             status: "enabled" | "disabled";
             /** Format: date-time */
