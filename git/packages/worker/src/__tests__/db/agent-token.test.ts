@@ -249,6 +249,7 @@ describe.skipIf(!configured)("an agent's token, against a real Postgres", () => 
       ["GET", `${page("work/b")}/instructions`],
       ["PUT", `${page("work/b")}/instructions/${sent.body.id}/delivered`, {}],
       ["PUT", `${page("work/b")}/instructions/${sent.body.id}/answered`, {}],
+      ["POST", `${page("work/b")}/versions/complete`, {}],
       ["GET", `${page("work/b")}/findings`],
       ["POST", `${page("work/b")}/findings`, { reviewerKind: "claude-review", findings: [] }],
       // What a person decides, on its own branch.

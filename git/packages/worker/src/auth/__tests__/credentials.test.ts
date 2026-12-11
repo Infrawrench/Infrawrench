@@ -538,6 +538,8 @@ describe("authenticateRequest before any credential is looked up", () => {
       // What has to be done by hand before merging, and each step of it.
       "/api/repos/acme/infra/branches/work%2Fa/deploy-steps",
       "/api/repos/acme/infra/branches/work%2Fa/deploy-steps/s_1",
+      // Finishing a revision without pushing.
+      "/api/repos/acme/infra/branches/work%2Fa/versions/complete",
     ]) {
       expect(apiAcceptsAgentTokens(path), path).toBe(true);
     }

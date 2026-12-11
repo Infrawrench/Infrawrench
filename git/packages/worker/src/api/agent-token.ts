@@ -35,6 +35,7 @@ export const AGENT_ENDPOINTS: Readonly<Record<string, ReadonlySet<string>>> = {
   // and asking that its draft be marked ready once its checks pass. That is
   // the most it does to the page: it never marks it ready, merges or closes.
   branches: new Set(["get", "setReadyWhenChecksPass"]),
+  versions: new Set(["complete"]),
   traces: new Set(["record", "list"]),
   instructions: new Set(["list", "markDelivered", "markAnswered"]),
   // What the person has to do by hand before merging: it writes these, the person ticks them off.

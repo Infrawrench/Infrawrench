@@ -659,6 +659,8 @@ describe("what a T3 Code thread is told", () => {
       "https://git.example.test",
     );
     expect(prompt).toContain(`"branch":"work/it'\\''s"`);
+    expect(prompt).toContain("mark_revision_done");
+    expect(prompt).toContain("cannot see this chat thread");
   });
 
   it("tells a thread an instruction with what to mark, how to record it and how to get a token again", () => {
@@ -715,6 +717,7 @@ describe("what a T3 Code thread is told", () => {
     expect(message).toContain("Checks failed on the branch `work/add-rate-limits`");
     expect(message).toContain("git push origin work/add-rate-limits");
     expect(message).not.toContain("--force-with-lease");
-    expect(message).toContain("If you decide not to do what was asked, record a `decision`");
+    expect(message).toContain("mark_revision_done");
+    expect(message).toContain("Reviewers only see the branch page, not this chat");
   });
 });

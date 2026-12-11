@@ -193,6 +193,7 @@ describe.each(["legacy", "modern"] as const)("the %s protocol era", (era) => {
       "list_instructions",
       "mark_instruction_delivered",
       "mark_instruction_answered",
+      "mark_revision_done",
       "list_deploy_steps",
       "add_deploy_steps",
       "update_deploy_step",
@@ -1010,8 +1011,21 @@ describe("the tools", () => {
       (await call("mark_instruction_delivered", { ...base, instruction_id: "i1" }))
         .structuredContent,
     ).toEqual({ instruction: { id: "i1", status: "delivered" } });
-    await call("mark_instruction_answered", { ...base, instruction_id: "i1" });
-    await call("mark_instruction_answered", { ...base, instruction_id: "i1", version: 4 });
+    const answeredPending = await call("mark_instruction_answered", {
+      ...base,
+      instruction_id: "i1",
+    });
+    expect(answeredPending.structuredContent).toMatchObject({
+      instruction: { id: "i1", status: "delivered" },
+    });
+    const answeredNamed = await call("mark_instruction_answered", {
+      ...base,
+      instruction_id: "i1",
+      version: 4,
+    });
+    expect(answeredNamed.structuredContent).toMatchObject({
+      instruction: { id: "i1", status: "delivered" },
+    });
     expect(sent().filter((line) => line !== `GET ${PAGE_PATH}`)).toEqual([
       `GET ${PAGE_PATH}/instructions`,
       `GET ${PAGE_PATH}/instructions`,
@@ -1021,6 +1035,62 @@ describe("the tools", () => {
       `PUT ${PAGE_PATH}/instructions/i1/answered`,
     ]);
     expect(bodies).toEqual([{ via: "mcp" }, {}, { version: 4 }]);
+  });
+
+  it("mark_revision_done posts a no-push version and reports what was settled", async () => {
+    const bodies: unknown[] = [];
+    const { call, sent } = await setup({
+      [`GET ${PAGE_PATH}`]: PAGE,
+      [`POST ${PAGE_PATH}/versions/complete`]: async (request: Request) => {
+        bodies.push(await request.json());
+        return {
+          version: { number: 4, tipOid: "a".repeat(40), previousOid: "a".repeat(40) },
+          settledTraces: 2,
+          settledInstructions: 1,
+          remainingOpenInstructions: 0,
+        };
+      },
+    });
+    const result = await call("mark_revision_done", {
+      repository: "acme/infra",
+      branch: "feature",
+      agent_name: "Claude Code",
+      session: "thread-1",
+    });
+    expect(result.structuredContent).toMatchObject({
+      version: { number: 4 },
+      settledTraces: 2,
+      settledInstructions: 1,
+      remainingOpenInstructions: 0,
+    });
+    expect((result.structuredContent as Record<string, unknown>)["next"]).toContain(
+      "Recorded v4 without a push",
+    );
+    expect(sent().filter((line) => line !== `GET ${PAGE_PATH}`)).toEqual([
+      `POST ${PAGE_PATH}/versions/complete`,
+    ]);
+    expect(bodies).toEqual([
+      { agent: { kind: "mcp", name: "Claude Code", sessionRef: "thread-1" } },
+    ]);
+  });
+
+  it("mark_instruction_answered hints mark_revision_done when no version is given", async () => {
+    const { call } = await setup({
+      [`GET ${PAGE_PATH}`]: PAGE,
+      [`PUT ${PAGE_PATH}/instructions/i1/answered`]: {
+        id: "i1",
+        status: "answered",
+        answeredInVersion: null,
+      },
+    });
+    const result = await call("mark_instruction_answered", {
+      repository: "acme/infra",
+      branch: "feature",
+      instruction_id: "i1",
+    });
+    expect((result.structuredContent as Record<string, unknown>)["next"]).toContain(
+      "mark_revision_done",
+    );
   });
 
   it("mark_ready_when_checks_pass asks for the branch's page, and withdraws", async () => {

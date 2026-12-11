@@ -785,6 +785,17 @@ export interface RepoReader {
   }): Promise<readonly ReaderVersion[]>;
 
   /**
+   * Records a new version for `branch` (short name) at its current commit
+   * without a Git push, keeping the Durable Object as the single authority
+   * for version numbering. Refuses `conflict` when `expectedTipOid` no longer
+   * matches the branch tip.
+   */
+  recordVersionAtHead(input: {
+    readonly branch: string;
+    readonly expectedTipOid?: string | undefined;
+  }): Promise<ReaderVersion>;
+
+  /**
    * Forget versions: their records and the refs that kept their commits
    * readable. Safe to repeat, and on a repository that is gone.
    */
@@ -910,6 +921,7 @@ export const unavailableRepoReader: RepoReader = {
   merge: refuse,
   updateBranch: refuse,
   listVersions: refuse,
+  recordVersionAtHead: refuse,
   pruneVersions: refuse,
   versionDiff: refuse,
   mapLines: refuse,

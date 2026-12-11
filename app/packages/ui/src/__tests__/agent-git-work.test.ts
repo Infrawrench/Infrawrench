@@ -63,6 +63,8 @@ describe("the first prompt of a session working on a branch", () => {
       `'${page}/instructions/<id>/delivered' --data '{"via":"infrawrench"}'`,
     );
     expect(prompt).toContain(`'${page}/instructions/<id>/answered' --data '{}'`);
+    expect(prompt).toContain(`'${page}/versions/complete' --data '{}'`);
+    expect(prompt).toContain("never this terminal session");
     expect(prompt).toContain(`-H "Authorization: Bearer $${GIT_WORK_TOKEN_ENV}"`);
     expect(prompt).toMatch(/before you push/);
     expect(prompt).toMatch(/at most 6 hours/);

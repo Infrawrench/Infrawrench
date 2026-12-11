@@ -455,6 +455,27 @@ export const VersionReviewMark = Schema.Struct({
 }).annotate({ identifier: "VersionReviewMark" });
 export type VersionReviewMark = typeof VersionReviewMark.Type;
 
+/** Payload for finishing a revision without pushing new commits (`versions.complete`). */
+export const CompleteVersion = Schema.Struct({
+  agent: Schema.optionalKey(AgentIdentityInput),
+}).annotate({ identifier: "CompleteVersion" });
+export type CompleteVersion = typeof CompleteVersion.Type;
+
+/** Result of finishing a revision without a push: the new version and what it settled. */
+export const CompletedVersion = Schema.Struct({
+  version: BranchVersion,
+  settledTraces: Schema.Int.annotate({
+    description: "Pending trace entries attached to this version.",
+  }),
+  settledInstructions: Schema.Int.annotate({
+    description: "Answered instructions attached to this version.",
+  }),
+  remainingOpenInstructions: Schema.Int.annotate({
+    description: "Instructions still queued or delivered on this branch.",
+  }),
+}).annotate({ identifier: "CompletedVersion" });
+export type CompletedVersion = typeof CompletedVersion.Type;
+
 // ---------------------------------------------------------------------------
 // Traces
 // ---------------------------------------------------------------------------

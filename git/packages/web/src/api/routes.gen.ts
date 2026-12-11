@@ -116,6 +116,7 @@ export const API_ROUTES = {
     diff: ["GET", "/api/repos/:owner/:repo/branches/:branch/versions/:version/diff"],
     markReviewed: ["PUT", "/api/repos/:owner/:repo/branches/:branch/versions/:version/reviewed"],
     branchState: ["GET", "/api/repos/:owner/:repo/branches/:branch/branch-state"],
+    complete: ["POST", "/api/repos/:owner/:repo/branches/:branch/versions/complete"],
   },
   traces: {
     record: ["POST", "/api/repos/:owner/:repo/traces"],

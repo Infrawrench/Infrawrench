@@ -20,8 +20,11 @@ import { plural } from "../../lib/format";
 /** What a card leaves out, as its tooltip. */
 function detail(version: BranchVersion): string {
   const who = version.agent?.name ?? version.pusher?.username ?? "Someone";
+  const noCodeChanges =
+    (version.previousOid !== null && version.tipOid === version.previousOid) ||
+    version.commitCount === 0;
   return [
-    `Pushed by ${who}`,
+    noCodeChanges ? `Recorded by ${who} without a push` : `Pushed by ${who}`,
     ...(version.counts.comments > 0 ? [plural(version.counts.comments, "comment")] : []),
     ...(version.counts.findings > 0 ? [plural(version.counts.findings, "finding")] : []),
     ...(version.hasTrace ? ["Has a trace"] : []),

@@ -34,6 +34,25 @@ export async function listVersions(
   return cx.repo.versions(input.branch, input.after);
 }
 
+export async function recordVersionAtHead(
+  cx: ReaderContext,
+  input: { readonly branch: string; readonly expectedTipOid?: string | undefined },
+): Promise<ReaderVersion> {
+  if (!cx.repo.isReady()) throw unavailable();
+  const outcome = cx.repo.recordVersionAtHead(input.branch, input.expectedTipOid);
+  if (outcome.ok) return outcome.version;
+  if (outcome.reason === "default_branch") {
+    throw new RepoReaderError("invalid_ref", "The default branch has no versions");
+  }
+  if (outcome.reason === "head_moved") {
+    throw new RepoReaderError(
+      "head_moved",
+      "The branch moved while finishing the revision; wait for the push to settle",
+    );
+  }
+  throw new RepoReaderError("ref_not_found", "No such branch");
+}
+
 export async function pruneVersions(
   cx: ReaderContext,
   input: {

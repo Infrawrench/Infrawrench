@@ -12,7 +12,7 @@ import { TOOLS, type ToolContext } from "./tools";
 export const MCP_SERVER_NAME = "infrawrench-git";
 export const MCP_SERVER_TITLE = "Ombud (ombud.io)";
 /** Bumped when a tool is added, removed or changes what it takes. */
-export const MCP_SERVER_VERSION = "1.5.1";
+export const MCP_SERVER_VERSION = "1.6.0";
 
 /**
  * The agent skill for the forge and Infrawrench CI together, as one file an
@@ -25,9 +25,9 @@ export const MCP_INSTRUCTIONS = [
   "This is Ombud (ombud.io), a Git forge by Infrawrench where a branch is reviewed as a record of versions: every push to a branch makes a version, and what you record about your work is attached to it.",
   "",
   "If you write code on a branch here:",
-  "1. Call record_trace as you work: the ask, each step, each decision, evidence for what you ran (command, exit code, the output that shows the result), and any doubt. Record before you push; entries are attached to the version the next push makes.",
+  "1. Call record_trace as you work: the ask, each step, each decision, evidence for what you ran (command, exit code, the output that shows the result), and any doubt. Reviewers on ombud.io only see the branch page, never your chat thread, so record everything of importance you tell the user (root-cause findings, trade-offs, caveats, verification summaries) as trace entries too. Record before you push; entries are attached to the version the next push makes, or call mark_revision_done if you are finishing without pushing.",
   "2. After a push, call get_branch to see the branch's state, list_instructions for what reviewers sent back, and list_findings for what review agents found.",
-  "3. For each instruction you take on: mark_instruction_delivered, do the work, record it, mark_instruction_answered, then push.",
+  "3. For each instruction you take on: mark_instruction_delivered, do the work, record it, mark_instruction_answered, then push. If you decide not to push any commits, record your full reasoning and evidence with record_trace, call mark_instruction_answered, and then call mark_revision_done so the revision finishes without a push.",
   "4. When merging needs a person to do something by hand (run a migration, set a variable, apply Terraform), say so with add_deploy_steps: the steps show at the top of the branch page as a checklist the person ticks off.",
   "",
   "If you review code here: read the change with get_branch and get_version_diff, then report_finding.",

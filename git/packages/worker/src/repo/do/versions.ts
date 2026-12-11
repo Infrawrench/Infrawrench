@@ -141,6 +141,60 @@ export function recordVersion(sql: Sql, move: BranchMove, now: number): StoredVe
   };
 }
 
+/**
+ * Records a version for `branch` (short name) at its current commit without
+ * a push: used when an agent finishes a revision with trace entries or
+ * answered instructions and no code changes. Call inside a transaction.
+ * Numbers cleanly in the branch's current lineage so the next push continues
+ * from `number + 1`.
+ */
+export function recordVersionAtHead(
+  sql: Sql,
+  branch: string,
+  tipOid: ObjectId,
+  now: number,
+): StoredVersion {
+  const [current] = sql
+    .exec<{ lineage: number; number: number; tip: string | null }>(
+      "SELECT lineage, number, tip FROM version_branches WHERE branch = ?",
+      branch,
+    )
+    .toArray();
+  const lineage = current?.lineage ?? 1;
+  const number = (current?.number ?? 0) + 1;
+  const previousOid = current?.tip ?? null;
+  sql.exec(
+    "INSERT INTO version_branches (branch, lineage, number, tip) VALUES (?, ?, ?, ?) ON CONFLICT (branch) DO UPDATE SET lineage = excluded.lineage, number = excluded.number, tip = excluded.tip",
+    branch,
+    lineage,
+    number,
+    tipOid,
+  );
+  sql.exec(
+    "INSERT INTO versions (branch, lineage, number, tip, previous, forced, at) VALUES (?, ?, ?, ?, ?, 0, ?)",
+    branch,
+    lineage,
+    number,
+    tipOid,
+    previousOid,
+    now,
+  );
+  sql.exec(
+    "INSERT INTO refs (name, oid, peeled) VALUES (?, ?, NULL) ON CONFLICT (name) DO UPDATE SET oid = excluded.oid, peeled = NULL",
+    versionRefName(branch, lineage, number),
+    tipOid,
+  );
+  return {
+    branch,
+    lineage,
+    number,
+    tipOid,
+    previousOid,
+    forced: false,
+    at: now,
+  };
+}
+
 /** Most versions one call lists. */
 export const MAX_LISTED_VERSIONS = 500;
 

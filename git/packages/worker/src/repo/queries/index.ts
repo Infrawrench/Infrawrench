@@ -46,7 +46,13 @@ import {
 } from "./session";
 import type { ReaderState } from "./state";
 import { gitignoreFor, licenseFor, readmeFor } from "./templates";
-import { listVersions, mapLines, pruneVersions, versionDiff } from "./versions";
+import {
+  listVersions,
+  mapLines,
+  pruneVersions,
+  recordVersionAtHead,
+  versionDiff,
+} from "./versions";
 import {
   cleanSecret,
   getSecrets,
@@ -177,6 +183,7 @@ export function localRepoReader(
     merge: (input) => merge(cx, input),
     updateBranch: (input) => updateBranch(cx, input),
     listVersions: (input) => listVersions(cx, input),
+    recordVersionAtHead: (input) => recordVersionAtHead(cx, input),
     pruneVersions: (input) => pruneVersions(cx, input),
     versionDiff: (input, diffOptions) => versionDiff(cx, input, diffOptions),
     mapLines: (input) => mapLines(cx, input),
@@ -233,6 +240,7 @@ export const READER_METHODS = [
   "merge",
   "updateBranch",
   "listVersions",
+  "recordVersionAtHead",
   "pruneVersions",
   "versionDiff",
   "mapLines",

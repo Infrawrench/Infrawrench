@@ -37,6 +37,8 @@ import {
   BranchPageState,
   BranchVersion,
   BranchVersionList,
+  CompleteVersion,
+  CompletedVersion,
   DeployStep,
   DeployStepCreate,
   DeployStepList,
@@ -144,6 +146,19 @@ export class VersionsGroup extends HttpApiGroup.make("versions")
         "The branch page's header in one call: its state, the agent behind it, instructions out, and the findings tally.",
       )
       .annotate(SuccessDescription, "The branch page's state"),
+    HttpApiEndpoint.post("complete", "/:branch/versions/complete", {
+      params: BranchParams,
+      payload: CompleteVersion,
+      success: CompletedVersion,
+      error: [BadRequest, Conflict, UnprocessableEntity],
+    })
+      .annotate(RequiredAccess, "write")
+      .annotate(OpenApi.Summary, "Finish a revision without pushing")
+      .annotate(
+        OpenApi.Description,
+        "Records a new version at the branch's current commit without a Git push, attaching waiting trace entries and answered instructions to it so the branch leaves `agent_working`. Refused when nothing is waiting for a version, when the page is not open, or when the branch moved concurrently (409).",
+      )
+      .annotate(SuccessDescription, "The version and what it settled"),
   )
   .prefix("/api/repos/:owner/:repo/branches")
   .middleware(RepositoryAccess)

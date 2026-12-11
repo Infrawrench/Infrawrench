@@ -227,6 +227,7 @@ describe("GitApi", () => {
       "versions.diff",
       "versions.markReviewed",
       "versions.branchState",
+      "versions.complete",
       "review.inbox",
       "traces.record",
       "findings.dismiss",
@@ -252,6 +253,7 @@ describe("GitApi", () => {
     expect(gate("findings.override")).toBe("admin");
     expect(gate("reviewSettings.update")).toBe("admin");
     expect(gate("agents.startWork")).toBe("write");
+    expect(gate("versions.complete")).toBe("write");
   });
 
   it("builds an OpenAPI document", () => {

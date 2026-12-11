@@ -142,8 +142,8 @@ export const AuthenticationLive = Layer.succeed(Authentication)((httpEffect, { e
       !isAgentEndpoint(principal, group.identifier, endpoint.identifier) &&
       !(
         principal.ref &&
-        group.identifier === "secrets" &&
-        AGENT_SESSION_SECRETS.has(endpoint.identifier)
+        ((group.identifier === "secrets" && AGENT_SESSION_SECRETS.has(endpoint.identifier)) ||
+          (group.identifier === "versions" && endpoint.identifier === "complete"))
       )
     ) {
       return yield* forbidden("A CI job token reads over Git and reports commit statuses");

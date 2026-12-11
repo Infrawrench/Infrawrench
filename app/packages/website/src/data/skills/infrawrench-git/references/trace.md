@@ -57,6 +57,8 @@
 ## How it reaches the page
 
 - Entries wait on the branch and are attached to the version the branch's **next push** makes. Record first, push after. Entries recorded after a push belong to the next one.
+- If you are finishing a revision without pushing any commits (for example after investigating a flaky check, answering an instruction without code changes, or recording follow-up notes), call `mark_revision_done`: it records a version at the branch's current commit, attaches waiting trace entries and answered instructions to it, and takes the branch out of `agent_working`.
+- Reviewers on ombud.io only see the branch page, never your chat thread: push everything of importance you tell the user (root-cause findings, trade-offs, caveats, verification summaries) as trace entries too.
 - A branch holds at most 1,000 entries waiting for a push, and entries nobody pushes after are dropped after 30 days.
 - A note shows the lines it is about under its text when `needs_code` is true. Most decisions and doubts stand on their own: leave it `false` for those, even when they have an anchor. Every entry with an anchor hangs on its lines in the file's diff either way.
 - Recording needs write access to the repository.
@@ -80,4 +82,4 @@ Every entry is masked before it is stored: known token formats, private key bloc
 
 ## Instructions
 
-`list_instructions` lists what is still to do (`queued` and `delivered`). An instruction is a review comment, a finding or a reviewer's own words, written out as it was when sent. For each one: `mark_instruction_delivered` when you take it on, then do the work, record it, and call `mark_instruction_answered` just before you push (leave `version` out and it is tied to the version that push makes). A `must_fix` finding on a branch you are named as the agent of arrives as an instruction on its own, whether a reviewer or a CI job raised it.
+`list_instructions` lists what is still to do (`queued` and `delivered`). An instruction is a review comment, a finding or a reviewer's own words, written out as it was when sent. For each one: `mark_instruction_delivered` when you take it on, then do the work, record it, and call `mark_instruction_answered` just before you push (leave `version` out and it is tied to the version that push makes). If you decide not to push any commits, record your full reasoning and evidence, call `mark_instruction_answered`, and then call `mark_revision_done` so the revision finishes without a push. A `must_fix` finding on a branch you are named as the agent of arrives as an instruction on its own, whether a reviewer or a CI job raised it.

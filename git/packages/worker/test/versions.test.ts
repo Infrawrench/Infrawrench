@@ -403,4 +403,56 @@ describeGit("versions of a branch", () => {
       ).toEqual([{ key: "moved", line: 16, startLine: 14 }]);
     });
   });
+
+  it("records a version at the branch head without a push and continues numbering on the next push", async () => {
+    await checkout("-b", "feature");
+    const one = await commitFile(work, "a.txt", lines(20, { 5: "five" }), "feature: line 5");
+    await push("origin", "feature");
+
+    const noPush = await reader.recordVersionAtHead({ branch: "feature", expectedTipOid: one });
+    expect(noPush).toMatchObject({
+      branch: "feature",
+      lineage: 1,
+      number: 2,
+      tipOid: one,
+      previousOid: one,
+      forced: false,
+    });
+    expect(versionRefs()).toEqual([`1/1/feature ${one}`, `1/2/feature ${one}`]);
+
+    // A compare-and-swap mismatch refuses with `head_moved`.
+    await expect(
+      reader.recordVersionAtHead({ branch: "feature", expectedTipOid: main }),
+    ).rejects.toMatchObject({ code: "head_moved" });
+
+    // Default and missing branches are refused.
+    await expect(reader.recordVersionAtHead({ branch: "main" })).rejects.toMatchObject({
+      code: "invalid_ref",
+    });
+    await expect(reader.recordVersionAtHead({ branch: "no-such-branch" })).rejects.toMatchObject({
+      code: "ref_not_found",
+    });
+
+    // The next real push picks up at v3 cleanly.
+    const two = await commitFile(work, "a.txt", lines(20, { 5: "five", 6: "six" }), "line 6");
+    await push("origin", "feature");
+    expect(versions("feature").map((v) => v.number)).toEqual([1, 2, 3]);
+    expect(versions("feature")[2]).toMatchObject({ tipOid: two, previousOid: one, number: 3 });
+
+    // Also works on a branch created at `main` with zero pushes yet (records v1).
+    await reader.createBranch({ name: "work/empty", from: "main", actor: null });
+    expect(versions("work/empty")).toEqual([]);
+    const first = await reader.recordVersionAtHead({
+      branch: "work/empty",
+      expectedTipOid: main,
+    });
+    expect(first).toMatchObject({
+      branch: "work/empty",
+      lineage: 1,
+      number: 1,
+      tipOid: main,
+      previousOid: null,
+      forced: false,
+    });
+  });
 });

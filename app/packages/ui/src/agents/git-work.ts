@@ -115,7 +115,7 @@ export function buildGitWorkPrompt(input: GitWorkPromptInput): string {
     "",
     `Every call below authenticates with the token in \`$${GIT_WORK_TOKEN_ENV}\`. It lasts at most 6 hours. When a push or a call answers 401, it has expired: ask the person to open this session again in Infrawrench, which writes a fresh token to \`~/${GIT_WORK_TOKEN_FILE}\`, then run \`export ${GIT_WORK_TOKEN_ENV}="$(cat ~/${GIT_WORK_TOKEN_FILE})"\`. Git reads the file by itself.`,
     "",
-    "1. Record what you do as you go (a trace), so a reviewer can follow your reasoning. Entry kinds: `ask`, `step`, `decision`, `evidence` (a command you ran and what it showed), `doubt`, `note`. Entries recorded before a push belong to that push's version.",
+    "1. Record what you do as you go (a trace), so a reviewer can follow your reasoning. Entry kinds: `ask`, `step`, `decision`, `evidence` (a command you ran and what it showed), `doubt`, `note`. Reviewers only see the branch page, never this terminal session, so record everything of importance you tell the user (root causes, trade-offs, caveats, verification summaries) as trace entries too. Entries recorded before a push belong to that push's version.",
     "",
     "```sh",
     `curl -fsS -X POST ${auth} ${json} '${api}/traces' --data '${traceBody}'`,
@@ -139,7 +139,11 @@ export function buildGitWorkPrompt(input: GitWorkPromptInput): string {
     `curl -fsS -X PUT ${auth} ${json} '${instructions}/<id>/answered' --data '{}'`,
     "```",
     "",
-    "Then push.",
+    "Then push. If you finish a revision without pushing any commits (for example after investigating a flaky check or answering an instruction with no code changes), record your reasoning and evidence in the trace, mark any answered instruction, and finish the revision without a push:",
+    "",
+    "```sh",
+    `curl -fsS -X POST ${auth} ${json} '${api}/branches/${pathSegment(input.key)}/versions/complete' --data '{}'`,
+    "```",
   ].join("\n");
 }
 

@@ -885,4 +885,177 @@ describe.skipIf(!configured)("versions of a branch, against a real Postgres", ()
       (await world.call("GET", "/api/t3/environments", { as: bob, scopes: ["repo:write"] })).status,
     ).toBe(403);
   });
+
+  it("finishes a revision without a push, settling waiting traces, answered instructions, and open findings", async () => {
+    const one = await push("feature", { by: bob });
+    const [page] = await pullsOf("feature");
+    const pull = pagePath(repo, page!["key"]);
+
+    // Nothing waiting yet: finishing without a push is refused.
+    expect(
+      (await world.call("POST", `${pull}/versions/complete`, { as: bob, body: {} })).status,
+    ).toBe(422);
+
+    // An open finding from v1 should carry forward to the no-push version.
+    await db.insert(gitReviewFindings).values({
+      id: newId(),
+      repositoryId: id,
+      pullRequestId: page!["id"],
+      versionId: (await rows("feature"))[0]!.id,
+      versionNumber: 1,
+      lastSeenVersionNumber: 1,
+      reviewerKind: "general",
+      fingerprint: "fp-no-push-1",
+      path: "src/a.ts",
+      startLine: 1,
+      endLine: 1,
+      commitOid: one.newOid,
+      severity: "should_fix",
+      title: "Check edge case",
+      body: "Still applies when no code changed.",
+      evidence: [],
+      status: "open",
+    });
+
+    // Send an instruction, record waiting traces, mark the instruction answered without a push.
+    const instruction = (
+      await world.call("POST", `${pull}/instructions`, {
+        as: alice,
+        body: { source: "text", body: "Investigate the flaky CI failure." },
+      })
+    ).body;
+    const asAgent = {
+      principal: {
+        kind: "job" as const,
+        repositoryId: id,
+        write: true,
+        runId: `agent:${bob.id}`,
+        workspaceId: null,
+        ref: null,
+        agentRef: "refs/heads/feature",
+      },
+    };
+
+    await world.call("POST", `${repo}/traces`, {
+      ...asAgent,
+      body: {
+        branch: "feature",
+        agent: { kind: "mcp", name: "Claude Code" },
+        entries: [
+          {
+            kind: "decision",
+            body: "Not caused by this branch: SIGPIPE flake in setup script.",
+          },
+          {
+            kind: "evidence",
+            body: "956 of 957 jobs passed.",
+            evidence: { command: "curl ci/runs/1", exitCode: 0, output: "SIGPIPE (141)" },
+          },
+        ],
+      },
+    });
+    await world.call("PUT", `${pull}/instructions/${instruction.id}/answered`, {
+      ...asAgent,
+      body: {},
+    });
+
+    // Before finishing: stuck in agent_working with pending traces and unsettled instruction.
+    expect((await world.call("GET", `${pull}/branch-state`, { as: alice })).body).toMatchObject({
+      state: "agent_working",
+      workingOnVersion: 2,
+      pendingTraceEntries: 2,
+      openInstructions: 1,
+    });
+
+    // Plain CI job tokens and ref tokens for another branch are refused.
+    expect(
+      (
+        await world.call("POST", `${pull}/versions/complete`, {
+          job: { repositoryId: id, write: true },
+          body: {},
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await world.call("POST", `${pull}/versions/complete`, {
+          job: { repositoryId: id, write: true, ref: "refs/heads/other" },
+          body: {},
+        })
+      ).status,
+    ).toBe(403);
+
+    // Finish the revision without pushing, using the branch agent token.
+    const completed = await world.call("POST", `${pull}/versions/complete`, {
+      ...asAgent,
+      body: { agent: { kind: "mcp", name: "Claude Code" } },
+    });
+    expect(completed.status).toBe(200);
+    expect(completed.body).toMatchObject({
+      version: {
+        number: 2,
+        tipOid: one.newOid,
+        previousOid: one.newOid,
+        forced: false,
+        counts: { traceEntries: 2, answeredInstructions: 1 },
+        hasTrace: true,
+        agent: { kind: "mcp", name: "Claude Code" },
+      },
+      settledTraces: 2,
+      settledInstructions: 1,
+      remainingOpenInstructions: 0,
+    });
+
+    // Branch has now left agent_working, and open findings carried to v2.
+    expect((await world.call("GET", `${pull}/branch-state`, { as: alice })).body).toMatchObject({
+      state: "needs_your_review",
+      latestVersion: 2,
+      workingOnVersion: null,
+      pendingTraceEntries: 0,
+      openInstructions: 0,
+    });
+    const findingsV2 = (await world.call("GET", `${pull}/findings?version=2`, { as: alice })).body
+      .findings;
+    expect(findingsV2).toHaveLength(1);
+    expect(findingsV2[0]).toMatchObject({ version: 1, lastSeenVersion: 2, status: "open" });
+
+    // Calling again with nothing pending is refused.
+    expect(
+      (await world.call("POST", `${pull}/versions/complete`, { ...asAgent, body: {} })).status,
+    ).toBe(422);
+
+    // Works with a branch-bound ref token on a branch that has zero pushes yet.
+    const started = await world.call("POST", `${repo}/work`, {
+      as: bob,
+      body: { title: "Check whether fixed", ask: "Verify if already resolved on main." },
+    });
+    const emptyBranch = started.body.branch as string;
+    const emptyPull = pagePath(repo, started.body.page.key);
+    const asRef = { job: { repositoryId: id, write: true, ref: `refs/heads/${emptyBranch}` } };
+    await world.call("POST", `${repo}/traces`, {
+      ...asRef,
+      body: {
+        branch: emptyBranch,
+        entries: [{ kind: "decision", body: "Already fixed on main; no changes needed." }],
+      },
+    });
+    const finishedEmpty = await world.call("POST", `${emptyPull}/versions/complete`, {
+      ...asRef,
+      body: {},
+    });
+    expect(finishedEmpty.status).toBe(200);
+    expect(finishedEmpty.body).toMatchObject({
+      version: { number: 1, previousOid: null, counts: { traceEntries: 1 } },
+      settledTraces: 1,
+      settledInstructions: 0,
+      remainingOpenInstructions: 0,
+    });
+    expect(
+      (await world.call("GET", `${emptyPull}/branch-state`, { as: alice })).body,
+    ).toMatchObject({
+      state: "needs_your_review",
+      latestVersion: 1,
+      pendingTraceEntries: 0,
+    });
+  });
 });

@@ -600,16 +600,19 @@ const recordTrace: ToolDefinition = {
   description: [
     "Records your work on a branch so the people who review it can see how it was made. This is the main thing to do with this server: call it as you work, not only at the end.",
     "",
+    "Reviewers on ombud.io only see the branch page, never your chat thread: record everything of importance you tell the user (root-cause findings, trade-offs, caveats, verification results, and why you changed or left something alone) as trace entries, not only in your chat reply.",
+    "",
     "When to call it:",
     "- At the start, one `ask` entry with what you were asked to do.",
     "- After each meaningful piece of work, a `step` entry (what you changed and why), with `anchors` to the files.",
     "- When you choose between alternatives, a `decision` entry naming what you chose, what you rejected and why.",
     "- Whenever you run tests, a build, a linter or any check, an `evidence` entry with the command, its exit code and the lines of output that show the result. Record failures too.",
     "- When you are unsure, skipped something, or could not verify something, a `doubt` entry. Reviewers read these first: an honest doubt is worth more than a confident summary.",
+    "- For any other important conclusion, root-cause breakdown, or caveat you would tell the user in chat, a `note` (or `decision`/`evidence`) entry.",
     "- When the change can be seen (a page, a component, a chart, a terminal's output), a `preview` entry with screenshots, a recording or an HTML document in `media`: it is the first thing a reviewer looks at. add_preview does the upload and the entry in one call.",
-    "- Always just before `git push`, so nothing is left unrecorded.",
+    "- Always just before `git push` (or before `mark_revision_done` when finishing without a push), so nothing is left unrecorded.",
     "",
-    "How it works: entries wait on the branch and are attached to the version the branch's next push makes, so record first and push after. Entries recorded after a push belong to the next one. The branch does not have to exist yet. Send several entries in one call, in the order they happened.",
+    "How it works: entries wait on the branch and are attached to the version the branch's next push makes, so record first and push after. If you are finishing a revision without pushing any commits (for example after investigating a flaky check or answering an instruction with no code changes), call mark_revision_done so the waiting entries attach to a new version and the branch leaves `agent_working`. Entries recorded after a push belong to the next one. The branch does not have to exist yet. Send several entries in one call, in the order they happened.",
     "",
     "Secrets (tokens, keys, passwords) are masked before anything is stored, but do not rely on it: leave them out. Needs write access to the repository.",
     "",
@@ -710,7 +713,7 @@ const recordTrace: ToolDefinition = {
       recorded: kept.length,
       branch: shortBranch(String(input["branch"] ?? "")),
       entries: kept,
-      next: "These entries wait on the branch. They are attached to the version your next push to it makes.",
+      next: "These entries wait on the branch. They are attached to the version your next push to it makes, or call mark_revision_done if you are finishing without pushing.",
     };
   },
 };
@@ -725,7 +728,7 @@ const listInstructions: ToolDefinition = {
   name: "list_instructions",
   title: "What reviewers sent back to you",
   description:
-    "Lists the instructions on a branch: review comments, findings and notes that a reviewer sent to the agent that writes the branch, and the branch's merge conflicts with its base (`source` `conflict`, sent by the forge when a push leaves the branch conflicting: rebase onto the base or merge it in, resolve them, and push with `--force-with-lease` after a rebase), and the checks that failed on the branch's head (`source` `ci_failure`, sent by the forge once they have settled: fix the branch and push, or, when the failure is not the branch's, such as a flaky test or an outage, change nothing, record a `decision` saying why and mark it answered). Call it when you pick a branch up, and after each push, to see what you have been asked to change. By default it lists what is still to do (`queued` and `delivered`). For each one you take on, call mark_instruction_delivered so the reviewer sees you have it, do the work, record it with record_trace, and call mark_instruction_answered before you push.",
+    "Lists the instructions on a branch: review comments, findings and notes that a reviewer sent to the agent that writes the branch, and the branch's merge conflicts with its base (`source` `conflict`, sent by the forge when a push leaves the branch conflicting: rebase onto the base or merge it in, resolve them, and push with `--force-with-lease` after a rebase), and the checks that failed on the branch's head (`source` `ci_failure`, sent by the forge once they have settled: fix the branch and push, or, when the failure is not the branch's, such as a flaky test or an outage, change nothing, record a `decision` with the root cause and `evidence`, mark it answered, and call mark_revision_done so the revision finishes without a push). Call it when you pick a branch up, and after each push, to see what you have been asked to change. By default it lists what is still to do (`queued` and `delivered`). For each one you take on, call mark_instruction_delivered so the reviewer sees you have it, do the work, record it with record_trace, and call mark_instruction_answered before you push (or before mark_revision_done when not pushing).",
   inputSchema: object(
     {
       repository: REPOSITORY,
@@ -799,9 +802,9 @@ const markInstructionDelivered: ToolDefinition = {
 
 const markInstructionAnswered: ToolDefinition = {
   name: "mark_instruction_answered",
-  title: "Say which push answers an instruction",
+  title: "Say which version answers an instruction",
   description:
-    "Marks an instruction as answered by a version of the branch. Call it when the work an instruction asked for is done and committed, just before you push: leave `version` out and it is tied to the version your next push makes. Give `version` only when a version already pushed is the answer. If you decided not to do what was asked, still record why with record_trace (a `decision` or `doubt` entry) and then mark it answered, so the reviewer reads the reason beside the version.",
+    "Marks an instruction as answered by a version of the branch. Call it when the work an instruction asked for is done and committed, just before you push: leave `version` out and it is tied to the version your next push makes. Give `version` only when a version already pushed is the answer. If you decided not to push any commits (for example a flaky check or a question answered without code changes), record your full reasoning and evidence with record_trace, call mark_instruction_answered without `version`, and then call mark_revision_done so the waiting traces and answered instruction settle on a new version and the branch leaves `agent_working`.",
   inputSchema: object(
     {
       repository: REPOSITORY,
@@ -810,27 +813,108 @@ const markInstructionAnswered: ToolDefinition = {
       version: {
         type: "integer",
         minimum: 1,
-        description: "The version that answers it. Omitted: the next version pushed.",
+        description: "The version that answers it. Omitted: the next version pushed or finished.",
       },
     },
     ["repository", "branch", "instruction_id"],
   ),
-  outputSchema: output({ instruction: ANY_OBJECT }, ["instruction"]),
+  outputSchema: output({ instruction: ANY_OBJECT, next: { type: "string" } }, ["instruction"]),
   readOnly: false,
   idempotent: true,
   async run(input, cx) {
     const repo = repositoryPath(input["repository"], cx.origin);
     const found = await pageOf(input, repo, cx);
     const id = encode(String(input["instruction_id"]));
-    return {
-      instruction: record(
-        expectOk(
-          await cx.api("PUT", `${found.path}/instructions/${id}/answered`, {
-            body: typeof input["version"] === "number" ? { version: input["version"] } : {},
-          }),
-          "Marking the instruction answered",
-        ),
+    const instruction = record(
+      expectOk(
+        await cx.api("PUT", `${found.path}/instructions/${id}/answered`, {
+          body: typeof input["version"] === "number" ? { version: input["version"] } : {},
+        }),
+        "Marking the instruction answered",
       ),
+    );
+    return {
+      instruction,
+      ...(instruction["answeredInVersion"] === null
+        ? {
+            next: "This instruction waits for the next version. Push your commits to attach it to the new version, or call mark_revision_done if you are finishing without pushing.",
+          }
+        : {}),
+    };
+  },
+};
+
+const markRevisionDone: ToolDefinition = {
+  name: "mark_revision_done",
+  title: "Finish a revision without pushing",
+  description: [
+    "Marks the current revision as done without pushing any Git commits.",
+    "",
+    "Call this when you recorded trace entries (and/or marked instructions answered) and have no code changes to push: for example, after investigating a failing CI check that was not caused by this branch, explaining why you left a review comment unchanged, or recording follow-up verification notes.",
+    "",
+    "It records a new version at the branch's current commit, attaches all waiting trace entries and answered instructions to that version, carries open findings forward, and takes the branch out of `agent_working` so reviewers see your notes instead of an endless in-progress spinner. Refused when nothing is waiting for a version (record a trace or mark an instruction answered first).",
+  ].join("\n"),
+  inputSchema: object(
+    {
+      repository: REPOSITORY,
+      branch: BRANCH,
+      agent_name: {
+        type: "string",
+        maxLength: 200,
+        description:
+          "What you are called (`Claude Code`, `Codex`). Your client's name when omitted.",
+      },
+      session: {
+        type: "string",
+        maxLength: 500,
+        description: "Your own name or id for this session or thread, as in record_trace.",
+      },
+    },
+    ["repository", "branch"],
+  ),
+  outputSchema: output(
+    {
+      version: ANY_OBJECT,
+      settledTraces: { type: "integer" },
+      settledInstructions: { type: "integer" },
+      remainingOpenInstructions: { type: "integer" },
+      next: { type: "string" },
+    },
+    ["version", "settledTraces", "settledInstructions", "remainingOpenInstructions"],
+  ),
+  readOnly: false,
+  idempotent: false,
+  async run(input, cx) {
+    const repo = repositoryPath(input["repository"], cx.origin);
+    const found = await pageOf(input, repo, cx);
+    const name = string(input["agent_name"]) ?? cx.clientName;
+    const completed = record(
+      expectOk(
+        await cx.api("POST", `${found.path}/versions/complete`, {
+          body:
+            name !== null
+              ? {
+                  agent: {
+                    kind: "mcp",
+                    name: name.slice(0, 200),
+                    ...(typeof input["session"] === "string"
+                      ? { sessionRef: input["session"] }
+                      : {}),
+                  },
+                }
+              : {},
+        }),
+        "Finishing the revision",
+      ),
+    );
+    const version = record(completed["version"]);
+    const remaining = Number(completed["remainingOpenInstructions"] ?? 0);
+    return {
+      ...completed,
+      next:
+        remaining > 0
+          ? `Recorded v${String(version["number"] ?? "")} without a push. ${remaining} instruction${remaining === 1 ? " is" : "s are"} still open on this branch.`
+          : `Recorded v${String(version["number"] ?? "")} without a push. Waiting trace entries and answered instructions are now attached.`,
     };
   },
 };
@@ -3466,6 +3550,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   listInstructions,
   markInstructionDelivered,
   markInstructionAnswered,
+  markRevisionDone,
   listDeploySteps,
   addDeploySteps,
   updateDeployStep,

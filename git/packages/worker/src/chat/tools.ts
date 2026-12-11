@@ -79,6 +79,7 @@ const AGENT_ONLY = new Set([
   "list_instructions",
   "mark_instruction_delivered",
   "mark_instruction_answered",
+  "mark_revision_done",
   "report_finding",
   "upload_media",
 ]);

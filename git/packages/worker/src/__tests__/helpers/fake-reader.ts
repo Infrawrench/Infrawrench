@@ -572,6 +572,30 @@ export const fakeStorage = (): FakeStorage => {
               version.lineage > after.lineage ||
               (version.lineage === after.lineage && version.number > after.number)),
         ),
+      recordVersionAtHead: async ({ branch, expectedTipOid }) => {
+        const state = repo();
+        if (branch === state.defaultBranch) {
+          throw new RepoReaderError("invalid_ref", "The default branch has no versions");
+        }
+        const tipOid = state.branches.get(branch);
+        if (!tipOid) throw new RepoReaderError("ref_not_found", "No such branch");
+        if (expectedTipOid !== undefined && tipOid !== expectedTipOid) {
+          throw new RepoReaderError("head_moved", "The branch moved");
+        }
+        const existing = state.versions.filter((v) => v.branch === branch);
+        const last = existing.at(-1);
+        const version = {
+          branch,
+          lineage: last?.lineage ?? 1,
+          number: (last?.number ?? 0) + 1,
+          tipOid,
+          previousOid: last?.tipOid ?? null,
+          forced: false,
+          at: Date.now(),
+        };
+        state.versions.push(version);
+        return version;
+      },
       pruneVersions: async ({ branch, versions }) => {
         const state = repo();
         let dropped = 0;

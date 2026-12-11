@@ -69,6 +69,7 @@ import {
   isHiddenRef,
   listVersions,
   recordVersion,
+  recordVersionAtHead,
 } from "./versions";
 
 export interface RepositoryLimits {
@@ -805,6 +806,34 @@ export class Repository {
     after?: { readonly lineage: number; readonly number: number },
   ): StoredVersion[] {
     return listVersions(this.sql, branch, after);
+  }
+
+  /**
+   * Records a new version at `branch`'s current commit without moving the
+   * ref. When `expectedTipOid` is given and the branch has moved since,
+   * refuses with `head_moved` so an unsynced push is never overtaken.
+   */
+  recordVersionAtHead(
+    branch: string,
+    expectedTipOid?: string,
+  ):
+    | { readonly ok: true; readonly version: StoredVersion }
+    | { readonly ok: false; readonly reason: "default_branch" | "ref_not_found" | "head_moved" } {
+    const refName = `refs/heads/${branch}`;
+    return this.deps.storage.transactionSync(() => {
+      if (refName === this.head()) return { ok: false, reason: "default_branch" } as const;
+      const [tip] = this.sql
+        .exec<{ oid: string }>("SELECT oid FROM refs WHERE name = ?", refName)
+        .toArray();
+      if (!tip) return { ok: false, reason: "ref_not_found" } as const;
+      if (expectedTipOid !== undefined && tip.oid !== expectedTipOid) {
+        return { ok: false, reason: "head_moved" } as const;
+      }
+      return {
+        ok: true,
+        version: recordVersionAtHead(this.sql, branch, tip.oid, this.now()),
+      } as const;
+    });
   }
 
   /**

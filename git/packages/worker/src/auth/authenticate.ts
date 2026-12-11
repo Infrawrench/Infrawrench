@@ -201,6 +201,7 @@ const SEGMENT = "[^/]+";
 const REF_TOKEN_API_PATHS = [
   new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/traces(?:/.*)?$`),
   new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}/instructions(?:/.*)?$`),
+  new RegExp(`^/api/repos/${SEGMENT}/${SEGMENT}/branches/${SEGMENT}/versions/complete$`),
 ];
 
 /** Whether the API takes a branch-bound job token on this path (`refTokens`). */

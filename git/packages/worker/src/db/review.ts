@@ -385,9 +385,10 @@ export const setReviewedMark = async (
 /**
  * Give a new version the trace entries that were waiting on its branch when
  * it was pushed. Entries recorded after the push wait for the next one.
+ * Answers how many entries were claimed.
  */
-export const claimTraceEntries = async (version: VersionRow): Promise<void> => {
-  await db
+export const claimTraceEntries = async (version: VersionRow): Promise<number> => {
+  const claimed = await db
     .update(gitTraceEntries)
     .set({ versionId: version.id })
     .where(
@@ -396,6 +397,29 @@ export const claimTraceEntries = async (version: VersionRow): Promise<void> => {
         eq(gitTraceEntries.branch, version.branch),
         isNull(gitTraceEntries.versionId),
         lte(gitTraceEntries.createdAt, version.createdAt),
+      ),
+    )
+    .returning({ id: gitTraceEntries.id });
+  return claimed.length;
+};
+
+/**
+ * Open findings of any reviewer stay open when a version is recorded at the
+ * same commit without code changes: advance `last_seen_version_number` so
+ * they remain visible on the new version.
+ */
+export const carryOpenFindings = async (
+  pullRequestId: string,
+  versionNumber: number,
+): Promise<void> => {
+  await db
+    .update(gitReviewFindings)
+    .set({ lastSeenVersionNumber: versionNumber, updatedAt: new Date() })
+    .where(
+      and(
+        eq(gitReviewFindings.pullRequestId, pullRequestId),
+        eq(gitReviewFindings.status, "open"),
+        sql`${gitReviewFindings.lastSeenVersionNumber} < ${versionNumber}`,
       ),
     );
 };
@@ -909,6 +933,21 @@ export const openInstructionCount = async (pullRequestId: string): Promise<numbe
             isNull(gitInstructions.answeredInVersionNumber),
           ),
         ),
+      ),
+    );
+  return row?.count ?? 0;
+};
+
+/** Instructions the agent marked answered without a version, waiting to settle on the next one. */
+export const unsettledAnsweredInstructionCount = async (pullRequestId: string): Promise<number> => {
+  const [row] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(gitInstructions)
+    .where(
+      and(
+        eq(gitInstructions.pullRequestId, pullRequestId),
+        eq(gitInstructions.status, "answered"),
+        isNull(gitInstructions.answeredInVersionNumber),
       ),
     );
   return row?.count ?? 0;

@@ -101,7 +101,7 @@ The expiry shown for a connected application is when it lapses if it is left unu
 An agent that cannot open a browser sends a credential in the `Authorization` header instead:
 
 - **A personal access token** (`iwg_`). Create one under **Settings > Access tokens**, with the `repo:write` scope if the agent records traces. See [Access tokens](../getting-started/get-started#access-tokens).
-- **A branch token** (`iwj_`). Good for six hours and one branch: it records that branch's trace, lists its instructions and marks them delivered and answered, and lists and reports findings on it. It cannot clone or push, and the other tools refuse it. Ask for one with a credential that can write the repository: `POST https://ombud.io/api/repos/<owner>/<repository>/branches/<branch>/agent/token`, with the branch as one URL segment (`work%2Fadd-rate-limits`). The answer's `token` is the credential.
+- **A branch token** (`iwj_`). Good for six hours and one branch: it records that branch's trace, lists its instructions and marks them delivered and answered, finishes a revision without pushing, and lists and reports findings on it. It cannot clone or push, and the other tools refuse it. Ask for one with a credential that can write the repository: `POST https://ombud.io/api/repos/<owner>/<repository>/branches/<branch>/agent/token`, with the branch as one URL segment (`work%2Fadd-rate-limits`). The answer's `token` is the credential.
 - **A CI job's token.** A job in [Infrawrench CI](https://infrawrench.com/docs/features/ci) can record traces on the branch its run is of. It cannot use the other tools, and a run of a branch proposed from a fork cannot record. A job that only wants to leave notes needs no token at all: it prints [note commands](../collaboration/branches#notes-from-ci).
 
 ```sh
@@ -122,7 +122,8 @@ For Codex, set `bearer_token_env_var` on the server in `~/.codex/config.toml`. F
 | `record_trace`                | Records the ask, steps, decisions, evidence and doubts of the work on a branch.                                                            |
 | `list_instructions`           | Lists what reviewers sent to the agent that writes the branch, and the merge conflicts and failing checks the forge sent.                  |
 | `mark_instruction_delivered`  | Says an instruction has reached the agent.                                                                                                 |
-| `mark_instruction_answered`   | Says which version answers an instruction. Left out, it is the next push.                                                                  |
+| `mark_instruction_answered`   | Says which version answers an instruction. Left out, it is the next push or `mark_revision_done`.                                          |
+| `mark_revision_done`          | Finishes a revision without pushing, attaching waiting trace entries and answered instructions to a new version at the current commit.     |
 | `list_deploy_steps`           | Lists what has to be done by hand before the branch is merged, and which steps are done.                                                   |
 | `add_deploy_steps`            | Adds deployment steps: what a person has to do by hand before merging, shown at the top of the page.                                       |
 | `update_deploy_step`          | Rewords a deployment step an agent added.                                                                                                  |
@@ -211,7 +212,7 @@ An entry can point at files and lines. The branch's page then names them on the 
 
 Set `needs_code` on an entry when a reader has to see the code at those lines to understand it. The page then shows the lines under the entry's text, and hangs the entry on them in the file's diff. Leave it off for reasoning that stands on its own, as most decisions and doubts do. When you do not say, an entry on a line shows its code and any other does not. `report_finding` takes the same flag for each finding.
 
-Entries wait on the branch until the next push, and then belong to the version that push made. The branch does not have to exist yet. Entries nobody pushes after are dropped after 30 days.
+Entries wait on the branch until the next push, and then belong to the version that push made. When an agent finishes a revision without pushing any commits (for example after investigating a flaky check or answering an instruction with no code changes), calling `mark_revision_done` records a new version at the branch's current commit, attaches waiting trace entries and answered instructions to it, and takes the branch out of `agent_working`. The branch does not have to exist yet. Entries nobody pushes or finishes after are dropped after 30 days.
 
 Recording needs write access to the repository.
 

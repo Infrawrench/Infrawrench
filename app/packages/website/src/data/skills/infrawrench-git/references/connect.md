@@ -53,7 +53,7 @@ curl -fsS -X POST -H "Authorization: Bearer $IWG_TOKEN" \
 
 `<branch>` is the branch's name as one URL segment (`work%2Fadd-rate-limits`). The answer is `{ "token", "expiresAt", "branch" }`. The token lasts six hours; ask again for another. Send it as the MCP server's `Authorization: Bearer` header, or to the API.
 
-It records that branch's trace, lists its instructions and marks them delivered and answered, and lists and reports findings on it. It does nothing else: it cannot clone or push, reach another branch or repository, send or withdraw an instruction, or dismiss a finding. With it, `whoami` answers `kind: "agent"` and the `branch`, and `get_branch`, `get_version_diff`, `list_my_branches` and `start_work` are refused.
+It records that branch's trace, lists its instructions and marks them delivered and answered, finishes a revision without pushing (`mark_revision_done`), and lists and reports findings on it. It does nothing else: it cannot clone or push, reach another branch or repository, send or withdraw an instruction, or dismiss a finding. With it, `whoami` answers `kind: "agent"` and the `branch`, and `get_branch`, `get_version_diff`, `list_my_branches` and `start_work` are refused.
 
 A thread ombud.io starts in T3 Code is told to ask for one with the machine's own Git credential and to keep it in a file in the worktree's Git directory. Never print the token, and never put it in a message, a commit or a trace.
 
@@ -88,7 +88,8 @@ A connection never does more than its user can, and never administers a reposito
 | `record_trace`                | Record the ask, steps, decisions, evidence and doubts of the work on a branch.                            |
 | `list_instructions`           | What reviewers sent to the agent that writes the branch.                                                  |
 | `mark_instruction_delivered`  | Say an instruction has reached you.                                                                       |
-| `mark_instruction_answered`   | Say which version answers an instruction. Left out, it is the next push.                                  |
+| `mark_instruction_answered`   | Say which version answers an instruction. Left out, it is the next push or `mark_revision_done`.          |
+| `mark_revision_done`          | Finish a revision without pushing, attaching waiting traces and answered instructions to a new version.   |
 | `mark_ready_when_checks_pass` | Ask that the branch's draft page be marked ready for review once its checks pass.                         |
 | `list_findings`               | What reviewers and CI jobs found on a branch.                                                             |
 | `report_finding`              | Report a reviewer's findings on a version.                                                                |

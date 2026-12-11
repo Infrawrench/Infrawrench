@@ -164,7 +164,7 @@ export const ciFailureBody = (
       "Read the failing output and decide whether this branch caused it:",
       "",
       "- **It did**: fix the code (or the test, when the test is what is wrong), run the failing check locally, and push. Record what you changed and the check passing.",
-      "- **It did not** (a flaky test, an outage, a failure the base branch has too): change nothing. Record a `decision` saying why it is not this branch's, with the evidence, and mark this instruction answered.",
+      "- **It did not** (a flaky test, an outage, a failure the base branch has too): change nothing. Record a `decision` with the root cause saying why it is not this branch's, with the `evidence` (everything of importance you would tell the user in chat), mark this instruction answered, and call `mark_revision_done` so the revision finishes without a push.",
     ].join("\n"),
     extra,
   ]

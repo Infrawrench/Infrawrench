@@ -8,19 +8,38 @@
  */
 import { agentSecretFiles, secretFilesFields } from "./secrets";
 import { HttpApiBuilder } from "effect/http-api";
-import { type Diff, GitApi, notFound, unprocessable } from "@infrawrench/git-contract";
+import { CI_AGENT_KIND } from "@infrawrench/client-core";
+import {
+  type Diff,
+  GitApi,
+  conflict,
+  forbidden,
+  notFound,
+  unprocessable,
+} from "@infrawrench/git-contract";
+import { tellChats } from "../../chat/events";
 import { pageKeys } from "../../db/branch-pages";
 import { decodeCursor, pageSize } from "../../db/cursor";
+import { settleAnswered } from "../../db/instructions";
 import type { PullRequestWithThread } from "../../db/pulls";
 import {
   type VersionRow,
+  carryOpenFindings,
   changesSince,
+  claimTraceEntries,
+  getAgentLink,
   getReviewedMark,
+  insertVersion,
+  keepLineage,
+  openInstructionCount,
+  pendingTraceCount,
   reviewInbox,
   setReviewedMark,
+  unsettledAnsweredInstructionCount,
   versionsForPull,
 } from "../../db/review";
 import { type RepoReader, RepoReaderError, type VersionSide } from "../../repo/reader";
+import { prepareAgent } from "../../review/trace";
 import { pageOr404 } from "../branch-page";
 import { type RepoCx, locatorOf, op, repoOp } from "../context";
 import { headRepositoryOf, mayProposeTo } from "../repos";
@@ -205,6 +224,160 @@ export const VersionsHandlers = HttpApiBuilder.group(GitApi, "versions", (handle
         const listing = agentSecretFiles(cx, found.pull.headOid);
         const state = await branchPageState(cx, found);
         return { ...state, ...(await secretFilesFields(listing)) };
+      }),
+    )
+    .handle(
+      "complete",
+      repoOp(async (cx, { params, payload }) => {
+        const found = await pageOr404(cx, params.branch);
+        const { principal } = cx;
+        if (principal.kind === "job") {
+          // Agent marker tokens are checked by `pageOr404` (`ownPageOnly`).
+          // Agent session tokens (`ref`) are held to their own branch here.
+          // Plain CI job tokens cannot finish a revision.
+          if (principal.agentRef == null && principal.ref == null) {
+            throw forbidden("A CI job token cannot finish a branch revision");
+          }
+          if (
+            principal.ref != null &&
+            (found.pull.headRepositoryId !== cx.repo.repository.id ||
+              principal.ref !== `refs/heads/${found.pull.headRef}`)
+          ) {
+            throw forbidden("This token finishes revisions on its own branch only");
+          }
+        }
+        const { thread, pull } = found;
+        if (thread.state !== "open" || pull.mergedAt !== null) {
+          throw unprocessable("This branch page is not open: there is no revision in progress");
+        }
+        if (pull.headRepositoryId !== cx.repo.repository.id) {
+          throw unprocessable("This branch is a fork's: finish the revision on the fork");
+        }
+        if (!pull.headRefExists) {
+          throw unprocessable("This branch page's branch is gone");
+        }
+        if (pull.headRef === cx.repo.repository.defaultBranch) {
+          throw unprocessable("The default branch has no versions");
+        }
+        if (payload.agent?.kind.trim().toLowerCase() === CI_AGENT_KIND) {
+          throw unprocessable(
+            `An agent of kind \`${CI_AGENT_KIND}\` is Infrawrench CI's own: name the agent another kind`,
+          );
+        }
+
+        const [pendingTraces, unsettledInstructions] = await Promise.all([
+          pendingTraceCount(cx.repo.repository.id, pull.headRef),
+          unsettledAnsweredInstructionCount(pull.issueId),
+        ]);
+        if (pendingTraces === 0 && unsettledInstructions === 0) {
+          throw unprocessable(
+            "Nothing is waiting for a version: record a trace or mark an instruction answered first",
+          );
+        }
+
+        let stored;
+        try {
+          stored = await cx.git.recordVersionAtHead({
+            branch: pull.headRef,
+            expectedTipOid: pull.headOid,
+          });
+        } catch (error) {
+          if (error instanceof RepoReaderError) {
+            if (error.code === "head_moved") throw conflict(error.message);
+            if (error.code === "ref_not_found") {
+              throw unprocessable("This branch page's branch is gone");
+            }
+            if (error.code === "invalid_ref") throw unprocessable(error.message);
+          }
+          throw error;
+        }
+
+        const [existingVersions, linkedAgent] = await Promise.all([
+          versionsForPull(pull),
+          getAgentLink(pull.issueId),
+        ]);
+        const prev = existingVersions.at(-1) ?? null;
+        let baseOid: string | null = null;
+        let commitsCount: number | null = null;
+        let additions: number | null = null;
+        let deletions: number | null = null;
+        let changedFiles: number | null = null;
+        if (prev && prev.tipOid === stored.tipOid && prev.targetRef === pull.baseRef) {
+          baseOid = prev.baseOid;
+          commitsCount = prev.commitsCount;
+          additions = prev.additions;
+          deletions = prev.deletions;
+          changedFiles = prev.changedFiles;
+        } else {
+          try {
+            const comparison = await cx.git.compare({
+              base: pull.baseRef,
+              head: stored.tipOid,
+            });
+            baseOid = comparison.mergeBaseOid;
+            commitsCount = comparison.ahead;
+            additions = comparison.stats.additions;
+            deletions = comparison.stats.deletions;
+            changedFiles = comparison.stats.filesChanged;
+          } catch (error) {
+            if (!(error instanceof RepoReaderError)) throw error;
+          }
+        }
+
+        const agent =
+          prepareAgent(payload.agent) ??
+          (linkedAgent ? { kind: linkedAgent.kind, name: linkedAgent.displayName } : null);
+        // Never older than the entries and instruction answers recorded right before this call.
+        const createdAt = new Date(Math.max(stored.at, Date.now()));
+        const row = await insertVersion({
+          repositoryId: cx.repo.repository.id,
+          branch: pull.headRef,
+          lineage: stored.lineage,
+          number: stored.number,
+          tipOid: stored.tipOid,
+          baseOid,
+          targetRef: pull.baseRef,
+          previousOid: stored.previousOid,
+          forced: false,
+          pusherUserId: cx.userId,
+          pusherKind: principal.kind,
+          agent,
+          pullRequestId: pull.issueId,
+          commitsCount,
+          additions,
+          deletions,
+          changedFiles,
+          createdAt,
+        });
+        if (!row) {
+          throw conflict("That version was already recorded");
+        }
+        await keepLineage(cx.repo.repository.id, pull.headRef, row.lineage, row.createdAt);
+        const [settledTraces, settled] = await Promise.all([
+          claimTraceEntries(row),
+          settleAnswered(row),
+        ]);
+        await carryOpenFindings(pull.issueId, row.number);
+        await tellChats(cx.env, {
+          pullRequestId: pull.issueId,
+          kind: "version_pushed",
+          detail: { version: row.number },
+          once: `${row.lineage}.${row.number}`,
+          byUserId: cx.userId,
+          at: row.createdAt,
+        });
+        const [allVersions, remainingOpenInstructions] = await Promise.all([
+          versionsForPull(pull),
+          openInstructionCount(pull.issueId),
+        ]);
+        const views = await versionViews(pull.issueId, allVersions);
+        const view = views.find((v) => v.number === row.number)!;
+        return {
+          version: view,
+          settledTraces,
+          settledInstructions: settled.length,
+          remainingOpenInstructions,
+        };
       }),
     ),
 );

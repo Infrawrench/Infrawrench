@@ -80,6 +80,7 @@ describe("what the agent is told about failing checks", () => {
     expect(body).toContain("GET https://git.example.test/api/repos/acme/infra/ci/runs/<run id>");
     expect(body).toContain("**It did**");
     expect(body).toContain("**It did not**");
+    expect(body).toContain("mark_revision_done");
     expect(body).not.toContain(String.fromCharCode(0x2014));
   });
 

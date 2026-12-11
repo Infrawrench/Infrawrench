@@ -1045,6 +1045,7 @@ describe("chatTools", () => {
     expect(names).toContain("read_file");
     expect(names).toContain("start_work");
     expect(names).not.toContain("record_trace");
+    expect(names).not.toContain("mark_revision_done");
     expect(names).not.toContain("upload_media");
     expect(names).not.toContain("run_command");
     expect(chatTools(true).map((t) => t.name)).toContain("run_command");
