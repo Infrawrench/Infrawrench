@@ -1316,7 +1316,7 @@ export interface operations {
                                 template: string;
                             } | {
                                 template: string;
-                            } | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never>) | null;
+                            } | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never> | Record<string, never>) | null;
                             /** Format: uuid */
                             id: string;
                             /** @default ca */
@@ -1483,6 +1483,8 @@ export interface operations {
                             deletedByActorName?: string | null;
                             /** @enum {string|null} */
                             deletedByActorType?: "platform" | "kmipClient" | "user" | "service" | "identity" | "scimClient" | "acmeProfile" | "acmeAccount" | "estAccount" | "scepAccount" | "microsoftAutoenrollmentAccount" | "unknownUser" | "gateway" | "relay" | "kmipServer" | "agentVaultProxy" | null;
+                            /** @enum {string|null} */
+                            deletedVia?: deletedVia_7381e7c1;
                             discoveryMetadata?: unknown;
                             enrollmentType?: string | null;
                             extendedKeyUsages?: string[] | null;
@@ -1503,6 +1505,11 @@ export interface operations {
                                 certificateId: string;
                                 /** @enum {string} */
                                 type: "godaddy";
+                            } | {
+                                certificateId: string;
+                                /** @enum {string} */
+                                type: "zerossl";
+                                validityDays: 90 | 200;
                             }) | null;
                             fingerprints?: {
                                 sha1?: string;
@@ -1548,13 +1555,29 @@ export interface operations {
                             profileName?: string | null;
                             renewalError?: string | null;
                             renewBeforeDays?: number | null;
+                            /** Format: date-time */
+                            renewedAt?: string | null;
+                            /** Format: uuid */
+                            renewedByActorId?: string | null;
+                            renewedByActorName?: string | null;
+                            /** @enum {string|null} */
+                            renewedByActorType?: "platform" | "kmipClient" | "user" | "service" | "identity" | "scimClient" | "acmeProfile" | "acmeAccount" | "estAccount" | "scepAccount" | "microsoftAutoenrollmentAccount" | "unknownUser" | "gateway" | "relay" | "kmipServer" | "agentVaultProxy" | null;
                             /** Format: uuid */
                             renewedByCertificateId?: string | null;
                             /** Format: uuid */
                             renewedFromCertificateId?: string | null;
+                            /** @enum {string|null} */
+                            renewedVia?: deletedVia_7381e7c1;
                             revocationReason?: number | null;
                             /** Format: date-time */
                             revokedAt?: string | null;
+                            /** Format: uuid */
+                            revokedByActorId?: string | null;
+                            revokedByActorName?: string | null;
+                            /** @enum {string|null} */
+                            revokedByActorType?: "platform" | "kmipClient" | "user" | "service" | "identity" | "scimClient" | "acmeProfile" | "acmeAccount" | "estAccount" | "scepAccount" | "microsoftAutoenrollmentAccount" | "unknownUser" | "gateway" | "relay" | "kmipServer" | "agentVaultProxy" | null;
+                            /** @enum {string|null} */
+                            revokedVia?: deletedVia_7381e7c1;
                             serialNumber: string;
                             signatureAlgorithm?: string | null;
                             source?: string | null;
@@ -1770,7 +1793,7 @@ export interface operations {
                         customExtensions?: {
                             critical?: boolean;
                             oid: string;
-                            value?: string;
+                            value: string;
                         }[];
                         domainComponents?: string[] | null;
                         extendedKeyUsages?: ("client_auth" | "server_auth" | "code_signing" | "email_protection" | "ocsp_signing" | "smart_card_logon" | "time_stamping" | "any_purpose")[];
@@ -2522,6 +2545,7 @@ export interface operations {
             query?: {
                 actor?: string;
                 actorType?: "platform" | "kmipClient" | "user" | "service" | "identity" | "scimClient" | "acmeProfile" | "acmeAccount" | "estAccount" | "scepAccount" | "microsoftAutoenrollmentAccount" | "unknownUser" | "gateway" | "relay" | "kmipServer" | "agentVaultProxy";
+                certificate?: string;
                 endDate?: string;
                 environment?: string;
                 eventClass?: (unknown | string) & (unknown | ("management" | "authentication" | "authorization" | "data-access")[]);
@@ -2675,6 +2699,8 @@ export interface operations {
                             autoCapitalization?: boolean | null;
                             /** Format: date-time */
                             createdAt: string;
+                            /** @default member */
+                            defaultMembershipRole?: string;
                             defaultProduct?: string | null;
                             deletedEnvironments: Shared_74714b18[];
                             description?: string | null;
@@ -2765,7 +2791,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        project: project_40d74c65;
+                        project: project_65de06e4;
                     };
                 };
             };
@@ -2788,7 +2814,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        project?: project_40d74c65;
+                        project?: project_65de06e4;
                     };
                 };
             };
@@ -2813,7 +2839,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        project?: project_d07ab7f6;
+                        project?: project_e336fc25;
                     };
                 };
             };
@@ -2833,6 +2859,7 @@ export interface operations {
                 "application/json": {
                     auditLogsRetentionDays?: number;
                     autoCapitalization?: boolean;
+                    defaultMembershipRoleSlug?: string;
                     description?: string;
                     enforceEncryptedSecretManagerSecretMetadata?: boolean;
                     hasDeleteProtection?: boolean;
@@ -2852,7 +2879,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        project: project_d07ab7f6;
+                        project: project_e336fc25;
                     };
                 };
             };
@@ -2905,6 +2932,7 @@ export interface operations {
                     caIds?: string[];
                     commonName?: string;
                     enrollmentTypes?: string[];
+                    excludeKeyAlgorithm?: string[];
                     extendedKeyUsage?: string;
                     /** @default false */
                     forPkiSync?: boolean;
@@ -3882,6 +3910,7 @@ type ca_994c3964 = {
     /** Format: date-time */
     updatedAt: string;
 };
+type deletedVia_7381e7c1 = "ui" | "api" | "terraform" | "cli" | "kubernetes-operator" | "sdk" | "approval-request" | "auto-renewal" | "expired-certificate-cleanup" | "microsoft-intune" | "certificate-authority" | "code-signing-cleanup" | "est" | "scep" | "microsoft-autoenrollment" | null;
 type environment_b780dd6b = {
     /** Format: date-time */
     createdAt: string;
@@ -3988,13 +4017,15 @@ type integration_3daf81b7 = {
     url?: string | null;
 };
 type keyAlgorithm_e9399a99 = "RSA_2048" | "RSA_3072" | "RSA_4096" | "EC_prime256v1" | "EC_secp384r1" | "EC_secp521r1" | "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87" | "SLH-DSA-SHA2-128f" | "SLH-DSA-SHA2-128s" | "SLH-DSA-SHA2-192f" | "SLH-DSA-SHA2-192s" | "SLH-DSA-SHA2-256f" | "SLH-DSA-SHA2-256s" | "SLH-DSA-SHAKE-128f" | "SLH-DSA-SHAKE-128s" | "SLH-DSA-SHAKE-192f" | "SLH-DSA-SHAKE-192s" | "SLH-DSA-SHAKE-256f" | "SLH-DSA-SHAKE-256s";
-type project_40d74c65 = {
+type project_65de06e4 = {
     _id: string;
     auditLogsRetentionDays?: number | null;
     /** @default false */
     autoCapitalization?: boolean | null;
     /** Format: date-time */
     createdAt: string;
+    /** @default member */
+    defaultMembershipRole?: string;
     defaultProduct?: string | null;
     deletedEnvironments: Shared_74714b18[];
     description?: string | null;
@@ -4033,12 +4064,14 @@ type project_40d74c65 = {
     /** @default 1 */
     version?: number;
 };
-type project_d07ab7f6 = {
+type project_e336fc25 = {
     auditLogsRetentionDays?: number | null;
     /** @default false */
     autoCapitalization?: boolean | null;
     /** Format: date-time */
     createdAt: string;
+    /** @default member */
+    defaultMembershipRole?: string;
     defaultProduct?: string | null;
     description?: string | null;
     enforceEncryptedSecretManagerSecretMetadata?: boolean | null;
