@@ -1930,12 +1930,12 @@ export interface components {
             data: string;
             /**
              * @default application/zip
-             * @enum {string}
+             * @constant
              */
             media_type: "application/zip";
             /**
              * @default base64
-             * @enum {string}
+             * @constant
              */
             type: "base64";
         };
@@ -1953,7 +1953,7 @@ export interface components {
             text: string;
             /**
              * @default input_text
-             * @enum {string}
+             * @constant
              */
             type: "input_text";
         };
@@ -2387,7 +2387,7 @@ export interface components {
         PromptCacheBreakpointConfig: {
             /**
              * @default explicit
-             * @enum {string}
+             * @constant
              */
             mode: "explicit";
             /** @enum {string} */
