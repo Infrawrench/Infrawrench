@@ -393,6 +393,7 @@ export interface components {
             topics?: components["schemas"]["LogTopic"][] | null;
         };
         DatadogSiteLocation: string;
+        EnvVarStateResponse: Record<string, never>;
         /** @enum {string} */
         ExcludedTag: "excluded";
         GetCanonicalUrlsResponse: {
@@ -511,8 +512,17 @@ export interface components {
             name: string;
             value?: string | null;
         };
+        UpdateEnvVarResponse: {
+            after: null | components["schemas"]["EnvVarStateResponse"];
+            before: null | components["schemas"]["EnvVarStateResponse"];
+            name: string;
+            valueChanged: boolean | null;
+        };
         UpdateEnvVarsRequest: {
             changes: components["schemas"]["UpdateEnvVarRequest"][];
+        };
+        UpdateEnvVarsResponse: {
+            changes: components["schemas"]["UpdateEnvVarResponse"][];
         };
         UpdateLogStreamArgs: {
             datasetName?: string;
@@ -842,7 +852,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["UpdateEnvVarsResponse"];
+                };
             };
         };
     };
