@@ -865,7 +865,7 @@ export interface components {
         };
         BatchExportDestinationConfig: components["schemas"]["DatabricksDestinationConfig"] | components["schemas"]["AzureBlobDestinationConfig"] | components["schemas"]["BigQueryDestinationConfig"] | components["schemas"]["PostgresDestinationConfig"] | components["schemas"]["AwsS3DestinationConfig"] | components["schemas"]["S3CompatibleDestinationConfig"] | components["schemas"]["SnowflakeDestinationConfig"] | components["schemas"]["RedshiftDestinationConfig"];
         /** @enum {string} */
-        BatchExportDestinationTypeEnum: "AwsS3" | "S3Compatible" | "Snowflake" | "Postgres" | "Redshift" | "BigQuery" | "Databricks" | "AzureBlob" | "Workflows" | "HTTP" | "NoOp" | "FileDownload";
+        BatchExportDestinationTypeEnum: "AwsS3" | "S3Compatible" | "Snowflake" | "Postgres" | "Redshift" | "BigQuery" | "Databricks" | "AzureBlob" | "HTTP" | "NoOp" | "FileDownload";
         /** @enum {string} */
         BatchExportIntervalEnum: "hour" | "day" | "week" | "every 5 minutes" | "every 15 minutes";
         /** @enum {string} */
@@ -1358,6 +1358,7 @@ export interface components {
             } | null;
             pinned?: boolean;
             quick_filter_ids?: string[] | null;
+            readonly skipped_insights: number[];
             tags?: string[];
             readonly team_id: number;
             readonly tiles: {
@@ -1442,6 +1443,7 @@ export interface components {
         };
         DashboardPatchTileOpenApi: {
             badge?: components["schemas"]["DashboardTileBadgeEnum"] | components["schemas"]["NullEnum"];
+            color?: components["schemas"]["DashboardTileColorEnum"] | components["schemas"]["NullEnum"];
             group_key?: string | null;
             id?: number;
             layouts?: components["schemas"]["_DashboardPatchTileLayoutsOpenApi"];
@@ -1463,6 +1465,8 @@ export interface components {
             deleted?: boolean | null;
             readonly id: number;
         };
+        /** @enum {string} */
+        DashboardTileColorEnum: "black" | "blue" | "green" | "purple";
         DashboardTileGroup: {
             collapsed?: boolean;
             color?: components["schemas"]["DashboardTileGroupColorEnum"] | components["schemas"]["NullEnum"];
@@ -2915,9 +2919,13 @@ export interface components {
             /** @default null */
             formatCsvAllowDoubleQuotes?: boolean | null;
             /** @default null */
+            ignoreUnreadColumnSkipIndexes?: boolean | null;
+            /** @default null */
             inCohortVia?: components["schemas"]["InCohortVia"] | null;
             /** @default null */
             inlineCohortCalculation?: components["schemas"]["InlineCohortCalculation"] | null;
+            /** @default null */
+            keepBotClassificationOutOfPrewhere?: boolean | null;
             /** @default null */
             materializationMode?: components["schemas"]["MaterializationMode"] | null;
             /** @default null */
@@ -3101,6 +3109,8 @@ export interface components {
         IntervalType: "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year";
         /** @enum {string} */
         IntervalTypeEnum: "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year";
+        /** @enum {string} */
+        IPRestrictionFeatureAreaEnum: "scim";
         /** @enum {string} */
         Key10: "tag_name" | "text" | "href" | "selector";
         /** @enum {string} */
@@ -3465,6 +3475,7 @@ export interface components {
             /** Format: uuid */
             default_role_id?: string | null;
             enforce_2fa?: boolean | null;
+            enforce_exclusive_membership?: boolean;
             enforce_verified_domains?: boolean | null;
             readonly external_project_links: components["schemas"]["OrganizationExternalProjectLink"][];
             readonly has_signed_baa: boolean;
@@ -3472,6 +3483,9 @@ export interface components {
             readonly id: string;
             ip_restrictions?: string[];
             ip_restrictions_enabled?: boolean;
+            ip_restrictions_excluded_feature_areas?: components["schemas"]["IPRestrictionFeatureAreaEnum"][];
+            ip_restrictions_excluded_user_ids?: number[];
+            ip_restrictions_expected_excluded_user_ids?: number[];
             readonly ip_restrictions_warning: string | null;
             readonly is_active: boolean | null;
             is_ai_data_processing_approved?: boolean | null;
@@ -4188,7 +4202,7 @@ export interface components {
         /** @enum {string} */
         PropertyGroupsMode: "enabled" | "disabled" | "optimized";
         /** @enum {string} */
-        PropertyGroupTypeEnum: "cohort" | "person" | "group";
+        PropertyGroupTypeEnum: "cohort" | "person" | "group" | "account_custom_property";
         /** @enum {string} */
         PropertyMathType: "avg" | "sum" | "min" | "max" | "median" | "p75" | "p90" | "p95" | "p99";
         /** @enum {string} */
@@ -4663,6 +4677,8 @@ export interface operations {
                 order?: "-joined_at" | "joined_at";
                 outside_verified_domains?: boolean;
                 search?: string;
+                updated_after?: string;
+                user_type?: "human" | "service_account";
             };
             header?: never;
             path: {
