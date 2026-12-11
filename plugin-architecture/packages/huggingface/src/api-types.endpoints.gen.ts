@@ -245,6 +245,7 @@ export interface components {
             compute: components["schemas"]["EndpointCompute"];
             customRouter?: null | components["schemas"]["CustomRouterFeature"];
             experimentalFeatures?: components["schemas"]["ExperimentalFeatures"];
+            llmdRouter?: null | components["schemas"]["LlmdRouterFeature"];
             model: components["schemas"]["EndpointModel"];
             name: string;
             network?: null | components["schemas"]["NetworkSpec"];
@@ -407,6 +408,7 @@ export interface components {
             compute?: null | components["schemas"]["EndpointComputeUpdate"];
             customRouter?: null | components["schemas"]["CustomRouterFeature"];
             experimentalFeatures?: components["schemas"]["ExperimentalFeatures"];
+            llmdRouter?: null | components["schemas"]["LlmdRouterFeature"];
             model?: null | components["schemas"]["EndpointModelUpdate"];
             network?: null | components["schemas"]["NetworkSpec"];
             notifications?: null | components["schemas"]["EndpointNotifications"];
@@ -424,6 +426,7 @@ export interface components {
             customRouter?: null | components["schemas"]["CustomRouterFeature"];
             experimentalFeatures: components["schemas"]["ExperimentalFeatures"];
             healthRoute: string;
+            llmdRouter?: null | components["schemas"]["LlmdRouterFeature"];
             model: components["schemas"]["EndpointModel"];
             name: string;
             network?: null | components["schemas"]["NetworkSpec"];
@@ -508,6 +511,8 @@ export interface components {
             numAccelerators: number;
             /** Format: int32 */
             numCpus?: number | null;
+            /** Format: int32 */
+            numNodes: number;
             /** Format: float */
             pricePerHour: number;
             quota: components["schemas"]["ComputeQuota"];
@@ -523,6 +528,10 @@ export interface components {
             modelPath: string;
             specModelPath?: string | null;
             variant?: string | null;
+        };
+        LlmdRouterFeature: {
+            config?: string | null;
+            enabled: boolean;
         };
         LogEntry: {
             level?: string | null;

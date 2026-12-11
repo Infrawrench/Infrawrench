@@ -50,7 +50,7 @@ export interface paths {
             };
             requestBody?: {
                 content: {
-                    "application/json": Shared_807819f5;
+                    "application/json": Shared_4ec86b07;
                 };
             };
             responses: responses_03301d11;
@@ -344,7 +344,7 @@ export interface paths {
                                 last4?: string;
                                 /** Format: date-time */
                                 lastUsedAt?: string;
-                                permissions: (Shared_1433ae9d)[];
+                                permissions: (Shared_35984e6f)[];
                                 repoIds: string[];
                                 repoPermissions: ("repo.content.read" | "repo.write")[];
                                 resourceGroupIds: string[];
@@ -424,7 +424,7 @@ export interface paths {
                         /** @default [] */
                         endpointPatterns?: string[];
                         /** @default [] */
-                        permissions?: (Shared_1433ae9d)[];
+                        permissions?: (Shared_35984e6f)[];
                         repoIds?: string[];
                         /** @default [] */
                         repoPermissions?: ("repo.content.read" | "repo.write")[];
@@ -562,7 +562,7 @@ export interface paths {
                                         /** @enum {string} */
                                         type: "dataset" | "model" | "space" | "bucket" | "kernel" | "container" | "collection" | "org" | "user" | "resource-group" | "oauth-app";
                                     };
-                                    permissions: ("repo.read" | "repo.content.read" | "repo.content.metadata.read" | "repo.content.write" | "repo.lfs.read" | "repo.devMode.read" | "repo.config.read" | "repo.config.write" | "repo.config.doi.write" | "repo.config.visibility.write" | "repo.config.variables.write" | "repo.config.secrets.write" | "repo.access.read" | "repo.access.write" | "repo.contribute.write" | "repo.delete.write" | "repo.write" | "discussion.write" | "post.write" | "collection.write" | "collection.read" | "user.write" | "user.preferences.write" | "user.settings.notifications.write" | "user.notifications.read" | "user.notifications.write" | "user.org.write" | "user.membership.read" | "user.membership.write" | "user.oauth.authorizations.write" | "user.webhooks.read" | "user.webhooks.write" | "user.mcp.read" | "user.read" | "user.social.likes.write" | "user.social.follows.write" | "user.social.blocks.write" | "user.social.upvotes.write" | "user.tokens.read" | "user.tokens.write" | "user.billing.read" | "user.billing.write" | "user.email.read" | "user.email.write" | "user.papers.write" | "user.cryptoKeys.write" | "user.inference-providers.write" | "user.authentication.read" | "user.authentication.write" | "user.info.write" | "user.gated-repos-requests.read" | "user.gated-repos-requests.write" | "oauthApp.read" | "oauthApp.write" | "org.read" | "org.billing.read" | "org.billing.write" | "org.providerMappings.write" | "org.serviceAccounts.read" | "org.serviceAccounts.write" | "org.members.read" | "org.members.write" | "org.networkSecurity.read" | "org.networkSecurity.write" | "org.analytics.read" | "org.repos.read" | "org.auditLog.write" | "org.repoSettings.write" | "org.write" | "blog.read" | "blog.write" | "resourceGroup.read" | "resourceGroup.write" | "resourceGroup.settings.write" | "resourceGroup.resources.write" | "inference.serverless.write" | "inference.endpoints.read" | "inference.endpoints.write" | "inference.endpoints.infer.write" | "sql-console.embed.read" | "sql-console.embed.write" | "job.read" | "job.write")[];
+                                    permissions: ("repo.read" | "repo.content.read" | "repo.content.metadata.read" | "repo.content.write" | "repo.lfs.read" | "repo.devMode.read" | "repo.config.read" | "repo.config.write" | "repo.config.doi.write" | "repo.config.visibility.write" | "repo.config.variables.write" | "repo.config.secrets.write" | "repo.access.read" | "repo.access.write" | "repo.contribute.write" | "repo.delete.write" | "repo.write" | "discussion.write" | "post.write" | "collection.write" | "collection.read" | "user.write" | "user.preferences.write" | "user.settings.notifications.write" | "user.notifications.read" | "user.notifications.write" | "user.org.write" | "user.membership.read" | "user.membership.write" | "user.oauth.authorizations.write" | "user.webhooks.read" | "user.webhooks.write" | "user.mcp.read" | "user.read" | "user.social.likes.write" | "user.social.follows.write" | "user.social.blocks.write" | "user.social.upvotes.write" | "user.tokens.read" | "user.tokens.write" | "user.billing.read" | "user.billing.write" | "user.email.read" | "user.email.write" | "user.papers.write" | "user.cryptoKeys.write" | "user.inference-providers.write" | "user.authentication.read" | "user.authentication.write" | "user.info.write" | "user.gated-repos-requests.read" | "user.gated-repos-requests.write" | "oauthApp.read" | "oauthApp.write" | "org.read" | "org.billing.read" | "org.billing.write" | "org.providerMappings.write" | "org.serviceAccounts.read" | "org.serviceAccounts.write" | "org.members.read" | "org.members.write" | "org.networkSecurity.read" | "org.networkSecurity.write" | "org.oauthApps.write" | "org.analytics.read" | "org.repos.read" | "org.auditLog.write" | "org.repoSettings.write" | "org.write" | "blog.read" | "blog.write" | "resourceGroup.read" | "resourceGroup.write" | "resourceGroup.settings.write" | "resourceGroup.resources.write" | "inference.serverless.write" | "inference.endpoints.read" | "inference.endpoints.write" | "inference.endpoints.infer.write" | "sql-console.embed.read" | "sql-console.embed.write" | "job.read" | "job.write" | "vps.read" | "vps.write")[];
                                 }[];
                             };
                             last4?: string;
@@ -857,7 +857,7 @@ export interface paths {
                     "application/json": {
                         /** @default false */
                         concurrency?: boolean;
-                        jobSpec: Shared_807819f5;
+                        jobSpec: Shared_4ec86b07;
                         schedule: string;
                         /** @default false */
                         suspend?: boolean;
@@ -1595,7 +1595,7 @@ export interface paths {
                                 }[];
                                 /** @enum {string} */
                                 roleInOrg?: "admin" | "write" | "contributor" | "read" | "no_access";
-                                securityRestrictions?: ("mfa" | "token-policy" | "token-revoked" | "sso" | "ip")[];
+                                securityRestrictions?: ("mfa" | "token-policy" | "token-revoked" | "sso" | "ip" | "oauth-app-policy")[];
                                 spendLimitReached?: boolean;
                                 /** @constant */
                                 type: "org";
@@ -1785,7 +1785,6 @@ type responses_fc03269a = {
         content: content_3c7ab6dd;
     };
 };
-type Shared_1433ae9d = "repo.content.read" | "repo.contribute.write" | "repo.write" | "inference.serverless.write" | "inference.endpoints.infer.write" | "inference.endpoints.write" | "org.read" | "org.write" | "collection.read" | "collection.write" | "resourceGroup.write" | "job.write" | "org.serviceAccounts.read" | "org.serviceAccounts.write" | "org.auditLog.write";
 type Shared_169afe1e = {
     concurrency: boolean;
     /** Format: date-time */
@@ -1918,6 +1917,7 @@ type Shared_26cb94d8 = {
     patch?: never;
     trace?: never;
 };
+type Shared_35984e6f = "repo.content.read" | "repo.contribute.write" | "repo.write" | "inference.serverless.write" | "inference.endpoints.infer.write" | "inference.endpoints.write" | "org.read" | "org.write" | "collection.read" | "collection.write" | "resourceGroup.write" | "job.write" | "vps.write" | "org.serviceAccounts.read" | "org.serviceAccounts.write" | "org.auditLog.write";
 type Shared_35edec0c = {
     parameters: {
         query?: never;
@@ -1963,6 +1963,101 @@ type Shared_4191c15a = {
     head?: never;
     patch?: never;
     trace?: never;
+};
+type Shared_4ec86b07 = {
+    /** @enum {string} */
+    arch?: "amd64" | "arm64";
+    arguments?: string[];
+    /** @default 1 */
+    attempts?: number;
+    command?: string[];
+    dockerImage?: string;
+    /** @default {} */
+    environment?: {
+        [key: string]: string;
+    };
+    expose?: {
+        ports: number[];
+        portsPublic?: number[];
+    };
+    flavor: string;
+    labels?: {
+        [key: string]: string;
+    };
+    network?: {
+        /** @default [] */
+        aliases?: string[];
+        group: string;
+    };
+    resourceGroupId?: string;
+    schedulingTimeoutSeconds?: number;
+    secrets?: {
+        [key: string]: string;
+    };
+    spaceId: string;
+    ssh?: {
+        /** @default false */
+        enabled?: boolean;
+    };
+    /** @default null */
+    timeoutSeconds?: number | null;
+    volumes?: {
+        /** Format: starts_with */
+        mountPath: string;
+        path?: string;
+        readOnly?: boolean;
+        revision?: string;
+        source: string;
+        /** @enum {string} */
+        type: "bucket" | "model" | "dataset" | "space" | "container-creds";
+    }[];
+} | {
+    /** @enum {string} */
+    arch?: "amd64" | "arm64";
+    arguments?: string[];
+    /** @default 1 */
+    attempts?: number;
+    command?: string[];
+    dockerImage: string;
+    /** @default {} */
+    environment?: {
+        [key: string]: string;
+    };
+    expose?: {
+        ports: number[];
+        portsPublic?: number[];
+    };
+    flavor: string;
+    labels?: {
+        [key: string]: string;
+    };
+    network?: {
+        /** @default [] */
+        aliases?: string[];
+        group: string;
+    };
+    resourceGroupId?: string;
+    schedulingTimeoutSeconds?: number;
+    secrets?: {
+        [key: string]: string;
+    };
+    spaceId?: string;
+    ssh?: {
+        /** @default false */
+        enabled?: boolean;
+    };
+    /** @default null */
+    timeoutSeconds?: number | null;
+    volumes?: {
+        /** Format: starts_with */
+        mountPath: string;
+        path?: string;
+        readOnly?: boolean;
+        revision?: string;
+        source: string;
+        /** @enum {string} */
+        type: "bucket" | "model" | "dataset" | "space" | "container-creds";
+    }[];
 };
 type Shared_667f3534 = {
     parameters: {
@@ -2037,101 +2132,6 @@ type Shared_6b5c0184 = {
     head?: never;
     patch?: never;
     trace?: never;
-};
-type Shared_807819f5 = {
-    /** @enum {string} */
-    arch?: "amd64" | "arm64";
-    arguments?: string[];
-    /** @default 1 */
-    attempts?: number;
-    command?: string[];
-    dockerImage?: string;
-    /** @default {} */
-    environment?: {
-        [key: string]: string;
-    };
-    expose?: {
-        ports: number[];
-        portsPublic?: number[];
-    };
-    flavor: string;
-    labels?: {
-        [key: string]: string;
-    };
-    network?: {
-        /** @default [] */
-        aliases?: string[];
-        group: string;
-    };
-    resourceGroupId?: string;
-    schedulingTimeoutSeconds?: number;
-    secrets?: {
-        [key: string]: string;
-    };
-    spaceId: string;
-    ssh?: {
-        /** @default false */
-        enabled?: boolean;
-    };
-    /** @default null */
-    timeoutSeconds?: number | null;
-    volumes?: {
-        /** Format: starts_with */
-        mountPath: string;
-        path?: string;
-        readOnly?: boolean;
-        revision?: string;
-        source: string;
-        /** @enum {string} */
-        type: "bucket" | "model" | "dataset" | "space";
-    }[];
-} | {
-    /** @enum {string} */
-    arch?: "amd64" | "arm64";
-    arguments?: string[];
-    /** @default 1 */
-    attempts?: number;
-    command?: string[];
-    dockerImage: string;
-    /** @default {} */
-    environment?: {
-        [key: string]: string;
-    };
-    expose?: {
-        ports: number[];
-        portsPublic?: number[];
-    };
-    flavor: string;
-    labels?: {
-        [key: string]: string;
-    };
-    network?: {
-        /** @default [] */
-        aliases?: string[];
-        group: string;
-    };
-    resourceGroupId?: string;
-    schedulingTimeoutSeconds?: number;
-    secrets?: {
-        [key: string]: string;
-    };
-    spaceId?: string;
-    ssh?: {
-        /** @default false */
-        enabled?: boolean;
-    };
-    /** @default null */
-    timeoutSeconds?: number | null;
-    volumes?: {
-        /** Format: starts_with */
-        mountPath: string;
-        path?: string;
-        readOnly?: boolean;
-        revision?: string;
-        source: string;
-        /** @enum {string} */
-        type: "bucket" | "model" | "dataset" | "space";
-    }[];
 };
 type Shared_91560c50 = {
     disabled: boolean | "suspended-after-failure";
