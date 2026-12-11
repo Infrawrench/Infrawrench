@@ -18,6 +18,7 @@
  *    are selected for pruning so stale Worker scripts and Lambda aliases/versions
  *    are cleaned up automatically.
  */
+import { hostingBranchSlug } from "@infrawrench/client-core";
 import type { DeploySkewProtectionConfig } from "./config";
 
 export const SKEW_QUERY_PARAM = "__dpl";
@@ -46,6 +47,15 @@ export interface SkewResolution {
   readonly stampCookie: boolean;
 }
 
+function shortStableHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(36).padStart(6, "0").slice(0, 6);
+}
+
 /** Deterministic Cloudflare Dispatch Namespace script name for an immutable deployment. */
 export function workerScriptForDeployment(projectSlug: string, shortId: string): string {
   const clean =
@@ -54,6 +64,35 @@ export function workerScriptForDeployment(projectSlug: string, shortId: string):
       .replace(/[^a-z0-9]/g, "")
       .slice(0, 12) || "0";
   return `${projectSlug}--d-${clean}`;
+}
+
+/**
+ * Deterministic Cloudflare Worker script name for a stateful environment
+ * (e.g. Workers that define Durable Objects).
+ *
+ * Keeps a stable script name per environment so Durable Object namespaces and
+ * their SQLite/KV state persist across deployments, while isolating preview
+ * branches so each branch gets its own Durable Object state and tears down
+ * cleanly when the branch is deleted.
+ */
+export function workerScriptForStatefulEnvironment(params: {
+  readonly projectSlug: string;
+  readonly branchName: string;
+  readonly isProduction: boolean;
+}): string {
+  const slug = params.projectSlug.toLowerCase();
+  if (params.isProduction) {
+    return slug;
+  }
+  const bSlug = hostingBranchSlug(params.branchName);
+  const combined = `${slug}--b-${bSlug}`;
+  if (combined.length <= 63) {
+    return combined;
+  }
+  const hash = shortStableHash(`${params.branchName}:${slug}`);
+  const maxBranch = Math.max(4, 63 - slug.length - 4 - 7);
+  const trimmed = bSlug.slice(0, maxBranch).replace(/-+$/g, "") || "br";
+  return `${slug}--b-${trimmed}-${hash}`;
 }
 
 /** Deterministic AWS Lambda SnapStart alias name for an immutable deployment. */

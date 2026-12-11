@@ -15,6 +15,8 @@
 import type { DurableObjectNamespace } from "@cloudflare/workers-types/index";
 import type { DeployConfig } from "@infrawrench/git-hosting";
 import type {
+  WorkerDurableObjectBinding,
+  WorkerDurableObjectMigration,
   WorkerModulePart,
   WorkerStaticAssetFile,
   WorkerStaticAssetsInput,
@@ -32,6 +34,8 @@ export interface BuiltHostingArtifact {
   readonly compatibilityFlags?: readonly string[] | undefined;
   readonly modules: ReadonlyArray<WorkerModulePart>;
   readonly assets?: WorkerStaticAssetsInput | undefined;
+  readonly durableObjects?: ReadonlyArray<WorkerDurableObjectBinding> | undefined;
+  readonly migrations?: ReadonlyArray<WorkerDurableObjectMigration> | undefined;
   readonly summary: string;
 }
 
@@ -69,7 +73,7 @@ function redactSecrets(text: string, secretValues: readonly string[]): string {
  * `workerEntry`, or static output directories, bundles Worker code when needed,
  * and writes `/tmp/ombud-artifact.json`.
  */
-const PACK_SCRIPT = `
+export const PACK_SCRIPT = `
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
@@ -140,27 +144,234 @@ function parseJsonc(text) {
   return JSON.parse(out.replace(/,(\\s*[}\\]])/g, "$1"));
 }
 
+function stripTomlComment(line) {
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (inDouble) {
+      if (c === "\\\\") i++;
+      else if (c === '"') inDouble = false;
+    } else if (inSingle) {
+      if (c === "'") inSingle = false;
+    } else if (c === '"') inDouble = true;
+    else if (c === "'") inSingle = true;
+    else if (c === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+function splitTopLevel(input, delimiter) {
+  const parts = [];
+  let current = "";
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (inDouble) {
+      current += c;
+      if (c === "\\\\") current += input[++i] ?? "";
+      else if (c === '"') inDouble = false;
+    } else if (inSingle) {
+      current += c;
+      if (c === "'") inSingle = false;
+    } else if (c === '"') { inDouble = true; current += c; }
+    else if (c === "'") { inSingle = true; current += c; }
+    else if (c === "[") { depthBracket++; current += c; }
+    else if (c === "]") { depthBracket = Math.max(0, depthBracket - 1); current += c; }
+    else if (c === "{") { depthBrace++; current += c; }
+    else if (c === "}") { depthBrace = Math.max(0, depthBrace - 1); current += c; }
+    else if (c === delimiter && depthBracket === 0 && depthBrace === 0) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += c;
+    }
+  }
+  if (current.trim().length > 0) parts.push(current);
+  return parts;
+}
+
+function parseTomlValue(raw) {
+  const v = raw.trim();
+  if (v === "true") return true;
+  if (v === "false") return false;
+  if (/^-?\\d+(\\.\\d+)?$/.test(v)) return Number(v);
+  if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
+    try { return JSON.parse(v); } catch { return v.slice(1, -1); }
+  }
+  if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) return v.slice(1, -1);
+  if (v.startsWith("[") && v.endsWith("]")) {
+    const inner = v.slice(1, -1).trim();
+    if (!inner) return [];
+    return splitTopLevel(inner, ",").map((s) => s.trim()).filter(Boolean).map(parseTomlValue);
+  }
+  if (v.startsWith("{") && v.endsWith("}")) {
+    const inner = v.slice(1, -1).trim();
+    const obj = {};
+    if (!inner) return obj;
+    for (const entry of splitTopLevel(inner, ",")) {
+      const trimmed = entry.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq === -1) continue;
+      const key = trimmed.slice(0, eq).trim().replace(/^["']|["']$/g, "");
+      const val = trimmed.slice(eq + 1).trim();
+      if (key) obj[key] = parseTomlValue(val);
+    }
+    return obj;
+  }
+  return v;
+}
+
+function bracketBalance(line) {
+  let delta = 0;
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (inDouble) {
+      if (c === "\\\\") i++;
+      else if (c === '"') inDouble = false;
+    } else if (inSingle) {
+      if (c === "'") inSingle = false;
+    } else if (c === '"') inDouble = true;
+    else if (c === "'") inSingle = true;
+    else if (c === "[" || c === "{") delta++;
+    else if (c === "]" || c === "}") delta--;
+  }
+  return delta;
+}
+
+function navigateTable(root, pathParts, isArrayTable) {
+  let cur = root;
+  for (let i = 0; i < pathParts.length; i++) {
+    const part = pathParts[i];
+    const isLast = i === pathParts.length - 1;
+    if (isLast && isArrayTable) {
+      const arr = Array.isArray(cur[part]) ? cur[part] : (cur[part] = []);
+      const next = {};
+      arr.push(next);
+      return next;
+    }
+    const existing = cur[part];
+    if (Array.isArray(existing)) {
+      const last = existing[existing.length - 1];
+      if (typeof last === "object" && last !== null && !Array.isArray(last)) {
+        cur = last;
+      } else {
+        const next = {};
+        existing.push(next);
+        cur = next;
+      }
+    } else if (typeof existing === "object" && existing !== null) {
+      cur = existing;
+    } else {
+      const next = {};
+      cur[part] = next;
+      cur = next;
+    }
+  }
+  return cur;
+}
+
 function parseSimpleToml(text) {
   const out = {};
   let section = out;
-  for (const raw of text.split(/\\r?\\n/)) {
-    const line = raw.replace(/#.*$/, "").trim();
+  const rawLines = text.split(/\\r?\\n/);
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = stripTomlComment(rawLines[i]).trim();
     if (!line) continue;
-    const sec = line.match(/^\\[([a-zA-Z0-9_.-]+)\\]$/);
-    if (sec) {
-      section = out[sec[1]] ?? (out[sec[1]] = {});
+    const arrSec = line.match(/^\\[\\[([a-zA-Z0-9_."'-]+)\\]\\]$/);
+    if (arrSec) {
+      const parts = arrSec[1].split(".").map((p) => p.trim().replace(/^["']|["']$/g, ""));
+      section = navigateTable(out, parts, true);
       continue;
     }
-    const kv = line.match(/^([a-zA-Z0-9_-]+)\\s*=\\s*(.+)$/);
-    if (!kv) continue;
-    const [, k, vRaw] = kv;
-    const v = vRaw.trim();
-    if (v === "true" || v === "false") section[k] = v === "true";
-    else if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-      section[k] = v.slice(1, -1);
-    } else if (v.startsWith("[") && v.endsWith("]")) {
-      section[k] = v.slice(1, -1).split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+    const sec = line.match(/^\\[([a-zA-Z0-9_."'-]+)\\]$/);
+    if (sec) {
+      const parts = sec[1].split(".").map((p) => p.trim().replace(/^["']|["']$/g, ""));
+      section = navigateTable(out, parts, false);
+      continue;
     }
+    const kv = line.match(/^([a-zA-Z0-9_-]+)\\s*=\\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1];
+    let valStr = kv[2].trim();
+    let balance = bracketBalance(valStr);
+    while (balance > 0 && i + 1 < rawLines.length) {
+      i++;
+      const next = stripTomlComment(rawLines[i]).trim();
+      if (!next) continue;
+      valStr += " " + next;
+      balance += bracketBalance(next);
+    }
+    section[key] = parseTomlValue(valStr);
+  }
+  return out;
+}
+
+function extractWranglerDurableObjects(data) {
+  const raw = data?.durable_objects?.bindings;
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    const className = typeof item.class_name === "string" ? item.class_name.trim() : "";
+    if (!name || !className) continue;
+    const binding = { name, className };
+    if (typeof item.script_name === "string" && item.script_name.trim()) {
+      binding.scriptName = item.script_name.trim();
+    }
+    if (typeof item.dispatch_namespace === "string" && item.dispatch_namespace.trim()) {
+      binding.dispatchNamespace = item.dispatch_namespace.trim();
+    }
+    if (typeof item.namespace_id === "string" && item.namespace_id.trim()) {
+      binding.namespaceId = item.namespace_id.trim();
+    }
+    if (typeof item.environment === "string" && item.environment.trim()) {
+      binding.environment = item.environment.trim();
+    }
+    out.push(binding);
+  }
+  return out;
+}
+
+function extractWranglerMigrations(data) {
+  const raw = data?.migrations;
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const tag = typeof item.tag === "string" ? item.tag.trim() : "";
+    if (!tag) continue;
+    const mig = { tag };
+    const cleanStrings = (arr) =>
+      Array.isArray(arr) ? arr.filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim()) : [];
+    const newClasses = cleanStrings(item.new_classes);
+    const newSqliteClasses = cleanStrings(item.new_sqlite_classes);
+    const deletedClasses = cleanStrings(item.deleted_classes);
+    if (newClasses.length > 0) mig.newClasses = newClasses;
+    if (newSqliteClasses.length > 0) mig.newSqliteClasses = newSqliteClasses;
+    if (deletedClasses.length > 0) mig.deletedClasses = deletedClasses;
+    if (Array.isArray(item.renamed_classes)) {
+      const renamed = item.renamed_classes
+        .filter((r) => r && typeof r.from === "string" && typeof r.to === "string")
+        .map((r) => ({ from: r.from.trim(), to: r.to.trim() }))
+        .filter((r) => r.from && r.to);
+      if (renamed.length > 0) mig.renamedClasses = renamed;
+    }
+    if (Array.isArray(item.transferred_classes)) {
+      const transferred = item.transferred_classes
+        .filter((t) => t && typeof t.from === "string" && typeof t.to === "string" && typeof (t.from_script ?? t.fromScript) === "string")
+        .map((t) => ({ from: t.from.trim(), fromScript: (t.from_script ?? t.fromScript).trim(), to: t.to.trim() }))
+        .filter((t) => t.from && t.fromScript && t.to);
+      if (transferred.length > 0) mig.transferredClasses = transferred;
+    }
+    out.push(mig);
   }
   return out;
 }
@@ -427,8 +638,40 @@ if (modules.length === 0 && (!assets || assets.files.length === 0)) {
   );
 }
 
+const wranglerDoBindings = (() => {
+  const fromActive = extractWranglerDurableObjects(activeWrangler?.data);
+  if (fromActive.length > 0) return fromActive;
+  return extractWranglerDurableObjects(rootWrangler?.data);
+})();
+const wranglerDoMigrations = (() => {
+  const fromActive = extractWranglerMigrations(activeWrangler?.data);
+  if (fromActive.length > 0) return fromActive;
+  return extractWranglerMigrations(rootWrangler?.data);
+})();
+
+// Merge Durable Object bindings (deploy.yml edge.durableObjects overrides wrangler on matching binding name)
+const mergedDoMap = new Map();
+for (const b of wranglerDoBindings) mergedDoMap.set(b.name, b);
+if (Array.isArray(CFG.edge?.durableObjects)) {
+  for (const b of CFG.edge.durableObjects) {
+    if (!b || !b.binding || !b.className) continue;
+    mergedDoMap.set(b.binding, {
+      name: b.binding,
+      className: b.className,
+      ...(b.storage ? { storage: b.storage } : {}),
+      ...(b.scriptName ? { scriptName: b.scriptName } : {}),
+    });
+  }
+}
+const durableObjects = [...mergedDoMap.values()];
+const migrations =
+  Array.isArray(CFG.edge?.migrations) && CFG.edge.migrations.length > 0
+    ? CFG.edge.migrations
+    : wranglerDoMigrations;
+
 const summaryParts = [];
 if (modules.length > 0) summaryParts.push(\`\${modules.length} Worker module(s) (main: \${mainModule})\`);
+if (durableObjects.length > 0) summaryParts.push(\`\${durableObjects.length} Durable Object(s)\`);
 if (assets) summaryParts.push(\`\${assets.files.length} static asset(s)\`);
 
 const artifact = {
@@ -437,6 +680,8 @@ const artifact = {
   compatibilityFlags: Array.isArray(compatFlags) ? compatFlags : ["nodejs_compat"],
   modules,
   ...(assets ? { assets } : {}),
+  ...(durableObjects.length > 0 ? { durableObjects } : {}),
+  ...(migrations.length > 0 ? { migrations } : {}),
   summary: summaryParts.join(" + "),
 };
 
@@ -449,9 +694,50 @@ function sandboxStubOf(namespace: DurableObjectNamespace, name: string): BuildSa
 }
 
 /**
+ * Resolve the effective Durable Object bindings and migrations for a deployment
+ * by combining build-time wrangler discovery (`artifact`) with `.infrawrench/deploy.yml`
+ * (`config.edge`).
+ */
+export function resolveDeploymentDurableObjects(
+  config: DeployConfig,
+  artifact?: Pick<BuiltHostingArtifact, "durableObjects" | "migrations"> | null,
+): {
+  readonly durableObjectBindings: ReadonlyArray<WorkerDurableObjectBinding>;
+  readonly durableObjectMigrations: ReadonlyArray<WorkerDurableObjectMigration>;
+  readonly hasLocalDurableObjects: boolean;
+} {
+  const byBinding = new Map<string, WorkerDurableObjectBinding>();
+  for (const b of artifact?.durableObjects ?? []) {
+    byBinding.set(b.name, b);
+  }
+  for (const b of config.edge?.durableObjects ?? []) {
+    const prev = byBinding.get(b.binding);
+    byBinding.set(b.binding, {
+      ...(prev ?? {}),
+      name: b.binding,
+      className: b.className,
+      ...(b.storage !== undefined ? { storage: b.storage } : {}),
+      ...(b.scriptName !== undefined ? { scriptName: b.scriptName } : {}),
+    });
+  }
+  const durableObjectBindings = [...byBinding.values()];
+  const durableObjectMigrations =
+    config.edge?.migrations && config.edge.migrations.length > 0
+      ? config.edge.migrations
+      : (artifact?.migrations ?? []);
+  const hasLocalDurableObjects =
+    durableObjectBindings.some((b) => !b.scriptName && !b.namespaceId) ||
+    durableObjectMigrations.length > 0;
+  return { durableObjectBindings, durableObjectMigrations, hasLocalDurableObjects };
+}
+
+/**
  * Wrap a hybrid deployment's main module with a tiny `nativeRoutes` check so
  * requests matching native Node routes return `x-ombud-fallback: lambda` for
  * the hosting router to invoke AWS Lambda SnapStart.
+ *
+ * Re-exports all named exports (`export * from ...`) so Durable Object classes
+ * and Worker Entrypoints exported by the user module remain visible to workerd.
  */
 export function wrapArtifactWithNativeRoutes(
   artifact: BuiltHostingArtifact,
@@ -467,6 +753,7 @@ export function wrapArtifactWithNativeRoutes(
   const importPath = origMain.startsWith("./") ? origMain : `./${origMain}`;
   const wrapperSource = [
     `import app from ${JSON.stringify(importPath)};`,
+    `export * from ${JSON.stringify(importPath)};`,
     `const NATIVE_ROUTES = ${JSON.stringify(nativeRoutes)};`,
     `export default {`,
     `  async fetch(request, env, ctx) {`,

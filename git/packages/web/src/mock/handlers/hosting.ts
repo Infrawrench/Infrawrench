@@ -104,6 +104,7 @@ export default defineMockHandlers({
         packageManager: "pnpm",
         runtime: "worker" as const,
         nativeModules: [],
+        durableObjects: [],
         databaseDetected: true,
         ormDetected: "drizzle",
         migrationCommand: "pnpm db:migrate",

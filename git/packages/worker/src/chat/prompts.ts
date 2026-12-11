@@ -110,10 +110,10 @@ const deployPrompt = (
       : "none";
     lines.push(
       'The person turned on "Host on Ombud (one-click deploy & branch previews)" for this repository.',
-      `- Runtime: \`${hosting.runtime}\` (Cloudflare Workers by default, with automatic AWS Lambda SnapStart container fallback for native Node modules).`,
+      `- Runtime: \`${hosting.runtime}\` (Cloudflare Workers with Durable Objects support by default, plus automatic AWS Lambda SnapStart container fallback for native Node modules).`,
       `- Database: ${dbText}.`,
       `- Branch previews: automatic on \`*.ombudpreviews.com\` with access set to \`${hosting.previewProtection}\` (\`auto\` makes previews public for public repositories and private for private repositories).`,
-      "Include a `.infrawrench/deploy.yml` in the scaffold matching these settings (install/build/output, runtime, database/Hyperdrive binding and migration command when using a database, skew protection, and preview protection).",
+      "Include a `.infrawrench/deploy.yml` in the scaffold matching these settings (install/build/output, runtime, edge.durableObjects/migrations when using Durable Objects, database/Hyperdrive binding and migration command when using a database, skew protection, and preview protection).",
       "Ombud Hosting builds, runs migrations, manages skew protection, and deploys production and branch previews automatically on push; do not add manual Cloudflare/Neon deploy workflows or ask the person for Cloudflare or Neon API secrets unless they eject.",
     );
   }

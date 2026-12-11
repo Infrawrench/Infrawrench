@@ -14,7 +14,14 @@ import {
   parseDeployConfig,
   serializeDeployConfig,
   type DeployConfig,
+  type DeployDurableObjectBinding,
+  type DeployDurableObjectMigration,
 } from "./config";
+import {
+  parseWranglerConfigText,
+  wranglerDurableObjectsToDeployBindings,
+  type ParsedWranglerConfig,
+} from "./wrangler";
 
 /** Known native Node.js modules that cannot run inside Cloudflare Workers and trigger AWS Lambda SnapStart fallback. */
 export const NATIVE_NODE_MODULES = new Set([
@@ -62,6 +69,7 @@ export interface RepoAnalysis {
   readonly packageManager: "pnpm" | "yarn" | "bun" | "npm" | "none";
   readonly runtime: "static" | "worker" | "hybrid";
   readonly nativeModules: readonly string[];
+  readonly durableObjects: readonly string[];
   readonly databaseDetected: boolean;
   readonly ormDetected: string | null;
   readonly migrationCommand: string | null;
@@ -160,6 +168,23 @@ export function analyzeRepository(snapshot: RepoSnapshot): RepoAnalysis {
   const hasWrangler =
     fileSet.has("wrangler.jsonc") || fileSet.has("wrangler.json") || fileSet.has("wrangler.toml");
 
+  // Parse root wrangler config when present so Durable Objects, migrations, entry, and compat settings carry over
+  let parsedWrangler: ParsedWranglerConfig | null = null;
+  for (const name of ["wrangler.jsonc", "wrangler.json", "wrangler.toml"] as const) {
+    const raw = snapshot.contents[name];
+    if (raw) {
+      parsedWrangler = parseWranglerConfigText(name, raw);
+      if (parsedWrangler) break;
+    }
+  }
+  const detectedDurableObjects: DeployDurableObjectBinding[] = parsedWrangler
+    ? wranglerDurableObjectsToDeployBindings(parsedWrangler)
+    : [];
+  const detectedDoMigrations: DeployDurableObjectMigration[] = parsedWrangler
+    ? [...parsedWrangler.migrations]
+    : [];
+  const durableObjectSummary = detectedDurableObjects.map((b) => `${b.binding} (${b.className})`);
+
   if (allDeps["next"]) {
     framework = "nextjs";
     output = ".open-next/assets";
@@ -239,6 +264,16 @@ export function analyzeRepository(snapshot: RepoSnapshot): RepoAnalysis {
     );
   }
 
+  if (detectedDurableObjects.length > 0) {
+    if (runtime === "static") runtime = "worker";
+    if (!workerEntry && parsedWrangler?.main) {
+      workerEntry = parsedWrangler.main;
+    }
+    notes.push(
+      `Detected Cloudflare Durable Objects (${detectedDurableObjects.map((b) => `${b.binding} -> ${b.className}`).join(", ")}): configuring stateful Worker bindings, migrations, and stable per-environment script names.`,
+    );
+  }
+
   // Detect database, ORM, and migrations
   let ormDetected: string | null = null;
   let migrationCommand: string | null = null;
@@ -314,6 +349,16 @@ export function analyzeRepository(snapshot: RepoSnapshot): RepoAnalysis {
     );
   }
 
+  const compatDate =
+    parsedWrangler?.compatibilityDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(parsedWrangler.compatibilityDate) &&
+    parsedWrangler.compatibilityDate > "2026-11-20"
+      ? parsedWrangler.compatibilityDate
+      : "2026-11-20";
+  const compatFlags = [
+    ...new Set(["nodejs_compat", ...(parsedWrangler?.compatibilityFlags ?? [])]),
+  ];
+
   const install = installCmd(pm);
   const config: DeployConfig = {
     version: 1,
@@ -331,9 +376,13 @@ export function analyzeRepository(snapshot: RepoSnapshot): RepoAnalysis {
     ...(runtime !== "static"
       ? {
           edge: {
-            compatibilityDate: "2026-11-20",
-            compatibilityFlags: ["nodejs_compat"],
+            compatibilityDate: compatDate,
+            compatibilityFlags: compatFlags,
             assetsDir: output,
+            ...(detectedDurableObjects.length > 0
+              ? { durableObjects: detectedDurableObjects }
+              : {}),
+            ...(detectedDoMigrations.length > 0 ? { migrations: detectedDoMigrations } : {}),
           },
         }
       : {}),
@@ -386,6 +435,7 @@ export function analyzeRepository(snapshot: RepoSnapshot): RepoAnalysis {
     packageManager: pm,
     runtime,
     nativeModules,
+    durableObjects: durableObjectSummary,
     databaseDetected,
     ormDetected,
     migrationCommand,
@@ -411,6 +461,7 @@ export function buildDeployAnalysisPrompt(
     "Given a Git repository's file tree, manifest files, and a static baseline analysis, output ONLY a valid `.infrawrench/deploy.yml` YAML document inside a ```yaml fenced block.",
     "Architecture rules:",
     "- Deploy static sites and edge SSR/API code to Cloudflare Workers (runtime: static | worker).",
+    "- When Cloudflare Durable Objects are declared in wrangler.jsonc/json/toml or exported as DurableObject classes, set runtime: worker (or hybrid if native Node modules are present) and preserve them under edge.durableObjects (with binding, className, storage: sqlite|kv, optional scriptName) and edge.migrations (with tag, newSqliteClasses/newClasses/renamedClasses/deletedClasses/transferredClasses).",
     "- When native Node modules (e.g. sharp, better-sqlite3, bcrypt, canvas, playwright) or Express/Fastify/Python server routes are present, set runtime: hybrid with lambda.enabled: true, lambda.snapStart: true, and accurate lambda.nativeRoutes so the Cloudflare Worker handles edge/assets and falls back to AWS Lambda SnapStart for native routes.",
     "- When a Postgres database or ORM (Drizzle, Prisma, Knex, TypeORM, Kysely, Alembic, SQL migrations) is present, configure database.provider: neon with database.hyperdrive.enabled: true and database.migrations.command so migrations run before traffic cutover.",
     "- Keep skewProtection.enabled: true so Cloudflare Workers and AWS Lambda keep pinned versions active for in-flight clients.",

@@ -182,6 +182,11 @@ export function HostingPage() {
                     {analysis.ormDetected ? (
                       <Badge tone="neutral">ORM: {analysis.ormDetected}</Badge>
                     ) : null}
+                    {analysis.durableObjects.length > 0 ? (
+                      <Badge tone="notice">
+                        Durable Objects: {analysis.durableObjects.join(", ")}
+                      </Badge>
+                    ) : null}
                     {analysis.nativeModules.length > 0 ? (
                       <Badge tone="warning">
                         Native modules: {analysis.nativeModules.join(", ")} (Lambda SnapStart)

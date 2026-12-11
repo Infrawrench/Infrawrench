@@ -17,6 +17,7 @@ import {
   parseDeployConfig,
   partitionSkewVersions,
   workerScriptForDeployment,
+  workerScriptForStatefulEnvironment,
   type DeployConfig,
 } from "@infrawrench/git-hosting";
 import {
@@ -43,7 +44,11 @@ import type { Env } from "../env";
 import type { JobOutcome } from "../jobs/consumer";
 import { repoReaderFor } from "../repo/select";
 import { analyzeRepositoryForHosting } from "./analyzer";
-import { buildHostingDeploymentInContainer, wrapArtifactWithNativeRoutes } from "./build";
+import {
+  buildHostingDeploymentInContainer,
+  resolveDeploymentDurableObjects,
+  wrapArtifactWithNativeRoutes,
+} from "./build";
 import {
   decryptBranchDbUrl,
   decryptDatabaseUrl,
@@ -347,7 +352,7 @@ export async function runHostingDeployJob(env: Env, deploymentId: string): Promi
     let migrationStatus: "none" | "succeeded" = "none";
     let migrationLog: string | null = null;
 
-    const workerScript = workerScriptForDeployment(project.slug, dep.shortId);
+    let workerScript = workerScriptForDeployment(project.slug, dep.shortId);
     const nativeRoutes = config.lambda?.nativeRoutes ?? [];
     let cfVersionId: string | null = null;
 
@@ -378,11 +383,25 @@ export async function runHostingDeployJob(env: Env, deploymentId: string): Promi
       migrationStatus = built.migrationStatus;
       migrationLog = built.migrationLog;
 
-      // 4. Deploy immutable skew-protected Cloudflare Worker bundle + static assets
+      // 4. Deploy Cloudflare Worker bundle + static assets (+ Durable Objects & migrations when configured)
       await db
         .update(gitHostingDeployments)
         .set({ status: "deploying", migrationStatus, migrationLog })
         .where(eq(gitHostingDeployments.id, dep.id));
+
+      const { durableObjectBindings, durableObjectMigrations, hasLocalDurableObjects } =
+        resolveDeploymentDurableObjects(config, built.artifact);
+
+      if (hasLocalDurableObjects) {
+        workerScript = workerScriptForStatefulEnvironment({
+          projectSlug: project.slug,
+          branchName: dep.branchName,
+          isProduction: dep.isProduction,
+        });
+        logs.push(
+          `Using stable Worker script "${workerScript}" to preserve Durable Object state across deployments (${durableObjectBindings.map((b) => `${b.name} -> ${b.className}`).join(", ") || "migrations"}).`,
+        );
+      }
 
       const finalArtifact =
         config.runtime === "hybrid" && nativeRoutes.length > 0
@@ -408,13 +427,25 @@ export async function runHostingDeployJob(env: Env, deploymentId: string): Promi
             ? { compatibilityFlags: config.edge.compatibilityFlags }
             : {}),
         hyperdriveBindings,
+        ...(durableObjectBindings.length > 0 ? { durableObjectBindings } : {}),
+        ...(durableObjectMigrations.length > 0 ? { durableObjectMigrations } : {}),
         envVars,
       });
       cfVersionId = deployed.etag ?? deployed.id;
       logs.push(
-        `Deployed immutable Cloudflare Worker ${workerScript} (${finalArtifact.summary}, ${cfAuth?.managed ? "managed" : "ejected"}).`,
+        `Deployed ${hasLocalDurableObjects ? "stateful" : "immutable"} Cloudflare Worker ${workerScript} (${finalArtifact.summary}${
+          deployed.migrationTag ? `, DO migration: ${deployed.migrationTag}` : ""
+        }, ${cfAuth?.managed ? "managed" : "ejected"}).`,
       );
     } else {
+      const { hasLocalDurableObjects } = resolveDeploymentDurableObjects(config, null);
+      if (hasLocalDurableObjects) {
+        workerScript = workerScriptForStatefulEnvironment({
+          projectSlug: project.slug,
+          branchName: dep.branchName,
+          isProduction: dep.isProduction,
+        });
+      }
       await db
         .update(gitHostingDeployments)
         .set({ status: "deploying", migrationStatus, migrationLog })
@@ -554,7 +585,7 @@ export async function runHostingDeployJob(env: Env, deploymentId: string): Promi
       )
       .orderBy(desc(gitHostingDeployments.createdAt));
 
-    const { prune } = partitionSkewVersions(
+    const { keep, prune } = partitionSkewVersions(
       history.map((h) => ({
         ...h,
         createdAtMs: h.createdAt.getTime(),
@@ -564,8 +595,21 @@ export async function runHostingDeployJob(env: Env, deploymentId: string): Promi
       project.retainedVersions,
       finishedAt.getTime(),
     );
+    // Never delete a Worker script name that is still shared by the active or any kept
+    // deployment (critical for stateful Durable Object scripts updated in place!).
+    const protectedScripts = new Set<string>([workerScript]);
+    for (const kept of keep) {
+      if (kept.cfWorkerScript) protectedScripts.add(kept.cfWorkerScript);
+    }
+    const deletedScripts = new Set<string>();
     for (const old of prune) {
-      if (cfClient && old.cfWorkerScript) {
+      if (
+        cfClient &&
+        old.cfWorkerScript &&
+        !protectedScripts.has(old.cfWorkerScript) &&
+        !deletedScripts.has(old.cfWorkerScript)
+      ) {
+        deletedScripts.add(old.cfWorkerScript);
         await cfClient
           .deleteWorkerScript(old.cfWorkerScript, cfAuth?.dispatchNamespace)
           .catch(() => undefined);
@@ -660,8 +704,20 @@ export async function runHostingCleanupJob(
   });
   const awsClient = awsAuth ? new AwsLambdaSnapStartClient(awsAuth.auth) : null;
 
+  const productionScriptName = workerScriptForStatefulEnvironment({
+    projectSlug: project.slug,
+    branchName: "",
+    isProduction: true,
+  });
+  const deletedScripts = new Set<string>();
   for (const d of deps) {
-    if (cfClient && d.cfWorkerScript) {
+    if (
+      cfClient &&
+      d.cfWorkerScript &&
+      d.cfWorkerScript !== productionScriptName &&
+      !deletedScripts.has(d.cfWorkerScript)
+    ) {
+      deletedScripts.add(d.cfWorkerScript);
       await cfClient
         .deleteWorkerScript(d.cfWorkerScript, cfAuth?.dispatchNamespace)
         .catch(() => undefined);

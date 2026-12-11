@@ -217,4 +217,39 @@ describe("hosting edge router (*.ombudpreviews.com + custom domains)", () => {
     expect(await res.text()).toBe("fallback-handled-by-d-bbbb2222");
     expect(res.headers.get("x-ombud-runtime")).toBe("aws-lambda-snapstart");
   });
+
+  it("passes WebSocket upgrade responses (e.g. from Durable Objects) through without re-wrapping", async () => {
+    const fakeWebSocket = { accept() {} };
+    const wsUpstream = {
+      status: 101,
+      statusText: "Switching Protocols",
+      headers: new Headers({ upgrade: "websocket" }),
+      body: null,
+      webSocket: fakeWebSocket,
+    } as unknown as Response;
+
+    const target = makeTarget();
+    const deps: HostingRouterDeps = {
+      ombudOrigin: "https://ombud.io",
+      previewSigningSecret: "router-secret",
+      async lookupTarget() {
+        return target;
+      },
+      async dispatchWorker() {
+        return wsUpstream;
+      },
+      async invokeLambda() {
+        return new Response("lambda-ok");
+      },
+    };
+
+    const res = await handleHostingRouterRequest(
+      new Request("https://shop-acme.ombudpreviews.com/ws/room-1", {
+        headers: { upgrade: "websocket", connection: "Upgrade" },
+      }),
+      deps,
+    );
+    expect(res).toBe(wsUpstream);
+    expect((res as unknown as { webSocket?: unknown }).webSocket).toBe(fakeWebSocket);
+  });
 });

@@ -253,6 +253,7 @@ export const HostingAnalysisResult = Schema.Struct({
   packageManager: Schema.String,
   runtime: HostingRuntimeSchema,
   nativeModules: Schema.Array(Schema.String),
+  durableObjects: Schema.Array(Schema.String),
   databaseDetected: Schema.Boolean,
   ormDetected: Schema.NullOr(Schema.String),
   migrationCommand: Schema.NullOr(Schema.String),

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CloudflareHostingClient,
+  buildAutoDurableObjectMigration,
+  buildWorkerMigrationsMetadata,
   isMutatingSql,
   parseDatabaseOriginUrl,
   signAwsRequest,
@@ -205,6 +207,194 @@ describe("hosting provider clients", () => {
     expect(metadata["assets"]).toEqual({
       jwt: "cached-jwt",
       config: { not_found_handling: "single-page-application" },
+    });
+  });
+
+  it("computes single-step, multi-step, no-op, and error Durable Object migrations from live tag", () => {
+    const history = [
+      { tag: "v1", newSqliteClasses: ["ChatRoom"] },
+      { tag: "v2", renamedClasses: [{ from: "ChatRoom", to: "Room" }] },
+      { tag: "v3", newClasses: ["LegacyCache"], deletedClasses: ["OldObj"] },
+    ];
+
+    // Brand new script applies all steps in one multi-step migration
+    expect(buildWorkerMigrationsMetadata(history, null, "chat")).toEqual({
+      new_tag: "v3",
+      steps: [
+        { new_sqlite_classes: ["ChatRoom"] },
+        { renamed_classes: [{ from: "ChatRoom", to: "Room" }] },
+        { new_classes: ["LegacyCache"], deleted_classes: ["OldObj"] },
+      ],
+    });
+
+    // Script at v2 sends only v3 as a single-step migration with old_tag: "v2"
+    expect(buildWorkerMigrationsMetadata(history, "v2", "chat")).toEqual({
+      old_tag: "v2",
+      new_tag: "v3",
+      new_classes: ["LegacyCache"],
+      deleted_classes: ["OldObj"],
+    });
+
+    // Script already at v3 sends no migration (avoids Cloudflare 10079 precondition failure)
+    expect(buildWorkerMigrationsMetadata(history, "v3", "chat")).toBeUndefined();
+
+    // Unknown live tag fails fast with descriptive 412 error
+    expect(() => buildWorkerMigrationsMetadata(history, "v0", "chat")).toThrow(
+      /migration tag "v0"/,
+    );
+
+    // Auto-synthesized migrations: initial deploy + idempotent re-deploy + adding a second class
+    const initial = buildAutoDurableObjectMigration(
+      [{ name: "CHAT_ROOM", className: "ChatRoom", storage: "sqlite" }],
+      { exists: false, migrationTag: null, durableObjectClasses: [] },
+    );
+    expect(initial).toMatchObject({ new_sqlite_classes: ["ChatRoom"] });
+    expect(initial?.old_tag).toBeUndefined();
+
+    const unchanged = buildAutoDurableObjectMigration(
+      [{ name: "CHAT_ROOM", className: "ChatRoom", storage: "sqlite" }],
+      { exists: true, migrationTag: initial!.new_tag, durableObjectClasses: ["ChatRoom"] },
+    );
+    expect(unchanged).toBeUndefined();
+
+    const added = buildAutoDurableObjectMigration(
+      [
+        { name: "CHAT_ROOM", className: "ChatRoom", storage: "sqlite" },
+        { name: "COUNTER", className: "Counter", storage: "kv" },
+      ],
+      { exists: true, migrationTag: initial!.new_tag, durableObjectClasses: ["ChatRoom"] },
+    );
+    expect(added).toMatchObject({
+      old_tag: initial!.new_tag,
+      new_classes: ["Counter"],
+    });
+  });
+
+  it("deploys a dispatch Worker with Durable Object bindings and incremental migrations", async () => {
+    const putMetadatas: Array<Record<string, unknown>> = [];
+    let liveTag: string | null = null;
+    let liveClasses: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+
+      if (
+        method === "GET" &&
+        url.endsWith("/workers/dispatch/namespaces/ombud-hosting/scripts/chat-acme")
+      ) {
+        if (liveTag === null) {
+          return new Response(
+            JSON.stringify({ success: false, errors: [{ code: 10007, message: "not found" }] }),
+            { status: 404, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: {
+              id: "chat-acme",
+              script: {
+                id: "chat-acme",
+                migration_tag: liveTag,
+                named_handlers: liveClasses.map((name) => ({ name, handlers: ["class"] })),
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (method === "PUT") {
+        const form = init?.body as FormData;
+        const meta = JSON.parse(await (form.get("metadata") as Blob).text()) as Record<
+          string,
+          unknown
+        >;
+        putMetadatas.push(meta);
+        const mig = meta["migrations"] as { new_tag?: string } | undefined;
+        if (mig?.new_tag) liveTag = mig.new_tag;
+        liveClasses = ["ChatRoom"];
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: {
+              id: "chat-acme",
+              etag: `etag-${putMetadatas.length}`,
+              migration_tag: liveTag,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    const client = new CloudflareHostingClient({
+      apiToken: "cf-token",
+      accountId: "acc123",
+      apiBaseUrl: "https://api.cloudflare.test/client/v4",
+    });
+
+    const modB64 = btoa(
+      "export class ChatRoom {} export default { fetch() { return new Response('ok'); } };",
+    );
+    const bindings = [{ name: "CHAT_ROOM", className: "ChatRoom", storage: "sqlite" as const }];
+    const migrations = [{ tag: "v1", newSqliteClasses: ["ChatRoom"] }];
+
+    // First deploy: script 404 -> attaches new_tag: "v1" + new_sqlite_classes: ["ChatRoom"]
+    const first = await client.deployWorkerScript({
+      scriptName: "chat-acme",
+      dispatchNamespace: "ombud-hosting",
+      mainModule: "index.js",
+      modules: [
+        { name: "index.js", contentBase64: modB64, contentType: "application/javascript+module" },
+      ],
+      durableObjectBindings: bindings,
+      durableObjectMigrations: migrations,
+    });
+    expect(first.migrationTag).toBe("v1");
+    expect(putMetadatas[0]?.["bindings"]).toEqual([
+      { type: "durable_object_namespace", name: "CHAT_ROOM", class_name: "ChatRoom" },
+    ]);
+    expect(putMetadatas[0]?.["migrations"]).toEqual({
+      new_tag: "v1",
+      new_sqlite_classes: ["ChatRoom"],
+    });
+
+    // Second deploy with same v1 migration: live script is already at v1 -> omits metadata.migrations
+    await client.deployWorkerScript({
+      scriptName: "chat-acme",
+      dispatchNamespace: "ombud-hosting",
+      mainModule: "index.js",
+      modules: [
+        { name: "index.js", contentBase64: modB64, contentType: "application/javascript+module" },
+      ],
+      durableObjectBindings: bindings,
+      durableObjectMigrations: migrations,
+    });
+    expect(putMetadatas[1]?.["migrations"]).toBeUndefined();
+
+    // Third deploy adding v2 migration -> sends old_tag: "v1", new_tag: "v2"
+    await client.deployWorkerScript({
+      scriptName: "chat-acme",
+      dispatchNamespace: "ombud-hosting",
+      mainModule: "index.js",
+      modules: [
+        { name: "index.js", contentBase64: modB64, contentType: "application/javascript+module" },
+      ],
+      durableObjectBindings: [
+        ...bindings,
+        { name: "PRESENCE", className: "Presence", storage: "sqlite" },
+      ],
+      durableObjectMigrations: [...migrations, { tag: "v2", newSqliteClasses: ["Presence"] }],
+    });
+    expect(putMetadatas[2]?.["migrations"]).toEqual({
+      old_tag: "v1",
+      new_tag: "v2",
+      new_sqlite_classes: ["Presence"],
     });
   });
 });

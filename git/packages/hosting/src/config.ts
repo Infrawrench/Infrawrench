@@ -23,11 +23,37 @@ export interface DeployBuildConfig {
   readonly env?: Readonly<Record<string, string>>;
 }
 
+export interface DeployDurableObjectBinding {
+  /** Worker env binding name (e.g. `CHAT_ROOM`, `COUNTER`). */
+  readonly binding: string;
+  /** Exported Durable Object class name in the Worker bundle. */
+  readonly className: string;
+  /** Storage backend used when synthesizing an initial migration (defaults to `"sqlite"`). */
+  readonly storage?: "sqlite" | "kv";
+  /** Optional external Worker script name when referencing a Durable Object hosted elsewhere. */
+  readonly scriptName?: string;
+}
+
+export interface DeployDurableObjectMigration {
+  readonly tag: string;
+  readonly newClasses?: readonly string[];
+  readonly newSqliteClasses?: readonly string[];
+  readonly renamedClasses?: ReadonlyArray<{ readonly from: string; readonly to: string }>;
+  readonly deletedClasses?: readonly string[];
+  readonly transferredClasses?: ReadonlyArray<{
+    readonly from: string;
+    readonly fromScript: string;
+    readonly to: string;
+  }>;
+}
+
 export interface DeployEdgeConfig {
   readonly compatibilityDate?: string;
   readonly compatibilityFlags?: readonly string[];
   readonly routes?: readonly string[];
   readonly assetsDir?: string;
+  readonly durableObjects?: ReadonlyArray<DeployDurableObjectBinding>;
+  readonly migrations?: ReadonlyArray<DeployDurableObjectMigration>;
 }
 
 export interface DeployLambdaConfig {
@@ -134,6 +160,7 @@ export const DEFAULT_AUTO_DEPLOY_CONFIG: DeployAutoDeployConfig = {
 };
 
 const BINDING_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const CLASS_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/;
 const HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -166,6 +193,131 @@ function asPositiveInt(
     throw new DeployConfigError(`${field} must be an integer between ${min} and ${max}`);
   }
   return value;
+}
+
+function parseDurableObjectBinding(raw: unknown, field: string): DeployDurableObjectBinding {
+  if (!isRecord(raw)) throw new DeployConfigError(`${field} must be an object`);
+  const binding = asOptionalString(raw["binding"] ?? raw["name"], `${field}.binding`);
+  if (!binding) throw new DeployConfigError(`${field}.binding is required`);
+  if (!BINDING_RE.test(binding)) {
+    throw new DeployConfigError(`${field}.binding must be UPPER_SNAKE_CASE (got ${binding})`);
+  }
+  const className = asOptionalString(raw["className"] ?? raw["class_name"], `${field}.className`);
+  if (!className) throw new DeployConfigError(`${field}.className is required`);
+  if (!CLASS_NAME_RE.test(className)) {
+    throw new DeployConfigError(
+      `${field}.className must be a valid JavaScript class identifier (got ${className})`,
+    );
+  }
+  const storageRaw = asOptionalString(raw["storage"], `${field}.storage`);
+  if (storageRaw !== undefined && storageRaw !== "sqlite" && storageRaw !== "kv") {
+    throw new DeployConfigError(`${field}.storage must be "sqlite" or "kv" (got ${storageRaw})`);
+  }
+  const scriptName = asOptionalString(
+    raw["scriptName"] ?? raw["script_name"],
+    `${field}.scriptName`,
+  );
+  return {
+    binding,
+    className,
+    ...(storageRaw !== undefined ? { storage: storageRaw } : {}),
+    ...(scriptName !== undefined ? { scriptName } : {}),
+  };
+}
+
+function asClassNameList(value: unknown, field: string): string[] | undefined {
+  const arr = asStringArray(value, field);
+  if (!arr || arr.length === 0) return undefined;
+  for (const cls of arr) {
+    if (!CLASS_NAME_RE.test(cls)) {
+      throw new DeployConfigError(`${field} contains invalid class identifier: ${cls}`);
+    }
+  }
+  return arr;
+}
+
+function parseDurableObjectMigration(raw: unknown, field: string): DeployDurableObjectMigration {
+  if (!isRecord(raw)) throw new DeployConfigError(`${field} must be an object`);
+  const tag = asOptionalString(raw["tag"], `${field}.tag`);
+  if (!tag) throw new DeployConfigError(`${field}.tag is required`);
+
+  const newClasses = asClassNameList(
+    raw["newClasses"] ?? raw["new_classes"],
+    `${field}.newClasses`,
+  );
+  const newSqliteClasses = asClassNameList(
+    raw["newSqliteClasses"] ?? raw["new_sqlite_classes"],
+    `${field}.newSqliteClasses`,
+  );
+  const deletedClasses = asClassNameList(
+    raw["deletedClasses"] ?? raw["deleted_classes"],
+    `${field}.deletedClasses`,
+  );
+
+  let renamedClasses: Array<{ readonly from: string; readonly to: string }> | undefined;
+  const rawRenamed = raw["renamedClasses"] ?? raw["renamed_classes"];
+  if (rawRenamed !== undefined && rawRenamed !== null) {
+    if (!Array.isArray(rawRenamed)) {
+      throw new DeployConfigError(`${field}.renamedClasses must be an array`);
+    }
+    renamedClasses = rawRenamed.map((entry, idx) => {
+      if (!isRecord(entry)) {
+        throw new DeployConfigError(`${field}.renamedClasses[${idx}] must be an object`);
+      }
+      const from = asOptionalString(entry["from"], `${field}.renamedClasses[${idx}].from`);
+      const to = asOptionalString(entry["to"], `${field}.renamedClasses[${idx}].to`);
+      if (!from || !CLASS_NAME_RE.test(from)) {
+        throw new DeployConfigError(`${field}.renamedClasses[${idx}].from must be a class name`);
+      }
+      if (!to || !CLASS_NAME_RE.test(to)) {
+        throw new DeployConfigError(`${field}.renamedClasses[${idx}].to must be a class name`);
+      }
+      return { from, to };
+    });
+    if (renamedClasses.length === 0) renamedClasses = undefined;
+  }
+
+  let transferredClasses:
+    Array<{ readonly from: string; readonly fromScript: string; readonly to: string }> | undefined;
+  const rawTransferred = raw["transferredClasses"] ?? raw["transferred_classes"];
+  if (rawTransferred !== undefined && rawTransferred !== null) {
+    if (!Array.isArray(rawTransferred)) {
+      throw new DeployConfigError(`${field}.transferredClasses must be an array`);
+    }
+    transferredClasses = rawTransferred.map((entry, idx) => {
+      if (!isRecord(entry)) {
+        throw new DeployConfigError(`${field}.transferredClasses[${idx}] must be an object`);
+      }
+      const from = asOptionalString(entry["from"], `${field}.transferredClasses[${idx}].from`);
+      const fromScript = asOptionalString(
+        entry["fromScript"] ?? entry["from_script"],
+        `${field}.transferredClasses[${idx}].fromScript`,
+      );
+      const to = asOptionalString(entry["to"], `${field}.transferredClasses[${idx}].to`);
+      if (!from || !CLASS_NAME_RE.test(from)) {
+        throw new DeployConfigError(
+          `${field}.transferredClasses[${idx}].from must be a class name`,
+        );
+      }
+      if (!fromScript) {
+        throw new DeployConfigError(`${field}.transferredClasses[${idx}].fromScript is required`);
+      }
+      if (!to || !CLASS_NAME_RE.test(to)) {
+        throw new DeployConfigError(`${field}.transferredClasses[${idx}].to must be a class name`);
+      }
+      return { from, fromScript, to };
+    });
+    if (transferredClasses.length === 0) transferredClasses = undefined;
+  }
+
+  return {
+    tag,
+    ...(newClasses ? { newClasses } : {}),
+    ...(newSqliteClasses ? { newSqliteClasses } : {}),
+    ...(renamedClasses ? { renamedClasses } : {}),
+    ...(deletedClasses ? { deletedClasses } : {}),
+    ...(transferredClasses ? { transferredClasses } : {}),
+  };
 }
 
 function parseHyperdrive(raw: unknown, field: string): DeployHyperdriveConfig {
@@ -317,11 +469,50 @@ export function parseDeployConfig(yamlText: string): DeployConfig {
     const compatibilityFlags = asStringArray(e["compatibilityFlags"], "edge.compatibilityFlags");
     const routes = asStringArray(e["routes"], "edge.routes");
     const assetsDir = asOptionalString(e["assetsDir"], "edge.assetsDir");
+
+    let durableObjects: DeployDurableObjectBinding[] | undefined;
+    if (e["durableObjects"] !== undefined && e["durableObjects"] !== null) {
+      if (!Array.isArray(e["durableObjects"])) {
+        throw new DeployConfigError("edge.durableObjects must be an array");
+      }
+      durableObjects = e["durableObjects"].map((item, idx) =>
+        parseDurableObjectBinding(item, `edge.durableObjects[${idx}]`),
+      );
+      const seenBindings = new Set<string>();
+      for (const b of durableObjects) {
+        if (seenBindings.has(b.binding)) {
+          throw new DeployConfigError(`Duplicate edge.durableObjects binding: ${b.binding}`);
+        }
+        seenBindings.add(b.binding);
+      }
+      if (durableObjects.length === 0) durableObjects = undefined;
+    }
+
+    let migrations: DeployDurableObjectMigration[] | undefined;
+    if (e["migrations"] !== undefined && e["migrations"] !== null) {
+      if (!Array.isArray(e["migrations"])) {
+        throw new DeployConfigError("edge.migrations must be an array");
+      }
+      migrations = e["migrations"].map((item, idx) =>
+        parseDurableObjectMigration(item, `edge.migrations[${idx}]`),
+      );
+      const seenTags = new Set<string>();
+      for (const m of migrations) {
+        if (seenTags.has(m.tag)) {
+          throw new DeployConfigError(`Duplicate edge.migrations tag: ${m.tag}`);
+        }
+        seenTags.add(m.tag);
+      }
+      if (migrations.length === 0) migrations = undefined;
+    }
+
     edge = {
       ...(compatibilityDate !== undefined ? { compatibilityDate } : {}),
       ...(compatibilityFlags !== undefined ? { compatibilityFlags } : {}),
       ...(routes !== undefined ? { routes } : {}),
       ...(assetsDir !== undefined ? { assetsDir } : {}),
+      ...(durableObjects ? { durableObjects } : {}),
+      ...(migrations ? { migrations } : {}),
     };
   }
 

@@ -12,7 +12,7 @@ Open the **Hosting** tab on any repository (or tick **Host on Ombud** when creat
 
 Ombud inspects your repository and maps it into `.infrawrench/deploy.yml`:
 
-- **Cloudflare Workers** handles static assets, SSR, and API routes by default.
+- **Cloudflare Workers** handles static assets, SSR, API routes, and **Durable Objects** (including WebSockets and SQLite- or KV-backed state) by default.
 - **AWS Lambda SnapStart** container fallback is enabled automatically when native Node modules (`sharp`, `better-sqlite3`, `bcrypt`, `canvas`, etc.) or custom Dockerfiles are detected.
 - **Neon Postgres + Cloudflare Hyperdrive** provisions a managed Postgres database with edge connection pooling and copy-on-write preview branches.
 - **Database migrations** (Drizzle, Prisma, Knex, Alembic, or SQL scripts) run with an advisory lock before traffic shifts to a new deployment.
@@ -36,9 +36,18 @@ Configure preview access under **Repository Settings > Hosting**:
 
 For repositories in an organization, branch previews pushed by contributors outside the organization wait in `awaiting_approval` until a maintainer clicks **Approve preview** for that exact commit SHA on the branch page or Hosting tab.
 
+## Cloudflare Durable Objects
+
+Workers deployed through Ombud Hosting support Cloudflare Durable Objects out of the box:
+
+- **Automatic discovery**: declare `durable_objects.bindings` and `migrations` in `wrangler.jsonc`, `wrangler.json`, or `wrangler.toml` (including redirected `dist/server/wrangler.json` emitted by `@cloudflare/vite-plugin`), or configure `edge.durableObjects` and `edge.migrations` directly in `.infrawrench/deploy.yml`.
+- **State preservation & incremental migrations**: Workers that define local Durable Objects deploy to a stable script per environment (`<project>` for production, `<project>--b-<branch>` for preview branches) so SQLite and KV Durable Object storage persists across deploys while each preview branch gets isolated state that tears down when the branch is deleted. Ombud reads the live script's `migration_tag` before uploading and sends only unapplied migrations (or synthesizes SQLite migrations automatically when `edge.durableObjects` is used without an explicit `migrations` list).
+- **WebSockets & hybrid apps**: `*.ombudpreviews.com` and custom domains pass WebSocket `101` upgrades through to Durable Objects directly, and hybrid Workers re-export named Durable Object classes alongside `nativeRoutes` Lambda fallback.
+- **Ejection**: ejecting Cloudflare emits the `durable_object_namespace` bindings and `migrations` in the generated Terraform HCL. Durable Object storage does not transfer between Cloudflare accounts automatically and starts fresh in your connected account after cutover.
+
 ## Skew protection across Workers and Lambda
 
-Every deployment publishes an immutable Cloudflare Worker script (`<slug>--d-<shortId>`) and, for hybrid apps, an immutable AWS Lambda SnapStart version and alias (`d-<shortId>`).
+Every stateless deployment publishes an immutable Cloudflare Worker script (`<slug>--d-<shortId>`) and, for hybrid apps, an immutable AWS Lambda SnapStart version and alias (`d-<shortId>`). Workers that define local Durable Objects instead update a stable per-environment script in place so Durable Object state survives every rollout.
 
 - Top-level HTML navigations advance to the latest active deployment and set the `__ombud_dpl` cookie.
 - Follow-up API, server-action, and asset requests stay pinned to the version that served the page for the configured skew window (24 hours and 10 retained versions by default), preventing mismatched client/server bundles during rollouts.

@@ -32,6 +32,7 @@ import {
   buildEjectionPlan,
   hashPreviewPassword,
   parseDeployConfig,
+  type DeployConfig,
 } from "@infrawrench/git-hosting";
 import {
   gitHostingBranches,
@@ -329,6 +330,7 @@ export const HostingHandlers = HttpApiBuilder.group(GitApi, "hosting", (handlers
           packageManager: result.packageManager,
           runtime: result.runtime,
           nativeModules: [...result.nativeModules],
+          durableObjects: [...result.durableObjects],
           databaseDetected: result.databaseDetected,
           ormDetected: result.ormDetected,
           migrationCommand: result.migrationCommand,
@@ -1067,18 +1069,26 @@ export const HostingHandlers = HttpApiBuilder.group(GitApi, "hosting", (handlers
             "Ejecting requires an organization repository connected to Infrawrench accounts.",
           );
         }
-        const [accounts, databases, domains, { effectiveLimits }] = await Promise.all([
+        const [accounts, databases, domains, deployments, { effectiveLimits }] = await Promise.all([
           listEjectableOrgAccounts(orgId),
           listProjectDatabases(project.id),
           listProjectDomains(project.id),
+          listProjectDeployments(project.id, 1),
           resolveProjectLimits(project),
         ]);
+        const latestConfig = deployments[0]?.configSnapshot as Partial<DeployConfig> | null;
         try {
           return buildEjectionPlan({
             projectSlug: project.slug,
             runtime: project.runtime,
             hasNeonDatabase: databases.some((d) => d.provider === "neon"),
             hasHyperdrive: databases.some((d) => d.hyperdriveConfigId !== null),
+            ...(latestConfig?.edge?.durableObjects
+              ? { durableObjects: latestConfig.edge.durableObjects }
+              : {}),
+            ...(latestConfig?.edge?.migrations
+              ? { durableObjectMigrations: latestConfig.edge.migrations }
+              : {}),
             customDomains: domains.map((d) => d.hostname),
             limits: effectiveLimits,
             selection: payload,
@@ -1102,18 +1112,26 @@ export const HostingHandlers = HttpApiBuilder.group(GitApi, "hosting", (handlers
           );
         }
 
-        const [accounts, databases, domains, { effectiveLimits }] = await Promise.all([
+        const [accounts, databases, domains, deployments, { effectiveLimits }] = await Promise.all([
           listEjectableOrgAccounts(orgId),
           listProjectDatabases(project.id),
           listProjectDomains(project.id),
+          listProjectDeployments(project.id, 1),
           resolveProjectLimits(project),
         ]);
+        const latestConfig = deployments[0]?.configSnapshot as Partial<DeployConfig> | null;
 
         const plan = buildEjectionPlan({
           projectSlug: project.slug,
           runtime: project.runtime,
           hasNeonDatabase: databases.some((d) => d.provider === "neon"),
           hasHyperdrive: databases.some((d) => d.hyperdriveConfigId !== null),
+          ...(latestConfig?.edge?.durableObjects
+            ? { durableObjects: latestConfig.edge.durableObjects }
+            : {}),
+          ...(latestConfig?.edge?.migrations
+            ? { durableObjectMigrations: latestConfig.edge.migrations }
+            : {}),
           customDomains: domains.map((d) => d.hostname),
           limits: effectiveLimits,
           selection: payload,

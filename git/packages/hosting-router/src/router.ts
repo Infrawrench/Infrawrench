@@ -301,6 +301,15 @@ export async function handleHostingRouterRequest(
     durationMs: Math.max(1, Date.now() - startedAt),
   });
 
+  // Preserve WebSocket upgrades (status 101 / `webSocket` attached by workerd) verbatim;
+  // re-wrapping in `new Response(...)` drops the WebSocket handle or throws RangeError.
+  if (
+    upstream.status === 101 ||
+    ("webSocket" in upstream && Boolean((upstream as { webSocket?: unknown }).webSocket))
+  ) {
+    return upstream;
+  }
+
   // Stamp skew protection headers and cookie on the response
   const outHeaders = new Headers(upstream.headers);
   outHeaders.set("x-ombud-deployment-id", deploy.shortId);

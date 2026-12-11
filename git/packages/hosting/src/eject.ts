@@ -8,6 +8,7 @@
  * drift, egress fees, and multi-account push token complexity.
  */
 import type { HostingLimits, HostingRuntime } from "@infrawrench/client-core";
+import type { DeployDurableObjectBinding, DeployDurableObjectMigration } from "./config";
 
 export interface EjectionTargetSelection {
   /** Target Infrawrench `accounts.id` for Cloudflare Workers, Hyperdrive, and SaaS domains, or null to keep managed. */
@@ -53,6 +54,8 @@ export function buildEjectionPlan(params: {
   readonly runtime: HostingRuntime;
   readonly hasNeonDatabase: boolean;
   readonly hasHyperdrive: boolean;
+  readonly durableObjects?: ReadonlyArray<DeployDurableObjectBinding>;
+  readonly durableObjectMigrations?: ReadonlyArray<DeployDurableObjectMigration>;
   readonly customDomains: readonly string[];
   readonly limits: HostingLimits;
   readonly selection: EjectionTargetSelection;
@@ -63,6 +66,8 @@ export function buildEjectionPlan(params: {
     runtime,
     hasNeonDatabase,
     hasHyperdrive,
+    durableObjects = [],
+    durableObjectMigrations = [],
     customDomains,
     limits,
     selection,
@@ -91,18 +96,28 @@ export function buildEjectionPlan(params: {
     throw new Error("Selected AWS account was not found in this organization");
   }
 
-  // 1. Cloudflare Workers + Hyperdrive + Custom Domains
+  // 1. Cloudflare Workers + Durable Objects + Hyperdrive + Custom Domains
+  const hasDurableObjects = durableObjects.length > 0;
   if (cfAccount) {
     steps.push({
       id: "eject-cloudflare",
       provider: "cloudflare",
       action: "migrate",
-      title: `Move Cloudflare Workers${hasHyperdrive ? " & Hyperdrive" : ""} to ${cfAccount.displayName}`,
-      detail: `Provisions Worker script "${projectSlug}"${hasHyperdrive ? ", Hyperdrive pooler config" : ""}${
+      title: `Move Cloudflare Workers${hasDurableObjects ? ", Durable Objects" : ""}${hasHyperdrive ? " & Hyperdrive" : ""} to ${cfAccount.displayName}`,
+      detail: `Provisions Worker script "${projectSlug}"${
+        hasDurableObjects
+          ? `, ${durableObjects.length} Durable Object binding(s) (${durableObjects.map((b) => b.className).join(", ")})`
+          : ""
+      }${hasHyperdrive ? ", Hyperdrive pooler config" : ""}${
         customDomains.length > 0 ? `, and ${customDomains.length} custom hostname(s)` : ""
       } inside your connected Cloudflare account. Infrawrench Workers metering stops immediately after cutover.`,
       targetAccountName: cfAccount.displayName,
     });
+    if (hasDurableObjects) {
+      warnings.push(
+        "Cloudflare Durable Object storage does not transfer between Cloudflare accounts automatically; Durable Object namespaces start fresh in your connected Cloudflare account after cutover.",
+      );
+    }
   } else {
     steps.push({
       id: "keep-cloudflare",
@@ -204,6 +219,8 @@ export function buildEjectionPlan(params: {
     runtime,
     hasNeonDatabase,
     hasHyperdrive,
+    durableObjects,
+    durableObjectMigrations,
     customDomains,
     limits,
     includeCloudflare: Boolean(cfAccount),
@@ -229,6 +246,8 @@ export function exportEjectedTerraform(params: {
   readonly runtime: HostingRuntime;
   readonly hasNeonDatabase: boolean;
   readonly hasHyperdrive: boolean;
+  readonly durableObjects?: ReadonlyArray<DeployDurableObjectBinding>;
+  readonly durableObjectMigrations?: ReadonlyArray<DeployDurableObjectMigration>;
   readonly customDomains: readonly string[];
   readonly limits: HostingLimits;
   readonly includeCloudflare: boolean;
@@ -239,6 +258,8 @@ export function exportEjectedTerraform(params: {
     projectSlug,
     hasNeonDatabase,
     hasHyperdrive,
+    durableObjects = [],
+    durableObjectMigrations = [],
     customDomains,
     limits,
     includeCloudflare,
@@ -289,15 +310,76 @@ export function exportEjectedTerraform(params: {
         "",
       );
     }
-    blocks.push(
+    const workerLines = [
       `resource "cloudflare_workers_script" "${safeId}" {`,
-      `  account_id         = var.cloudflare_account_id`,
-      `  script_name        = "${projectSlug}"`,
-      `  compatibility_date = "2026-11-20"`,
+      `  account_id          = var.cloudflare_account_id`,
+      `  script_name         = "${projectSlug}"`,
+      `  compatibility_date  = "2026-11-20"`,
       `  compatibility_flags = ["nodejs_compat"]`,
-      `}`,
-      "",
-    );
+    ];
+    if (durableObjects.length > 0) {
+      workerLines.push(`  bindings = [`);
+      for (const b of durableObjects) {
+        workerLines.push(
+          `    {`,
+          `      type       = "durable_object_namespace"`,
+          `      name       = ${JSON.stringify(b.binding)}`,
+          `      class_name = ${JSON.stringify(b.className)}`,
+          ...(b.scriptName ? [`      script_name = ${JSON.stringify(b.scriptName)}`] : []),
+          `    },`,
+        );
+      }
+      workerLines.push(`  ]`);
+      const localClasses = durableObjects.filter((b) => !b.scriptName);
+      if (durableObjectMigrations.length > 0) {
+        const last = durableObjectMigrations[durableObjectMigrations.length - 1]!;
+        workerLines.push(`  migrations = {`);
+        workerLines.push(`    new_tag = ${JSON.stringify(last.tag)}`);
+        if (durableObjectMigrations.length === 1) {
+          if (last.newSqliteClasses?.length) {
+            workerLines.push(`    new_sqlite_classes = ${JSON.stringify(last.newSqliteClasses)}`);
+          }
+          if (last.newClasses?.length) {
+            workerLines.push(`    new_classes = ${JSON.stringify(last.newClasses)}`);
+          }
+        } else {
+          workerLines.push(`    steps = [`);
+          for (const step of durableObjectMigrations) {
+            workerLines.push(`      {`);
+            if (step.newSqliteClasses?.length) {
+              workerLines.push(
+                `        new_sqlite_classes = ${JSON.stringify(step.newSqliteClasses)}`,
+              );
+            }
+            if (step.newClasses?.length) {
+              workerLines.push(`        new_classes = ${JSON.stringify(step.newClasses)}`);
+            }
+            if (step.deletedClasses?.length) {
+              workerLines.push(`        deleted_classes = ${JSON.stringify(step.deletedClasses)}`);
+            }
+            workerLines.push(`      },`);
+          }
+          workerLines.push(`    ]`);
+        }
+        workerLines.push(`  }`);
+      } else if (localClasses.length > 0) {
+        const sqliteClasses = localClasses
+          .filter((b) => b.storage !== "kv")
+          .map((b) => b.className);
+        const kvClasses = localClasses.filter((b) => b.storage === "kv").map((b) => b.className);
+        workerLines.push(`  migrations = {`);
+        workerLines.push(`    new_tag = "v1"`);
+        if (sqliteClasses.length > 0) {
+          workerLines.push(`    new_sqlite_classes = ${JSON.stringify(sqliteClasses)}`);
+        }
+        if (kvClasses.length > 0) {
+          workerLines.push(`    new_classes = ${JSON.stringify(kvClasses)}`);
+        }
+        workerLines.push(`  }`);
+      }
+    }
+    workerLines.push(`}`, "");
+    blocks.push(...workerLines);
     for (let i = 0; i < customDomains.length; i++) {
       blocks.push(
         `resource "cloudflare_custom_hostname" "${safeId}_domain_${i}" {`,

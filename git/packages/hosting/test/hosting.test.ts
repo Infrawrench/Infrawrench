@@ -16,6 +16,7 @@ import {
   parseAiDeployResponse,
   parseDeployConfig,
   parseHostingHost,
+  parseWranglerConfigText,
   partitionSkewVersions,
   resolveEffectiveProtection,
   resolveSkewTarget,
@@ -24,6 +25,7 @@ import {
   verifyPreviewAuthToken,
   verifyPreviewPassword,
   workerScriptForDeployment,
+  workerScriptForStatefulEnvironment,
 } from "../src/index";
 
 describe("deploy.yml config parser and serializer", () => {
@@ -95,6 +97,96 @@ domains:
     expect(roundTripped).toEqual(parsed);
   });
 
+  it("parses and round-trips Cloudflare Durable Objects bindings and migrations in deploy.yml", () => {
+    const yaml = `
+version: 1
+framework: cloudflare-worker
+runtime: worker
+build:
+  command: pnpm build
+  output: dist
+  workerEntry: src/index.ts
+edge:
+  compatibilityDate: "2026-11-20"
+  compatibilityFlags:
+    - nodejs_compat
+  durableObjects:
+    - binding: CHAT_ROOM
+      className: ChatRoom
+      storage: sqlite
+    - binding: RATE_LIMITER
+      className: RateLimiter
+      storage: kv
+    - binding: SHARED_AUTH
+      className: AuthSession
+      scriptName: auth-worker
+  migrations:
+    - tag: v1
+      newSqliteClasses:
+        - ChatRoom
+      newClasses:
+        - RateLimiter
+    - tag: v2
+      renamedClasses:
+        - from: LegacyRoom
+          to: ChatRoom
+      deletedClasses:
+        - OldCounter
+      transferredClasses:
+        - from: OldSession
+          fromScript: legacy-worker
+          to: ImportedSession
+`;
+    const parsed = parseDeployConfig(yaml);
+    expect(parsed.edge?.durableObjects).toEqual([
+      { binding: "CHAT_ROOM", className: "ChatRoom", storage: "sqlite" },
+      { binding: "RATE_LIMITER", className: "RateLimiter", storage: "kv" },
+      { binding: "SHARED_AUTH", className: "AuthSession", scriptName: "auth-worker" },
+    ]);
+    expect(parsed.edge?.migrations).toEqual([
+      { tag: "v1", newSqliteClasses: ["ChatRoom"], newClasses: ["RateLimiter"] },
+      {
+        tag: "v2",
+        renamedClasses: [{ from: "LegacyRoom", to: "ChatRoom" }],
+        deletedClasses: ["OldCounter"],
+        transferredClasses: [
+          { from: "OldSession", fromScript: "legacy-worker", to: "ImportedSession" },
+        ],
+      },
+    ]);
+
+    const roundTripped = parseDeployConfig(serializeDeployConfig(parsed));
+    expect(roundTripped).toEqual(parsed);
+  });
+
+  it("rejects invalid Durable Object bindings, class names, and duplicate migration tags", () => {
+    expect(() =>
+      parseDeployConfig(
+        `version: 1\nbuild:\n  output: dist\nedge:\n  durableObjects:\n    - binding: bad-binding\n      className: Room`,
+      ),
+    ).toThrow(/UPPER_SNAKE_CASE/);
+    expect(() =>
+      parseDeployConfig(
+        `version: 1\nbuild:\n  output: dist\nedge:\n  durableObjects:\n    - binding: ROOM\n      className: "123Invalid"`,
+      ),
+    ).toThrow(/class identifier/);
+    expect(() =>
+      parseDeployConfig(
+        `version: 1\nbuild:\n  output: dist\nedge:\n  durableObjects:\n    - binding: ROOM\n      className: Room\n      storage: postgres`,
+      ),
+    ).toThrow(/"sqlite" or "kv"/);
+    expect(() =>
+      parseDeployConfig(
+        `version: 1\nbuild:\n  output: dist\nedge:\n  durableObjects:\n    - binding: ROOM\n      className: Room\n    - binding: ROOM\n      className: Room2`,
+      ),
+    ).toThrow(/Duplicate edge.durableObjects binding/);
+    expect(() =>
+      parseDeployConfig(
+        `version: 1\nbuild:\n  output: dist\nedge:\n  migrations:\n    - tag: v1\n      newSqliteClasses: [Room]\n    - tag: v1\n      deletedClasses: [Room]`,
+      ),
+    ).toThrow(/Duplicate edge.migrations tag/);
+  });
+
   it("rejects path traversal and invalid bindings", () => {
     expect(() => parseDeployConfig(`version: 1\nbuild:\n  output: ../escape`)).toThrow(
       DeployConfigError,
@@ -143,6 +235,98 @@ describe("repository analyzer and AI prompt", () => {
       "Here is your config:\n```yaml\n" + analysis.yaml + "\n```",
     );
     expect(parsedAi.config.runtime).toBe("hybrid");
+  });
+
+  it("parses Durable Objects and migrations from wrangler.jsonc and wrangler.toml during analysis", () => {
+    const jsonc = `
+    {
+      // Realtime chat worker
+      "name": "chat-app",
+      "main": "src/worker.ts",
+      "compatibility_date": "2026-11-20",
+      "durable_objects": {
+        "bindings": [
+          { "name": "CHAT_ROOM", "class_name": "ChatRoom" },
+        ],
+      },
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["ChatRoom"] },
+      ],
+    }
+    `;
+    const analysisJsonc = analyzeRepository({
+      files: ["package.json", "wrangler.jsonc", "src/worker.ts"],
+      contents: {
+        "package.json": JSON.stringify({ scripts: { build: "tsc" }, dependencies: {} }),
+        "wrangler.jsonc": jsonc,
+      },
+    });
+    expect(analysisJsonc.runtime).toBe("worker");
+    expect(analysisJsonc.durableObjects).toEqual(["CHAT_ROOM (ChatRoom)"]);
+    expect(analysisJsonc.config.edge?.durableObjects).toEqual([
+      { binding: "CHAT_ROOM", className: "ChatRoom", storage: "sqlite" },
+    ]);
+    expect(analysisJsonc.config.edge?.migrations).toEqual([
+      { tag: "v1", newSqliteClasses: ["ChatRoom"] },
+    ]);
+    expect(analysisJsonc.notes.some((n) => n.includes("Durable Objects"))).toBe(true);
+
+    const toml = `
+# Wrangler TOML with inline table bindings + array-of-tables migrations
+name = "counter-worker"
+main = "src/index.ts"
+compatibility_date = "2026-11-20"
+
+[durable_objects]
+bindings = [
+  { name = "COUNTER", class_name = "Counter" },
+  { name = "EXT_DO", class_name = "ExternalObj", script_name = "other-worker" }
+]
+
+[[migrations]]
+tag = "v1"
+new_classes = ["Counter"]
+
+[[migrations]]
+tag = "v2"
+renamed_classes = [{ from = "OldCounter", to = "Counter" }]
+`;
+    const parsedToml = parseWranglerConfigText("wrangler.toml", toml);
+    expect(parsedToml?.durableObjects).toEqual([
+      { name: "COUNTER", className: "Counter" },
+      { name: "EXT_DO", className: "ExternalObj", scriptName: "other-worker" },
+    ]);
+    expect(parsedToml?.migrations).toEqual([
+      { tag: "v1", newClasses: ["Counter"] },
+      { tag: "v2", renamedClasses: [{ from: "OldCounter", to: "Counter" }] },
+    ]);
+
+    const analysisToml = analyzeRepository({
+      files: ["package.json", "wrangler.toml", "src/index.ts"],
+      contents: {
+        "package.json": JSON.stringify({ dependencies: {} }),
+        "wrangler.toml": toml,
+      },
+    });
+    expect(analysisToml.config.edge?.durableObjects).toEqual([
+      { binding: "COUNTER", className: "Counter", storage: "kv" },
+      { binding: "EXT_DO", className: "ExternalObj", scriptName: "other-worker" },
+    ]);
+
+    const arrayTableToml = `
+[[durable_objects.bindings]]
+name = "GAME_STATE"
+class_name = "GameState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameState"]
+`;
+    const parsedArrayTable = parseWranglerConfigText("wrangler.toml", arrayTableToml);
+    expect(parsedArrayTable?.durableObjects).toEqual([
+      { name: "GAME_STATE", className: "GameState" },
+    ]);
+    expect(parsedArrayTable?.migrations).toEqual([{ tag: "v1", newSqliteClasses: ["GameState"] }]);
   });
 
   it("generates SnapStart Dockerfile with required AWS feature label and CI pipeline", () => {
@@ -238,6 +422,33 @@ describe("skew protection across Cloudflare Workers and AWS Lambda", () => {
     expect(cookie).toContain("__ombud_dpl=bbbb2222");
     expect(cookie).toContain("HttpOnly");
     expect(cookie).toContain("Secure");
+  });
+
+  it("derives stable Cloudflare script names for stateful Durable Object environments within 63 chars", () => {
+    expect(
+      workerScriptForStatefulEnvironment({
+        projectSlug: "chat-acme",
+        branchName: "main",
+        isProduction: true,
+      }),
+    ).toBe("chat-acme");
+
+    const preview = workerScriptForStatefulEnvironment({
+      projectSlug: "chat-acme",
+      branchName: "feat/realtime-rooms",
+      isProduction: false,
+    });
+    expect(preview).toMatch(/^chat-acme--b-/);
+    expect(preview.length).toBeLessThanOrEqual(63);
+    expect(preview).not.toContain("--d-");
+
+    const veryLong = workerScriptForStatefulEnvironment({
+      projectSlug: "a-very-long-project-slug-for-testing",
+      branchName: "feature/an-extremely-long-branch-name-that-would-overflow-cloudflare",
+      isProduction: false,
+    });
+    expect(veryLong.length).toBeLessThanOrEqual(63);
+    expect(veryLong).toMatch(/^a-very-long-project-slug-for-testing--b-/);
   });
 
   it("matches native routes and partitions expired versions for pruning", () => {
@@ -336,5 +547,30 @@ describe("ejection planner", () => {
     expect(plan.terraformHcl).toContain('resource "cloudflare_hyperdrive_config"');
     expect(plan.terraformHcl).toContain('resource "cloudflare_custom_hostname"');
     expect(plan.terraformHcl).toContain('apply_on = "PublishedVersions"');
+  });
+
+  it("includes Durable Object bindings, migrations, and storage warning when ejecting Cloudflare", () => {
+    const plan = buildEjectionPlan({
+      projectSlug: "chat-acme",
+      runtime: "worker",
+      hasNeonDatabase: false,
+      hasHyperdrive: false,
+      durableObjects: [{ binding: "CHAT_ROOM", className: "ChatRoom", storage: "sqlite" }],
+      durableObjectMigrations: [{ tag: "v1", newSqliteClasses: ["ChatRoom"] }],
+      customDomains: [],
+      limits: DEFAULT_HOSTING_LIMITS,
+      selection: {
+        cloudflareAccountId: "acc-cf",
+        neonAccountId: null,
+        awsAccountId: null,
+      },
+      accounts: [{ id: "acc-cf", pluginId: "cloudflare", displayName: "Acme CF" }],
+    });
+
+    expect(plan.steps[0]?.title).toContain("Durable Objects");
+    expect(plan.warnings.some((w) => w.includes("Durable Object storage"))).toBe(true);
+    expect(plan.terraformHcl).toContain('type       = "durable_object_namespace"');
+    expect(plan.terraformHcl).toContain('class_name = "ChatRoom"');
+    expect(plan.terraformHcl).toContain('new_sqlite_classes = ["ChatRoom"]');
   });
 });

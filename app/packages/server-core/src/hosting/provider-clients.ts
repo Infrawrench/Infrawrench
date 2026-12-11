@@ -66,6 +66,192 @@ export interface WorkerStaticAssetsInput {
   readonly runWorkerFirst?: boolean | readonly string[] | undefined;
 }
 
+export interface WorkerDurableObjectBinding {
+  /** Worker env binding name (e.g. `CHAT_ROOM`). */
+  readonly name: string;
+  /** Exported Durable Object class name (e.g. `ChatRoom`). */
+  readonly className: string;
+  /** Storage backend for auto-generated initial migrations when no explicit migrations are supplied. */
+  readonly storage?: "sqlite" | "kv" | undefined;
+  /** Optional external Worker script defining the class (omit for same-script DOs). */
+  readonly scriptName?: string | undefined;
+  /** Optional dispatch namespace for cross-script bindings inside Workers for Platforms. */
+  readonly dispatchNamespace?: string | undefined;
+  /** Optional explicit Durable Object namespace ID. */
+  readonly namespaceId?: string | undefined;
+  /** Optional legacy environment name. */
+  readonly environment?: string | undefined;
+}
+
+export interface WorkerDurableObjectMigration {
+  readonly tag: string;
+  readonly newClasses?: readonly string[] | undefined;
+  readonly newSqliteClasses?: readonly string[] | undefined;
+  readonly renamedClasses?:
+    ReadonlyArray<{ readonly from: string; readonly to: string }> | undefined;
+  readonly deletedClasses?: readonly string[] | undefined;
+  readonly transferredClasses?:
+    | ReadonlyArray<{
+        readonly from: string;
+        readonly fromScript: string;
+        readonly to: string;
+      }>
+    | undefined;
+}
+
+export interface WorkerMigrationStepPayload {
+  readonly new_classes?: readonly string[];
+  readonly new_sqlite_classes?: readonly string[];
+  readonly renamed_classes?: ReadonlyArray<{ readonly from: string; readonly to: string }>;
+  readonly deleted_classes?: readonly string[];
+  readonly transferred_classes?: ReadonlyArray<{
+    readonly from: string;
+    readonly from_script: string;
+    readonly to: string;
+  }>;
+}
+
+export type WorkerMigrationsMetadata =
+  | ({
+      readonly old_tag?: string;
+      readonly new_tag: string;
+    } & WorkerMigrationStepPayload)
+  | {
+      readonly old_tag?: string;
+      readonly new_tag: string;
+      readonly steps: ReadonlyArray<WorkerMigrationStepPayload>;
+    };
+
+export interface WorkerScriptState {
+  readonly exists: boolean;
+  readonly migrationTag: string | null;
+  readonly durableObjectClasses: readonly string[];
+}
+
+function toMigrationStepPayload(m: WorkerDurableObjectMigration): WorkerMigrationStepPayload {
+  return {
+    ...(m.newClasses && m.newClasses.length > 0 ? { new_classes: [...m.newClasses] } : {}),
+    ...(m.newSqliteClasses && m.newSqliteClasses.length > 0
+      ? { new_sqlite_classes: [...m.newSqliteClasses] }
+      : {}),
+    ...(m.renamedClasses && m.renamedClasses.length > 0
+      ? { renamed_classes: m.renamedClasses.map((r) => ({ from: r.from, to: r.to })) }
+      : {}),
+    ...(m.deletedClasses && m.deletedClasses.length > 0
+      ? { deleted_classes: [...m.deletedClasses] }
+      : {}),
+    ...(m.transferredClasses && m.transferredClasses.length > 0
+      ? {
+          transferred_classes: m.transferredClasses.map((t) => ({
+            from: t.from,
+            from_script: t.fromScript,
+            to: t.to,
+          })),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Compute the Cloudflare Workers REST API `metadata.migrations` payload from an
+ * ordered migration history and the remote script's current `migration_tag`.
+ *
+ * Returns `undefined` when all migrations up to the latest tag are already applied.
+ */
+export function buildWorkerMigrationsMetadata(
+  migrations: ReadonlyArray<WorkerDurableObjectMigration>,
+  currentTag: string | null,
+  scriptName = "worker",
+): WorkerMigrationsMetadata | undefined {
+  if (migrations.length === 0) return undefined;
+
+  let pending: ReadonlyArray<WorkerDurableObjectMigration>;
+  if (currentTag === null) {
+    pending = migrations;
+  } else {
+    const idx = migrations.findIndex((m) => m.tag === currentTag);
+    if (idx === -1) {
+      throw new HostingProviderError(
+        "cloudflare",
+        412,
+        `Live Worker "${scriptName}" is at Durable Object migration tag "${currentTag}", which is missing from the configured migrations list. Preserve previously applied migration tags in order.`,
+      );
+    }
+    pending = migrations.slice(idx + 1);
+  }
+
+  if (pending.length === 0) return undefined;
+
+  const newTag = pending[pending.length - 1]!.tag;
+  if (pending.length === 1) {
+    return {
+      ...(currentTag !== null ? { old_tag: currentTag } : {}),
+      new_tag: newTag,
+      ...toMigrationStepPayload(pending[0]!),
+    };
+  }
+  return {
+    ...(currentTag !== null ? { old_tag: currentTag } : {}),
+    new_tag: newTag,
+    steps: pending.map(toMigrationStepPayload),
+  };
+}
+
+function shortDoTagHash(classes: readonly string[]): string {
+  const input = [...classes].sort().join(",");
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(36).padStart(6, "0").slice(0, 6);
+}
+
+/**
+ * Synthesize an automatic initial or incremental Durable Object migration when
+ * a Worker declares local Durable Object bindings without explicit `migrations`.
+ */
+export function buildAutoDurableObjectMigration(
+  localBindings: ReadonlyArray<WorkerDurableObjectBinding>,
+  existing: WorkerScriptState,
+): WorkerMigrationsMetadata | undefined {
+  const byClass = new Map<string, "sqlite" | "kv">();
+  for (const b of localBindings) {
+    if (b.scriptName || b.namespaceId) continue;
+    if (!byClass.has(b.className)) {
+      byClass.set(b.className, b.storage === "kv" ? "kv" : "sqlite");
+    }
+  }
+  if (byClass.size === 0) return undefined;
+
+  const existingClasses = new Set(existing.durableObjectClasses);
+  const toAddSqlite: string[] = [];
+  const toAddKv: string[] = [];
+
+  for (const [className, storage] of byClass) {
+    if (existing.migrationTag !== null && existingClasses.has(className)) continue;
+    if (storage === "kv") toAddKv.push(className);
+    else toAddSqlite.push(className);
+  }
+
+  if (toAddSqlite.length === 0 && toAddKv.length === 0) {
+    return undefined;
+  }
+
+  const allClasses = [...byClass.keys()];
+  const newTag =
+    existing.migrationTag === null
+      ? `ombud-do-${shortDoTagHash(allClasses)}`
+      : `ombud-do-${shortDoTagHash([existing.migrationTag, ...toAddSqlite, ...toAddKv])}`;
+
+  return {
+    ...(existing.migrationTag !== null ? { old_tag: existing.migrationTag } : {}),
+    new_tag: newTag,
+    ...(toAddSqlite.length > 0 ? { new_sqlite_classes: toAddSqlite } : {}),
+    ...(toAddKv.length > 0 ? { new_classes: toAddKv } : {}),
+  };
+}
+
 function decodeBase64Bytes(base64: string): Uint8Array<ArrayBuffer> {
   const binary = atob(base64);
   const bytes = new Uint8Array(new ArrayBuffer(binary.length));
@@ -330,10 +516,95 @@ export class CloudflareHostingClient {
   }
 
   /**
-   * Upload an immutable Worker script (single-file, multi-module, and/or
-   * Workers Static Assets) into a Workers for Platforms dispatch namespace (or
-   * standard Workers script when `dispatchNamespace` is omitted for ejected
-   * single-tenant accounts), binding Hyperdrive and env vars.
+   * Read an existing Worker script's Durable Object migration state (`migration_tag`
+   * and currently bound/exported local Durable Object class names). Returns
+   * `{ exists: false, migrationTag: null, durableObjectClasses: [] }` on 404.
+   */
+  async getWorkerScriptState(
+    scriptName: string,
+    dispatchNamespace?: string | null,
+  ): Promise<WorkerScriptState> {
+    const accountId = await this.getAccountId();
+    const path = dispatchNamespace
+      ? `/accounts/${accountId}/workers/dispatch/namespaces/${encodeURIComponent(dispatchNamespace)}/scripts/${encodeURIComponent(scriptName)}`
+      : `/accounts/${accountId}/workers/scripts/${encodeURIComponent(scriptName)}/settings`;
+
+    let raw: Record<string, unknown> | null;
+    try {
+      raw = await this.request<Record<string, unknown>>(path);
+    } catch (err) {
+      if (err instanceof HostingProviderError && err.status === 404) {
+        return { exists: false, migrationTag: null, durableObjectClasses: [] };
+      }
+      throw err;
+    }
+
+    const scriptObj =
+      raw && typeof raw["script"] === "object" && raw["script"] !== null
+        ? (raw["script"] as Record<string, unknown>)
+        : raw;
+
+    const rawTag = scriptObj?.["migration_tag"] ?? raw?.["migration_tag"];
+    const migrationTag = typeof rawTag === "string" && rawTag.length > 0 ? rawTag : null;
+
+    const classes = new Set<string>();
+    const extractFromRecord = (rec: Record<string, unknown> | null | undefined) => {
+      if (!rec) return;
+      if (Array.isArray(rec["named_handlers"])) {
+        for (const h of rec["named_handlers"]) {
+          if (
+            typeof h === "object" &&
+            h !== null &&
+            typeof (h as Record<string, unknown>)["name"] === "string" &&
+            Array.isArray((h as Record<string, unknown>)["handlers"]) &&
+            ((h as Record<string, unknown>)["handlers"] as unknown[]).includes("class")
+          ) {
+            classes.add((h as Record<string, unknown>)["name"] as string);
+          }
+        }
+      }
+      if (Array.isArray(rec["bindings"])) {
+        for (const b of rec["bindings"]) {
+          if (typeof b !== "object" || b === null) continue;
+          const binding = b as Record<string, unknown>;
+          if (
+            binding["type"] === "durable_object_namespace" &&
+            typeof binding["class_name"] === "string" &&
+            !binding["script_name"]
+          ) {
+            classes.add(binding["class_name"]);
+          }
+        }
+      }
+    };
+    extractFromRecord(scriptObj);
+    extractFromRecord(raw);
+
+    // Dispatch namespace script details omit `bindings`; fetch `/settings` if we have a tag but no class list yet
+    if (dispatchNamespace && migrationTag !== null && classes.size === 0) {
+      try {
+        const settings = await this.request<Record<string, unknown>>(
+          `/accounts/${accountId}/workers/dispatch/namespaces/${encodeURIComponent(dispatchNamespace)}/scripts/${encodeURIComponent(scriptName)}/settings`,
+        );
+        extractFromRecord(settings);
+      } catch {
+        // Non-fatal: explicit migrations still work from `migrationTag` alone
+      }
+    }
+
+    return {
+      exists: true,
+      migrationTag,
+      durableObjectClasses: [...classes],
+    };
+  }
+
+  /**
+   * Upload a Worker script (single-file, multi-module, and/or Workers Static
+   * Assets) into a Workers for Platforms dispatch namespace (or standard
+   * Workers script when `dispatchNamespace` is omitted for ejected
+   * single-tenant accounts), binding Hyperdrive, Durable Objects (with
+   * incremental migrations), and env vars.
    */
   async deployWorkerScript(params: {
     readonly scriptName: string;
@@ -345,8 +616,10 @@ export class CloudflareHostingClient {
     readonly compatibilityDate?: string;
     readonly compatibilityFlags?: readonly string[];
     readonly hyperdriveBindings?: ReadonlyArray<{ readonly name: string; readonly id: string }>;
+    readonly durableObjectBindings?: ReadonlyArray<WorkerDurableObjectBinding> | undefined;
+    readonly durableObjectMigrations?: ReadonlyArray<WorkerDurableObjectMigration> | undefined;
     readonly envVars?: Readonly<Record<string, string>>;
-  }): Promise<{ readonly id: string; readonly etag?: string }> {
+  }): Promise<{ readonly id: string; readonly etag?: string; readonly migrationTag?: string }> {
     const accountId = await this.getAccountId();
     const hasModules = Boolean(
       (params.modules && params.modules.length > 0) || params.moduleCode !== undefined,
@@ -357,6 +630,15 @@ export class CloudflareHostingClient {
         "cloudflare",
         400,
         "Worker deploy requires at least one module or static asset",
+      );
+    }
+    const doBindings = params.durableObjectBindings ?? [];
+    const doMigrations = params.durableObjectMigrations ?? [];
+    if (!hasModules && (doBindings.length > 0 || doMigrations.length > 0)) {
+      throw new HostingProviderError(
+        "cloudflare",
+        400,
+        "Durable Objects require a Worker script module exporting the Durable Object classes",
       );
     }
 
@@ -392,8 +674,29 @@ export class CloudflareHostingClient {
     for (const hd of params.hyperdriveBindings ?? []) {
       bindings.push({ type: "hyperdrive", name: hd.name, id: hd.id });
     }
+    for (const doBinding of doBindings) {
+      bindings.push({
+        type: "durable_object_namespace",
+        name: doBinding.name,
+        class_name: doBinding.className,
+        ...(doBinding.scriptName ? { script_name: doBinding.scriptName } : {}),
+        ...(doBinding.dispatchNamespace ? { dispatch_namespace: doBinding.dispatchNamespace } : {}),
+        ...(doBinding.namespaceId ? { namespace_id: doBinding.namespaceId } : {}),
+        ...(doBinding.environment ? { environment: doBinding.environment } : {}),
+      });
+    }
     for (const [name, text] of Object.entries(params.envVars ?? {})) {
       bindings.push({ type: "plain_text", name, text });
+    }
+
+    const localDoBindings = doBindings.filter((b) => !b.scriptName && !b.namespaceId);
+    let migrationsMetadata: WorkerMigrationsMetadata | undefined;
+    if (doMigrations.length > 0 || localDoBindings.length > 0) {
+      const existing = await this.getWorkerScriptState(params.scriptName, params.dispatchNamespace);
+      migrationsMetadata =
+        doMigrations.length > 0
+          ? buildWorkerMigrationsMetadata(doMigrations, existing.migrationTag, params.scriptName)
+          : buildAutoDurableObjectMigration(localDoBindings, existing);
     }
 
     const mainModule =
@@ -408,6 +711,9 @@ export class CloudflareHostingClient {
     if (hasModules) {
       metadata["main_module"] = mainModule;
       metadata["bindings"] = bindings;
+      if (migrationsMetadata) {
+        metadata["migrations"] = migrationsMetadata;
+      }
     }
 
     const form = new FormData();
@@ -437,10 +743,15 @@ export class CloudflareHostingClient {
       ? `/accounts/${accountId}/workers/dispatch/namespaces/${encodeURIComponent(params.dispatchNamespace)}/scripts/${encodeURIComponent(params.scriptName)}`
       : `/accounts/${accountId}/workers/scripts/${encodeURIComponent(params.scriptName)}`;
 
-    return this.request<{ id: string; etag?: string }>(path, {
+    const res = await this.request<{ id: string; etag?: string; migration_tag?: string }>(path, {
       method: "PUT",
       body: form,
     });
+    return {
+      id: res.id,
+      ...(res.etag !== undefined ? { etag: res.etag } : {}),
+      ...(res.migration_tag !== undefined ? { migrationTag: res.migration_tag } : {}),
+    };
   }
 
   /** Delete an expired skew-protected Worker script from the dispatch namespace. */
