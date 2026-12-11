@@ -912,22 +912,7 @@ export interface components {
             job?: components["schemas"]["BatchJob"];
             warning?: string;
         };
-        BillingUsageLineItem: {
-            applied_credit?: {
-                /** @enum {string} */
-                type: "PREPAID" | "POSTPAID" | "CREDIT";
-            };
-            attributes: {
-                [key: string]: string;
-            };
-            cost: string;
-            pricing_dimensions: {
-                [key: string]: string;
-            };
-            product_name: string;
-            quantity: string;
-            unit_price: string;
-        };
+        BillingUsageLineItem: components["schemas"]["UsageBillingLineItem"] | components["schemas"]["FixedBillingLineItem"];
         BillingUsageReport: {
             billing_period: string;
             /** @constant */
@@ -1674,6 +1659,26 @@ export interface components {
         FinetuneTruncatedList: {
             data: components["schemas"]["FinetuneResponseTruncated"][];
         };
+        FixedBillingLineItem: {
+            applied_credit?: {
+                /** @enum {string} */
+                type: "PREPAID" | "POSTPAID" | "CREDIT";
+            };
+            attributes: {
+                [key: string]: string;
+            };
+            cost: string;
+            pricing_dimensions: {
+                [key: string]: string;
+            };
+            product_name: string;
+            prorated?: boolean;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "fixed";
+        };
         FullTrainingType: {
             /** @enum {string} */
             type: "Full";
@@ -2024,6 +2029,27 @@ export interface components {
             method: "sft";
             /** @default auto */
             train_on_inputs: boolean & (boolean | "auto");
+        };
+        UsageBillingLineItem: {
+            applied_credit?: {
+                /** @enum {string} */
+                type: "PREPAID" | "POSTPAID" | "CREDIT";
+            };
+            attributes: {
+                [key: string]: string;
+            };
+            cost: string;
+            pricing_dimensions: {
+                [key: string]: string;
+            };
+            product_name: string;
+            quantity: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "usage";
+            unit_price: string;
         };
         WhoamiApiKey: {
             id: string;
