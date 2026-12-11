@@ -723,9 +723,9 @@ export interface components {
             name?: string;
             object?: string;
             /** @enum {string} */
-            status?: "enabled" | "disabled";
+            status?: "enabled" | "disabled" | "draining";
             steps?: components["schemas"]["AutomationStepResponse"][];
-            updated_at?: string;
+            updated_at?: string | null;
         };
         AutomationConnection: {
             from: string;
@@ -736,13 +736,35 @@ export interface components {
              */
             type?: "default" | "condition_met" | "condition_not_met" | "timeout" | "event_received";
         };
+        AutomationContactUpdateStep: {
+            config: components["schemas"]["AutomationContactUpdateStepConfig"];
+            key: string;
+            /** @enum {string} */
+            type: "contact_update";
+        };
+        AutomationContactUpdateStepConfig: {
+            first_name?: (string | null) | components["schemas"]["VariableRef"];
+            last_name?: (string | null) | components["schemas"]["VariableRef"];
+            properties?: {
+                [key: string]: (string | number | boolean | null) | components["schemas"]["VariableRef"];
+            };
+            unsubscribed?: boolean | components["schemas"]["VariableRef"];
+        };
+        AutomationGenericStep: {
+            config: {
+                [key: string]: unknown;
+            };
+            key: string;
+            /** @enum {string} */
+            type: "trigger" | "delay" | "wait_for_event" | "condition" | "contact_delete" | "add_to_segment";
+        };
         AutomationListItem: {
             created_at?: string;
             id?: string;
             name?: string;
             /** @enum {string} */
-            status?: "enabled" | "disabled";
-            updated_at?: string;
+            status?: "enabled" | "disabled" | "draining";
+            updated_at?: string | null;
         };
         AutomationRunListItem: {
             completed_at?: string | null;
@@ -753,12 +775,25 @@ export interface components {
             status?: "running" | "completed" | "failed" | "cancelled" | "quota_exceeded" | "skipped";
             status_reason?: string;
         };
-        AutomationStep: {
-            config: Record<string, never>;
+        AutomationSendEmailStep: {
+            config: components["schemas"]["AutomationSendEmailStepConfig"];
             key: string;
             /** @enum {string} */
-            type: "trigger" | "send_email" | "delay" | "wait_for_event" | "condition" | "contact_update" | "contact_delete" | "add_to_segment";
+            type: "send_email";
         };
+        AutomationSendEmailStepConfig: {
+            from?: string;
+            reply_to?: string;
+            subject?: string;
+            template: {
+                id: string;
+                variables?: {
+                    [key: string]: components["schemas"]["TemplateVariableValue"];
+                };
+            };
+            topic_id?: string;
+        };
+        AutomationStep: components["schemas"]["AutomationSendEmailStep"] | components["schemas"]["AutomationContactUpdateStep"] | components["schemas"]["AutomationGenericStep"];
         AutomationStepResponse: {
             config?: Record<string, never>;
             key?: string;
@@ -776,6 +811,7 @@ export interface components {
         };
         CreateApiKeyResponse: {
             id?: string;
+            object?: string;
             token?: string;
         };
         CreateBroadcastOptions: {
@@ -817,7 +853,7 @@ export interface components {
             unsubscribed?: boolean;
         };
         CreateContactPropertyOptions: {
-            fallback_value?: string | number;
+            fallback_value?: string | number | boolean | null;
             key: string;
             type: string;
         };
@@ -839,19 +875,7 @@ export interface components {
             tls?: string;
             tracking_subdomain?: string;
         };
-        CreateDomainResponse: {
-            capabilities?: components["schemas"]["DomainCapabilities"];
-            click_tracking?: boolean;
-            created_at?: string;
-            id?: string;
-            name?: string;
-            open_tracking?: boolean;
-            records?: components["schemas"]["DomainRecord"][];
-            region?: string;
-            /** @enum {string} */
-            status?: "pending" | "verified" | "failed" | "not_started" | "partially_verified" | "partially_failed";
-            tracking_subdomain?: string;
-        };
+        CreateDomainResponse: CreateDomainResponse_062aac31;
         CreateSegmentOptions: {
             /** @deprecated */
             audience_id?: string;
@@ -860,6 +884,7 @@ export interface components {
         };
         CreateSegmentResponseSuccess: {
             id?: string;
+            name?: string;
             object?: string;
         };
         CreateSuppressionOptions: {
@@ -924,20 +949,7 @@ export interface components {
             id?: string;
             object?: string;
         };
-        Domain: {
-            capabilities?: components["schemas"]["DomainCapabilities"];
-            click_tracking?: boolean;
-            created_at?: string;
-            id?: string;
-            name?: string;
-            object?: string;
-            open_tracking?: boolean;
-            records?: components["schemas"]["DomainRecord"][];
-            region?: string;
-            /** @enum {string} */
-            status?: "pending" | "verified" | "failed" | "not_started" | "partially_verified" | "partially_failed";
-            tracking_subdomain?: string;
-        };
+        Domain: CreateDomainResponse_062aac31;
         DomainCapabilities: {
             receiving?: string;
             sending?: string;
@@ -967,19 +979,21 @@ export interface components {
             object?: string;
         };
         Email: {
-            bcc?: string[];
-            cc?: string[];
+            bcc?: string[] | null;
+            cc?: string[] | null;
             created_at?: string;
             from?: string;
-            html?: string;
+            html?: string | null;
             id?: string;
-            /** @enum {string} */
-            last_event?: "bounced" | "canceled" | "clicked" | "complained" | "delivered" | "delivery_delayed" | "failed" | "opened" | "queued" | "scheduled" | "sent" | "suppressed";
-            message_id?: string;
+            /** @enum {string|null} */
+            last_event?: "bounced" | "canceled" | "clicked" | "complained" | "delivered" | "delivery_delayed" | "failed" | "opened" | "queued" | "scheduled" | "sent" | "suppressed" | null;
+            message_id?: string | null;
             object?: string;
-            reply_to?: string[];
+            reply_to?: string[] | null;
+            scheduled_at?: string | null;
             subject?: string;
-            text?: string;
+            tags?: components["schemas"]["Tag"][];
+            text?: string | null;
             to?: string[];
         };
         EmailMetricsDataRow: {
@@ -999,23 +1013,24 @@ export interface components {
             /** @deprecated */
             audience_id?: string | null;
             created_at?: string;
-            from?: string;
+            from?: string | null;
             html?: string | null;
             id?: string;
             name?: string;
-            preview_text?: string;
-            reply_to?: string[];
-            scheduled_at?: string;
+            object?: string;
+            preview_text?: string | null;
+            reply_to?: string[] | null;
+            scheduled_at?: string | null;
             segment_id?: string | null;
-            sent_at?: string;
+            sent_at?: string | null;
             status?: string;
-            subject?: string;
+            subject?: string | null;
             text?: string | null;
             topic_id?: string | null;
         };
         GetContactPropertyResponseSuccess: {
             created_at?: string;
-            fallback_value?: string | number;
+            fallback_value?: string | number | boolean | null;
             id?: string;
             key?: string;
             object?: string;
@@ -1068,7 +1083,7 @@ export interface components {
             created_at?: string;
             /** @enum {string} */
             default_subscription?: "opt_in" | "opt_out";
-            description?: string;
+            description?: string | null;
             id?: string;
             name?: string;
             object?: string;
@@ -1132,7 +1147,8 @@ export interface components {
             id?: string;
             object?: string;
             signing_secret?: string;
-            status?: string;
+            /** @enum {string} */
+            status?: "enabled" | "disabled";
         };
         ListApiKeysResponse: {
             data?: components["schemas"]["ApiKey"][];
@@ -1152,15 +1168,14 @@ export interface components {
         ListBroadcastsResponseSuccess: {
             data?: {
                 /** @deprecated */
-                audience_id?: string;
+                audience_id?: string | null;
                 created_at?: string;
                 id?: string;
                 name?: string;
-                scheduled_at?: string;
-                segment_id?: string;
-                sent_at?: string;
+                scheduled_at?: string | null;
+                segment_id?: string | null;
+                sent_at?: string | null;
                 status?: string;
-                topic_id?: string;
             }[];
             has_more?: boolean;
             object?: string;
@@ -1168,7 +1183,7 @@ export interface components {
         ListContactPropertiesResponseSuccess: {
             data?: {
                 created_at?: string;
-                fallback_value?: string | number;
+                fallback_value?: string | number | boolean | null;
                 id?: string;
                 key?: string;
                 type?: string;
@@ -1204,8 +1219,22 @@ export interface components {
             has_more?: boolean;
             object?: string;
         };
+        ListEmailsItem: {
+            bcc?: string[] | null;
+            cc?: string[] | null;
+            created_at?: string;
+            from?: string;
+            id?: string;
+            /** @enum {string|null} */
+            last_event?: "bounced" | "canceled" | "clicked" | "complained" | "delivered" | "delivery_delayed" | "failed" | "opened" | "queued" | "scheduled" | "sent" | "suppressed" | null;
+            message_id?: string | null;
+            reply_to?: string[] | null;
+            scheduled_at?: string | null;
+            subject?: string;
+            to?: string[];
+        };
         ListEmailsResponse: {
-            data?: components["schemas"]["Email"][];
+            data?: components["schemas"]["ListEmailsItem"][];
             has_more?: boolean;
             object?: string;
         };
@@ -1224,12 +1253,12 @@ export interface components {
                 attachments?: {
                     /** @enum {string|null} */
                     content_disposition?: "inline" | "attachment" | null;
-                    content_id?: string;
+                    content_id?: string | null;
                     content_type?: string;
                     filename?: string | null;
                     /** Format: uuid */
                     id?: string;
-                    size?: number;
+                    size?: number | null;
                 }[];
                 bcc?: string[] | null;
                 cc?: string[] | null;
@@ -1240,7 +1269,7 @@ export interface components {
                 id?: string;
                 message_id?: string;
                 reply_to?: string[] | null;
-                subject?: string | null;
+                subject?: string;
                 to?: string[];
             }[];
             has_more?: boolean;
@@ -1279,7 +1308,7 @@ export interface components {
                 created_at?: string;
                 /** @enum {string} */
                 default_subscription?: "opt_in" | "opt_out";
-                description?: string;
+                description?: string | null;
                 id?: string;
                 name?: string;
                 /** @enum {string} */
@@ -1307,7 +1336,8 @@ export interface components {
                 events?: string[] | null;
                 /** Format: uuid */
                 id?: string;
-                status?: string;
+                /** @enum {string} */
+                status?: "enabled" | "disabled";
             }[];
             has_more?: boolean;
             object?: string;
@@ -1359,8 +1389,8 @@ export interface components {
             object?: string;
         };
         RemoveContactResponseSuccess: {
+            contact?: string;
             deleted?: boolean;
-            id?: string;
             object?: string;
         };
         RemoveSegmentResponseSuccess: {
@@ -1387,6 +1417,19 @@ export interface components {
             id?: string;
             object?: string;
         };
+        ResourceInUseError: {
+            message?: string;
+            /** @enum {string} */
+            name?: "resource_in_use";
+            statusCode?: number;
+            used_by?: {
+                id?: string;
+                name?: string;
+                object?: string;
+                /** @enum {string} */
+                status?: "enabled" | "draining";
+            }[];
+        };
         RevokeOAuthGrantResponse: {
             id?: string;
             object?: string;
@@ -1405,19 +1448,24 @@ export interface components {
         };
         SendBroadcastResponseSuccess: {
             id?: string;
+            object?: string;
         };
         StopAutomationResponse: {
             id?: string;
             object?: string;
             status?: string;
         };
+        Tag: {
+            name?: string;
+            value?: string;
+        };
         Template: {
             alias?: string;
             created_at?: string;
             current_version_id?: string;
-            from?: string;
+            from?: string | null;
             has_unpublished_versions?: boolean;
-            html?: string;
+            html?: string | null;
             id?: string;
             name?: string;
             object?: string;
@@ -1425,9 +1473,9 @@ export interface components {
             reply_to?: string[] | null;
             /** @enum {string} */
             status?: "draft" | "published";
-            subject?: string;
-            text?: string;
-            updated_at?: string;
+            subject?: string | null;
+            text?: string | null;
+            updated_at?: string | null;
             variables?: components["schemas"]["TemplateVariable"][];
         };
         TemplateListItem: {
@@ -1438,16 +1486,16 @@ export interface components {
             published_at?: string | null;
             /** @enum {string} */
             status?: "draft" | "published";
-            updated_at?: string;
+            updated_at?: string | null;
         };
         TemplateVariable: {
             created_at?: string;
-            fallback_value?: string | number | boolean | Record<string, never> | unknown[];
+            fallback_value?: string | null;
             id?: string;
             key: string;
             /** @enum {string} */
             type: "string" | "number" | "boolean" | "object" | "list";
-            updated_at?: string;
+            updated_at?: string | null;
         };
         TemplateVariableInput: {
             fallback_value?: string | number | boolean | Record<string, never> | unknown[];
@@ -1455,6 +1503,11 @@ export interface components {
             /** @enum {string} */
             type: "string" | "number" | "boolean" | "object" | "list";
         };
+        TemplateVariableValue: (string | number | boolean) | components["schemas"]["VariableRef"] | {
+            [key: string]: string | number | boolean;
+        } | ((string | number | boolean) | {
+            [key: string]: string | number | boolean;
+        })[];
         UpdateApiKeyRequest: {
             name: string;
         };
@@ -1510,6 +1563,10 @@ export interface components {
             id?: string;
             object?: string;
         };
+        UpdateEmailResponse: {
+            id?: string;
+            object?: string;
+        };
         UpdateSegmentOptions: {
             name: string;
         };
@@ -1549,6 +1606,15 @@ export interface components {
             /** Format: uuid */
             id?: string;
             object?: string;
+        };
+        ValidationError: {
+            message?: string;
+            /** @enum {string} */
+            name?: "validation_error";
+            statusCode?: number;
+        };
+        VariableRef: {
+            var: string;
         };
         VerifyDomainResponse: {
             id?: string;
@@ -1665,7 +1731,7 @@ export interface operations {
                 after?: components["parameters"]["PaginationAfter"];
                 before?: components["parameters"]["PaginationBefore"];
                 limit?: components["parameters"]["PaginationLimit"];
-                status?: "enabled" | "disabled";
+                status?: "enabled" | "disabled" | "draining";
             };
             header?: never;
             path?: never;
@@ -2442,7 +2508,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Email"];
+                    "application/json": components["schemas"]["UpdateEmailResponse"];
                 };
             };
         };
@@ -3280,3 +3346,17 @@ export interface operations {
         };
     };
 }
+type CreateDomainResponse_062aac31 = {
+    capabilities?: components["schemas"]["DomainCapabilities"];
+    click_tracking?: boolean;
+    created_at?: string;
+    id?: string;
+    name?: string;
+    object?: string;
+    open_tracking?: boolean;
+    records?: components["schemas"]["DomainRecord"][];
+    region?: string;
+    /** @enum {string} */
+    status?: "pending" | "verified" | "failed" | "not_started" | "partially_verified" | "partially_failed";
+    tracking_subdomain?: string;
+};
