@@ -836,10 +836,19 @@ export interface components {
              * @enum {string}
              */
             cloudProvider: "AWS";
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            cloudProvider: "AWS";
         };
         AWSPrivateLinkConnection: {
-            /** @enum {string} */
-            readonly cloudProvider: "AWS" | "AZURE" | "GCP";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            cloudProvider: "AWS";
             readonly endpointServiceName?: string;
             readonly errorMessage?: string;
             readonly id?: string;
@@ -858,10 +867,19 @@ export interface components {
              * @enum {string}
              */
             cloudProvider: "AZURE";
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            cloudProvider: "AZURE";
         };
         AzurePrivateLinkConnection: {
-            /** @enum {string} */
-            readonly cloudProvider: "AWS" | "AZURE" | "GCP";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            cloudProvider: "AZURE";
             readonly errorMessage?: string;
             readonly id?: string;
             readonly privateEndpoints?: string[];
@@ -1376,7 +1394,7 @@ export interface components {
         CriteriaView: {
             /** @enum {string} */
             type?: "DATE" | "CUSTOM";
-        };
+        } & (components["schemas"]["DateCriteriaView"] | components["schemas"]["CustomCriteriaView"]);
         CursorsTotalClientCursorsSizeRawMetricThresholdView: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -1427,6 +1445,12 @@ export interface components {
              * @enum {string}
              */
             type: "CUSTOM";
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "CUSTOM";
         };
         DatabaseUserRole: {
             collectionName?: string;
@@ -1471,7 +1495,11 @@ export interface components {
             /** Format: date-time */
             readonly lastNotified?: string;
             readonly links?: components["schemas"]["Link"][];
-            readonly metricName?: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            metricName: "CACHE_BYTES_READ_INTO" | "CACHE_BYTES_WRITTEN_FROM" | "CACHE_USAGE_DIRTY" | "CACHE_USAGE_USED" | "COMPUTED_MEMORY" | "DB_DATA_SIZE_TOTAL" | "DB_DATA_SIZE_TOTAL_WO_SYSTEM" | "DB_INDEX_SIZE_TOTAL" | "DB_STORAGE_TOTAL" | "FTS_DISK_UTILIZATION" | "FTS_JVM_CURRENT_MEMORY" | "FTS_JVM_MAX_MEMORY" | "FTS_MEMORY_MAPPED" | "FTS_MEMORY_RESIDENT" | "FTS_MEMORY_VIRTUAL" | "JOURNALING_MB" | "JOURNALING_WRITE_DATA_FILES_MB" | "LOGICAL_SIZE" | "MAX_SWAP_USAGE_FREE" | "MAX_SWAP_USAGE_USED" | "MAX_SYSTEM_MEMORY_AVAILABLE" | "MAX_SYSTEM_MEMORY_USED" | "MAX_SYSTEM_NETWORK_IN" | "MAX_SYSTEM_NETWORK_OUT" | "MEMORY_MAPPED" | "MEMORY_RESIDENT" | "MEMORY_VIRTUAL" | "NETWORK_BYTES_IN" | "NETWORK_BYTES_OUT" | "OPLOG_RATE_GB_PER_HOUR" | "SEARCH_INDEX_SIZE" | "SWAP_USAGE_FREE" | "SWAP_USAGE_USED" | "SYSTEM_MEMORY_AVAILABLE" | "SYSTEM_MEMORY_USED" | "SYSTEM_NETWORK_IN" | "SYSTEM_NETWORK_OUT";
             readonly orgId?: string;
             readonly replicaSetName?: string;
             /** Format: date-time */
@@ -1507,7 +1535,7 @@ export interface components {
         DataProcessRegionView: {
             /** @enum {string} */
             readonly cloudProvider?: "AWS" | "AZURE" | "GCP";
-        };
+        } & (components["schemas"]["AWSDataProcessRegionView"] | components["schemas"]["AzureDataProcessRegionView"] | components["schemas"]["GCPDataProcessRegionView"]);
         DateCriteriaView: Omit<components["schemas"]["CriteriaView"], "type"> & {
             dateField?: string;
             /**
@@ -1517,6 +1545,12 @@ export interface components {
             dateFormat?: "ISODATE" | "EPOCH_SECONDS" | "EPOCH_MILLIS" | "EPOCH_NANOSECONDS" | "OBJECT_ID";
             /** Format: int32 */
             expireAfterDays?: number;
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "DATE";
         } & {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -1597,7 +1631,7 @@ export interface components {
             readonly created?: string;
             /** @default false */
             enabled?: boolean;
-            eventTypeName: "CREDIT_CARD_ABOUT_TO_EXPIRE" | ("CPS_SNAPSHOT_STARTED" | "CPS_SNAPSHOT_SUCCESSFUL" | "CPS_SNAPSHOT_FAILED" | "CPS_CONCURRENT_SNAPSHOT_FAILED_WILL_RETRY" | "CPS_SNAPSHOT_FALLBACK_SUCCESSFUL" | "CPS_SNAPSHOT_FALLBACK_FAILED" | "CPS_COPY_SNAPSHOT_STARTED" | "CPS_COPY_SNAPSHOT_FAILED" | "CPS_COPY_SNAPSHOT_FAILED_WILL_RETRY" | "CPS_COPY_SNAPSHOT_SUCCESSFUL" | "CPS_RESTORE_SUCCESSFUL" | "CPS_EXPORT_SUCCESSFUL" | "CPS_RESTORE_FAILED" | "CPS_EXPORT_FAILED" | "CPS_COLLECTION_RESTORE_SUCCESSFUL" | "CPS_COLLECTION_RESTORE_FAILED" | "CPS_COLLECTION_RESTORE_PARTIAL_SUCCESS" | "CPS_COLLECTION_RESTORE_CANCELED" | "CPS_AUTO_EXPORT_FAILED" | "CPS_SNAPSHOT_DOWNLOAD_REQUEST_FAILED" | "CPS_OPLOG_CAUGHT_UP") | (Shared_f4c3a9ed) | ("FTS_INDEX_DELETION_FAILED" | "FTS_INDEX_BUILD_COMPLETE" | "FTS_INDEX_BUILD_FAILED" | "FTS_INDEX_CLEANED_UP" | "FTS_INDEX_STALE" | "FTS_INDEXES_RESTORE_FAILED" | "FTS_INDEXES_SYNONYM_MAPPING_INVALID") | "PROJECT_OPERATIONS_CONTACT_MODIFIED" | ("SEARCH_AUTO_MIGRATION_ADVISORY" | "SEARCH_AUTO_MIGRATION_STARTED" | "SEARCH_AUTO_MIGRATION_FAILED") | (Shared_70dbebcc) | "MONGOTUNE_ALERT" | (Shared_63f480bb) | ("MAINTENANCE_IN_ADVANCED" | "MAINTENANCE_AUTO_DEFERRED" | "MAINTENANCE_STARTED" | "MAINTENANCE_COMPLETED" | "MAINTENANCE_NO_LONGER_NEEDED") | ("ONLINE_ARCHIVE_INSUFFICIENT_INDEXES_CHECK" | "ONLINE_ARCHIVE_MAX_CONSECUTIVE_OFFLOAD_WINDOWS_CHECK") | ("JOINED_GROUP" | "REMOVED_FROM_GROUP" | "USER_ROLES_CHANGED_AUDIT") | ("TAGS_MODIFIED" | "CLUSTER_TAGS_MODIFIED" | "GROUP_TAGS_MODIFIED") | ("STREAM_PROCESSOR_STATE_IS_FAILED" | "STREAM_PROCESSOR_AUTOSCALE_INITIATED" | "OUTSIDE_STREAM_PROCESSOR_METRIC_THRESHOLD") | (Shared_452a8ee1) | "RESOURCE_POLICY_VIOLATED" | (Shared_01a6d608) | "PROACTIVE_REMEDIATION_NEEDED" | ("STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_FIRST_WARNING" | "STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_SECOND_WARNING" | "STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_DELETED");
+            eventTypeName: "CREDIT_CARD_ABOUT_TO_EXPIRE" | ("CPS_SNAPSHOT_STARTED" | "CPS_SNAPSHOT_SUCCESSFUL" | "CPS_SNAPSHOT_FAILED" | "CPS_CONCURRENT_SNAPSHOT_FAILED_WILL_RETRY" | "CPS_SNAPSHOT_FALLBACK_SUCCESSFUL" | "CPS_SNAPSHOT_FALLBACK_FAILED" | "CPS_COPY_SNAPSHOT_STARTED" | "CPS_COPY_SNAPSHOT_FAILED" | "CPS_COPY_SNAPSHOT_FAILED_WILL_RETRY" | "CPS_COPY_SNAPSHOT_SUCCESSFUL" | "CPS_RESTORE_SUCCESSFUL" | "CPS_EXPORT_SUCCESSFUL" | "CPS_RESTORE_FAILED" | "CPS_EXPORT_FAILED" | "CPS_COLLECTION_RESTORE_SUCCESSFUL" | "CPS_COLLECTION_RESTORE_FAILED" | "CPS_COLLECTION_RESTORE_PARTIAL_SUCCESS" | "CPS_COLLECTION_RESTORE_CANCELED" | "CPS_AUTO_EXPORT_FAILED" | "CPS_SNAPSHOT_DOWNLOAD_REQUEST_FAILED" | "CPS_OPLOG_CAUGHT_UP") | (Shared_f4c3a9ed) | ("FTS_INDEX_DELETION_FAILED" | "FTS_INDEX_BUILD_COMPLETE" | "FTS_INDEX_BUILD_FAILED" | "FTS_INDEX_CLEANED_UP" | "FTS_INDEX_STALE" | "FTS_INDEXES_RESTORE_FAILED" | "FTS_INDEXES_SYNONYM_MAPPING_INVALID") | "PROJECT_OPERATIONS_CONTACT_MODIFIED" | ("SEARCH_AUTO_MIGRATION_ADVISORY" | "SEARCH_AUTO_MIGRATION_STARTED" | "SEARCH_AUTO_MIGRATION_FAILED") | ("SEARCH_COMPUTE_AUTO_SCALE_INITIATED" | "SEARCH_COMPUTE_AUTO_SCALE_MAX_TIER_FAIL" | "SEARCH_COMPUTE_AUTO_SCALE_HEAP_BLOCKED") | (Shared_70dbebcc) | "MONGOTUNE_ALERT" | (Shared_deda7ebd) | ("MAINTENANCE_IN_ADVANCED" | "MAINTENANCE_AUTO_DEFERRED" | "MAINTENANCE_STARTED" | "MAINTENANCE_COMPLETED" | "MAINTENANCE_NO_LONGER_NEEDED") | ("ONLINE_ARCHIVE_INSUFFICIENT_INDEXES_CHECK" | "ONLINE_ARCHIVE_MAX_CONSECUTIVE_OFFLOAD_WINDOWS_CHECK") | ("JOINED_GROUP" | "REMOVED_FROM_GROUP" | "USER_ROLES_CHANGED_AUDIT") | ("TAGS_MODIFIED" | "CLUSTER_TAGS_MODIFIED" | "GROUP_TAGS_MODIFIED") | ("STREAM_PROCESSOR_STATE_IS_FAILED" | "STREAM_PROCESSOR_AUTOSCALE_INITIATED" | "OUTSIDE_STREAM_PROCESSOR_METRIC_THRESHOLD") | (Shared_452a8ee1) | "RESOURCE_POLICY_VIOLATED" | (Shared_01a6d608) | "PROACTIVE_REMEDIATION_NEEDED" | ("STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_FIRST_WARNING" | "STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_SECOND_WARNING" | "STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_DELETED");
             readonly groupId?: string;
             readonly id?: string;
             readonly links?: components["schemas"]["Link"][];
@@ -1616,7 +1650,7 @@ export interface components {
             readonly alertConfigId: string;
             /** Format: date-time */
             readonly created: string;
-            readonly eventTypeName: ("CREDIT_CARD_ABOUT_TO_EXPIRE" | "PENDING_INVOICE_OVER_THRESHOLD" | "DAILY_BILL_OVER_THRESHOLD" | "DAILY_BILLING_CHANGE_OVER_THRESHOLD" | "WEEKLY_BILLING_CHANGE_OVER_THRESHOLD" | "MONTHLY_BILLING_CHANGE_OVER_THRESHOLD") | ("CPS_SNAPSHOT_STARTED" | "CPS_SNAPSHOT_SUCCESSFUL" | "CPS_SNAPSHOT_FAILED" | "CPS_CONCURRENT_SNAPSHOT_FAILED_WILL_RETRY" | "CPS_SNAPSHOT_BEHIND" | "CPS_COPY_SNAPSHOT_STARTED" | "CPS_COPY_SNAPSHOT_FAILED" | "CPS_COPY_SNAPSHOT_FAILED_WILL_RETRY" | "CPS_COPY_SNAPSHOT_SUCCESSFUL" | "CPS_PREV_SNAPSHOT_OLD" | "CPS_SNAPSHOT_FALLBACK_SUCCESSFUL" | "CPS_SNAPSHOT_FALLBACK_FAILED" | "CPS_RESTORE_SUCCESSFUL" | "CPS_EXPORT_SUCCESSFUL" | "CPS_RESTORE_FAILED" | "CPS_EXPORT_FAILED" | "CPS_COLLECTION_RESTORE_SUCCESSFUL" | "CPS_COLLECTION_RESTORE_FAILED" | "CPS_COLLECTION_RESTORE_PARTIAL_SUCCESS" | "CPS_COLLECTION_RESTORE_CANCELED" | "CPS_AUTO_EXPORT_FAILED" | "CPS_SNAPSHOT_DOWNLOAD_REQUEST_FAILED" | "CPS_OPLOG_BEHIND" | "CPS_OPLOG_CAUGHT_UP") | ("AWS_ENCRYPTION_KEY_NEEDS_ROTATION" | "AZURE_ENCRYPTION_KEY_NEEDS_ROTATION" | "GCP_ENCRYPTION_KEY_NEEDS_ROTATION" | "AWS_ENCRYPTION_KEY_INVALID" | "AZURE_ENCRYPTION_KEY_INVALID" | "GCP_ENCRYPTION_KEY_INVALID") | ("FTS_INDEX_DELETION_FAILED" | "FTS_INDEX_BUILD_COMPLETE" | "FTS_INDEX_BUILD_FAILED" | "FTS_INDEX_CLEANED_UP" | "FTS_INDEX_STALE" | "FTS_INDEXES_RESTORE_FAILED" | "FTS_INDEXES_SYNONYM_MAPPING_INVALID") | "PROJECT_OPERATIONS_CONTACT_MODIFIED" | ("SEARCH_AUTO_MIGRATION_ADVISORY" | "SEARCH_AUTO_MIGRATION_STARTED" | "SEARCH_AUTO_MIGRATION_FAILED") | (Shared_70dbebcc) | "MONGOTUNE_ALERT" | (Shared_63f480bb) | ("MAINTENANCE_IN_ADVANCED" | "MAINTENANCE_AUTO_DEFERRED" | "MAINTENANCE_STARTED" | "MAINTENANCE_COMPLETED" | "MAINTENANCE_NO_LONGER_NEEDED") | ("NDS_X509_USER_AUTHENTICATION_CUSTOMER_CA_EXPIRATION_CHECK" | "NDS_X509_USER_AUTHENTICATION_CUSTOMER_CRL_EXPIRATION_CHECK" | "NDS_X509_USER_AUTHENTICATION_MANAGED_USER_CERTS_EXPIRATION_CHECK") | ("ONLINE_ARCHIVE_INSUFFICIENT_INDEXES_CHECK" | "ONLINE_ARCHIVE_MAX_CONSECUTIVE_OFFLOAD_WINDOWS_CHECK") | "OUTSIDE_SERVERLESS_METRIC_THRESHOLD" | "OUTSIDE_FLEX_METRIC_THRESHOLD" | ("JOINED_GROUP" | "REMOVED_FROM_GROUP" | "USER_ROLES_CHANGED_AUDIT") | ("TAGS_MODIFIED" | "CLUSTER_TAGS_MODIFIED" | "GROUP_TAGS_MODIFIED") | ("STREAM_PROCESSOR_STATE_IS_FAILED" | "STREAM_PROCESSOR_AUTOSCALE_INITIATED" | "OUTSIDE_STREAM_PROCESSOR_METRIC_THRESHOLD") | ("COMPUTE_AUTO_SCALE_INITIATED_BASE" | "COMPUTE_AUTO_SCALE_INITIATED_ANALYTICS" | "COMPUTE_AUTO_SCALE_SCALE_DOWN_FAIL_BASE" | "COMPUTE_AUTO_SCALE_SCALE_DOWN_FAIL_ANALYTICS" | "COMPUTE_AUTO_SCALE_MAX_INSTANCE_SIZE_FAIL_BASE" | "COMPUTE_AUTO_SCALE_MAX_INSTANCE_SIZE_FAIL_ANALYTICS" | "COMPUTE_AUTO_SCALE_OPLOG_FAIL_BASE" | "COMPUTE_AUTO_SCALE_OPLOG_FAIL_ANALYTICS" | "COMPUTE_AUTO_SCALE_CAPACITY_CONSTRAINT_FAIL_BASE" | "COMPUTE_AUTO_SCALE_CAPACITY_CONSTRAINT_FAIL_ANALYTICS" | "DISK_AUTO_SCALE_INITIATED" | "DISK_AUTO_SCALE_MAX_DISK_SIZE_FAIL" | "DISK_AUTO_SCALE_OPLOG_FAIL" | "COMPUTE_AUTO_SCALE_DOWNSCALE_SKIPPED_FALLBACK_BASE" | "COMPUTE_AUTO_SCALE_DOWNSCALE_SKIPPED_FALLBACK_ANALYTICS" | "CLUSTER_AUTO_SHARDING_INITIATED" | "CLUSTER_RESHARDING_COMPLETED" | "PREDICTIVE_COMPUTE_AUTO_SCALE_INITIATED_BASE" | "PREDICTIVE_COMPUTE_AUTO_SCALE_MAX_INSTANCE_SIZE_FAIL_BASE" | "PREDICTIVE_COMPUTE_AUTO_SCALE_OPLOG_FAIL_BASE" | "PREDICTIVE_COMPUTE_AUTO_SCALE_CAPACITY_CONSTRAINT_FAIL_BASE") | (Shared_f4c3a9ed) | "RESOURCE_POLICY_VIOLATED" | (Shared_01a6d608) | "PROACTIVE_REMEDIATION_NEEDED" | ("STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_FIRST_WARNING" | "STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_SECOND_WARNING" | "STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_DELETED");
+            readonly eventTypeName: ("CREDIT_CARD_ABOUT_TO_EXPIRE" | "PENDING_INVOICE_OVER_THRESHOLD" | "DAILY_BILL_OVER_THRESHOLD" | "DAILY_BILLING_CHANGE_OVER_THRESHOLD" | "WEEKLY_BILLING_CHANGE_OVER_THRESHOLD" | "MONTHLY_BILLING_CHANGE_OVER_THRESHOLD") | ("CPS_SNAPSHOT_STARTED" | "CPS_SNAPSHOT_SUCCESSFUL" | "CPS_SNAPSHOT_FAILED" | "CPS_CONCURRENT_SNAPSHOT_FAILED_WILL_RETRY" | "CPS_SNAPSHOT_BEHIND" | "CPS_COPY_SNAPSHOT_STARTED" | "CPS_COPY_SNAPSHOT_FAILED" | "CPS_COPY_SNAPSHOT_FAILED_WILL_RETRY" | "CPS_COPY_SNAPSHOT_SUCCESSFUL" | "CPS_PREV_SNAPSHOT_OLD" | "CPS_SNAPSHOT_FALLBACK_SUCCESSFUL" | "CPS_SNAPSHOT_FALLBACK_FAILED" | "CPS_RESTORE_SUCCESSFUL" | "CPS_EXPORT_SUCCESSFUL" | "CPS_RESTORE_FAILED" | "CPS_EXPORT_FAILED" | "CPS_COLLECTION_RESTORE_SUCCESSFUL" | "CPS_COLLECTION_RESTORE_FAILED" | "CPS_COLLECTION_RESTORE_PARTIAL_SUCCESS" | "CPS_COLLECTION_RESTORE_CANCELED" | "CPS_AUTO_EXPORT_FAILED" | "CPS_SNAPSHOT_DOWNLOAD_REQUEST_FAILED" | "CPS_OPLOG_BEHIND" | "CPS_OPLOG_CAUGHT_UP") | ("AWS_ENCRYPTION_KEY_NEEDS_ROTATION" | "AZURE_ENCRYPTION_KEY_NEEDS_ROTATION" | "GCP_ENCRYPTION_KEY_NEEDS_ROTATION" | "AWS_ENCRYPTION_KEY_INVALID" | "AZURE_ENCRYPTION_KEY_INVALID" | "GCP_ENCRYPTION_KEY_INVALID") | ("FTS_INDEX_DELETION_FAILED" | "FTS_INDEX_BUILD_COMPLETE" | "FTS_INDEX_BUILD_FAILED" | "FTS_INDEX_CLEANED_UP" | "FTS_INDEX_STALE" | "FTS_INDEXES_RESTORE_FAILED" | "FTS_INDEXES_SYNONYM_MAPPING_INVALID") | "PROJECT_OPERATIONS_CONTACT_MODIFIED" | ("SEARCH_AUTO_MIGRATION_ADVISORY" | "SEARCH_AUTO_MIGRATION_STARTED" | "SEARCH_AUTO_MIGRATION_FAILED") | ("SEARCH_COMPUTE_AUTO_SCALE_INITIATED" | "SEARCH_COMPUTE_AUTO_SCALE_MAX_TIER_FAIL" | "SEARCH_COMPUTE_AUTO_SCALE_HEAP_BLOCKED") | (Shared_70dbebcc) | "MONGOTUNE_ALERT" | (Shared_deda7ebd) | ("MAINTENANCE_IN_ADVANCED" | "MAINTENANCE_AUTO_DEFERRED" | "MAINTENANCE_STARTED" | "MAINTENANCE_COMPLETED" | "MAINTENANCE_NO_LONGER_NEEDED") | ("NDS_X509_USER_AUTHENTICATION_CUSTOMER_CA_EXPIRATION_CHECK" | "NDS_X509_USER_AUTHENTICATION_CUSTOMER_CRL_EXPIRATION_CHECK" | "NDS_X509_USER_AUTHENTICATION_MANAGED_USER_CERTS_EXPIRATION_CHECK") | ("ONLINE_ARCHIVE_INSUFFICIENT_INDEXES_CHECK" | "ONLINE_ARCHIVE_MAX_CONSECUTIVE_OFFLOAD_WINDOWS_CHECK") | "OUTSIDE_SERVERLESS_METRIC_THRESHOLD" | "OUTSIDE_FLEX_METRIC_THRESHOLD" | ("JOINED_GROUP" | "REMOVED_FROM_GROUP" | "USER_ROLES_CHANGED_AUDIT") | ("TAGS_MODIFIED" | "CLUSTER_TAGS_MODIFIED" | "GROUP_TAGS_MODIFIED") | ("STREAM_PROCESSOR_STATE_IS_FAILED" | "STREAM_PROCESSOR_AUTOSCALE_INITIATED" | "OUTSIDE_STREAM_PROCESSOR_METRIC_THRESHOLD") | ("COMPUTE_AUTO_SCALE_INITIATED_BASE" | "COMPUTE_AUTO_SCALE_INITIATED_ANALYTICS" | "COMPUTE_AUTO_SCALE_SCALE_DOWN_FAIL_BASE" | "COMPUTE_AUTO_SCALE_SCALE_DOWN_FAIL_ANALYTICS" | "COMPUTE_AUTO_SCALE_MAX_INSTANCE_SIZE_FAIL_BASE" | "COMPUTE_AUTO_SCALE_MAX_INSTANCE_SIZE_FAIL_ANALYTICS" | "COMPUTE_AUTO_SCALE_OPLOG_FAIL_BASE" | "COMPUTE_AUTO_SCALE_OPLOG_FAIL_ANALYTICS" | "COMPUTE_AUTO_SCALE_CAPACITY_CONSTRAINT_FAIL_BASE" | "COMPUTE_AUTO_SCALE_CAPACITY_CONSTRAINT_FAIL_ANALYTICS" | "DISK_AUTO_SCALE_INITIATED" | "DISK_AUTO_SCALE_MAX_DISK_SIZE_FAIL" | "DISK_AUTO_SCALE_OPLOG_FAIL" | "COMPUTE_AUTO_SCALE_DOWNSCALE_SKIPPED_FALLBACK_BASE" | "COMPUTE_AUTO_SCALE_DOWNSCALE_SKIPPED_FALLBACK_ANALYTICS" | "CLUSTER_AUTO_SHARDING_INITIATED" | "CLUSTER_RESHARDING_COMPLETED" | "PREDICTIVE_COMPUTE_AUTO_SCALE_INITIATED_BASE" | "PREDICTIVE_COMPUTE_AUTO_SCALE_MAX_INSTANCE_SIZE_FAIL_BASE" | "PREDICTIVE_COMPUTE_AUTO_SCALE_OPLOG_FAIL_BASE" | "PREDICTIVE_COMPUTE_AUTO_SCALE_CAPACITY_CONSTRAINT_FAIL_BASE") | (Shared_f4c3a9ed) | "RESOURCE_POLICY_VIOLATED" | (Shared_01a6d608) | "PROACTIVE_REMEDIATION_NEEDED" | ("STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_FIRST_WARNING" | "STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_SECOND_WARNING" | "STREAMS_PRIVATE_LINK_ENDPOINT_UNUSED_DELETED");
             readonly groupId?: string;
             readonly id: string;
             /** Format: date-time */
@@ -1699,8 +1733,11 @@ export interface components {
             readonly status?: "queued" | "inProgress" | "completed" | "failed";
             /** Format: int64 */
             readonly storageSizeBytes?: number;
-            /** @enum {string} */
-            readonly type?: "replicaSet" | "shardedCluster";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "replicaSet";
         };
         DiskBackupShardedClusterSnapshot: {
             /** @enum {string} */
@@ -1726,8 +1763,11 @@ export interface components {
             readonly status?: "queued" | "inProgress" | "completed" | "failed";
             /** Format: int64 */
             readonly storageSizeBytes?: number;
-            /** @enum {string} */
-            readonly type?: "replicaSet" | "shardedCluster";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "shardedCluster";
         };
         DiskBackupShardedClusterSnapshotMember: {
             /** @enum {string} */
@@ -1757,7 +1797,7 @@ export interface components {
             readonly storageSizeBytes?: number;
             /** @enum {string} */
             readonly type?: "replicaSet" | "shardedCluster";
-        };
+        } & (components["schemas"]["DiskBackupReplicaSet"] | components["schemas"]["DiskBackupShardedClusterSnapshot"]);
         DiskBackupSnapshotSchedule20240805: {
             autoCopySettingsEnabled?: boolean;
             autoExportEnabled?: boolean;
@@ -2169,7 +2209,7 @@ export interface components {
             readonly regionName?: string;
             /** @enum {string} */
             readonly status?: "INITIATING" | "AVAILABLE" | "WAITING_FOR_USER" | "FAILED" | "DELETING";
-        };
+        } & (components["schemas"]["AWSPrivateLinkConnection"] | components["schemas"]["AzurePrivateLinkConnection"] | components["schemas"]["GCPEndpointService"]);
         /** @enum {string} */
         EventSeverity: "INFO" | "WARNING" | "ERROR" | "CRITICAL";
         ExtraInfoPageFaultsRawMetricThresholdView: {
@@ -2590,10 +2630,19 @@ export interface components {
              * @enum {string}
              */
             cloudProvider: "GCP";
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            cloudProvider: "GCP";
         };
         GCPEndpointService: {
-            /** @enum {string} */
-            readonly cloudProvider: "AWS" | "AZURE" | "GCP";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            cloudProvider: "GCP";
             endpointGroupNames?: string[];
             readonly errorMessage?: string;
             readonly id?: string;
@@ -2870,7 +2919,7 @@ export interface components {
             readonly status: "CANCELLED" | "CLOSED" | "OPEN" | "TRACKING";
             /** Format: date-time */
             readonly updated: string;
-        };
+        } & (components["schemas"]["RawMetricAlertView"] | components["schemas"]["TimeMetricAlertView"] | components["schemas"]["DataMetricAlertView"] | components["schemas"]["NumberMetricAlertView"]);
         HostMetricAlertConfigViewForNdsGroup: {
             /** Format: date-time */
             readonly created?: string;
@@ -3837,7 +3886,11 @@ export interface components {
             /** Format: date-time */
             readonly lastNotified?: string;
             readonly links?: components["schemas"]["Link"][];
-            readonly metricName?: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            metricName: "SEARCH_MAX_NUMBER_OF_LUCENE_DOCS";
             readonly orgId?: string;
             readonly replicaSetName?: string;
             /** Format: date-time */
@@ -4383,7 +4436,11 @@ export interface components {
             /** Format: date-time */
             readonly lastNotified?: string;
             readonly links?: components["schemas"]["Link"][];
-            readonly metricName?: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            metricName: "ASSERT_MSG" | "ASSERT_REGULAR" | "ASSERT_USER" | "ASSERT_WARNING" | "CONNECTIONS" | "CONNECTIONS_ESTABLISHMENT_RATE_LIMIT_REJECTED" | "CONNECTIONS_MAX" | "CONNECTIONS_PERCENT" | "CURSORS_TOTAL_CLIENT_CURSORS_SIZE" | "CURSORS_TOTAL_OPEN" | "CURSORS_TOTAL_TIMED_OUT" | "DISK_PARTITION_QUEUE_DEPTH_DATA" | "DISK_PARTITION_QUEUE_DEPTH_INDEX" | "DISK_PARTITION_QUEUE_DEPTH_JOURNAL" | "DISK_PARTITION_READ_IOPS_DATA" | "DISK_PARTITION_READ_IOPS_INDEX" | "DISK_PARTITION_READ_IOPS_JOURNAL" | "DISK_PARTITION_SPACE_USED_DATA" | "DISK_PARTITION_SPACE_USED_INDEX" | "DISK_PARTITION_SPACE_USED_JOURNAL" | "DISK_PARTITION_UTILIZATION_DATA" | "DISK_PARTITION_UTILIZATION_INDEX" | "DISK_PARTITION_UTILIZATION_JOURNAL" | "DISK_PARTITION_WRITE_IOPS_DATA" | "DISK_PARTITION_WRITE_IOPS_INDEX" | "DISK_PARTITION_WRITE_IOPS_JOURNAL" | "DOCUMENT_DELETED" | "DOCUMENT_INSERTED" | "DOCUMENT_RETURNED" | "DOCUMENT_UPDATED" | "EXTRA_INFO_PAGE_FAULTS" | "FTS_PROCESS_CPU_KERNEL" | "FTS_PROCESS_CPU_USER" | "GLOBAL_ACCESSES_NOT_IN_MEMORY" | "GLOBAL_LOCK_CURRENT_QUEUE_READERS" | "GLOBAL_LOCK_CURRENT_QUEUE_TOTAL" | "GLOBAL_LOCK_CURRENT_QUEUE_WRITERS" | "GLOBAL_LOCK_PERCENTAGE" | "GLOBAL_PAGE_FAULT_EXCEPTIONS_THROWN" | "INDEX_COUNTERS_BTREE_ACCESSES" | "INDEX_COUNTERS_BTREE_HITS" | "INDEX_COUNTERS_BTREE_MISSES" | "INDEX_COUNTERS_BTREE_MISS_RATIO" | "JOURNALING_COMMITS_IN_WRITE_LOCK" | "MAX_DISK_PARTITION_QUEUE_DEPTH_DATA" | "MAX_DISK_PARTITION_QUEUE_DEPTH_INDEX" | "MAX_DISK_PARTITION_QUEUE_DEPTH_JOURNAL" | "MAX_DISK_PARTITION_READ_IOPS_DATA" | "MAX_DISK_PARTITION_READ_IOPS_INDEX" | "MAX_DISK_PARTITION_READ_IOPS_JOURNAL" | "MAX_DISK_PARTITION_SPACE_USED_DATA" | "MAX_DISK_PARTITION_SPACE_USED_INDEX" | "MAX_DISK_PARTITION_SPACE_USED_JOURNAL" | "MAX_DISK_PARTITION_UTILIZATION_DATA" | "MAX_DISK_PARTITION_UTILIZATION_INDEX" | "MAX_DISK_PARTITION_UTILIZATION_JOURNAL" | "MAX_DISK_PARTITION_WRITE_IOPS_DATA" | "MAX_DISK_PARTITION_WRITE_IOPS_INDEX" | "MAX_DISK_PARTITION_WRITE_IOPS_JOURNAL" | "MAX_NORMALIZED_SYSTEM_CPU_STEAL" | "MAX_NORMALIZED_SYSTEM_CPU_USER" | "MAX_SYSTEM_MEMORY_PERCENT_USED" | "MUNIN_CPU_IOWAIT" | "MUNIN_CPU_IRQ" | "MUNIN_CPU_NICE" | "MUNIN_CPU_SOFTIRQ" | "MUNIN_CPU_STEAL" | "MUNIN_CPU_SYSTEM" | "MUNIN_CPU_USER" | "NETWORK_NUM_REQUESTS" | "NORMALIZED_FTS_PROCESS_CPU_KERNEL" | "NORMALIZED_FTS_PROCESS_CPU_USER" | "NORMALIZED_SYSTEM_CPU_STEAL" | "NORMALIZED_SYSTEM_CPU_USER" | "NORMALIZED_SYSTEM_CPU_USER_SEARCH_PRIMARY_CONTRIBUTOR" | "OPCOUNTER_CMD" | "OPCOUNTER_DELETE" | "OPCOUNTER_GETMORE" | "OPCOUNTER_INSERT" | "OPCOUNTER_QUERY" | "OPCOUNTER_REPL_CMD" | "OPCOUNTER_REPL_DELETE" | "OPCOUNTER_REPL_INSERT" | "OPCOUNTER_REPL_UPDATE" | "OPCOUNTER_TTL_DELETED" | "OPCOUNTER_UPDATE" | "OPERATIONS_QUERIES_KILLED" | "OPERATIONS_SCAN_AND_ORDER" | "OPERATION_THROTTLING_REJECTED_OPERATIONS" | "QUERY_EXECUTOR_SCANNED" | "QUERY_EXECUTOR_SCANNED_OBJECTS" | "QUERY_SPILL_TO_DISK_DURING_SORT" | "QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED" | "QUERY_TARGETING_SCANNED_PER_RETURNED" | "RESTARTS_IN_LAST_HOUR" | "SEARCH_MAX_FIELDS_INDEXED" | "SEARCH_MAX_NGRAM_FIELDS_INDEXED" | "SEARCH_NUMBER_OF_FIELDS_IN_INDEX" | "SEARCH_NUMBER_OF_QUERIES_ERROR" | "SEARCH_NUMBER_OF_QUERIES_SUCCESS" | "SEARCH_NUMBER_OF_QUERIES_TOTAL" | "SEARCH_OPCOUNTER_DELETE" | "SEARCH_OPCOUNTER_GETMORE" | "SEARCH_OPCOUNTER_INSERT" | "SEARCH_OPCOUNTER_UPDATE" | "SEARCH_PROCESS_THROTTLING" | "SYSTEM_MEMORY_PERCENT_USED" | "TICKETS_AVAILABLE_READS" | "TICKETS_AVAILABLE_WRITES";
             readonly orgId?: string;
             readonly replicaSetName?: string;
             /** Format: date-time */
@@ -4566,6 +4623,8 @@ export interface components {
         SearchIndexResponse: {
             collectionName?: string;
             database?: string;
+            /** Format: int32 */
+            readonly effectiveNumPartitions: number;
             indexID?: string;
             latestDefinition?: components["schemas"]["SearchIndexDefinition"];
             latestDefinitionVersion?: components["schemas"]["SearchIndexDefinitionVersion"];
@@ -4576,7 +4635,7 @@ export interface components {
             statusDetail?: components["schemas"]["SearchHostStatusDetail"][];
             /** @enum {string} */
             type?: "search" | "vectorSearch";
-        };
+        } & (components["schemas"]["TextSearchIndexResponse"] | components["schemas"]["VectorSearchIndexResponse"]);
         SearchIndexSizeDataMetricThresholdView: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -5259,7 +5318,7 @@ export interface components {
             synonyms?: components["schemas"]["SearchSynonymMappingDefinition"][];
             typeSets?: components["schemas"]["SearchTypeSets"][];
         };
-        TextSearchIndexResponse: Omit<components["schemas"]["SearchIndexResponse"], "type"> & {
+        TextSearchIndexResponse: Omit<WithRequired<components["schemas"]["SearchIndexResponse"], "effectiveNumPartitions">, "type"> & {
             latestDefinition?: components["schemas"]["TextSearchIndexDefinition"];
             statusDetail?: components["schemas"]["TextSearchHostStatusDetail"][];
             /** @enum {string} */
@@ -5267,6 +5326,12 @@ export interface components {
             synonymMappingStatusDetail?: {
                 [key: string]: components["schemas"]["SynonymMappingStatusDetail"];
             }[];
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "search";
         } & {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -5331,7 +5396,11 @@ export interface components {
             /** Format: date-time */
             readonly lastNotified?: string;
             readonly links?: components["schemas"]["Link"][];
-            readonly metricName?: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            metricName: "AVG_COMMAND_EXECUTION_TIME" | "AVG_READ_EXECUTION_TIME" | "AVG_WRITE_EXECUTION_TIME" | "BACKGROUND_FLUSH_AVG" | "DISK_PARTITION_READ_LATENCY_DATA" | "DISK_PARTITION_READ_LATENCY_INDEX" | "DISK_PARTITION_READ_LATENCY_JOURNAL" | "DISK_PARTITION_WRITE_LATENCY_DATA" | "DISK_PARTITION_WRITE_LATENCY_INDEX" | "DISK_PARTITION_WRITE_LATENCY_JOURNAL" | "MAX_DISK_PARTITION_READ_LATENCY_DATA" | "MAX_DISK_PARTITION_READ_LATENCY_INDEX" | "MAX_DISK_PARTITION_READ_LATENCY_JOURNAL" | "MAX_DISK_PARTITION_WRITE_LATENCY_DATA" | "MAX_DISK_PARTITION_WRITE_LATENCY_INDEX" | "MAX_DISK_PARTITION_WRITE_LATENCY_JOURNAL" | "OPLOG_MASTER_LAG_TIME_DIFF" | "OPLOG_MASTER_TIME" | "OPLOG_MASTER_TIME_ESTIMATED_TTL" | "OPLOG_REPLICATION_LAG_TIME" | "OPLOG_SLAVE_LAG_MASTER_TIME" | "SEARCH_REPLICATION_LAG";
             readonly orgId?: string;
             readonly replicaSetName?: string;
             /** Format: date-time */
@@ -5403,9 +5472,15 @@ export interface components {
             numPartitions?: number;
             storedSource?: Record<string, never>;
         };
-        VectorSearchIndexResponse: Omit<components["schemas"]["SearchIndexResponse"], "type"> & {
+        VectorSearchIndexResponse: Omit<WithRequired<components["schemas"]["SearchIndexResponse"], "effectiveNumPartitions">, "type"> & {
             latestDefinition?: components["schemas"]["VectorSearchIndexDefinition"];
             statusDetail?: components["schemas"]["VectorSearchHostStatusDetail"][];
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "vectorSearch";
         } & {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -6543,6 +6618,7 @@ export interface operations {
                 };
                 content: {
                     "application/vnd.atlas.2023-01-01+json": components["schemas"]["AtlasOrganization"];
+                    "application/vnd.atlas.preview+json": components["schemas"]["AtlasOrganization"];
                 };
             };
         };
@@ -6660,6 +6736,9 @@ export interface operations {
         };
     };
 }
+type WithRequired<T, K extends keyof T> = T & {
+    [P in K]-?: T[P];
+};
 type analyzer_f12f57c6 = "lucene.standard" | "lucene.simple" | "lucene.whitespace" | "lucene.keyword" | "lucene.arabic" | "lucene.armenian" | "lucene.basque" | "lucene.bengali" | "lucene.brazilian" | "lucene.bulgarian" | "lucene.catalan" | "lucene.chinese" | "lucene.cjk" | "lucene.czech" | "lucene.danish" | "lucene.dutch" | "lucene.english" | "lucene.finnish" | "lucene.french" | "lucene.galician" | "lucene.german" | "lucene.greek" | "lucene.hindi" | "lucene.hungarian" | "lucene.indonesian" | "lucene.irish" | "lucene.italian" | "lucene.japanese" | "lucene.korean" | "lucene.kuromoji" | "lucene.latvian" | "lucene.lithuanian" | "lucene.morfologik" | "lucene.nori" | "lucene.norwegian" | "lucene.persian" | "lucene.portuguese" | "lucene.romanian" | "lucene.russian" | "lucene.smartcn" | "lucene.sorani" | "lucene.spanish" | "lucene.swedish" | "lucene.thai" | "lucene.turkish" | "lucene.ukrainian";
 type deleteGroupClusterBackupSnapshot_6ba7cc3b = {
     parameters: {
@@ -6837,7 +6916,6 @@ type Shared_49612667 = {
     /** @enum {string} */
     units?: units_ded7c172;
 };
-type Shared_63f480bb = "CLUSTER_INSTANCE_STOP_START" | "CLUSTER_INSTANCE_RESYNC_REQUESTED" | "CLUSTER_INSTANCE_UPDATE_REQUESTED" | "SAMPLE_DATASET_LOAD_REQUESTED" | "TENANT_UPGRADE_TO_SERVERLESS_SUCCESSFUL" | "TENANT_UPGRADE_TO_SERVERLESS_FAILED" | "NETWORK_PERMISSION_ENTRY_ADDED" | "NETWORK_PERMISSION_ENTRY_REMOVED" | "NETWORK_PERMISSION_ENTRY_UPDATED" | "CLUSTER_BLOCK_WRITE" | "CLUSTER_UNBLOCK_WRITE" | "LOG_STREAMING_EXPORT_FAILED_NONRETRYABLE" | "LOG_STREAMING_EXPORT_FAILED_RETRIES_EXHAUSTED" | "LOG_STREAMING_REPLAY_FAILED";
 type Shared_70dbebcc = "USERS_WITHOUT_MULTI_FACTOR_AUTH" | "ENCRYPTION_AT_REST_KMS_NETWORK_ACCESS_DENIED" | "ENCRYPTION_AT_REST_CONFIG_NO_LONGER_VALID" | "GROUP_SERVICE_ACCOUNT_SECRETS_EXPIRING" | "GROUP_SERVICE_ACCOUNT_SECRETS_EXPIRED" | "ACTIVE_LEGACY_TLS_CONNECTIONS" | "WEBHOOK_TEMPLATE_RENDER_FAILED" | "ENCRYPTION_AT_REST_CONFIG_UPDATE_STALLED";
 type Shared_bc71e261 = {
     headers: {
@@ -6849,5 +6927,6 @@ type Shared_bc71e261 = {
         "application/vnd.atlas.2023-01-01+json": components["schemas"]["CloudDatabaseUser"];
     };
 };
+type Shared_deda7ebd = "CLUSTER_INSTANCE_STOP_START" | "CLUSTER_INSTANCE_RESYNC_REQUESTED" | "CLUSTER_INSTANCE_UPDATE_REQUESTED" | "SAMPLE_DATASET_LOAD_REQUESTED" | "TENANT_UPGRADE_TO_SERVERLESS_SUCCESSFUL" | "TENANT_UPGRADE_TO_SERVERLESS_FAILED" | "NETWORK_PERMISSION_ENTRY_ADDED" | "NETWORK_PERMISSION_ENTRY_REMOVED" | "NETWORK_PERMISSION_ENTRY_UPDATED" | "CLUSTER_BLOCK_WRITE" | "CLUSTER_UNBLOCK_WRITE" | "LOG_STREAMING_EXPORT_FAILED_NONRETRYABLE" | "LOG_STREAMING_EXPORT_FAILED_RETRIES_EXHAUSTED" | "LOG_STREAMING_REPLAY_FAILED" | "LOG_STREAMING_EVENT_BACKFILL_SUCCEEDED" | "LOG_STREAMING_EVENT_BACKFILL_FAILED";
 type Shared_f4c3a9ed = "CPS_DATA_PROTECTION_ENABLE_REQUESTED" | "CPS_DATA_PROTECTION_ENABLED" | "CPS_DATA_PROTECTION_UPDATE_REQUESTED" | "CPS_DATA_PROTECTION_UPDATED" | "CPS_DATA_PROTECTION_DISABLE_REQUESTED" | "CPS_DATA_PROTECTION_DISABLED" | "CPS_DATA_PROTECTION_APPROVED_FOR_DISABLEMENT";
 type units_ded7c172 = "bits" | "Kbits" | "Mbits" | "Gbits" | "bytes" | "KB" | "MB" | "GB" | "TB" | "PB" | "nsec" | "msec" | "sec" | "min" | "hours" | "million minutes" | "days" | "requests" | "1000 requests" | "tokens" | "million tokens" | "pixels" | "billion pixels" | "GB seconds" | "GB hours" | "GB days" | "RPU" | "thousand RPU" | "million RPU" | "WPU" | "thousand WPU" | "million WPU" | "count" | "thousand" | "million" | "billion";
