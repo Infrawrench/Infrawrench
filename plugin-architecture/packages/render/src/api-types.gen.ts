@@ -1614,8 +1614,10 @@ export interface components {
             highAvailabilityEnabled: boolean;
             id: string;
             ipAllowList: components["schemas"]["cidrBlockAndDescription"][];
+            minorVersion?: string;
             name: string;
             owner: components["schemas"]["owner"];
+            readonly passwordEncryption?: string;
             /** @enum {string} */
             plan: plan_9b8e6da9;
             primaryPostgresID?: string;
@@ -1669,8 +1671,10 @@ export interface components {
                 state: "scheduled" | "in_progress" | "user_fix_required" | "cancelled" | "succeeded" | "failed";
                 type: string;
             };
+            minorVersion?: string;
             name: string;
             owner: components["schemas"]["owner"];
+            readonly passwordEncryption?: string;
             /** @enum {string} */
             plan: plan_9b8e6da9;
             primaryPostgresID?: string;
@@ -1695,6 +1699,7 @@ export interface components {
             enableHighAvailability?: boolean;
             ipAllowList?: components["schemas"]["cidrBlockAndDescription"][];
             name?: string;
+            passwordEncryption?: string;
             plan?: string;
             readReplicas?: components["schemas"]["readReplicasInput"];
         };
