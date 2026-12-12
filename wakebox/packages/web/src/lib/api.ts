@@ -94,8 +94,10 @@ export interface ApiAgentRecord {
   readonly egressPolicy: "public_internet" | "proxy_only";
   readonly activeWakeEpoch: number;
   readonly sleepPolicy: {
-    readonly idleTimeoutSeconds?: number;
-    readonly wakeOnMessage?: boolean;
+    readonly idleTimeoutSeconds: number;
+    readonly checkpointIntervalSeconds: number;
+    readonly maxContinuousWakeSeconds?: number;
+    readonly neverSleep?: boolean;
   };
   readonly budget: {
     readonly maxPerTurnMicroUsd?: number;
@@ -207,6 +209,7 @@ export const createAgent = (payload: {
   systemPrompt?: string;
   instanceTier?: InstanceTier;
   runtimeMode?: "managed" | "byo_runner";
+  sleepPolicy?: ApiAgentRecord["sleepPolicy"];
 }) =>
   apiFetch<ApiAgentRecord>("/v1/agents", {
     method: "POST",
@@ -220,6 +223,7 @@ export const updateAgent = (
     systemPrompt: string;
     instanceTier: InstanceTier;
     egressPolicy: "public_internet" | "proxy_only";
+    sleepPolicy: ApiAgentRecord["sleepPolicy"];
     budget: ApiAgentRecord["budget"];
   }>,
 ) =>

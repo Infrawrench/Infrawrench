@@ -15,6 +15,7 @@ function NewAgentPage() {
   const [name, setName] = useState("");
   const [model, setModel] = useState(MODEL_CATALOG[0]!.id);
   const [systemPrompt, setSystemPrompt] = useState("");
+  const [neverSleep, setNeverSleep] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -54,6 +55,15 @@ function NewAgentPage() {
         name: name.trim(),
         model,
         systemPrompt: systemPrompt.trim(),
+        ...(neverSleep
+          ? {
+              sleepPolicy: {
+                idleTimeoutSeconds: 0,
+                checkpointIntervalSeconds: 300,
+                neverSleep: true,
+              },
+            }
+          : {}),
       });
       void navigate({ to: "/agents/$agentId", params: { agentId: created.id } });
     } catch (err) {
@@ -132,9 +142,27 @@ function NewAgentPage() {
           />
         </div>
 
+        <label className="flex items-start gap-2.5 rounded-md border border-border bg-surface p-3 text-xs">
+          <input
+            type="checkbox"
+            checked={neverSleep}
+            onChange={(e) => setNeverSleep(e.target.checked)}
+            className="mt-0.5"
+          />
+          <div>
+            <div className="font-medium text-on-surface">Never sleep (always-on)</div>
+            <div className="mt-0.5 text-[11px] text-on-surface-muted">
+              Keep the container running continuously instead of sleeping after 2 minutes of idle
+              time. Compute bills continuously while running.
+            </div>
+          </div>
+        </label>
+
         <div className="flex items-center justify-between border-t border-border pt-4">
           <span className="text-[11px] text-on-surface-muted">
-            Starts sleeping at $0/hr · wakes on first message
+            {neverSleep
+              ? "Always-on · never sleeps on idle"
+              : "Starts sleeping at $0/hr · wakes on first message"}
           </span>
           <button
             type="submit"

@@ -36,6 +36,7 @@ export interface ContainerWakeRequest {
   readonly instanceTier: InstanceTier;
   readonly egressPolicy: "public_internet" | "proxy_only";
   readonly idleTimeoutSeconds: number;
+  readonly neverSleep?: boolean | undefined;
   readonly proxyOrigin: string;
   readonly proxyToken: string;
   readonly wakeEpoch: number;
@@ -49,12 +50,14 @@ export interface ContainerWakeResult {
   readonly proxyToken: string;
   readonly containerRunning: boolean;
   readonly instanceTier: InstanceTier;
-  readonly idleTimeoutMs: number;
+  readonly idleTimeoutMs: number | null;
+  readonly neverSleep: boolean;
 }
 
 export function buildCloudflareStartOptions(
   req: ContainerWakeRequest,
 ): CloudflareContainerStartOptions {
+  const neverSleep = Boolean(req.neverSleep || req.idleTimeoutSeconds <= 0);
   return {
     image: req.image || DEFAULT_AGENT_CONTAINER_IMAGE,
     instance: req.instanceTier,
@@ -66,6 +69,7 @@ export function buildCloudflareStartOptions(
       PROXY_TOKEN: req.proxyToken,
       SUPERVISOR_PORT: String(SUPERVISOR_PORT),
       WAKE_EPOCH: String(req.wakeEpoch),
+      ...(neverSleep ? { WAKEBOX_NEVER_SLEEP: "1" } : {}),
     },
   };
 }
@@ -73,9 +77,10 @@ export function buildCloudflareStartOptions(
 export async function startManagedOrByoContainer(
   container: Container | undefined,
   req: ContainerWakeRequest,
-  saveIdleMs?: (idleMs: number) => Promise<void>,
+  saveIdleMs?: (idleMs: number | null) => Promise<void>,
 ): Promise<ContainerWakeResult> {
-  const idleTimeoutMs = Math.max(10, req.idleTimeoutSeconds) * 1000;
+  const neverSleep = Boolean(req.neverSleep || req.idleTimeoutSeconds <= 0);
+  const idleTimeoutMs = neverSleep ? null : Math.max(10, req.idleTimeoutSeconds) * 1000;
 
   if (req.runtimeMode === "byo_runner") {
     return {
@@ -85,6 +90,7 @@ export async function startManagedOrByoContainer(
       containerRunning: false,
       instanceTier: req.instanceTier,
       idleTimeoutMs,
+      neverSleep,
     };
   }
 
@@ -96,7 +102,9 @@ export async function startManagedOrByoContainer(
     const startOpts = buildCloudflareStartOptions(req);
     container.start(startOpts as unknown as Parameters<Container["start"]>[0]);
   }
-  await container.setInactivityTimeout(idleTimeoutMs);
+  if (idleTimeoutMs !== null) {
+    await container.setInactivityTimeout(idleTimeoutMs);
+  }
   if (saveIdleMs) await saveIdleMs(idleTimeoutMs);
 
   return {
@@ -106,6 +114,7 @@ export async function startManagedOrByoContainer(
     containerRunning: container.running,
     instanceTier: req.instanceTier,
     idleTimeoutMs,
+    neverSleep,
   };
 }
 

@@ -35,6 +35,7 @@ export interface WakeContainerOptions {
   readonly instanceTier: InstanceTier;
   readonly egressPolicy: "public_internet" | "proxy_only";
   readonly idleTimeoutSeconds: number;
+  readonly neverSleep?: boolean | undefined;
   readonly ttlSeconds?: number;
   readonly extraEnv?: Readonly<Record<string, string>>;
 }
@@ -87,6 +88,7 @@ export class AgentContainerDO extends DurableObject<Env> {
         instanceTier: options.instanceTier,
         egressPolicy: options.egressPolicy,
         idleTimeoutSeconds: options.idleTimeoutSeconds,
+        neverSleep: options.neverSleep,
         proxyOrigin: proxyOrigin(this.env),
         proxyToken,
         wakeEpoch,
@@ -94,9 +96,26 @@ export class AgentContainerDO extends DurableObject<Env> {
         ...(options.extraEnv ? { extraEnv: options.extraEnv } : {}),
       },
       async (idleMs) => {
-        await this.ctx.storage.put("idleMs", idleMs);
+        if (idleMs === null) {
+          await this.ctx.storage.delete("idleMs");
+        } else {
+          await this.ctx.storage.put("idleMs", idleMs);
+        }
       },
     );
+  }
+
+  /** Hot-updates the idle inactivity policy on an already-running container. */
+  public async updateSleepPolicy(neverSleep: boolean, idleTimeoutSeconds: number): Promise<void> {
+    if (neverSleep || idleTimeoutSeconds <= 0) {
+      await this.ctx.storage.delete("idleMs");
+      return;
+    }
+    const idleMs = Math.max(10, idleTimeoutSeconds) * 1000;
+    await this.ctx.storage.put("idleMs", idleMs);
+    if (this.ctx.container?.running) {
+      await this.ctx.container.setInactivityTimeout(idleMs);
+    }
   }
 
   public sleep() {

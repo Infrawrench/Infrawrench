@@ -587,6 +587,37 @@ describe("@infrawrench/wakebox-worker", () => {
     expect(byo.runtime).toBe("byo_runner");
     expect(byo.containerRunning).toBe(false);
     expect(byo.proxyToken).toBe("wbt_byo");
+
+    // Never-sleep mode skips setInactivityTimeout and injects WAKEBOX_NEVER_SLEEP=1
+    let neverSleepTimeoutSet = false;
+    let neverSleepStartOpts: Record<string, unknown> | null = null;
+    const alwaysOnContainer = {
+      running: false,
+      start(opts: Record<string, unknown>) {
+        this.running = true;
+        neverSleepStartOpts = opts;
+      },
+      async setInactivityTimeout() {
+        neverSleepTimeoutSet = true;
+      },
+    };
+    const alwaysOn = await startManagedOrByoContainer(alwaysOnContainer as never, {
+      agentId: "wb_always_on",
+      runtimeMode: "managed",
+      instanceTier: "basic",
+      egressPolicy: "public_internet",
+      idleTimeoutSeconds: 120,
+      neverSleep: true,
+      proxyOrigin: "https://proxy.wakebox.io",
+      proxyToken: "wbt_ao",
+      wakeEpoch: 1,
+    });
+    expect(alwaysOn.neverSleep).toBe(true);
+    expect(alwaysOn.idleTimeoutMs).toBeNull();
+    expect(neverSleepTimeoutSet).toBe(false);
+    expect((neverSleepStartOpts as { env?: Record<string, string> } | null)?.env).toMatchObject({
+      WAKEBOX_NEVER_SLEEP: "1",
+    });
   });
 
   it("verifies Stripe platform billing webhook HMAC-SHA256 signatures and rejects stale/tampered payloads", async () => {

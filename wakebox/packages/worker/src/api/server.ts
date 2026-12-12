@@ -543,6 +543,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
     )
     .handle("updateAgent", ({ params, payload }) =>
       Effect.gen(function* () {
+        const inv = yield* WakeboxInvocationRef;
         const orgId = yield* requireOrg(yield* WakeboxCaller);
         if (payload.model !== undefined) {
           const nextModel = payload.model;
@@ -593,6 +594,19 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
             .returning(),
         );
         if (!updated) return yield* notFound("Agent not found", "agent_not_found");
+        if (payload.sleepPolicy && inv.env.AGENT_CONTAINER) {
+          const stub = inv.env.AGENT_CONTAINER.get(
+            inv.env.AGENT_CONTAINER.idFromName(updated.id),
+          ) as unknown as {
+            updateSleepPolicy(neverSleep: boolean, idleTimeoutSeconds: number): Promise<void>;
+          };
+          inv.waitUntil(
+            stub.updateSleepPolicy(
+              Boolean(updated.sleepPolicyJson.neverSleep),
+              updated.sleepPolicyJson.idleTimeoutSeconds ?? 120,
+            ),
+          );
+        }
         return serializeAgent(updated);
       }),
     )
@@ -751,6 +765,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
               instanceTier: string;
               egressPolicy: "public_internet" | "proxy_only";
               idleTimeoutSeconds: number;
+              neverSleep?: boolean;
             }): Promise<unknown>;
           };
           yield* Effect.promise(() =>
@@ -760,6 +775,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
               instanceTier: row.instanceTier,
               egressPolicy: row.egressPolicy,
               idleTimeoutSeconds: row.sleepPolicyJson.idleTimeoutSeconds ?? 120,
+              neverSleep: Boolean(row.sleepPolicyJson.neverSleep),
             }),
           );
         }

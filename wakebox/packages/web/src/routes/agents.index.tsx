@@ -158,6 +158,11 @@ function AgentsListPage() {
                       <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-on-surface-muted">
                         {agent.runtimeMode === "byo_runner" ? "BYO runner" : agent.instanceTier}
                       </span>
+                      {agent.sleepPolicy.neverSleep ? (
+                        <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                          Always-on
+                        </span>
+                      ) : null}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-on-surface-muted">
                       <span className="font-medium text-on-surface-secondary">

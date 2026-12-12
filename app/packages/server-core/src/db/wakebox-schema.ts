@@ -78,6 +78,7 @@ export interface WakeboxSleepPolicyConfig {
   readonly idleTimeoutSeconds: number;
   readonly checkpointIntervalSeconds: number;
   readonly maxContinuousWakeSeconds?: number | undefined;
+  readonly neverSleep?: boolean | undefined;
 }
 
 export interface WakeboxBudgetConfig {

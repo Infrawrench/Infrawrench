@@ -84,6 +84,8 @@ function AgentDetailPage() {
   const [secretTarget, setSecretTarget] = useState<"file" | "env" | "http_header">("file");
 
   const [budgetCapUsd, setBudgetCapUsd] = useState("10");
+  const [neverSleep, setNeverSleep] = useState(false);
+  const [idleTimeoutSec, setIdleTimeoutSec] = useState("120");
 
   const loadAll = useCallback(async () => {
     setError(null);
@@ -105,6 +107,8 @@ function AgentDetailPage() {
       setSecrets(sec.secrets);
       setRepos(rep.repos);
       setBudgetCapUsd(String((a.budget.max30dMicroUsd ?? 10_000_000) / 1_000_000));
+      setNeverSleep(Boolean(a.sleepPolicy.neverSleep));
+      setIdleTimeoutSec(String(a.sleepPolicy.idleTimeoutSeconds || 120));
       setAuthRequired(false);
     } catch (err) {
       if (isAuthError(err)) {
@@ -290,8 +294,17 @@ function AgentDetailPage() {
     setError(null);
     try {
       const capMicros = Math.max(100_000, Math.round(Number(budgetCapUsd || "10") * 1_000_000));
+      const timeoutSec = neverSleep ? 0 : Math.max(10, Math.round(Number(idleTimeoutSec || "120")));
       const updated = await updateAgent(agent.id, {
         budget: { ...agent.budget, max30dMicroUsd: capMicros },
+        sleepPolicy: {
+          idleTimeoutSeconds: timeoutSec,
+          checkpointIntervalSeconds: agent.sleepPolicy.checkpointIntervalSeconds ?? 300,
+          ...(agent.sleepPolicy.maxContinuousWakeSeconds !== undefined
+            ? { maxContinuousWakeSeconds: agent.sleepPolicy.maxContinuousWakeSeconds }
+            : {}),
+          neverSleep,
+        },
       });
       setAgent(updated);
     } catch (err) {
@@ -338,6 +351,11 @@ function AgentDetailPage() {
           >
             {awake ? "Awake" : "Sleeping"}
           </span>
+          {agent.sleepPolicy.neverSleep ? (
+            <span className="rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300">
+              Always-on
+            </span>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -763,12 +781,42 @@ function AgentDetailPage() {
                   ))}
                 </select>
               </label>
+              <label className="block text-xs text-on-surface">
+                Idle Sleep Timeout (seconds)
+                <input
+                  type="number"
+                  min="10"
+                  step="10"
+                  disabled={neverSleep}
+                  value={idleTimeoutSec}
+                  onChange={(e) => setIdleTimeoutSec(e.target.value)}
+                  className="mt-1.5 w-full rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface disabled:opacity-50"
+                />
+              </label>
+
+              <label className="flex items-start gap-2.5 rounded-md border border-border bg-surface p-3 text-xs">
+                <input
+                  type="checkbox"
+                  checked={neverSleep}
+                  onChange={(e) => setNeverSleep(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-medium text-on-surface">Never sleep (always-on)</div>
+                  <div className="mt-0.5 text-[11px] text-on-surface-muted">
+                    Disable automatic idle sleep. Compute bills continuously while running; you can
+                    still sleep manually anytime.
+                  </div>
+                </div>
+              </label>
             </div>
 
             <div className="flex items-center justify-between border-t border-border pt-3">
               <span className="text-[11px] text-on-surface-muted">
                 Egress: <code className="font-mono">{agent.egressPolicy}</code> · Idle sleep:{" "}
-                {agent.sleepPolicy.idleTimeoutSeconds ?? 120}s
+                {agent.sleepPolicy.neverSleep
+                  ? "disabled (always-on)"
+                  : `${agent.sleepPolicy.idleTimeoutSeconds ?? 120}s`}
               </span>
               <button
                 type="submit"

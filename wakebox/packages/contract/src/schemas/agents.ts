@@ -25,6 +25,7 @@ export const SleepPolicySchema = Schema.Struct({
   idleTimeoutSeconds: Schema.Number,
   checkpointIntervalSeconds: Schema.Number,
   maxContinuousWakeSeconds: Schema.optional(Schema.Number),
+  neverSleep: Schema.optional(Schema.Boolean),
 });
 
 export const BudgetConfigSchema = Schema.Struct({
