@@ -9,7 +9,13 @@ export {
   GIT_FORGE_LIMITS as FORGE_LIMITS,
   gitPrivateRepositoryLimitMessage as privateRepositoryRefusal,
   GIT_FORGE_NAMESPACE_PLAN_REQUIRED as NAMESPACE_PLAN_REQUIRED,
+  GIT_ORG_SHORT_NAME_PLAN_REQUIRED as ORG_SHORT_NAME_PLAN_REQUIRED,
   gitNamespaceClaimRefusal as namespaceClaimRefusal,
+  gitOrgShortNameRequiresPlan as orgShortNameRequiresPlan,
+  GIT_FREE_CI_VCPU_MINUTES_PER_MONTH as FREE_CI_VCPU_MINUTES_PER_MONTH,
+  GIT_FREE_CI_VCPU_SECONDS_PER_MONTH as FREE_CI_VCPU_SECONDS_PER_MONTH,
+  GIT_FREE_CI_ALLOWANCE_LABEL as FREE_CI_ALLOWANCE_LABEL,
+  GIT_FREE_CI_EXHAUSTED as FREE_CI_EXHAUSTED,
   type GitForgePlan as ForgePlan,
 } from "@infrawrench/client-core";
 

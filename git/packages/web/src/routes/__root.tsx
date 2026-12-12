@@ -14,7 +14,7 @@ function useUsernameOnboarding(): void {
   const go = useGo();
   const location = useLocation();
   const needsUsername = session.data?.onboarding?.needsUsername === true;
-  const onPage = location.pathname === "/onboarding/username";
+  const onPage = location.pathname === "/onboarding/username" || location.pathname === "/claim";
   const here = location.href;
   useEffect(() => {
     if (needsUsername && !onPage) go(paths.onboardingUsername(here), { replace: true });
@@ -42,8 +42,9 @@ function Root() {
     );
   }
   // Signed-out visitors on `/` get the full-bleed Ombud landing page rather than an empty sidebar.
+  // `/claim` renders its own focused card for both signed-out and newly signed-in users.
   const member = session.data.user !== null && session.data.user.username !== null;
-  if (!member && pathname === "/") {
+  if ((!member && pathname === "/") || pathname === "/claim") {
     return <Outlet />;
   }
   return (

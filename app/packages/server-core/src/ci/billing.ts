@@ -31,6 +31,7 @@ import {
   ciStorageSamples,
   subscriptions,
 } from "../db/schema.js";
+import { planAccess } from "../entitlements.js";
 import { accountOwnerKey } from "./events.js";
 import { gitOwnerKey } from "./source.js";
 import { proxyJson } from "./proxy.js";
@@ -125,6 +126,12 @@ export async function reportRunUsage(limit: number): Promise<number> {
       db.update(ciRuns).set({ usageReportedAt: new Date() }).where(eq(ciRuns.id, row.id));
     if (Date.now() - finishedAt.getTime() > MAX_AGE_MS) {
       console.warn(`[ci] run ${row.id}'s usage is older than Stripe accepts; not billed`);
+      await markReported();
+      settled++;
+      continue;
+    }
+    const access = await planAccess(row.organizationId);
+    if (!access.paid || access.reason === "trial") {
       await markReported();
       settled++;
       continue;
@@ -251,6 +258,12 @@ export async function reportStorage(limit: number): Promise<number> {
         .set({ reportedAt: new Date() })
         .where(eq(ciStorageSamples.id, row.id));
     if (Date.now() - row.hour.getTime() > MAX_AGE_MS || row.bytes === 0) {
+      await markReported();
+      settled++;
+      continue;
+    }
+    const access = await planAccess(row.organizationId);
+    if (!access.paid || access.reason === "trial") {
       await markReported();
       settled++;
       continue;

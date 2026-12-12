@@ -55,7 +55,7 @@ import {
   type CiManualEntry,
   type CiScheduleEntry,
 } from "../db/schema.js";
-import { planAccess } from "../entitlements.js";
+import { ciPlanAllowance } from "./plan.js";
 import { repoKey } from "./events.js";
 import { cloneToken, cloneUrl, sourceOwnerKey, tokenRefusal } from "./source.js";
 import { CiProxyError, proxyJson } from "./proxy.js";
@@ -353,7 +353,7 @@ export async function fireDueSchedules(now = new Date()): Promise<number> {
   const mayRun = (organizationId: string) => {
     let answer = allowed.get(organizationId);
     if (!answer) {
-      answer = planAccess(organizationId).then((access) => access.paid);
+      answer = ciPlanAllowance(organizationId).then((allowance) => allowance.allowed);
       allowed.set(organizationId, answer);
     }
     return answer;

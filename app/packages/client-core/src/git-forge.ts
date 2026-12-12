@@ -38,7 +38,11 @@ export interface GitForgeLimits {
  * a change here changes that page.
  */
 export const GIT_FORGE_LIMITS: Readonly<Record<GitForgePlan, GitForgeLimits>> = {
-  free: { privateRepositories: 3, privateStorageBytes: GIB, includedStorageBytes: GIB },
+  free: {
+    privateRepositories: 10,
+    privateStorageBytes: 2 * GIB,
+    includedStorageBytes: 2 * GIB,
+  },
   paid: {
     privateRepositories: null,
     privateStorageBytes: 100 * GIB,
@@ -46,6 +50,17 @@ export const GIT_FORGE_LIMITS: Readonly<Record<GitForgePlan, GitForgeLimits>> = 
   },
   personal: { privateRepositories: 5, privateStorageBytes: GIB, includedStorageBytes: GIB },
 };
+
+/**
+ * Monthly free Infrawrench CI allowance included for free-plan organisations
+ * (and temporary migration accounts/organisations). Expressed in vCPU-seconds
+ * because runs are metered in vCPU-seconds (at 0.25 vCPU per standard job,
+ * 100 vCPU-minutes is ~400 standard job-minutes per month).
+ */
+export const GIT_FREE_CI_VCPU_MINUTES_PER_MONTH = 100;
+export const GIT_FREE_CI_VCPU_SECONDS_PER_MONTH = GIT_FREE_CI_VCPU_MINUTES_PER_MONTH * 60;
+export const GIT_FREE_CI_ALLOWANCE_LABEL = `${GIT_FREE_CI_VCPU_MINUTES_PER_MONTH} vCPU-minutes / month`;
+export const GIT_FREE_CI_EXHAUSTED = `You have used this month's free Infrawrench CI allowance (${GIT_FREE_CI_ALLOWANCE_LABEL}). Upgrade to Pro under Settings > Billing for unlimited usage-billed CI`;
 
 export interface GitForgeNamespace {
   /** As its owner spelled it. */
@@ -122,17 +137,44 @@ export const GIT_FORGE_UPGRADE =
   "upgrade under Settings > Billing in the Infrawrench app, where an open source project can also verify for a free plan";
 
 /**
- * Why an organisation that is not on a paid plan cannot claim its namespace.
- * A person's own namespace needs no plan; an organisation's does. The forge
- * sends this as its 402's `error`, the app as its 400's, and both show it
- * where the claim form would be. A namespace claimed before the rule, or
- * while the organisation was paying, stays: only the first claim asks.
+ * Why an organisation on the free plan cannot take a short ("OG") namespace
+ * of {@link GIT_SHORT_USERNAME_MAX_LENGTH} characters or fewer. Longer names
+ * (7+ characters) are free for every organisation, and paid organisations can
+ * claim any length. A short name claimed while the organisation was paying
+ * stays: only claiming or renaming to a new short name asks.
  */
-export const GIT_FORGE_NAMESPACE_PLAN_REQUIRED = `Organisations on ombud.io need a paid plan. To claim a name, ${GIT_FORGE_UPGRADE}`;
+export const GIT_ORG_SHORT_NAME_PLAN_REQUIRED = `Short organisation names of 6 characters or fewer need a paid plan. Pick a name of 7 characters or more, or ${GIT_FORGE_UPGRADE}`;
 
-/** {@link GIT_FORGE_NAMESPACE_PLAN_REQUIRED} for an organisation on this plan, or null when it may claim. */
-export function gitNamespaceClaimRefusal(plan: Exclude<GitForgePlan, "personal">): string | null {
-  return plan === "paid" ? null : GIT_FORGE_NAMESPACE_PLAN_REQUIRED;
+/**
+ * Alias kept for callers and tests importing the historical constant name.
+ * Free organisations can now claim any valid non-OG name (7+ characters);
+ * only short names of 6 characters or fewer require a paid plan.
+ */
+export const GIT_FORGE_NAMESPACE_PLAN_REQUIRED = GIT_ORG_SHORT_NAME_PLAN_REQUIRED;
+
+/**
+ * Why an organisation on `plan` cannot claim or rename to `slug`, or null
+ * when it may. Without `slug`, checks whether the plan allows claiming *any*
+ * namespace (always null now that free organisations get non-OG names).
+ */
+export function gitNamespaceClaimRefusal(
+  plan: Exclude<GitForgePlan, "personal">,
+  slug?: string,
+  currentSlug?: string | null,
+): string | null {
+  if (plan === "paid") return null;
+  if (slug === undefined) return null;
+  if (currentSlug && currentSlug.toLowerCase() === slug.toLowerCase()) return null;
+  return slug.length <= GIT_SHORT_USERNAME_MAX_LENGTH ? GIT_ORG_SHORT_NAME_PLAN_REQUIRED : null;
+}
+
+/** Whether `slug` is a short/OG name that a free organisation needs a paid plan to claim. */
+export function gitOrgShortNameRequiresPlan(
+  plan: Exclude<GitForgePlan, "personal">,
+  slug: string,
+  currentSlug?: string | null,
+): boolean {
+  return gitNamespaceClaimRefusal(plan, slug, currentSlug) !== null;
 }
 
 /**

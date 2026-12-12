@@ -10,9 +10,11 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   NAME_MAX_LENGTH,
+  SHORT_USERNAME_MAX_LENGTH,
   SITE_ORIGIN,
   nameProblemMessage,
   namespaceSlugProblem,
+  orgShortNameRequiresPlan,
   suggestSlug,
   type CommitEmail,
   type SessionOrganization,
@@ -47,7 +49,13 @@ const SITE_HOST = SITE_ORIGIN.replace(/^https?:\/\//, "");
 /** The codes that are about the name typed, which the field shows under itself. */
 const NAME_CODES = new Set(["namespace_taken", "name_invalid", "username_reserved"]);
 
-function ClaimForm({ organization }: { organization: SessionOrganization }) {
+function ClaimForm({
+  organization,
+  appUrl,
+}: {
+  organization: SessionOrganization;
+  appUrl: string;
+}) {
   const session = useSession();
   const [typed, setTyped] = useState<string | null>(null);
   // Lower case, as a URL reads; the person can type it otherwise.
@@ -59,11 +67,16 @@ function ClaimForm({ organization }: { organization: SessionOrganization }) {
     return found === "reserved" && reservedAllowed ? null : found;
   };
   const problem = nameProblem(value);
+  const shortNameNeedsPlan =
+    value !== "" &&
+    problem === null &&
+    !reservedAllowed &&
+    orgShortNameRequiresPlan(organization.paid ? "paid" : "free", value);
   const settled = useDebounced(value, 300);
   // A name is one list for people and organisations: this asks it.
   const availability = useQuery({
     ...queries.session.usernameAvailability({ query: { username: settled } }),
-    enabled: settled !== "" && nameProblem(settled) === null,
+    enabled: settled !== "" && nameProblem(settled) === null && !shortNameNeedsPlan,
     staleTime: 10_000,
   });
   const checked = availability.data?.username === value ? availability.data : undefined;
@@ -92,12 +105,13 @@ function ClaimForm({ organization }: { organization: SessionOrganization }) {
           : checked?.available === false
             ? "That name is taken"
             : null;
-  const available = problem === null && refused === null && checked?.available === true;
+  const available =
+    problem === null && !shortNameNeedsPlan && refused === null && checked?.available === true;
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
     // A name still being checked is the server's to refuse.
-    if (problem === null && checked?.available !== false) claim.mutate();
+    if (problem === null && !shortNameNeedsPlan && checked?.available !== false) claim.mutate();
   };
 
   return (
@@ -106,7 +120,21 @@ function ClaimForm({ organization }: { organization: SessionOrganization }) {
         label={`Name for ${organization.name}`}
         error={error}
         hint={
-          available ? (
+          shortNameNeedsPlan ? (
+            <span className="text-warning">
+              Short names ({SHORT_USERNAME_MAX_LENGTH} characters or fewer) require Pro. Pick{" "}
+              {SHORT_USERNAME_MAX_LENGTH + 1}+ characters for free, or{" "}
+              <a
+                href={`${appUrl}/org/${encodeURIComponent(organization.id)}/settings/billing`}
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
+              >
+                upgrade
+              </a>
+              .
+            </span>
+          ) : available ? (
             <span role="status" className="inline-flex items-center gap-1 text-success">
               <Icon name="check" size={12} />
               Available
@@ -135,7 +163,12 @@ function ClaimForm({ organization }: { organization: SessionOrganization }) {
               type="submit"
               variant="primary"
               busy={claim.isPending}
-              disabled={value === "" || problem !== null || checked?.available === false}
+              disabled={
+                value === "" ||
+                problem !== null ||
+                shortNameNeedsPlan ||
+                checked?.available === false
+              }
             >
               Claim
             </Button>
@@ -143,6 +176,171 @@ function ClaimForm({ organization }: { organization: SessionOrganization }) {
         )}
       </Field>
       {refused === null ? <InlineError error={claim.error} /> : null}
+    </form>
+  );
+}
+
+function RenameForm({
+  organization,
+  currentSlug,
+  appUrl,
+  onDone,
+}: {
+  organization: SessionOrganization;
+  currentSlug: string;
+  appUrl: string;
+  onDone: () => void;
+}) {
+  const session = useSession();
+  const [value, setValue] = useState(currentSlug);
+  const reservedAllowed = session.data?.reservedNamesAllowed === true;
+  const nameProblem = (slug: string) => {
+    const found = namespaceSlugProblem(slug);
+    return found === "reserved" && reservedAllowed ? null : found;
+  };
+  const trimmed = value.trim();
+  const unchanged = trimmed === currentSlug;
+  const caseOnly = trimmed.toLowerCase() === currentSlug.toLowerCase();
+  const problem = trimmed === "" ? null : nameProblem(trimmed);
+  const shortNameNeedsPlan =
+    trimmed !== "" &&
+    problem === null &&
+    !reservedAllowed &&
+    orgShortNameRequiresPlan(organization.paid ? "paid" : "free", trimmed, currentSlug);
+  const settled = useDebounced(trimmed, 300);
+  const availability = useQuery({
+    ...queries.session.usernameAvailability({ query: { username: settled } }),
+    enabled: settled !== "" && !caseOnly && nameProblem(settled) === null && !shortNameNeedsPlan,
+    staleTime: 10_000,
+  });
+  const checked = availability.data?.username === trimmed ? availability.data : undefined;
+
+  const rename = useMutation({
+    mutationFn: () =>
+      api.namespaces.renameForOrganization({
+        params: { orgId: organization.id },
+        payload: { slug: trimmed },
+      }),
+    onSuccess: async () => {
+      await Promise.all([
+        invalidate("session"),
+        invalidate("namespaces"),
+        invalidate("repositoryLists"),
+      ]);
+      onDone();
+    },
+  });
+
+  const refused =
+    rename.error instanceof ApiError && NAME_CODES.has(rename.error.code ?? "")
+      ? rename.error
+      : null;
+  const error =
+    trimmed === ""
+      ? null
+      : problem !== null
+        ? nameProblemMessage(problem, NAME_MAX_LENGTH)
+        : refused !== null
+          ? refused.message
+          : !caseOnly && checked?.available === false
+            ? "That name is taken"
+            : null;
+  const available =
+    !unchanged &&
+    problem === null &&
+    !shortNameNeedsPlan &&
+    refused === null &&
+    (caseOnly || checked?.available === true);
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (
+      !unchanged &&
+      trimmed !== "" &&
+      problem === null &&
+      !shortNameNeedsPlan &&
+      (caseOnly || checked?.available !== false)
+    ) {
+      rename.mutate();
+    }
+  };
+
+  return (
+    <form
+      onSubmit={submit}
+      noValidate
+      className="space-y-2 rounded-lg border border-border bg-surface-raised p-3"
+    >
+      <Field
+        label={`Rename ${currentSlug}`}
+        error={error}
+        hint={
+          shortNameNeedsPlan ? (
+            <span className="text-warning">
+              Short names ({SHORT_USERNAME_MAX_LENGTH} characters or fewer) require Pro. Pick{" "}
+              {SHORT_USERNAME_MAX_LENGTH + 1}+ characters for free, or{" "}
+              <a
+                href={`${appUrl}/org/${encodeURIComponent(organization.id)}/settings/billing`}
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
+              >
+                upgrade
+              </a>
+              .
+            </span>
+          ) : available ? (
+            <span role="status" className="inline-flex items-center gap-1 text-success">
+              <Icon name="check" size={12} />
+              Available
+            </span>
+          ) : (
+            `${SITE_HOST}/${trimmed === "" ? currentSlug : trimmed}`
+          )
+        }
+      >
+        {(control) => (
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              {...control}
+              required
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={NAME_MAX_LENGTH}
+              value={value}
+              onChange={(event) => {
+                setValue(event.target.value);
+                if (rename.error) rename.reset();
+              }}
+              className="max-w-xs font-mono"
+            />
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              busy={rename.isPending}
+              disabled={
+                unchanged ||
+                trimmed === "" ||
+                problem !== null ||
+                shortNameNeedsPlan ||
+                (!caseOnly && checked?.available === false)
+              }
+            >
+              Save name
+            </Button>
+            <Button type="button" variant="ghost" size="sm" onClick={onDone}>
+              Cancel
+            </Button>
+          </div>
+        )}
+      </Field>
+      {!unchanged && !caseOnly && problem === null && !shortNameNeedsPlan ? (
+        <p className="text-[11px] text-warning">
+          Renaming changes every repository URL under this organisation. Old URLs stop resolving.
+        </p>
+      ) : null}
+      {refused === null ? <InlineError error={rename.error} /> : null}
     </form>
   );
 }
@@ -193,6 +391,9 @@ function OrganisationRow({
   emails: ReadonlyArray<CommitEmail> | undefined;
 }) {
   const slug = organization.namespace;
+  const [renaming, setRenaming] = useState(false);
+  const canAdmin = organization.permissions.includes("git:admin");
+
   return (
     <li className="space-y-2.5 px-3 py-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -212,14 +413,31 @@ function OrganisationRow({
             )}
           </div>
         </div>
-        {slug !== null && organization.permissions.includes("git:write") ? (
-          <ButtonLink size="sm" href={paths.newRepository(slug)}>
-            <Icon name="plus" size={12} />
-            Create a repository
-          </ButtonLink>
-        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {slug !== null && canAdmin && !renaming ? (
+            <Button type="button" size="sm" variant="secondary" onClick={() => setRenaming(true)}>
+              Rename
+            </Button>
+          ) : null}
+          {slug !== null && organization.permissions.includes("git:write") ? (
+            <ButtonLink size="sm" href={paths.newRepository(slug)}>
+              <Icon name="plus" size={12} />
+              Create a repository
+            </ButtonLink>
+          ) : null}
+        </div>
       </div>
-      {organization.canClaimNamespace ? <ClaimForm organization={organization} /> : null}
+      {organization.canClaimNamespace ? (
+        <ClaimForm organization={organization} appUrl={appUrl} />
+      ) : null}
+      {slug !== null && canAdmin && renaming ? (
+        <RenameForm
+          organization={organization}
+          currentSlug={slug}
+          appUrl={appUrl}
+          onDone={() => setRenaming(false)}
+        />
+      ) : null}
       {/* An address counts in the organisation's repositories: one with no name has none. Under the name, in line with it. */}
       {slug !== null && emails !== undefined ? (
         <div className="sm:pl-[34px]">

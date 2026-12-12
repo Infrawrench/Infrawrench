@@ -44,6 +44,10 @@ export const paths = {
   explore: (query: { q?: string; language?: string } = {}) => `/explore${search(query)}`,
   newRepository: (owner?: string) => `/new${search({ owner })}`,
   onboardingUsername: (returnTo?: string) => `/onboarding/username${search({ returnTo })}`,
+  claim: (code?: string, source?: string) => `/claim${search({ code, source })}`,
+  /** Direct URL to enable two-way GitHub sync in bulk for a namespace's repositories. */
+  githubSync: (namespace: string, source?: string) =>
+    `/settings/github${search({ namespace, source })}`,
   /** Personal settings: profile, organisations, SSH keys, tokens. */
   settings: (section?: string) =>
     section === undefined ? "/settings" : `/settings/${seg(section)}`,

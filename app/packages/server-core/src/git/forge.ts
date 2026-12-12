@@ -121,6 +121,12 @@ export async function setGitForgeNamespace(
   }
   const current = await namespaceOf(organizationId);
   if (current?.slug === slug) return { namespace: namespaceView(current), change: "none" };
+  // Free organisations get non-OG names (7+ chars); short names require a paid plan
+  // (unless a platform admin is claiming a reserved name, or changing case only).
+  if (options.allowReserved !== true) {
+    const planRefusal = await gitOrganizationClaimRefusal(organizationId, slug, current?.slug);
+    if (planRefusal !== null) throw new GitForgeError(402, "plan_required", planRefusal);
+  }
   // A short username someone is paying for is taken, for an organisation too.
   if (await gitUsernameHeld(slug)) {
     throw new GitForgeError(409, "namespace_taken", "That name is taken");
@@ -136,8 +142,6 @@ export async function setGitForgeNamespace(
       if (!row) throw new GitForgeError(404, "namespace_required", "The namespace is gone");
       return { namespace: namespaceView(row), change: "renamed", from: current.slug };
     }
-    const planRefusal = await gitOrganizationClaimRefusal(organizationId);
-    if (planRefusal !== null) throw new GitForgeError(402, "plan_required", planRefusal);
     const [org] = await db
       .select({ displayName: organizations.displayName })
       .from(organizations)

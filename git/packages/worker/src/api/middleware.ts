@@ -35,6 +35,7 @@ import { platformAdminInBrowser } from "../auth/platform-admin";
 import { type Principal, toCaller } from "../auth/principal";
 import { repoAccess } from "../auth/repo-access";
 import { getNamespaceForUser } from "../db/namespaces";
+import { isTemporaryUserId } from "../db/temporary";
 import { agentMayCall, isAgentEndpoint } from "./agent-token";
 import { orgPermissions } from "../db/organizations";
 import { getRepository, toRepoForAccess } from "../db/repositories";
@@ -73,9 +74,10 @@ const resolveRepository = async (principal: Principal, owner: string, name: stri
 
 /**
  * Groups a signed-in person may call before they have a username. `usernames`:
- * a platform admin's first username may be one they give themselves.
+ * a platform admin's first username may be one they give themselves. `temporary`:
+ * a newly signed-in person may claim a temporary org or temporary user right away.
  */
-const BEFORE_USERNAME = new Set(["session", "usernames"]);
+const BEFORE_USERNAME = new Set(["session", "usernames", "temporary"]);
 /** Groups only a session reaches: a token cannot mint or revoke credentials, or read a person's GitHub. */
 const SESSION_ONLY = new Set(["account", "t3", "githubAccount", "githubLink"]);
 /**
@@ -173,9 +175,12 @@ export const AuthenticationLive = Layer.succeed(Authentication)((httpEffect, { e
         : forbidden("Credentials are managed from a signed-in browser, not with a token");
     }
     // Signed in without a username: reads like a visitor, writes nothing.
+    // Synthetic temporary-org migration users (`temp_git_*`) have no personal
+    // username of their own and write only to their temporary organisation.
     if (
       isPerson &&
       authenticated.username === null &&
+      !isTemporaryUserId(principal.userId) &&
       endpoint.method !== "GET" &&
       !BEFORE_USERNAME.has(group.identifier)
     ) {

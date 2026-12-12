@@ -227,19 +227,21 @@ function memberOrganizations(
         ...fits(n),
         paid: n.plan === "paid",
       })),
-    ...unclaimedOrganizations.map((organization) => ({
-      id: organization.id,
-      name: organization.name,
-      namespace: null,
-      permissions: organization.permissions,
-      namespacePlanRefusal: namespaceClaimRefusal(organization.plan),
-      canClaimNamespace:
-        organization.plan === "paid" && organization.permissions.includes("git:admin"),
-      privateRepositories: true,
-      privateRepositoryRefusal: null,
-      defaultVisibility: "private" as const,
-      paid: organization.plan === "paid",
-    })),
+    ...unclaimedOrganizations.map((organization) => {
+      const refusal = namespaceClaimRefusal(organization.plan);
+      return {
+        id: organization.id,
+        name: organization.name,
+        namespace: null,
+        permissions: organization.permissions,
+        namespacePlanRefusal: refusal,
+        canClaimNamespace: refusal === null && organization.permissions.includes("git:admin"),
+        privateRepositories: true,
+        privateRepositoryRefusal: null,
+        defaultVisibility: "private" as const,
+        paid: organization.plan === "paid",
+      };
+    }),
   ];
 }
 
@@ -370,8 +372,8 @@ export function claimOrganizationNamespace(organizationId: string, slug: string)
     organizationId,
     appUrl: `${APP_URL}/org/${organizationId}`,
     createdAt: new Date().toISOString(),
-    plan: "paid",
-    defaultVisibility: "private",
+    plan: organization.plan,
+    defaultVisibility: organization.plan === "paid" ? "private" : "public",
   };
   namespaces.push(record);
   return record;
@@ -504,7 +506,18 @@ const seeds: Seed[] = [
     fixture: null,
     language: null,
   },
-  ...["ledger", "tide-tables", "harbour-ops"].map((name): Seed => ({
+  ...[
+    "ledger",
+    "tide-tables",
+    "harbour-ops",
+    "buoy-telemetry",
+    "dock-dispatch",
+    "soundings",
+    "mooring-plan",
+    "pilot-notes",
+    "slipway-cal",
+    "channel-watch",
+  ].map((name): Seed => ({
     owner: "tidewater",
     name,
     description: null,

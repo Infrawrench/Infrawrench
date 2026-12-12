@@ -88,14 +88,22 @@ export async function gitQuota(organizationId: string): Promise<GitQuota> {
 }
 
 /**
- * Why the organisation may not claim a namespace, or null when it may: an
- * organisation's namespace needs a paid plan (complimentary and an unexpired
- * trial count, as everywhere {@link planAccess} is asked). The app's Settings >
- * Git and the forge's Settings > Organisations both ask here before a first
- * claim, and never for a rename.
+ * Why the organisation may not claim or rename to `slug`, or null when it may:
+ * free organisations can claim any non-OG name (7+ characters), while short
+ * names of 6 characters or fewer require a paid plan (complimentary and
+ * unexpired trials count, as everywhere {@link planAccess} is asked). Keeping
+ * an existing short name or changing only its case is always allowed.
  */
-export async function gitOrganizationClaimRefusal(organizationId: string): Promise<string | null> {
-  return gitNamespaceClaimRefusal((await planAccess(organizationId)).paid ? "paid" : "free");
+export async function gitOrganizationClaimRefusal(
+  organizationId: string,
+  slug?: string,
+  currentSlug?: string | null,
+): Promise<string | null> {
+  return gitNamespaceClaimRefusal(
+    (await planAccess(organizationId)).paid ? "paid" : "free",
+    slug,
+    currentSlug,
+  );
 }
 
 /** A person's own namespace: the fixed allowance, whatever organisations they belong to. */

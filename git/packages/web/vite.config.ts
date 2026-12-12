@@ -131,6 +131,8 @@ export default defineConfig({
       "^/-/github/webhook$": WORKER,
       // Terraform writes and unlocks with a query (`state?ID=<lock>`), and Vite matches the URL with it.
       "^/[^/]+/[^/]+/terraform/[^/]+/state(/|\\?|$)": WORKER,
+      // Agent auth and temporary account migration guide (`auth/auth-md.ts`).
+      "^/auth\\.md$": WORKER,
       // The MCP server, the authorization server its clients sign in through, and where
       // they find it (contract `urls.ts` `MCP_PATH`, `OAUTH_PATHS`, `WELL_KNOWN_PATHS`).
       // Patterns, not prefixes: `/mcp` as a prefix would also take a person called `mcpherson`.

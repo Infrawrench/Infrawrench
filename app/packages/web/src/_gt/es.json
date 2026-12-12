@@ -24465,5 +24465,12 @@
   "547016f511e09b3c": "Agregar plazas mensuales - $50/plaza/mes",
   "1dac1b501c6d9f3f": "Incluye una prueba gratuita de 1 mes. Cancela en cualquier momento antes de que termine.",
   "84e1844619cf2a0c": "Los {seatCount} asientos están en uso. ¿Agregar un asiento por $50/mes y enviar la invitación?",
-  "51203a217dcfb505": "Incluye una prueba gratuita de 1 mes"
+  "51203a217dcfb505": "Incluye una prueba gratuita de 1 mes",
+  "04312e25052fa3ac": "Los nombres cortos de organización de {max} caracteres o menos requieren Pro. Elige un nombre más largo o actualiza tu plan.",
+  "e893777b974e4805": "ombud.io: nombre de organización (7+ caracteres), repositorios públicos y {count} privados (hasta {size} GiB)",
+  "285abba78222941f": "Infrawrench CI: {minutes} minutos de vCPU / mes incluidos",
+  "19e1201d0aa54067": "Los nombres cortos de organización (6 caracteres o menos) requieren Pro",
+  "13051cd79be88f39": "Infrawrench CI, ejecuciones ilimitadas facturadas por uso",
+  "09380e6d79ab15ad": "ombud.io: cualquier nombre de organización, repositorios privados ilimitados, {size} GiB incluidos",
+  "bf7c0a159ce2bf69": "ombud.io: cualquier nombre de organización, {count} repositorios privados, {size} GiB incluidos"
 }

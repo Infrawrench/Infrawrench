@@ -11,6 +11,7 @@ import {
   type TerraformRun,
   type TerraformRunStatus,
   type TerraformWorkspace,
+  FREE_CI_EXHAUSTED,
   GitApi,
   PaymentRequired,
   accessAtLeast,
@@ -31,7 +32,7 @@ import {
 } from "@infrawrench/git-terraform";
 import { setCiGitRepository } from "@infrawrench/server-core/ci/git-repositories";
 import type { GitTerraformRunStatus } from "@infrawrench/server-core/db/schema";
-import { planAccess } from "@infrawrench/server-core/entitlements";
+import { ciPlanAllowance } from "@infrawrench/server-core/ci/plan";
 import { hasPermission } from "@infrawrench/server-core/permissions/catalog";
 import {
   type CiRunRow,
@@ -259,7 +260,7 @@ const pipelinesOf = async (cx: RepoCx): Promise<Array<{ file: string; name: stri
 const CI_NEEDS_ORGANISATION =
   "CI runs in an organisation. Choose one for your own repositories in Settings > Profile";
 
-const CI_NEEDS_PLAN = "Infrawrench CI is part of Pro";
+const CI_NEEDS_PLAN = FREE_CI_EXHAUSTED;
 
 /**
  * A page of the app for the organisation the repository runs in, for a
@@ -282,7 +283,7 @@ const ciAppUrl = (cx: RepoCx): Promise<string | null> => orgAppUrl(cx, "ci");
 const ciBlocked = async (cx: RepoCx): Promise<CiBlockedCode | null> => {
   const organizationId = runsInOrganization(cx.repo.owner);
   if (organizationId === null) return "needs_organisation";
-  if (!(await planAccess(organizationId)).paid) return "plan_required";
+  if (!(await ciPlanAllowance(organizationId)).allowed) return "plan_required";
   return (await ciSwitchedOff(cx.repo.repository.id)) ? "switched_off" : null;
 };
 
@@ -323,8 +324,8 @@ export const CiHandlers = HttpApiBuilder.group(GitApi, "ci", (handlers) =>
         if (organizationId === null) {
           throw unprocessable(CI_NEEDS_ORGANISATION, "ci_unavailable");
         }
-        // Switching it off never asks: an organisation whose plan ended can still stop.
-        if (payload.enabled && !(await planAccess(organizationId)).paid) {
+        // Switching it off never asks: an organisation whose allowance ended can still stop.
+        if (payload.enabled && !(await ciPlanAllowance(organizationId)).allowed) {
           throw new PaymentRequired({ error: CI_NEEDS_PLAN, code: "plan_required" });
         }
         const saved = await setCiGitRepository(

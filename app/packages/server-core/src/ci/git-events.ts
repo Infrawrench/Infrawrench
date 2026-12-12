@@ -23,7 +23,7 @@
  */
 import type { CiRunStatus } from "@infrawrench/client-core";
 
-import { planAccess } from "../entitlements.js";
+import { ciPlanAllowance } from "./plan.js";
 import { repoKey } from "./events.js";
 import {
   gitRepoFullName,
@@ -210,7 +210,7 @@ export async function acceptGitEvent(
   const organizationId =
     repository.organizationId ?? (await gitCiHome(repository.id))?.organizationId ?? null;
   if (!organizationId) return null;
-  if (!(await planAccess(organizationId)).paid) return null;
+  if (!(await ciPlanAllowance(organizationId)).allowed) return null;
   const noted = await noteGitRepository({ ...repository, organizationId });
   if (!noted.ciEnabled) return null;
 

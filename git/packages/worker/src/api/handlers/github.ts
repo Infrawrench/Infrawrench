@@ -23,7 +23,9 @@ import {
   unprocessable,
 } from "@infrawrench/git-contract";
 import { gitGithubLinks } from "@infrawrench/server-core/db/schema";
+import { repoAccess } from "../../auth/repo-access";
 import { db } from "../../db/client";
+import { getRepository, toRepoForAccess } from "../../db/repositories";
 import { enqueueJob } from "../../jobs/consumer";
 import { patternProblem } from "../../mirror/refs";
 import {
@@ -191,6 +193,72 @@ export const GithubAccountHandlers = HttpApiBuilder.group(GitApi, "githubAccount
     .handle(
       "repositories",
       op(async (cx) => ({ repositories: await choicesOf(cx, configOf(cx)) })),
+    )
+    .handle(
+      "bulkLink",
+      op(async (cx, { payload }) => {
+        const config = configOf(cx);
+        const choices = await choicesOf(cx, config);
+        const choiceByKey = new Map(
+          choices.map((choice) => [`${choice.installationId}:${choice.id}`, choice]),
+        );
+
+        const linked: string[] = [];
+        const alreadyLinked: string[] = [];
+        const skipped: Array<{ repo: string; reason: string }> = [];
+
+        for (const item of payload.links) {
+          const choice = choiceByKey.get(`${item.installationId}:${item.githubRepositoryId}`);
+          if (!choice) {
+            skipped.push({
+              repo: item.repo,
+              reason: "GitHub repository not reachable through the GitHub App",
+            });
+            continue;
+          }
+          if (!choice.admin) {
+            skipped.push({
+              repo: item.repo,
+              reason: "Admin access on the GitHub repository is required",
+            });
+            continue;
+          }
+          const found = await getRepository(payload.namespace, item.repo);
+          if (!found) {
+            skipped.push({ repo: item.repo, reason: "Repository not found on Ombud" });
+            continue;
+          }
+          const access = await repoAccess(cx.principal, toRepoForAccess(found));
+          if (access !== "admin") {
+            skipped.push({
+              repo: item.repo,
+              reason: "Admin access on the Ombud repository is required",
+            });
+            continue;
+          }
+          const row = await createLink(found.repository.id, {
+            installationId: choice.installationId,
+            githubRepoId: choice.id,
+            githubOwner: choice.owner,
+            githubName: choice.name,
+            syncCode: payload.syncCode ?? true,
+            syncIssues: payload.syncIssues ?? true,
+            syncPullRequests: payload.syncPullRequests ?? true,
+            syncStatuses: payload.syncStatuses ?? true,
+            githubMayUpdateProtected: false,
+            exclude: [],
+            createdByUserId: cx.userId,
+          });
+          if (row === "exists") {
+            alreadyLinked.push(found.repository.name);
+            continue;
+          }
+          cx.background(enqueueJob(cx.env, { type: "github-sync", linkId: row.id }));
+          linked.push(found.repository.name);
+        }
+
+        return { linked, alreadyLinked, skipped };
+      }),
     ),
 );
 

@@ -7,10 +7,9 @@ import type { CiAccount, CiStatus } from "@infrawrench/client-core";
 
 import { db } from "../db/client.js";
 import { ciAccounts, githubInstallations } from "../db/schema.js";
-import { planAccess } from "../entitlements.js";
 import { isGithubAppConfigured } from "../github/app.js";
 import { ciProxyConfigured } from "./proxy.js";
-import { requireCiPlan } from "./plan.js";
+import { ciPlanAllowance, requireCiPlan } from "./plan.js";
 import { CiInputError } from "./runs.js";
 
 export async function ciAccountsOf(organizationId: string): Promise<CiAccount[]> {
@@ -50,7 +49,7 @@ export async function ciStatus(organizationId: string): Promise<CiStatus> {
     enabled: true,
     configured: ciProxyConfigured(),
     githubConfigured: isGithubAppConfigured(),
-    planIncludesCi: (await planAccess(organizationId)).paid,
+    planIncludesCi: (await ciPlanAllowance(organizationId)).allowed,
     accounts: await ciAccountsOf(organizationId),
   };
 }

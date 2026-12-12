@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ChangesRouteImport } from './routes/changes'
+import { Route as ClaimRouteImport } from './routes/claim'
 import { Route as ExploreRouteImport } from './routes/explore'
 import { Route as MentionsRouteImport } from './routes/mentions'
 import { Route as NewRouteImport } from './routes/new'
@@ -87,6 +88,11 @@ const IndexRoute = IndexRouteImport.update({
 const ChangesRoute = ChangesRouteImport.update({
   id: '/changes',
   path: '/changes',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ClaimRoute = ClaimRouteImport.update({
+  id: '/claim',
+  path: '/claim',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ExploreRoute = ExploreRouteImport.update({
@@ -444,6 +450,7 @@ const OwnerRepoInfrastructureWorkspaceRunsRunIdRoute =
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/changes': typeof ChangesRoute
+  '/claim': typeof ClaimRoute
   '/explore': typeof ExploreRoute
   '/mentions': typeof MentionsRoute
   '/new': typeof NewRoute
@@ -515,6 +522,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/changes': typeof ChangesRoute
+  '/claim': typeof ClaimRoute
   '/explore': typeof ExploreRoute
   '/mentions': typeof MentionsRoute
   '/new': typeof NewRoute
@@ -583,6 +591,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/changes': typeof ChangesRoute
+  '/claim': typeof ClaimRoute
   '/explore': typeof ExploreRoute
   '/mentions': typeof MentionsRoute
   '/new': typeof NewRoute
@@ -656,6 +665,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/changes'
+    | '/claim'
     | '/explore'
     | '/mentions'
     | '/new'
@@ -727,6 +737,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/changes'
+    | '/claim'
     | '/explore'
     | '/mentions'
     | '/new'
@@ -794,6 +805,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/changes'
+    | '/claim'
     | '/explore'
     | '/mentions'
     | '/new'
@@ -866,6 +878,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   ChangesRoute: typeof ChangesRoute
+  ClaimRoute: typeof ClaimRoute
   ExploreRoute: typeof ExploreRoute
   MentionsRoute: typeof MentionsRoute
   NewRoute: typeof NewRoute
@@ -890,6 +903,13 @@ declare module '@tanstack/react-router' {
       path: '/changes'
       fullPath: '/changes'
       preLoaderRoute: typeof ChangesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/claim': {
+      id: '/claim'
+      path: '/claim'
+      fullPath: '/claim'
+      preLoaderRoute: typeof ClaimRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/explore': {
@@ -1532,6 +1552,7 @@ const OwnerRepoRouteRouteWithChildren = OwnerRepoRouteRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   ChangesRoute: ChangesRoute,
+  ClaimRoute: ClaimRoute,
   ExploreRoute: ExploreRoute,
   MentionsRoute: MentionsRoute,
   NewRoute: NewRoute,

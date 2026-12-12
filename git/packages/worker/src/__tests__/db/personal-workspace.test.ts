@@ -7,6 +7,10 @@
  */
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  GIT_FREE_CI_EXHAUSTED,
+  GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
+} from "@infrawrench/client-core";
 import { acceptGitEvent } from "@infrawrench/server-core/ci/git-events";
 import {
   auditLogs,
@@ -169,7 +173,7 @@ describe.skipIf(!configured)("a person's namespace connected to an organisation"
     expect(listed.body.items.map((run: { id: string }) => run.id)).toEqual([accepted!.id]);
   });
 
-  it("does not run in an organisation without a paid plan", async () => {
+  it("runs in a free organisation up to the monthly free CI allowance, then requires Pro", async () => {
     expect((await connect(free.id)).status).toBe(200);
     // What CI kept for the organisation it left is gone with the connection.
     expect(
@@ -181,11 +185,37 @@ describe.skipIf(!configured)("a person's namespace connected to an organisation"
     expect(
       await db.select().from(ciSchedules).where(eq(ciSchedules.gitRepositoryId, own.id)),
     ).toEqual([]);
+    // Under the free monthly allowance, CI is enabled and pushes queue runs.
+    expect((await world.call("GET", `${own.path}/ci`, { as: alice })).body).toMatchObject({
+      enabled: true,
+      code: null,
+      upgradeUrl: null,
+    });
+    expect((await push())?.status).toBe("queued");
+
+    // Once the free monthly allowance is exhausted, CI blocks with plan_required.
+    await db.insert(ciRuns).values({
+      id: newId(),
+      organizationId: free.id,
+      installationId: 0,
+      gitRepositoryId: own.id,
+      repoFullName: `${alice.username}/own`,
+      ownerKey: `git:${alice.username}`,
+      repoKey: `${alice.username}/own`,
+      event: "push",
+      branch: "main",
+      sha: "f".repeat(40),
+      status: "passed",
+      dedupeKey: `exhaust-${newId()}`,
+      vcpuSeconds: GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
+      finishedAt: new Date(),
+    } as typeof ciRuns.$inferInsert);
+
     expect(await push()).toBeNull();
-    // The CI tab says the plan is why, with billing in the app for a member.
+    // The CI tab says the free allowance is exhausted, with billing in the app for a member.
     expect((await world.call("GET", `${own.path}/ci`, { as: alice })).body).toMatchObject({
       enabled: false,
-      reason: "Infrawrench CI is part of Pro",
+      reason: GIT_FREE_CI_EXHAUSTED,
       code: "plan_required",
       upgradeUrl: `https://app.example.test/org/${free.id}/settings/billing`,
     });
@@ -194,7 +224,7 @@ describe.skipIf(!configured)("a person's namespace connected to an organisation"
       code: "plan_required",
       upgradeUrl: null,
     });
-    // The switch can be switched off without a plan, and not back on.
+    // The switch can be switched off without allowance, and not back on.
     const off = await world.call("PUT", `${own.path}/ci/settings`, {
       as: alice,
       body: { enabled: false },
@@ -206,7 +236,7 @@ describe.skipIf(!configured)("a person's namespace connected to an organisation"
     });
     expect(on.status).toBe(402);
     expect(on.body).toMatchObject({
-      error: "Infrawrench CI is part of Pro",
+      error: GIT_FREE_CI_EXHAUSTED,
       code: "plan_required",
     });
     expect((await world.call("GET", `${own.path}/ci/settings`, { as: alice })).body).toMatchObject({

@@ -55,6 +55,35 @@ export const MCP_PATH = "/mcp";
 
 export const mcpUrl = (origin: string = SITE_ORIGIN): string => `${origin}${MCP_PATH}`;
 
+/** Agent onboarding guide: how to create a temporary org or temporary user and migrate repos. */
+export const AUTH_MD_PATH = "/auth.md";
+
+/** Human claim page for temporary organisations and temporary user accounts. */
+export const CLAIM_PATH = "/claim";
+
+export const claimUrl = (code?: string, origin: string = SITE_ORIGIN, source?: string): string => {
+  const params = new URLSearchParams();
+  if (code !== undefined && code !== "") params.set("code", code);
+  if (source !== undefined && source !== "") params.set("source", source);
+  const query = params.toString();
+  return query === "" ? `${origin}${CLAIM_PATH}` : `${origin}${CLAIM_PATH}?${query}`;
+};
+
+/**
+ * Direct URL to enable two-way GitHub sync in bulk for all repositories in an
+ * Ombud namespace (`namespace`), optionally pre-matched against a GitHub owner
+ * (`source`).
+ */
+export const githubSyncUrl = (
+  namespace: string,
+  source?: string,
+  origin: string = SITE_ORIGIN,
+): string => {
+  const params = new URLSearchParams({ namespace });
+  if (source !== undefined && source !== "") params.set("source", source);
+  return `${origin}/settings/github?${params.toString()}`;
+};
+
 /** The OAuth 2.1 authorization server MCP clients sign in through. */
 export const OAUTH_PATHS = {
   /** A page: the person signs in if they have not, and says yes or no. */

@@ -35,6 +35,7 @@
  * and `terraform init` fail saying why.
  */
 import {
+  AUTH_MD_PATH,
   AUTH_PATHS,
   AVATAR_PATH,
   CI_SECRET_FILES_PATH,
@@ -90,6 +91,7 @@ export type Route =
   | { readonly kind: "og-image" }
   | { readonly kind: "ci-secret-files"; readonly action: "read" | "list" }
   | { readonly kind: "github-webhook" }
+  | { readonly kind: "auth-md" }
   | { readonly kind: "mcp" }
   | { readonly kind: "oauth"; readonly action: "authorize" | "token" | "register" | "revoke" }
   | { readonly kind: "well-known" }
@@ -148,6 +150,8 @@ export const routeOf = (pathname: string): Route => {
     if (pathname === "/auth/preview") return { kind: "auth", action: "preview" };
     return { kind: "not-found" };
   }
+  // Agent authentication and temporary org/user migration guide (`auth/auth-md.ts`).
+  if (pathname === AUTH_MD_PATH) return { kind: "auth-md" };
   // A namespace cannot be called `.well-known`, `mcp` or `oauth` (client-core
   // `git-names.ts`), so none of these is ever a person's page.
   if (first === ".well-known") return { kind: "well-known" };
@@ -262,6 +266,8 @@ export interface Routes {
    * answered `200` with HTML comes here. Without it the shell goes out as built.
    */
   readonly page?: (request: Request, env: Env, ctx: Ctx, shell: Response) => Promise<Response>;
+  /** `/auth.md`: agent guide for temporary orgs/users and migrations (`auth/auth-md.ts`). */
+  readonly authMd?: Handler<Extract<Route, { kind: "auth-md" }>>;
   /** `/mcp`: the MCP server agents connect to (`mcp/http.ts`). */
   readonly mcp?: Handler<Extract<Route, { kind: "mcp" }>>;
   /** `/oauth/...`: the authorization server MCP clients sign in through (`mcp/oauth/`). */
@@ -369,6 +375,10 @@ const dispatch = (request: Request, env: Env, ctx: Ctx, routes: Routes): Promise
       return routes.githubWebhook
         ? routes.githubWebhook(request, env, ctx, route)
         : Promise.resolve(text("Not Found\n", 404));
+    case "auth-md":
+      return routes.authMd
+        ? routes.authMd(request, env, ctx, route)
+        : Promise.resolve(text("Not Found\n", 404));
     case "mcp":
       return routes.mcp
         ? routes.mcp(request, env, ctx, route)
@@ -410,6 +420,7 @@ const LEGACY_SERVED_ROUTES: ReadonlySet<Route["kind"]> = new Set<Route["kind"]>(
   "github-webhook",
   "ci-secret-files",
   "mcp",
+  "auth-md",
 ]);
 
 /**

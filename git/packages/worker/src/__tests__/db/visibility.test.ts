@@ -429,7 +429,7 @@ describe.skipIf(!configured)("visibility, against a real Postgres", () => {
     });
   });
 
-  it("refuses a claim by an organisation that is not on a paid plan, and keeps a namespace it has", async () => {
+  it("lets a free organisation claim a non-OG 7+ char name, refuses short <=6 char names, and supports renaming", async () => {
     const free = await world.organization("unpaid", {
       members: [[erin, "owner"]],
       namespace: false,
@@ -440,10 +440,11 @@ describe.skipIf(!configured)("visibility, against a real Postgres", () => {
       return me.body.organizations.find((o: { id: string }) => o.id === free.id);
     };
     expect(await entry()).toMatchObject({
-      namespacePlanRefusal: GIT_FORGE_NAMESPACE_PLAN_REQUIRED,
-      canClaimNamespace: false,
+      namespacePlanRefusal: null,
+      canClaimNamespace: true,
     });
-    expect(await world.call("POST", path, { as: erin, body: { slug: free.slug } })).toMatchObject({
+    const shortSlug = `u${free.id.replace(/[^a-z0-9]/gi, "").slice(0, 5)}`;
+    expect(await world.call("POST", path, { as: erin, body: { slug: shortSlug } })).toMatchObject({
       status: 402,
       body: { code: "plan_required", error: GIT_FORGE_NAMESPACE_PLAN_REQUIRED },
     });
@@ -454,13 +455,24 @@ describe.skipIf(!configured)("visibility, against a real Postgres", () => {
       [],
     );
 
-    // An unexpired trial is a paid plan here as everywhere.
+    // Non-OG (7+ chars) succeeds on the free plan.
+    const freeSlug = `${free.slug}-team`;
+    expect((await world.call("POST", path, { as: erin, body: { slug: freeSlug } })).status).toBe(
+      200,
+    );
+
+    // Renaming to a short name on the free plan is refused with 402.
+    expect(await world.call("PUT", path, { as: erin, body: { slug: shortSlug } })).toMatchObject({
+      status: 402,
+      body: { code: "plan_required", error: GIT_FORGE_NAMESPACE_PLAN_REQUIRED },
+    });
+
+    // An unexpired trial is a paid plan here as everywhere and allows short names.
     await db
       .update(organizations)
       .set({ trialExpiresAt: new Date(Date.now() + 86_400_000) })
       .where(eq(organizations.id, free.id));
-    expect(await entry()).toMatchObject({ namespacePlanRefusal: null, canClaimNamespace: true });
-    expect((await world.call("POST", path, { as: erin, body: { slug: free.slug } })).status).toBe(
+    expect((await world.call("PUT", path, { as: erin, body: { slug: shortSlug } })).status).toBe(
       200,
     );
 

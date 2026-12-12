@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useGT } from "gt-react";
 import {
   GIT_NAME_MAX_LENGTH,
+  GIT_SHORT_USERNAME_MAX_LENGTH,
   formatGitForgeBytes,
   gitNamespaceClaimRefusal,
   gitNamespaceSlugProblem,
@@ -238,9 +239,13 @@ function NamespaceCard({
   // A platform admin may take a reserved name; the shape rules still hold.
   const problem = checked === "reserved" && overview.reservedNamesAllowed === true ? null : checked;
   const host = overview.forgeUrl.replace(/^https?:\/\//, "");
-  // Only a first claim asks the plan: a namespace the organisation has stays,
-  // and stays renamable, whatever its plan becomes.
-  const planRefused = !overview.namespace && gitNamespaceClaimRefusal(overview.plan) !== null;
+  // Free organisations can claim or rename to any 7+ character name; short
+  // names of 6 characters or fewer require a paid plan (unless changing case).
+  const shortNameNeedsPlan =
+    slug !== "" &&
+    problem === null &&
+    overview.reservedNamesAllowed !== true &&
+    gitNamespaceClaimRefusal(overview.plan, slug, overview.namespace?.slug) !== null;
 
   async function save() {
     setSaving(true);
@@ -257,22 +262,13 @@ function NamespaceCard({
   return (
     <section className={CARD}>
       <h2 className="text-sm font-semibold text-on-surface-secondary mb-3">{gt("Namespace")}</h2>
-      {planRefused ? (
-        // The server's refusal (client-core `GIT_FORGE_NAMESPACE_PLAN_REQUIRED`),
-        // shown where the form would be so nobody types a name it will not take.
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-sm text-on-surface-muted">
-            {gt("Organisations on ombud.io need a paid plan.")}
-          </p>
-          <button type="button" onClick={onUpgrade} className={SECONDARY_BUTTON}>
-            {gt("Upgrade")}
-          </button>
-        </div>
-      ) : canAdmin ? (
+      {canAdmin ? (
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (slug !== "" && problem === null && slug !== current) void save();
+            if (slug !== "" && problem === null && !shortNameNeedsPlan && slug !== current) {
+              void save();
+            }
           }}
         >
           <label htmlFor="git-namespace" className={LABEL}>
@@ -290,21 +286,36 @@ function NamespaceCard({
                 maxLength={GIT_NAME_MAX_LENGTH}
                 autoComplete="off"
                 spellCheck={false}
-                aria-invalid={problem !== null}
+                aria-invalid={problem !== null || shortNameNeedsPlan}
                 className={`${INPUT} rounded-l-none font-mono`}
               />
             </div>
             <button
               type="submit"
-              disabled={saving || slug === "" || problem !== null || slug === current}
+              disabled={
+                saving || slug === "" || problem !== null || shortNameNeedsPlan || slug === current
+              }
               className={PRIMARY_BUTTON}
             >
               {overview.namespace ? gt("Rename") : gt("Claim")}
             </button>
           </div>
           {problem !== null && <p className="mt-2 text-xs text-danger">{problemText(problem)}</p>}
+          {shortNameNeedsPlan && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-warning">
+                {gt(
+                  "Short organisation names of {max} characters or fewer need Pro. Pick a longer name, or upgrade.",
+                  { max: String(GIT_SHORT_USERNAME_MAX_LENGTH) },
+                )}
+              </p>
+              <button type="button" onClick={onUpgrade} className={SECONDARY_BUTTON}>
+                {gt("Upgrade")}
+              </button>
+            </div>
+          )}
           {error && <p className="mt-2 text-xs text-danger">{error}</p>}
-          {overview.namespace && slug !== current && problem === null && (
+          {overview.namespace && slug !== current && problem === null && !shortNameNeedsPlan && (
             <p className="mt-2 text-xs text-warning">
               {gt("Renaming changes every repository's URL. The old ones stop working.")}
             </p>

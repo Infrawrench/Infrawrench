@@ -93,8 +93,12 @@ const GATEWAY_ONLY = fileURLToPath(
  * server-core's `hosting/{provider-clients,credentials,settings}.ts`, and the
  * `yaml` parser for `.infrawrench/deploy.yml`) added ~290 kB together (measured
  * at 8 098 128) with zero plugin or gateway-only reach, moving the bound to 8 200 000.
+ * Claimable temporary accounts/orgs, `/auth.md`, free CI allowance and bulk
+ * two-way GitHub sync (`auth/auth-md.ts`, `db/temporary.ts`, `api/handlers/temporary.ts`,
+ * `ci/plan.ts`, `bulkLink`) added ~158 kB together (measured at 8 256 759) with zero
+ * plugin or gateway-only reach, moving the bound to 8 350 000.
  */
-const MAX_BUNDLE_BYTES = 8_200_000;
+const MAX_BUNDLE_BYTES = 8_350_000;
 
 /**
  * What an isolate compiles before its first request: the entry and the

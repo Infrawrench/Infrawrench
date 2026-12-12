@@ -64,6 +64,8 @@ const OPEN = new Set([
   "repositoryLists.listForNamespace",
   "repositoryLists.listStarredBy",
   "repositoryLists.explore",
+  "temporary.createOrg",
+  "temporary.createUser",
 ]);
 
 /**
@@ -169,7 +171,7 @@ describe("GitApi", () => {
     const list = gate("cryptoLists.listForNamespace");
     expect(Context.get(list.annotations, RequiresUser)).toBe(true);
     expect(OPEN.has("cryptoLists.listForNamespace")).toBe(false);
-    expect(OPEN.size).toBe(6);
+    expect(OPEN.size).toBe(8);
   });
 
   it("keeps everything under /api/admin for a platform admin", () => {

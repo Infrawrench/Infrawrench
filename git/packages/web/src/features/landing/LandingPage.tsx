@@ -14,6 +14,7 @@ import { InfrawrenchMark, OmbudLogo } from "../../layout/SidebarShell";
 import { paths } from "../../lib/paths";
 import { imageSrc } from "../../lib/safe-url";
 import { signInHref } from "../../lib/session";
+import { MigrateModal } from "./MigrateModal";
 
 const OMBUD_DOCS_URL = "https://docs.ombud.io";
 const OMBUD_SKILL_URL = "https://docs.ombud.io/skills/infrawrench-git.md";
@@ -1087,6 +1088,8 @@ function AgentSkillCard() {
 }
 
 export function LandingPage({ appUrl }: { appUrl: string }) {
+  const [migrateOpen, setMigrateOpen] = useState(false);
+
   return (
     <div className="flex min-h-screen flex-col bg-surface-raised text-on-surface">
       <a
@@ -1163,12 +1166,20 @@ export function LandingPage({ appUrl }: { appUrl: string }) {
                 >
                   Sign in with Infrawrench
                 </a>
-                <AppLink
-                  href={paths.explore()}
+                <button
+                  type="button"
+                  onClick={() => setMigrateOpen(true)}
                   className={buttonClass("secondary", "md", "h-9.5 rounded-lg px-4 text-[13.5px]")}
                 >
+                  <Icon name="bot" size={14} />
+                  Migrate from GitHub
+                </button>
+                <AppLink
+                  href={paths.explore()}
+                  className={buttonClass("ghost", "md", "h-9.5 rounded-lg px-3.5 text-[13.5px]")}
+                >
                   <Icon name="globe" size={14} />
-                  Explore repositories
+                  Explore
                 </AppLink>
               </div>
             </div>
@@ -1193,9 +1204,19 @@ export function LandingPage({ appUrl }: { appUrl: string }) {
               One MCP URL. Free to start.
             </h2>
             <p className="mt-2.5 text-sm leading-relaxed text-on-surface-muted sm:text-[15px]">
-              Unlimited public repositories, 5 personal private repositories, and two-way GitHub
-              sync when you want to adopt Ombud gradually.
+              Unlimited public repositories, free organisations with 10 private repositories and 100
+              vCPU-minutes/mo of CI, and two-way GitHub sync when you want to adopt Ombud gradually.
             </p>
+            <div className="mt-4 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setMigrateOpen(true)}
+                className={buttonClass("secondary", "sm")}
+              >
+                <Icon name="bot" size={13} />
+                <span>Migrate from GitHub with an agent</span>
+              </button>
+            </div>
             <div className="mt-5">
               <a
                 href={PRODUCT_HUNT_URL}
@@ -1283,6 +1304,8 @@ export function LandingPage({ appUrl }: { appUrl: string }) {
           </div>
         </div>
       </footer>
+
+      <MigrateModal open={migrateOpen} onClose={() => setMigrateOpen(false)} />
     </div>
   );
 }

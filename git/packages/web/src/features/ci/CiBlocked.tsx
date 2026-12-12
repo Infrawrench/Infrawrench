@@ -49,7 +49,7 @@ export function CiBlocked({
           )
         }
       >
-        Infrawrench CI is part of Pro
+        {state.reason ?? "Infrawrench CI free allowance reached"}
       </EmptyState>
     );
   }

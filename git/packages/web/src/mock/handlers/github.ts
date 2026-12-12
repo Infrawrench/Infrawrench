@@ -43,6 +43,36 @@ const choices: GithubRepositoryChoice[] = [
     linked: false,
   },
   {
+    installationId: 1,
+    id: 103,
+    owner: "acme-example",
+    name: "api-server",
+    private: true,
+    defaultBranch: "main",
+    admin: true,
+    linked: false,
+  },
+  {
+    installationId: 1,
+    id: 104,
+    owner: "acme-example",
+    name: "web-app",
+    private: true,
+    defaultBranch: "main",
+    admin: true,
+    linked: false,
+  },
+  {
+    installationId: 1,
+    id: 105,
+    owner: "acme-example",
+    name: "docs",
+    private: false,
+    defaultBranch: "main",
+    admin: true,
+    linked: false,
+  },
+  {
     installationId: 2,
     id: 201,
     owner: "mara-example",
@@ -106,6 +136,59 @@ export default defineMockHandlers({
       return {
         repositories: choices.map((choice) => ({ ...choice, linked: linked.has(choice.id) })),
       };
+    },
+    bulkLink: ({ payload }) => {
+      const by = requireUser();
+      if (account === null) throw unprocessable("Connect your GitHub account first");
+      const linked: string[] = [];
+      const alreadyLinked: string[] = [];
+      const skipped: Array<{ repo: string; reason: string }> = [];
+      for (const item of payload.links) {
+        const choice = choices.find(
+          (c) => c.installationId === item.installationId && c.id === item.githubRepositoryId,
+        );
+        if (!choice || !choice.admin) {
+          skipped.push({ repo: item.repo, reason: "Admin access on GitHub is required" });
+          continue;
+        }
+        let repo: RepositoryRecord;
+        try {
+          repo = findRepository(payload.namespace, item.repo);
+        } catch {
+          skipped.push({ repo: item.repo, reason: "Repository not found on Ombud" });
+          continue;
+        }
+        if (links.has(repo.id)) {
+          alreadyLinked.push(repo.name);
+          continue;
+        }
+        links.set(repo.id, {
+          githubRepositoryId: choice.id,
+          owner: choice.owner,
+          name: choice.name,
+          url: `https://github.com/${choice.owner}/${choice.name}`,
+          syncCode: payload.syncCode ?? true,
+          syncIssues: payload.syncIssues ?? true,
+          syncPullRequests: payload.syncPullRequests ?? true,
+          syncStatuses: payload.syncStatuses ?? true,
+          githubMayUpdateProtected: false,
+          exclude: [],
+          enabled: true,
+          pending: true,
+          running: false,
+          progress: null,
+          lastStatus: null,
+          lastError: null,
+          lastResult: null,
+          lastAttemptAt: null,
+          lastSyncedAt: null,
+          nextAttemptAt: null,
+          linkedBy: by,
+          createdAt: new Date().toISOString(),
+        });
+        linked.push(repo.name);
+      }
+      return { linked, alreadyLinked, skipped };
     },
   },
   githubLink: {

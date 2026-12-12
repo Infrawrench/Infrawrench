@@ -4,7 +4,7 @@ import type { GitPullRequestInput, GitPushInput } from "../git-events";
 import type { EventRun } from "../runs";
 
 const state = {
-  paid: true,
+  allowed: true,
   ciEnabled: true,
   recorded: [] as EventRun[],
   noted: [] as Array<Record<string, unknown>>,
@@ -16,8 +16,14 @@ const state = {
 };
 
 vi.mock("../../db/client.js", () => ({ db: {} }));
-vi.mock("../../entitlements.js", () => ({
-  planAccess: async () => ({ paid: state.paid }),
+vi.mock("../plan.js", () => ({
+  ciPlanAllowance: async () => ({
+    allowed: state.allowed,
+    paid: state.allowed,
+    usedVcpuSeconds: state.allowed ? 0 : 6000,
+    limitVcpuSeconds: state.allowed ? null : 6000,
+    reason: state.allowed ? null : "Monthly free CI allowance used up",
+  }),
 }));
 vi.mock("../git-repositories.js", async (orig) => ({
   ...(await orig<typeof import("../git-repositories")>()),
@@ -98,7 +104,7 @@ const pull = (over: Partial<GitPullRequestInput> = {}): GitPullRequestInput => (
 });
 
 beforeEach(() => {
-  state.paid = true;
+  state.allowed = true;
   state.ciEnabled = true;
   state.recorded = [];
   state.noted = [];
@@ -282,7 +288,7 @@ describe("acceptGitEvent", () => {
       expect(state.noted[0]).toMatchObject({ organizationId: "org-connected" });
 
       // The organization's plan decides, as for its own repositories.
-      state.paid = false;
+      state.allowed = false;
       expect(await acceptGitEvent(push({ repository: own, after: "c".repeat(40) }))).toBeNull();
       expect(state.recorded).toHaveLength(1);
     } finally {
@@ -301,8 +307,8 @@ describe("acceptGitEvent", () => {
     }
   });
 
-  it("runs nothing, quietly, for an organization without a paid plan", async () => {
-    state.paid = false;
+  it("runs nothing, quietly, when the organization has no CI allowance left", async () => {
+    state.allowed = false;
     expect(await acceptGitEvent(push())).toBeNull();
     expect(state.recorded).toHaveLength(0);
     expect(state.noted).toHaveLength(0);

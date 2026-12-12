@@ -9,16 +9,26 @@ import { RelativeTime } from "../../components/people";
 import { SettingsSection } from "../../components/SideNav";
 import { EmptyState, InlineError, QueryView } from "../../components/states";
 import { paths } from "../../lib/paths";
+import { BulkGithubSync } from "./BulkGithubSync";
 import { GITHUB_OUTCOME_TEXT, type GithubOutcome } from "./github";
 
 /** Settings > GitHub: the person's GitHub account, connected through the forge's GitHub App. */
-export function GithubPage({ outcome }: { outcome?: GithubOutcome }) {
+export function GithubPage({
+  outcome,
+  namespace,
+  source,
+}: {
+  outcome?: GithubOutcome | undefined;
+  namespace?: string | undefined;
+  source?: string | undefined;
+}) {
   const go = useGo();
   const connection = useQuery({ ...queries.githubAccount.get(), staleTime: 0 });
+  const returnTo = namespace ? paths.githubSync(namespace, source) : paths.settings("github");
   const connect = useMutation({
     mutationFn: async () => {
       const { authorizeUrl } = await api.githubAccount.connect({
-        payload: { returnTo: paths.settings("github") },
+        payload: { returnTo },
       });
       go(authorizeUrl);
     },
@@ -96,6 +106,16 @@ export function GithubPage({ outcome }: { outcome?: GithubOutcome }) {
           </Panel>
         )}
       </QueryView>
+      {namespace ? (
+        <Panel>
+          <div className="space-y-3 p-4">
+            <h3 className="text-sm font-semibold text-on-surface">
+              Enable two-way sync for <span className="font-mono">{namespace}</span>
+            </h3>
+            <BulkGithubSync namespace={namespace} initialSource={source} />
+          </div>
+        </Panel>
+      ) : null}
     </SettingsSection>
   );
 }

@@ -24284,5 +24284,12 @@
   "c9b58b4f2b81183f": "Auf Pro upgraden – 50 $/Platz/Monat",
   "547016f511e09b3c": "Monatliche Plätze hinzufügen – 50 $/Platz/Monat",
   "1dac1b501c6d9f3f": "Enthält eine 1-monatige kostenlose Testphase. Kündigen Sie jederzeit vor Ablauf.",
-  "84e1844619cf2a0c": "Alle {seatCount} Plätze werden genutzt. Einen Platz für 50 $/Monat hinzufügen und die Einladung senden?"
+  "84e1844619cf2a0c": "Alle {seatCount} Plätze werden genutzt. Einen Platz für 50 $/Monat hinzufügen und die Einladung senden?",
+  "04312e25052fa3ac": "Kurze Organisationsnamen mit {max} Zeichen oder weniger erfordern Pro. Wählen Sie einen längeren Namen oder führen Sie ein Upgrade durch.",
+  "e893777b974e4805": "ombud.io: Organisationsname (ab 7 Zeichen), öffentliche Repositories sowie {count} private (bis zu {size} GiB)",
+  "285abba78222941f": "Infrawrench CI: {minutes} vCPU-Minuten / Monat inklusive",
+  "19e1201d0aa54067": "Kurze Organisationsnamen (6 Zeichen oder weniger) erfordern Pro",
+  "13051cd79be88f39": "Infrawrench CI, unbegrenzte nutzungsbasierte Ausführungen",
+  "09380e6d79ab15ad": "ombud.io: beliebiger Organisationsname, unbegrenzte private Repositories, {size} GiB inklusive",
+  "bf7c0a159ce2bf69": "ombud.io: beliebiger Organisationsname, {count} private Repositories, {size} GiB inklusive"
 }

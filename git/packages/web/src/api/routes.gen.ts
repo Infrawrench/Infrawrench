@@ -283,6 +283,7 @@ export const API_ROUTES = {
     connect: ["POST", "/api/user/github/connect"],
     disconnect: ["DELETE", "/api/user/github"],
     repositories: ["GET", "/api/user/github/repositories"],
+    bulkLink: ["POST", "/api/user/github/bulk-link"],
   },
   statuses: {
     forRef: ["GET", "/api/repos/:owner/:repo/statuses"],
@@ -343,5 +344,12 @@ export const API_ROUTES = {
     ejectAccounts: ["GET", "/api/repos/:owner/:repo/hosting/eject/accounts"],
     ejectPlan: ["POST", "/api/repos/:owner/:repo/hosting/eject/plan"],
     eject: ["POST", "/api/repos/:owner/:repo/hosting/eject"],
+  },
+  temporary: {
+    createOrg: ["POST", "/api/temporary/orgs"],
+    createUser: ["POST", "/api/temporary/users"],
+    status: ["GET", "/api/temporary/status"],
+    lookupClaim: ["POST", "/api/temporary/claim/lookup"],
+    claim: ["POST", "/api/temporary/claim"],
   },
 } as const;

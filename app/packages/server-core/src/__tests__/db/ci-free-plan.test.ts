@@ -11,6 +11,11 @@
  */
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  GIT_FREE_CI_ALLOWANCE_LABEL,
+  GIT_FREE_CI_EXHAUSTED,
+  GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
+} from "@infrawrench/client-core";
 
 const configured = !!process.env["DATABASE_URL"];
 
@@ -53,7 +58,7 @@ const orgId = `test-org-${randomUUID()}`;
 const userId = `test-user-${randomUUID()}`;
 const installationId = 920_000_000 + Math.floor(Math.random() * 1_000_000);
 const repo = "Acme/Web";
-const PLAN_REFUSAL = "Infrawrench CI is part of Pro. Upgrade under Settings → Billing.";
+const PLAN_REFUSAL = `${GIT_FREE_CI_EXHAUSTED}.`;
 
 describe.skipIf(!configured)("CI on the free plan, against a real Postgres", () => {
   let sha = 0;
@@ -119,7 +124,7 @@ describe.skipIf(!configured)("CI on the free plan, against a real Postgres", () 
     await db.$client.end();
   });
 
-  it("does not turn CI on for a free organization, and says the plan is why", async () => {
+  it("allows CI on the free plan while under the allowance, then refuses once exhausted", async () => {
     const { db, schema, accounts, PlanRequiredError } = await modules();
     const { eq } = await import("drizzle-orm");
     await db.insert(schema.users).values({ id: userId, email: `${userId}@example.test` });
@@ -130,6 +135,25 @@ describe.skipIf(!configured)("CI on the free plan, against a real Postgres", () 
       installationId,
       accountLogin: "acme",
     } as typeof schema.githubInstallations.$inferInsert);
+
+    expect((await accounts.ciStatus(orgId)).planIncludesCi).toBe(true);
+
+    // Exhaust this month's free CI allowance.
+    await db.insert(schema.ciRuns).values({
+      id: randomUUID(),
+      organizationId: orgId,
+      installationId,
+      repoFullName: repo,
+      ownerKey: "gh:acme",
+      repoKey: "acme/web",
+      event: "push",
+      branch: "main",
+      sha: "a".repeat(40),
+      status: "passed",
+      dedupeKey: `exhaust-${randomUUID()}`,
+      vcpuSeconds: GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
+      finishedAt: new Date(),
+    } as typeof schema.ciRuns.$inferInsert);
 
     const refusal = await accounts.setCiAccount(orgId, installationId, true, userId).then(
       () => null,
@@ -148,6 +172,7 @@ describe.skipIf(!configured)("CI on the free plan, against a real Postgres", () 
 
   it("ignores a push while no account runs CI", async () => {
     const { runs } = await modules();
+    const before = (await runsOfOrg()).length;
     expect(
       await runs.acceptCiEvent({
         kind: "push",
@@ -160,10 +185,10 @@ describe.skipIf(!configured)("CI on the free plan, against a real Postgres", () 
         actorLogin: "octocat",
       }),
     ).toBeNull();
-    expect(await runsOfOrg()).toEqual([]);
+    expect(await runsOfOrg()).toHaveLength(before);
   });
 
-  it("sends nothing to the runners for an organization whose plan ended", async () => {
+  it("sends nothing to the runners once the free allowance is exhausted", async () => {
     // It turned CI on while it paid: the account's row outlives the plan.
     const { db, schema } = await modules();
     await db.insert(schema.ciAccounts).values({
@@ -177,7 +202,7 @@ describe.skipIf(!configured)("CI on the free plan, against a real Postgres", () 
     const [row] = (await runsOfOrg()).filter((r) => r.id === erroredRun);
     expect(row).toMatchObject({
       status: "error",
-      statusReason: "CI needs a paid plan.",
+      statusReason: PLAN_REFUSAL,
       proxyRunId: null,
     });
     // Not even the question of what would run reached a runner.
@@ -187,7 +212,10 @@ describe.skipIf(!configured)("CI on the free plan, against a real Postgres", () 
     expect(checks.at(-1)?.body).toMatchObject({
       status: "completed",
       conclusion: "neutral",
-      output: { title: "Not run", summary: "CI needs a paid Infrawrench plan." },
+      output: {
+        title: "Not run",
+        summary: `Monthly free CI allowance (${GIT_FREE_CI_ALLOWANCE_LABEL}) reached. Upgrade to Pro to continue running CI.`,
+      },
     });
   });
 

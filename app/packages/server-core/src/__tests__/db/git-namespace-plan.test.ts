@@ -38,17 +38,21 @@ describe.skipIf(!configured)("claiming an organisation's namespace by its plan",
     await db.delete(schema.organizations).where(inArray(schema.organizations.id, all));
   });
 
-  it("refuses a first claim on the free plan and takes it once the organisation pays", async () => {
+  it("lets a free org claim a 7+ char name, refuses short <=6 char names, and lets paid orgs claim short names", async () => {
     const { db, schema, forge, quota } = await modules();
     const { eq } = await import("drizzle-orm");
     await db.insert(schema.organizations).values({ id: freeOrg, displayName: "Free" });
 
-    expect(await quota.gitOrganizationClaimRefusal(freeOrg)).toBe(
+    const shortSlug = `f${suffix.slice(0, 5)}`;
+    expect(await quota.gitOrganizationClaimRefusal(freeOrg)).toBeNull();
+    expect(await quota.gitOrganizationClaimRefusal(freeOrg, shortSlug)).toBe(
       GIT_FORGE_NAMESPACE_PLAN_REQUIRED,
     );
-    await expect(forge.setGitForgeNamespace(freeOrg, `free-${suffix}`, null)).rejects.toMatchObject(
-      { status: 402, code: "plan_required", message: GIT_FORGE_NAMESPACE_PLAN_REQUIRED },
-    );
+    await expect(forge.setGitForgeNamespace(freeOrg, shortSlug, null)).rejects.toMatchObject({
+      status: 402,
+      code: "plan_required",
+      message: GIT_FORGE_NAMESPACE_PLAN_REQUIRED,
+    });
     expect(
       await db
         .select()
@@ -61,16 +65,21 @@ describe.skipIf(!configured)("claiming an organisation's namespace by its plan",
       code: "name_invalid",
     });
 
+    // Non-OG (7+ chars) succeeds on the free plan.
+    const claimed = await forge.setGitForgeNamespace(freeOrg, `free-${suffix}`, null);
+    expect(claimed).toMatchObject({ change: "claimed", namespace: { slug: `free-${suffix}` } });
+
+    // Upgrading lets the org rename to the short name.
     await db
       .update(schema.organizations)
       .set({ complimentary: true })
       .where(eq(schema.organizations.id, freeOrg));
-    expect(await quota.gitOrganizationClaimRefusal(freeOrg)).toBeNull();
-    const claimed = await forge.setGitForgeNamespace(freeOrg, `free-${suffix}`, null);
-    expect(claimed).toMatchObject({ change: "claimed", namespace: { slug: `free-${suffix}` } });
+    expect(await quota.gitOrganizationClaimRefusal(freeOrg, shortSlug)).toBeNull();
+    const renamedShort = await forge.setGitForgeNamespace(freeOrg, shortSlug, null);
+    expect(renamedShort).toMatchObject({ change: "renamed", namespace: { slug: shortSlug } });
   });
 
-  it("lets an organisation whose plan lapsed keep and rename the namespace it has", async () => {
+  it("lets an organisation whose plan lapsed keep and rename to a 7+ char namespace", async () => {
     const { db, schema, forge } = await modules();
     const { eq } = await import("drizzle-orm");
     await db
@@ -91,23 +100,22 @@ describe.skipIf(!configured)("claiming an organisation's namespace by its plan",
     expect((await forge.gitForgeOverview(paidOrg)).namespace?.slug).toBe(`lapsed-${suffix}`);
   });
 
-  it("counts an unexpired trial as a paid plan, and an expired one as none", async () => {
+  it("counts an unexpired trial as a paid plan for short names, and an expired one as free", async () => {
     const { db, schema, forge } = await modules();
     const { eq } = await import("drizzle-orm");
+    const shortTrial = `t${suffix.slice(0, 5)}`;
     await db.insert(schema.organizations).values({
       id: trialOrg,
       displayName: "Trial",
       trialExpiresAt: new Date(Date.now() - 60_000),
     });
-    await expect(
-      forge.setGitForgeNamespace(trialOrg, `trial-${suffix}`, null),
-    ).rejects.toMatchObject({ code: "plan_required" });
+    await expect(forge.setGitForgeNamespace(trialOrg, shortTrial, null)).rejects.toMatchObject({
+      code: "plan_required",
+    });
     await db
       .update(schema.organizations)
       .set({ trialExpiresAt: new Date(Date.now() + 86_400_000) })
       .where(eq(schema.organizations.id, trialOrg));
-    expect((await forge.setGitForgeNamespace(trialOrg, `trial-${suffix}`, null)).change).toBe(
-      "claimed",
-    );
+    expect((await forge.setGitForgeNamespace(trialOrg, shortTrial, null)).change).toBe("claimed");
   });
 });

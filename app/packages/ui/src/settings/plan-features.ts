@@ -1,5 +1,5 @@
 import { useGT } from "gt-react";
-import { GIT_FORGE_LIMITS } from "@infrawrench/client-core";
+import { GIT_FORGE_LIMITS, GIT_FREE_CI_VCPU_MINUTES_PER_MONTH } from "@infrawrench/client-core";
 
 const GIB = 1024 ** 3;
 
@@ -26,24 +26,30 @@ export function usePlanFeatureLines(): PlanFeatureLines {
   const gib = (bytes: number) => String(bytes / GIB);
   return {
     free: [
-      gt("ombud.io: public repositories, plus {count} private (up to {size} GiB)", {
-        count: String(free.privateRepositories ?? 0),
-        size: gib(free.privateStorageBytes),
+      gt(
+        "ombud.io: organization name (7+ chars), public repositories, plus {count} private (up to {size} GiB)",
+        {
+          count: String(free.privateRepositories ?? 0),
+          size: gib(free.privateStorageBytes),
+        },
+      ),
+      gt("Infrawrench CI: {minutes} vCPU-minutes / month included", {
+        minutes: String(GIT_FREE_CI_VCPU_MINUTES_PER_MONTH),
       }),
       gt("Review agents, from the same AI allowance"),
     ],
-    freeWithout: [gt("Infrawrench CI is part of Pro")],
+    freeWithout: [gt("Short (6-char or fewer) organization names require Pro")],
     pro: [
-      gt("Infrawrench CI, billed by usage"),
+      gt("Infrawrench CI, unlimited usage-billed runs"),
       paid.privateRepositories === null
         ? gt(
-            "ombud.io: your organization's name, unlimited private repositories, {size} GiB included",
+            "ombud.io: any organization name, unlimited private repositories, {size} GiB included",
             { size: gib(paid.includedStorageBytes) },
           )
-        : gt(
-            "ombud.io: your organization's name, {count} private repositories, {size} GiB included",
-            { count: String(paid.privateRepositories), size: gib(paid.includedStorageBytes) },
-          ),
+        : gt("ombud.io: any organization name, {count} private repositories, {size} GiB included", {
+            count: String(paid.privateRepositories),
+            size: gib(paid.includedStorageBytes),
+          }),
       gt("Review agents, billed with your AI usage"),
     ],
   };

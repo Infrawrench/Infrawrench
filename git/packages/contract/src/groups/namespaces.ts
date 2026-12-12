@@ -11,7 +11,14 @@ import {
   SuccessDescription,
 } from "../http/annotations";
 import { Authentication } from "../http/auth";
-import { BadRequest, Conflict, Forbidden, NotFound, PaymentRequired } from "../http/errors";
+import {
+  BadRequest,
+  Conflict,
+  Forbidden,
+  NotFound,
+  PaymentRequired,
+  TooManyRequests,
+} from "../http/errors";
 import { NamespaceSlug, Uuid } from "../schemas/common";
 import { Namespace, NamespaceAvatarUpload, NamespaceUpdate, UserRef } from "../schemas/people";
 
@@ -76,17 +83,26 @@ export class NamespacesGroup extends HttpApiGroup.make("namespaces")
       .annotate(OpenApi.Summary, "Claim an organisation's namespace")
       .annotate(
         OpenApi.Description,
-        "The first claim only (`renameForOrganization` changes it), and from a signed-in browser only. 400 `name_invalid` or `username_reserved` when the rules refuse the name, 402 `plan_required` when the organisation is not on a paid plan, 409 `namespace_taken` when the slug is in use, 409 `namespace_already_claimed` when the organisation has one.",
+        "The first claim only (`renameForOrganization` changes it), and from a signed-in browser only. Free organisations may claim any valid name of 7 or more characters; names of 6 characters or fewer require a paid plan (402 `plan_required`). 400 `name_invalid` or `username_reserved` when the rules refuse the name, 409 `namespace_taken` when the slug is in use, 409 `namespace_already_claimed` when the organisation has one.",
       )
       .annotate(SuccessDescription, "The namespace"),
     HttpApiEndpoint.put("renameForOrganization", "/orgs/:orgId/namespace", {
       params: { orgId: Uuid.annotate({ description: "Infrawrench organisation id" }) },
       payload: SlugBody,
       success: Namespace,
-      error: [BadRequest, NotFound, Conflict],
+      error: [BadRequest, PaymentRequired, Forbidden, NotFound, Conflict, TooManyRequests],
     })
       .annotate(RequiredOrgPermission, "git:admin")
+      .annotate(RequiresUser, true)
+      .annotate(
+        HandlerGate,
+        "A signed-in browser only: no token or API key renames an organisation.",
+      )
       .annotate(OpenApi.Summary, "Rename an organisation's namespace")
+      .annotate(
+        OpenApi.Description,
+        "Changes the organisation's namespace slug. Repositories keep their ids so nothing moves; old URLs stop resolving. Free organisations may rename to any name of 7 or more characters (or change the case of their current name); short names of 6 characters or fewer require a paid plan (402 `plan_required`). Limited to once a day.",
+      )
       .annotate(SuccessDescription, "The namespace"),
     HttpApiEndpoint.get("searchUsers", "/users", {
       query: {

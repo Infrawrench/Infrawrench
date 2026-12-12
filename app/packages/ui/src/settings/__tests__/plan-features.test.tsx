@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
-import { GIT_FORGE_LIMITS } from "@infrawrench/client-core";
+import { GIT_FORGE_LIMITS, GIT_FREE_CI_VCPU_MINUTES_PER_MONTH } from "@infrawrench/client-core";
 
 vi.mock("gt-react", () => ({
   useGT: () => (s: string, vars?: Record<string, string>) =>
@@ -13,23 +13,27 @@ const { usePlanFeatureLines } = await import("../plan-features.js");
 const GIB = 1024 ** 3;
 
 describe("the plan comparison's CI and Git lines", () => {
-  it("puts Infrawrench CI on Pro only, and says so where Free is described", () => {
+  it("includes free CI minutes on Free and unlimited usage-billed CI on Pro", () => {
     const { result } = renderHook(() => usePlanFeatureLines());
-    expect(result.current.pro).toContain("Infrawrench CI, billed by usage");
-    expect(result.current.freeWithout).toEqual(["Infrawrench CI is part of Pro"]);
-    expect(result.current.free.join("\n")).not.toMatch(/Infrawrench CI/);
+    expect(result.current.free).toContain(
+      `Infrawrench CI: ${GIT_FREE_CI_VCPU_MINUTES_PER_MONTH} vCPU-minutes / month included`,
+    );
+    expect(result.current.pro).toContain("Infrawrench CI, unlimited usage-billed runs");
+    expect(result.current.freeWithout).toEqual([
+      "Short (6-char or fewer) organization names require Pro",
+    ]);
   });
 
   it("quotes the limits the forge enforces, not numbers of its own", () => {
     const { free, paid } = GIT_FORGE_LIMITS;
     const { result } = renderHook(() => usePlanFeatureLines());
     expect(result.current.free[0]).toBe(
-      `ombud.io: public repositories, plus ${free.privateRepositories} private (up to ${free.privateStorageBytes / GIB} GiB)`,
+      `ombud.io: organization name (7+ chars), public repositories, plus ${free.privateRepositories} private (up to ${free.privateStorageBytes / GIB} GiB)`,
     );
     // No limit on private repositories on a paid plan, and its included storage.
     expect(paid.privateRepositories).toBeNull();
     expect(result.current.pro[1]).toBe(
-      `ombud.io: your organization's name, unlimited private repositories, ${paid.includedStorageBytes / GIB} GiB included`,
+      `ombud.io: any organization name, unlimited private repositories, ${paid.includedStorageBytes / GIB} GiB included`,
     );
   });
 

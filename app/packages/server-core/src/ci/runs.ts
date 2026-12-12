@@ -47,6 +47,8 @@ import {
   type CiRun,
   type CiRunDetail,
   type CiRunStatus,
+  GIT_FREE_CI_ALLOWANCE_LABEL,
+  GIT_FREE_CI_EXHAUSTED,
   ciNotesIgnoredSummary,
   parseCiNotes,
 } from "@infrawrench/client-core";
@@ -60,7 +62,6 @@ import {
   ciSchedules,
   githubInstallations,
 } from "../db/schema.js";
-import { planAccess } from "../entitlements.js";
 import { getBranchHeadSha } from "../github/app.js";
 import { type CheckUpdate, upsertCheck } from "./checks.js";
 import {
@@ -81,7 +82,7 @@ import type { CiEvent } from "./events.js";
 import { ownerKey, repoKey } from "./events.js";
 import { DownloadLinkError, downloadLink, toDownload } from "./downloads.js";
 import { CiProxyError, proxyFetch, proxyJson, runUsage, type ProxyRun } from "./proxy.js";
-import { requireCiPlan } from "./plan.js";
+import { ciPlanAllowance, requireCiPlan } from "./plan.js";
 import { pluginCodeAvailable } from "../runtime/plugin-code.js";
 import type { CiConcurrencyEntry, CiJobAccess } from "../db/schema.js";
 import { noteRepository, runningCi, stillRunsCi } from "./schedules.js";
@@ -514,13 +515,13 @@ export async function dispatchRun(id: string): Promise<void> {
     .returning();
   if (!row) return;
 
-  if (!(await planAccess(row.organizationId)).paid) {
-    await finish(row, "error", "CI needs a paid plan.");
+  if (!(await ciPlanAllowance(row.organizationId)).allowed) {
+    await finish(row, "error", `${GIT_FREE_CI_EXHAUSTED}.`);
     await upsertCheck(row, {
       status: "completed",
       conclusion: "neutral",
       title: "Not run",
-      summary: "CI needs a paid Infrawrench plan.",
+      summary: `Monthly free CI allowance (${GIT_FREE_CI_ALLOWANCE_LABEL}) reached. Upgrade to Pro to continue running CI.`,
     });
     return;
   }

@@ -116,16 +116,24 @@ describe("Settings > Organisations", () => {
     expect(harbour.queryByRole("textbox")).toBeNull();
     expect(harbour.queryByRole("button")).toBeNull();
 
-    // An administrator of an organisation on the free plan: the plan's
-    // sentence, and the way to its billing page in the app.
+    // An administrator of an organisation on the free plan can claim a 7+
+    // character name for free; short names (6 chars or fewer) ask to upgrade.
     const saltmarsh = rowOf(list, "Saltmarsh Studio");
-    expect(saltmarsh.getByText(/Organisations on ombud\.io need a paid plan/)).toBeTruthy();
-    expect(saltmarsh.getByRole("link", { name: "Open billing" }).getAttribute("href")).toBe(
+    const saltmarshInput = saltmarsh.getByRole("textbox", {
+      name: "Name for Saltmarsh Studio",
+    }) as HTMLInputElement;
+    expect(saltmarshInput.value).toBe("saltmarsh-studio");
+    expect(await saltmarsh.findByText("Available", undefined, wait)).toBeTruthy();
+    fireEvent.change(saltmarshInput, { target: { value: "salt" } });
+    expect(saltmarsh.getByText(/Short names \(6 characters or fewer\) require Pro/)).toBeTruthy();
+    expect(saltmarsh.getByRole("link", { name: "upgrade" }).getAttribute("href")).toBe(
       "https://app.infrawrench.com/org/org_saltmarsh/settings/billing",
     );
-    expect(saltmarsh.queryByRole("textbox")).toBeNull();
+    expect((saltmarsh.getByRole("button", { name: "Claim" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
 
-    // The one to claim starts from the organisation's own name.
+    // The paid one to claim starts from the organisation's own name.
     const northwind = rowOf(list, "Northwind Labs");
     expect(nameField(northwind).value).toBe("northwind-labs");
     expect(await northwind.findByText("Available", undefined, wait)).toBeTruthy();
@@ -223,11 +231,11 @@ describe("Settings > Organisations", () => {
     expect(claimed.getByRole("link", { name: "Create a repository" }).getAttribute("href")).toBe(
       "/new?owner=northwind",
     );
-    // The sidebar's workspaces are read from the same session, and with
-    // nothing left to claim the switcher stops offering this page.
+    // The sidebar's workspaces are read from the same session; Saltmarsh Studio
+    // is still unclaimed so the switcher continues offering this page.
     fireEvent.click(screen.getByRole("button", { name: /^Workspace: / }));
     expect(await screen.findByRole("menuitemradio", { name: "Northwind Labs" }, wait)).toBeTruthy();
-    expect(screen.queryByRole("menuitem", { name: "Add an organisation" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Add an organisation" })).toBeTruthy();
   });
 
   it("lists the reader's commit emails under each organisation with a name", async () => {
@@ -362,5 +370,48 @@ describe("Settings > Organisations", () => {
       }),
     );
     await waitFor(() => expect(tidewater.queryByText("builds@harbour.example")).toBeNull(), wait);
+  });
+
+  it("claims a free organisation's 7+ character name and renames it", async () => {
+    const list = await open();
+    const saltmarsh = rowOf(list, "Saltmarsh Studio");
+    const saltmarshInput = saltmarsh.getByRole("textbox", {
+      name: "Name for Saltmarsh Studio",
+    }) as HTMLInputElement;
+    expect(saltmarshInput.value).toBe("saltmarsh-studio");
+    await saltmarsh.findByText("Available", undefined, wait);
+    fireEvent.click(saltmarsh.getByRole("button", { name: "Claim" }));
+    expect(
+      (await list.findByRole("link", { name: "ombud.io/saltmarsh-studio" }, wait)).getAttribute(
+        "href",
+      ),
+    ).toBe("/saltmarsh-studio");
+
+    // A free org administrator can also rename to another 7+ character name.
+    const claimedSaltmarsh = rowOf(list, "Saltmarsh Studio");
+    fireEvent.click(claimedSaltmarsh.getByRole("button", { name: "Rename" }));
+    const renameInput = claimedSaltmarsh.getByRole("textbox", {
+      name: "Rename saltmarsh-studio",
+    }) as HTMLInputElement;
+    fireEvent.change(renameInput, { target: { value: "salt" } });
+    expect(
+      claimedSaltmarsh.getByText(/Short names \(6 characters or fewer\) require Pro/),
+    ).toBeTruthy();
+    expect(
+      (claimedSaltmarsh.getByRole("button", { name: "Save name" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.change(renameInput, { target: { value: "saltmarsh-hq" } });
+    await claimedSaltmarsh.findByText("Available", undefined, wait);
+    fireEvent.click(claimedSaltmarsh.getByRole("button", { name: "Save name" }));
+    expect(
+      (await list.findByRole("link", { name: "ombud.io/saltmarsh-hq" }, wait)).getAttribute("href"),
+    ).toBe("/saltmarsh-hq");
+
+    // With nothing left to claim, the switcher stops offering this page.
+    fireEvent.click(screen.getByRole("button", { name: /^Workspace: / }));
+    expect(
+      await screen.findByRole("menuitemradio", { name: "Saltmarsh Studio" }, wait),
+    ).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "Add an organisation" })).toBeNull();
   });
 });

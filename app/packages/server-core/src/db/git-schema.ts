@@ -1408,3 +1408,60 @@ export const gitIssueImports = pgTable(
     statusIdx: index("git_issue_imports_status_idx").on(t.status, t.updatedAt),
   }),
 );
+
+export type GitTemporaryAccountKind = "org" | "user";
+
+/**
+ * A claimable temporary organisation or temporary user account created via
+ * `ombud.io/auth.md` (`POST /api/temporary/orgs` or `POST /api/temporary/users`).
+ *
+ * Unclaimed rows expire after 7 days and are pruned by the Worker's hourly
+ * cron, destroying their repositories' R2/DO storage before deleting the
+ * temporary user and organisation rows. Claiming transfers ownership to the
+ * signed-in human, revokes the temporary migration token, and marks `claimedAt`.
+ */
+export const gitTemporaryAccounts = pgTable(
+  "git_temporary_accounts",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").$type<GitTemporaryAccountKind>().notNull(),
+    /** Synthetic user row (`temp_git_<id>`) that holds the migration token until claimed. */
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /**
+     * For `kind = "org"`: the temporary organisation being claimed.
+     * For `kind = "user"`: the free personal workspace organisation linked to
+     * the user's namespace so CI runs out of the box during migration.
+     */
+    organizationId: text("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    /** The namespace created for this temporary org or user. */
+    namespaceId: text("namespace_id")
+      .notNull()
+      .references(() => gitNamespaces.id, { onDelete: "cascade" }),
+    /** The `iwg_` access token minted at creation; revoked when claimed. */
+    tokenId: text("token_id").references(() => gitAccessTokens.id, { onDelete: "set null" }),
+    /** SHA-256 hex digest of the normalized claim code (`XXXXXXXX`). */
+    claimCodeHash: text("claim_code_hash").notNull(),
+    /** Client IP at creation, for fleet-wide per-IP rate limiting. */
+    createdFromIp: text("created_from_ip"),
+    /** When an unclaimed temporary account/org becomes eligible for cleanup. */
+    expiresAt: timestamp("expires_at").notNull(),
+    claimedByUserId: text("claimed_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    claimedAt: timestamp("claimed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    claimCodeIdx: uniqueIndex("git_temporary_accounts_claim_code_idx").on(t.claimCodeHash),
+    userIdx: uniqueIndex("git_temporary_accounts_user_idx").on(t.userId),
+    namespaceIdx: index("git_temporary_accounts_namespace_idx").on(t.namespaceId),
+    expiresIdx: index("git_temporary_accounts_expires_idx")
+      .on(t.expiresAt)
+      .where(sql`${t.claimedAt} IS NULL`),
+    ipCreatedIdx: index("git_temporary_accounts_ip_created_idx").on(t.createdFromIp, t.createdAt),
+  }),
+);

@@ -23,10 +23,10 @@ const quota = (plan: GitForgePlan, usage: Partial<GitForgeUsage>) => ({
 });
 
 describe("privateRepositoryRefusal", () => {
-  it("lets a free organisation hold three private repositories and refuses the fourth", () => {
-    expect(privateRepositoryRefusal(quota("free", { privateRepositories: 2 }))).toBeNull();
-    const refusal = privateRepositoryRefusal(quota("free", { privateRepositories: 3 }));
-    expect(refusal).toContain("3 private repositories");
+  it("lets a free organisation hold ten private repositories and refuses the eleventh", () => {
+    expect(privateRepositoryRefusal(quota("free", { privateRepositories: 9 }))).toBeNull();
+    const refusal = privateRepositoryRefusal(quota("free", { privateRepositories: 10 }));
+    expect(refusal).toContain("10 private repositories");
     expect(refusal).toContain("Settings > Billing");
   });
 
@@ -50,10 +50,10 @@ describe("privateRepositoryRefusal", () => {
 
 describe("pushRefusal", () => {
   it("refuses once private storage reaches the plan's limit, and says how much is used", () => {
-    expect(pushRefusal(quota("free", { privateStorageBytes: GIB - 1 }))).toBeNull();
-    const refusal = pushRefusal(quota("free", { privateStorageBytes: 1.5 * GIB }));
+    expect(pushRefusal(quota("free", { privateStorageBytes: 2 * GIB - 1 }))).toBeNull();
+    const refusal = pushRefusal(quota("free", { privateStorageBytes: 2.5 * GIB }));
     expect(refusal).toMatch(
-      /^storage quota exceeded: private repositories here use 1\.5 GiB of 1 GiB;/,
+      /^storage quota exceeded: private repositories here use 2\.5 GiB of 2 GiB;/,
     );
     expect(refusal).toContain("upgrade");
   });

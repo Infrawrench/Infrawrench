@@ -19,6 +19,8 @@ import { Authentication, RepositoryAccess } from "../http/auth";
 import { BadRequest, Conflict, Forbidden, NotFound, UnprocessableEntity } from "../http/errors";
 import { Ok, RepoParams } from "../schemas/common";
 import {
+  GithubBulkLinkRequest,
+  GithubBulkLinkResult,
   GithubConnection,
   GithubLink,
   GithubLinkCreate,
@@ -74,6 +76,18 @@ export class GithubAccountGroup extends HttpApiGroup.make("githubAccount")
         "Those the forge's GitHub App is installed on that the viewer's GitHub account reaches. 422 when no account is connected, or GitHub refuses its token.",
       )
       .annotate(SuccessDescription, "Repositories, by installation"),
+    HttpApiEndpoint.post("bulkLink", "/github/bulk-link", {
+      payload: GithubBulkLinkRequest,
+      success: GithubBulkLinkResult,
+      error: [BadRequest, UnprocessableEntity],
+    })
+      .annotate(RequiresUser, true)
+      .annotate(OpenApi.Summary, "Enable two-way GitHub sync for multiple repositories at once")
+      .annotate(
+        OpenApi.Description,
+        "Links up to 200 repositories in one Ombud namespace to matching GitHub repositories in a single step, enforcing Ombud admin and GitHub admin on every pair. Queues an initial sync for each newly linked repository.",
+      )
+      .annotate(SuccessDescription, "Per-repository link results"),
   )
   .prefix("/api/user")
   .middleware(Authentication)

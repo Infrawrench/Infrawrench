@@ -690,10 +690,11 @@ export const NamespacesHandlers = HttpApiBuilder.group(GitApi, "namespaces", (ha
         if (!(admin && namespaceSlugProblem(payload.slug) === "reserved")) {
           checkSlug(payload.slug, "name_invalid", "username_reserved");
         }
-        // An organisation's namespace needs a paid plan, as in the app. One that
-        // has a namespace is not asked: it is answered 409 below, whatever its plan.
-        if ((await getNamespaceForOrganization(organization.id)) === null) {
-          const planRefusal = await gitOrganizationClaimRefusal(organization.id);
+        // Free organisations can claim any non-OG name (7+ chars); short names
+        // of 6 chars or fewer require a paid plan (unless a platform admin claims
+        // a reserved name). One that already has a namespace is answered 409 below.
+        if (!admin && (await getNamespaceForOrganization(organization.id)) === null) {
+          const planRefusal = await gitOrganizationClaimRefusal(organization.id, payload.slug);
           if (planRefusal !== null) {
             throw new PaymentRequired({ error: planRefusal, code: "plan_required" });
           }
@@ -704,7 +705,7 @@ export const NamespacesHandlers = HttpApiBuilder.group(GitApi, "namespaces", (ha
         if (!claimed.ok) {
           throw claimed.reason === "already_claimed"
             ? conflict(
-                "This organisation already has a name. Change it in the app, in Settings > Git",
+                "This organisation already has a name. Rename it in Settings > Organisations",
                 "namespace_already_claimed",
               )
             : conflict("That name is taken", "namespace_taken");
@@ -726,12 +727,40 @@ export const NamespacesHandlers = HttpApiBuilder.group(GitApi, "namespaces", (ha
     .handle(
       "renameForOrganization",
       op(async (cx, { params, payload }) => {
+        if (cx.principal.kind !== "user" || cx.principal.via !== "session") {
+          throw forbidden("A name is changed from a signed-in browser, not with a token");
+        }
+        const userId = cx.principal.userId;
         const current = await getNamespaceForOrganization(params.orgId);
         if (!current) throw notFound("This organisation has no namespace yet");
-        checkSlug(payload.slug, "name_invalid", "username_reserved");
+        const admin = isPlatformAdmin(cx.env, (await getUser(userId))?.email);
+        if (!(admin && namespaceSlugProblem(payload.slug) === "reserved")) {
+          checkSlug(payload.slug, "name_invalid", "username_reserved");
+        }
         if (current.slug === payload.slug) return namespaceView(cx, current);
+        if (current.slugLower !== payload.slug.toLowerCase()) checkRenameInterval(current);
+        if (!admin) {
+          const planRefusal = await gitOrganizationClaimRefusal(
+            params.orgId,
+            payload.slug,
+            current.slug,
+          );
+          if (planRefusal !== null) {
+            throw new PaymentRequired({ error: planRefusal, code: "plan_required" });
+          }
+        }
         const renamed = await renameNamespace(current.id, payload.slug);
         if (!renamed) throw conflict("That name is taken", "namespace_taken");
+        cx.background(
+          recordAudit({
+            organizationId: params.orgId,
+            userId,
+            action: "git.namespace.rename",
+            entityType: "git_namespace",
+            entityId: params.orgId,
+            metadata: { slug: renamed.slug, from: current.slug },
+          }),
+        );
         return namespaceView(cx, renamed);
       }),
     )

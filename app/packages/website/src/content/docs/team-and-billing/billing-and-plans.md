@@ -8,24 +8,24 @@ sidebar_order: 3
 
 ## Plans
 
-| Feature                            | Free                   | Paid                       |
-| ---------------------------------- | ---------------------- | -------------------------- |
-| Users                              | 1                      | Unlimited                  |
-| Connected accounts                 | 3                      | Unlimited                  |
-| Plugins                            | All 153                | All 153                    |
-| Dashboards                         | Yes                    | Yes                        |
-| SSH terminal / SQL                 | Yes                    | Yes                        |
-| Audit log                          | No                     | Yes                        |
-| Custom graphs                      | No                     | Yes                        |
-| API keys                           | No                     | Yes                        |
-| AI chat                            | $5 usage / mo included | Metered, pay-as-you-go     |
-| [Review agents](#ai-usage)         | From the AI allowance  | Metered, with AI usage     |
-| [CI](#ci)                          | No                     | Metered, by usage          |
-| [Git](#git) organization namespace | No                     | Yes                        |
-| [Git](#git) public repositories    | Unlimited              | Unlimited                  |
-| [Git](#git) private repositories   | 3, up to 1 GiB         | Unlimited, 10 GiB included |
-| Price                              | $0                     | $50 / seat / mo            |
-| Prepaid capacity                   | Not available          | $400 / seat / 2 years      |
+| Feature                            | Free                   | Paid                        |
+| ---------------------------------- | ---------------------- | --------------------------- |
+| Users                              | 1                      | Unlimited                   |
+| Connected accounts                 | 3                      | Unlimited                   |
+| Plugins                            | All 153                | All 153                     |
+| Dashboards                         | Yes                    | Yes                         |
+| SSH terminal / SQL                 | Yes                    | Yes                         |
+| Audit log                          | No                     | Yes                         |
+| Custom graphs                      | No                     | Yes                         |
+| API keys                           | No                     | Yes                         |
+| AI chat                            | $5 usage / mo included | Metered, pay-as-you-go      |
+| [Review agents](#ai-usage)         | From the AI allowance  | Metered, with AI usage      |
+| [CI](#ci)                          | 100 vCPU-min / mo      | Unlimited, metered by usage |
+| [Git](#git) organization namespace | Yes (7+ chars)         | Yes (any length)            |
+| [Git](#git) public repositories    | Unlimited              | Unlimited                   |
+| [Git](#git) private repositories   | 10, up to 2 GiB        | Unlimited, 10 GiB included  |
+| Price                              | $0                     | $50 / seat / mo             |
+| Prepaid capacity                   | Not available          | $400 / seat / 2 years       |
 
 On the free plan, inviting a teammate or connecting a fourth account is refused with a prompt to upgrade.
 
@@ -113,7 +113,7 @@ Good to know:
 
 ## CI
 
-[CI](../features/ci.md) is part of paid plans. On the free plan nothing runs: the **CI** tab in the app, and a repository's **CI** tab on ombud.io, say **Infrawrench CI is part of Pro** and offer **Upgrade to Pro**. On a paid plan it is billed by what your pipelines use, on the same invoice as your seats:
+[CI](../features/ci.md) includes **100 vCPU-minutes per month free** on every organization (about 400 standard 0.25-vCPU job-minutes), with no card required. Once a free organization reaches its monthly allowance, new runs pause until next month or until you upgrade to Pro. On a paid plan CI is unlimited and billed by what your pipelines use, on the same invoice as your seats:
 
 | Unit      | Price                                              | What counts                                                                                                                                            |
 | --------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -129,14 +129,18 @@ The **CI** page shows this month's runs, compute and storage. Complimentary orga
 
 Repositories on [ombud.io](../features/git.md) follow your plan:
 
-|                      | Free      | Paid                                                         |
-| -------------------- | --------- | ------------------------------------------------------------ |
-| Claim a namespace    | No        | Yes                                                          |
-| Public repositories  | Unlimited | Unlimited                                                    |
-| Private repositories | 3         | Unlimited                                                    |
-| Private storage      | 1 GiB     | 10 GiB included, then metered by the GiB-hour, up to 100 GiB |
+|                      | Free                  | Paid                                                         |
+| -------------------- | --------------------- | ------------------------------------------------------------ |
+| Claim a namespace    | Yes (7+ characters)   | Yes (any length, including 1–6 char OG names)                |
+| Rename namespace     | Yes (7+ characters)   | Yes (any length)                                             |
+| Public repositories  | Unlimited             | Unlimited                                                    |
+| Private repositories | 10                    | Unlimited                                                    |
+| Private storage      | 2 GiB                 | 10 GiB included, then metered by the GiB-hour, up to 100 GiB |
+| CI allowance         | 100 vCPU-minutes / mo | Unlimited, metered by usage                                  |
 
-An organization needs a paid plan to [claim its namespace](../features/git.md#claim-a-namespace), in the app or on ombud.io. A namespace it already has stays when the plan ends, with the free limits. Public repositories are free on every plan, and their storage counts toward nothing. On the free plan the limits are fixed: a fourth private repository is refused, and so are pushes to private repositories once they hold 1 GiB. On a paid plan the first 10 GiB of private storage is included, and storage above that is measured every hour and billed on the same invoice as your seats. Pushes to private repositories are refused at 100 GiB. Write to us if you need more.
+Every organization on the free plan can claim and rename a namespace of **7 or more characters** on ombud.io (in **Settings > Organisations** on ombud.io or **Settings > Git** in the app). Short organization names of **6 characters or fewer** require a paid plan; a short name claimed while paying stays if the plan later ends. Public repositories are free on every plan, and their storage counts toward nothing. On the free plan the limits are fixed: an eleventh private repository is refused, and so are pushes to private repositories once they hold 2 GiB. On a paid plan the first 10 GiB of private storage is included, and storage above that is measured every hour and billed on the same invoice as your seats. Pushes to private repositories are refused at 100 GiB. Write to us if you need more.
+
+Coding agents can also create temporary, claimable organizations or user accounts directly through `ombud.io/auth.md` (with the same free limits and 100 vCPU-minutes/month of CI) to migrate repositories from GitHub and hand you a link to claim them and optionally enable two-way GitHub sync. Unclaimed temporary accounts are deleted automatically after 7 days.
 
 Going over a limit never deletes or hides anything, including after you cancel: your repositories stay readable and clonable, and you can't add to the private ones until you're back under. **Settings > Git** shows where you stand. Complimentary organizations are never billed for Git storage.
 

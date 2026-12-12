@@ -126,6 +126,9 @@ const routes: Routes = {
     return withDb(env, ctx, () => handleGithubWebhook(request, env));
   },
 
+  // `/auth.md`: agent guide for temporary orgs, temporary users and migrations (`auth/auth-md.ts`).
+  authMd: async (request, env) => (await import("./auth/auth-md")).handleAuthMd(request, env),
+
   // The MCP server agents connect to. Its tools call the API above, in this process (`mcp/mount.ts`).
   mcp: async (request, env, ctx) => {
     const [{ mcpFetch }, handler] = await Promise.all([mcp(), api()]);
@@ -238,14 +241,20 @@ export default {
       });
       return;
     }
-    const [{ pruneVersions, pruneStaleTraces }, { sweepReviewRuns }] = await Promise.all([
+    const [
+      { pruneVersions, pruneStaleTraces },
+      { sweepReviewRuns },
+      { pruneExpiredTemporaryAccounts },
+    ] = await Promise.all([
       import("./review/prune"),
       import("./review/queue"),
+      import("./db/temporary"),
     ]);
     await withDb(env, ctx, async () => {
       await pruneVersions(env);
       await sweepReviewRuns(env);
       await pruneStaleTraces();
+      await pruneExpiredTemporaryAccounts(env);
       await (await import("./jobs/sweep")).sweepJobs(env, { reconcile: true }, ctx);
     });
   },

@@ -186,3 +186,40 @@ export const GithubLinkUpdate = Schema.Struct({
   enabled: Schema.optionalKey(Schema.Boolean),
 }).annotate({ identifier: "GithubLinkUpdate" });
 export type GithubLinkUpdate = typeof GithubLinkUpdate.Type;
+
+export const GithubBulkLinkItem = Schema.Struct({
+  repo: Schema.String.annotate({ description: "Repository name inside `namespace` on Ombud." }),
+  installationId: Schema.Finite,
+  githubRepositoryId: Schema.Finite,
+}).annotate({ identifier: "GithubBulkLinkItem" });
+export type GithubBulkLinkItem = typeof GithubBulkLinkItem.Type;
+
+export const GithubBulkLinkRequest = Schema.Struct({
+  namespace: Schema.String.annotate({
+    description: "The Ombud namespace owning the repositories to link.",
+  }),
+  links: Schema.Array(GithubBulkLinkItem).check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+  syncCode: Schema.optionalKey(LinkOptions.syncCode),
+  syncIssues: Schema.optionalKey(LinkOptions.syncIssues),
+  syncPullRequests: Schema.optionalKey(LinkOptions.syncPullRequests),
+  syncStatuses: Schema.optionalKey(LinkOptions.syncStatuses),
+}).annotate({ identifier: "GithubBulkLinkRequest" });
+export type GithubBulkLinkRequest = typeof GithubBulkLinkRequest.Type;
+
+export const GithubBulkLinkResult = Schema.Struct({
+  linked: Schema.Array(Schema.String).annotate({
+    description: "Ombud repository names newly linked to GitHub (initial sync queued).",
+  }),
+  alreadyLinked: Schema.Array(Schema.String).annotate({
+    description: "Ombud repository names that were already linked.",
+  }),
+  skipped: Schema.Array(
+    Schema.Struct({
+      repo: Schema.String,
+      reason: Schema.String,
+    }),
+  ).annotate({
+    description: "Repositories skipped (missing admin access on Ombud or GitHub, or not found).",
+  }),
+}).annotate({ identifier: "GithubBulkLinkResult" });
+export type GithubBulkLinkResult = typeof GithubBulkLinkResult.Type;

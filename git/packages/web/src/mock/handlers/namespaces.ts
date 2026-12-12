@@ -93,12 +93,39 @@ export default defineMockHandlers({
           problem === "reserved" ? "username_reserved" : "name_invalid",
         );
       }
-      const planRefusal = namespaceClaimRefusal(organization.plan);
+      const planRefusal = namespaceClaimRefusal(organization.plan, payload.slug);
       if (planRefusal !== null) throw mockError(402, planRefusal, "plan_required");
       if (namespaces.some((n) => n.slug.toLowerCase() === payload.slug.toLowerCase())) {
         throw conflict("That name is taken", "namespace_taken");
       }
       return toNamespace(claimOrganizationNamespace(organization.id, payload.slug).slug);
+    },
+    renameForOrganization: ({ params, payload }) => {
+      requireUser();
+      const record = namespaces.find((n) => n.organizationId === params.orgId);
+      if (!record) throw notFound("This organisation has no namespace yet");
+      if (!isMember(record)) throw mockError(403, "This needs git:admin in the organisation");
+      const problem = namespaceSlugProblem(payload.slug);
+      if (problem !== null) {
+        throw badRequest(
+          nameProblemMessage(problem, NAME_MAX_LENGTH),
+          problem === "reserved" ? "username_reserved" : "name_invalid",
+        );
+      }
+      const planRefusal = namespaceClaimRefusal(
+        record.plan === "paid" ? "paid" : "free",
+        payload.slug,
+        record.slug,
+      );
+      if (planRefusal !== null) throw mockError(402, planRefusal, "plan_required");
+      if (
+        record.slug.toLowerCase() !== payload.slug.toLowerCase() &&
+        namespaces.some((n) => n.slug.toLowerCase() === payload.slug.toLowerCase())
+      ) {
+        throw conflict("That name is taken", "namespace_taken");
+      }
+      record.slug = payload.slug;
+      return toNamespace(record.slug);
     },
     searchUsers: () => {
       requireUser();
