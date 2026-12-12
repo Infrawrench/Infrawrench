@@ -1674,6 +1674,13 @@
       "when": 1797086495850,
       "tag": "0238_wakebox_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 239,
+      "version": "7",
+      "when": 1797093251535,
+      "tag": "0239_wakebox_billing",
+      "breakpoints": true
     }
   ]
 }

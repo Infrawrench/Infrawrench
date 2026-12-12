@@ -110,7 +110,7 @@ const initialState: WakeboxStoreState = {
     {
       id: "wb_billing_ops",
       name: "billing-ops",
-      model: "anthropic/claude-sonnet-4-5",
+      model: "anthropic/claude-sonnet-5-5",
       systemPrompt:
         "You handle invoice adjustments, verify refund eligibility through webhook tools, and record customer billing preferences in centralized memory.",
       status: "sleeping",
@@ -126,7 +126,7 @@ const initialState: WakeboxStoreState = {
     {
       id: "wb_pr_triage",
       name: "pr-triage",
-      model: "openai/gpt-5.2",
+      model: "openai/gpt-6.3-astra",
       systemPrompt:
         "Review incoming branches on connected repositories, run the test suite in /workspace, and push fixes only to refs/heads/agent/*.",
       status: "running",
@@ -142,7 +142,7 @@ const initialState: WakeboxStoreState = {
     {
       id: "wb_vpc_runner",
       name: "vpc-db-auditor",
-      model: "google/gemini-2.5-pro",
+      model: "google/gemini-4-carbon",
       systemPrompt:
         "Inspect staging query plans inside our private VPC runner using read-only credentials mounted in /run/secrets.",
       status: "sleeping",
@@ -161,7 +161,7 @@ const initialState: WakeboxStoreState = {
       id: "wbr_01",
       agentId: "wb_billing_ops",
       prompt: "Check invoice inv_9482 for duplicate seat charge and issue a $29.00 partial refund.",
-      model: "anthropic/claude-sonnet-4-5",
+      model: "anthropic/claude-sonnet-5-5",
       sentences: [
         "Woke container wb_billing_ops from R2 checkpoint in 410ms.",
         "Verified invoice inv_9482 via signed webhook tool refund_invoice ($29.00 approved).",
@@ -182,7 +182,7 @@ const initialState: WakeboxStoreState = {
       agentId: "wb_pr_triage",
       prompt:
         "Run unit tests on acme/checkout and prepare a patch branch for the flaky retry check.",
-      model: "openai/gpt-5.2",
+      model: "openai/gpt-6.3-astra",
       sentences: [
         "Fetched acme/checkout over proxy.wakebox.io/git/wbrepo_1.git with zero tokens on disk.",
         "Reproduced retry race in checkout.test.ts and patched backoff jitter.",

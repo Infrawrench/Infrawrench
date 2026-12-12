@@ -40,7 +40,7 @@ const API_EXAMPLES: ReadonlyArray<ApiExample> = [
     responseBody: `{
   "id": "wb_billing_ops",
   "status": "sleeping",
-  "model": "anthropic/claude-sonnet-4-5",
+  "model": "anthropic/claude-sonnet-5-5",
   "instanceTier": "basic",
   "egressPolicy": "public_internet",
   "budget": { "max24hMicroUsd": 10000000 },
@@ -53,21 +53,21 @@ const API_EXAMPLES: ReadonlyArray<ApiExample> = [
   -H "Content-Type: application/json" \\
   -d '{
     "name": "billing-ops",
-    "model": "anthropic/claude-sonnet-4-5",
+    "model": "anthropic/claude-sonnet-5-5",
     "systemPrompt": "Handle refunds via webhook tools.",
     "budget": { "max24hMicroUsd": 10000000 },
     "billing": { "stripeCustomerId": "cus_acme_01" }
   }'`,
       ts: `const agent = await wakebox.agents.create({
   name: "billing-ops",
-  model: "anthropic/claude-sonnet-4-5",
+  model: "anthropic/claude-sonnet-5-5",
   systemPrompt: "Handle refunds via webhook tools.",
   budget: { max24hMicroUsd: 10_000_000 },
   billing: { stripeCustomerId: "cus_acme_01" },
 });`,
       py: `agent = wakebox.agents.create(
     name="billing-ops",
-    model="anthropic/claude-sonnet-4-5",
+    model="anthropic/claude-sonnet-5-5",
     system_prompt="Handle refunds via webhook tools.",
     budget={"max24hMicroUsd": 10_000_000},
     billing={"stripeCustomerId": "cus_acme_01"},
@@ -85,7 +85,7 @@ const API_EXAMPLES: ReadonlyArray<ApiExample> = [
     responseHeaders: [
       "content-type: text/event-stream; charset=utf-8",
       "x-wakebox-stream-mode: sentence-buffered",
-      "x-wakebox-model: anthropic/claude-sonnet-4-5",
+      "x-wakebox-model: anthropic/claude-sonnet-5-5",
     ],
     responseBody: `event: sentence
 data: {"index":0,"sentence":"Confirmed duplicate $29.00 seat charge on inv_9482. ","final":false}
@@ -135,7 +135,7 @@ for await (const event of stream) {
     responseBody: `{
   "id": "wb_billing_ops",
   "status": "running",
-  "model": "openai/gpt-5.2",
+  "model": "openai/gpt-6.3-astra",
   "activeWakeEpoch": 20,
   "activeSessionId": "wbs_91c04f"
 }`,
@@ -143,13 +143,13 @@ for await (const event of stream) {
       curl: `curl -X PATCH https://api.wakebox.io/v1/agents/wb_billing_ops \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{ "model": "openai/gpt-5.2" }'`,
+  -d '{ "model": "openai/gpt-6.3-astra" }'`,
       ts: `await wakebox.agents.update("wb_billing_ops", {
-  model: "openai/gpt-5.2",
+  model: "openai/gpt-6.3-astra",
 });`,
       py: `wakebox.agents.update(
     "wb_billing_ops",
-    model="openai/gpt-5.2",
+    model="openai/gpt-6.3-astra",
 )`,
     },
   },
@@ -319,7 +319,7 @@ event_name=ai_credits
 identifier=sm_out_019b4c9e
 payload[stripe_customer_id]=cus_acme_01
 payload[value]=14
-payload[model]=openai/gpt-5.2`,
+payload[model]=openai/gpt-6.3-astra`,
   },
 ];
 
@@ -772,12 +772,28 @@ export function LandingPage() {
                     </li>
                   </ul>
                 </div>
-                <Link
-                  to="/agents/new"
-                  className="mt-5 block rounded-md border border-border px-3 py-2 text-center text-xs font-medium text-on-surface hover:bg-surface-sunken"
-                >
-                  {plan.id === "enterprise" ? "Contact sales" : "Start building"}
-                </Link>
+                {plan.id === "enterprise" ? (
+                  <a
+                    href="mailto:sales@infrawrench.com?subject=Wakebox%20Enterprise"
+                    className="mt-5 block rounded-md border border-border px-3 py-2 text-center text-xs font-medium text-on-surface no-underline hover:bg-surface-sunken"
+                  >
+                    Contact sales
+                  </a>
+                ) : plan.id === "platform" ? (
+                  <Link
+                    to="/settings"
+                    className="mt-5 block rounded-md bg-emerald-600 px-3 py-2 text-center text-xs font-medium text-white no-underline hover:bg-emerald-700"
+                  >
+                    Upgrade to Platform
+                  </Link>
+                ) : (
+                  <Link
+                    to="/agents/new"
+                    className="mt-5 block rounded-md border border-border px-3 py-2 text-center text-xs font-medium text-on-surface no-underline hover:bg-surface-sunken"
+                  >
+                    Start building
+                  </Link>
+                )}
               </div>
             ))}
           </div>

@@ -8,6 +8,11 @@ import {
   AlertChannelSchema,
   AlertEventSchema,
   CreateAlertChannelPayloadSchema,
+  CreatePlatformCheckoutPayloadSchema,
+  PlatformBillingPortalPayloadSchema,
+  PlatformBillingPortalSchema,
+  PlatformCheckoutSessionSchema,
+  PlatformSubscriptionSchema,
   PutStripeIntegrationPayloadSchema,
   RunnerSchema,
   StripeDeliverySchema,
@@ -20,6 +25,24 @@ import { JsonObjectSchema, OkResponse } from "../schemas/common";
 
 export class BillingObservabilityGroup extends HttpApiGroup.make("billingObservability")
   .add(
+    // Wakebox platform billing (Stripe Checkout, Billing Portal, metered subscription)
+    HttpApiEndpoint.get("getPlatformSubscription", "/billing/subscription", {
+      success: PlatformSubscriptionSchema,
+    }).annotate(
+      OpenApi.Summary,
+      "Get Wakebox platform plan, Stripe subscription, and period usage",
+    ),
+    HttpApiEndpoint.post("createPlatformCheckout", "/billing/checkout", {
+      payload: CreatePlatformCheckoutPayloadSchema,
+      success: PlatformCheckoutSessionSchema,
+      error: [BadRequest, ServiceUnavailable],
+    }).annotate(OpenApi.Summary, "Start Stripe Checkout for Wakebox Platform ($29/mo + metered)"),
+    HttpApiEndpoint.post("createPlatformBillingPortal", "/billing/portal", {
+      payload: PlatformBillingPortalPayloadSchema,
+      success: PlatformBillingPortalSchema,
+      error: [BadRequest, ServiceUnavailable],
+    }).annotate(OpenApi.Summary, "Open Stripe Billing Portal for invoices and payment methods"),
+
     // Customer Stripe Billing Meter integration
     HttpApiEndpoint.get("getStripeIntegration", "/billing-integrations/stripe", {
       success: StripeIntegrationSchema,

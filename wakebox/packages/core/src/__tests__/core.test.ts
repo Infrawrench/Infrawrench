@@ -49,30 +49,32 @@ function concatBytes(...chunks: Uint8Array[]): Uint8Array {
 describe("@infrawrench/wakebox-core", () => {
   describe("pricing and model hot-swapping", () => {
     it("resolves virtual OpenCode providers across Anthropic, OpenAI, and Google", () => {
-      expect(parseModelSpec("anthropic/claude-sonnet-4-5")).toMatchObject({
+      expect(parseModelSpec("anthropic/claude-sonnet-5-5")).toMatchObject({
         provider: "anthropic",
         virtualProviderId: "proxy-anthropic",
+        upstreamModel: "claude-sonnet-5-5",
       });
-      expect(parseModelSpec("openai/gpt-5.2")).toMatchObject({
+      expect(parseModelSpec("openai/gpt-6.3-astra")).toMatchObject({
         provider: "openai",
         virtualProviderId: "proxy-openai",
-        upstreamModel: "gpt-5.2",
+        upstreamModel: "gpt-6.3-astra",
       });
-      expect(parseModelSpec("google/gemini-2.5-pro")).toMatchObject({
+      expect(parseModelSpec("google/gemini-4-carbon")).toMatchObject({
         provider: "google",
         virtualProviderId: "proxy-google",
+        upstreamModel: "gemini-4-carbon",
       });
     });
 
     it("computes exact LLM cost with cache discounts and preflight reservations", () => {
-      const cost = computeLlmCostMicroUsd("anthropic/claude-sonnet-4-5", {
+      const cost = computeLlmCostMicroUsd("anthropic/claude-sonnet-5-5", {
         inputTokens: 1000,
         outputTokens: 500,
         cachedInputTokens: 2000,
       });
-      // 1000*3 + 500*15 + 2000*0.3 = 3000 + 7500 + 600 = 11_100 micro-USD
-      expect(cost).toBe(11_100);
-      expect(estimatePreflightCostMicroUsd("openai/gpt-5.2", 2000, 1000)).toBe(15_000);
+      // 1000*2 + 500*10 + 2000*0.1 = 2000 + 5000 + 200 = 7_200 micro-USD
+      expect(cost).toBe(7_200);
+      expect(estimatePreflightCostMicroUsd("openai/gpt-6.2-sol", 2000, 1000)).toBe(14_000);
     });
 
     it("computes managed container awake cost at Wakebox rates", () => {
@@ -143,12 +145,12 @@ describe("@infrawrench/wakebox-core", () => {
           valuePayloadKey: "value",
           emitValue: 2,
           enabledDimensions: ["model", "agent_id"],
-          dimensions: { model: "openai/gpt-5.2", agent_id: "wb_1", provider: "openai" },
+          dimensions: { model: "openai/gpt-6.3-astra", agent_id: "wb_1", provider: "openai" },
         }),
       ).toEqual({
         stripe_customer_id: "cus_abc",
         value: "2",
-        model: "openai/gpt-5.2",
+        model: "openai/gpt-6.3-astra",
         agent_id: "wb_1",
       });
     });

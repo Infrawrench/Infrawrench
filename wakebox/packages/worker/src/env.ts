@@ -54,6 +54,11 @@ export interface Env {
   readonly OMBUD_ORIGIN: string;
   readonly WORKOS_API_HOSTNAME?: string;
   readonly AGENT_CONTAINER_IMAGE?: string;
+  readonly STRIPE_PLATFORM_PRICE_ID?: string;
+  readonly STRIPE_USAGE_PRICE_ID?: string;
+  readonly STRIPE_AGENT_PRICE_ID?: string;
+  readonly STRIPE_USAGE_METER_EVENT?: string;
+  readonly STRIPE_AGENTS_METER_EVENT?: string;
 
   // Required secrets (asserted in test/wrangler-config.test.ts)
   readonly WORKOS_API_KEY: string;
@@ -61,6 +66,10 @@ export interface Env {
   readonly WORKOS_COOKIE_PASSWORD: string;
   readonly ENCRYPTION_MASTER_KEY: string;
   readonly WAKEBOX_PROXY_SIGNING_KEY: string;
+
+  // Wakebox platform Stripe billing secrets
+  readonly STRIPE_SECRET_KEY?: string;
+  readonly STRIPE_WEBHOOK_SECRET?: string;
 
   // Optional Wakebox-managed GitHub / Ombud app credentials
   readonly GITHUB_APP_ID?: string;

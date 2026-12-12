@@ -5,6 +5,7 @@ import { sleepCloudflareContainer, startManagedOrByoContainer } from "../do/clou
 import { handleGitProxyRequest } from "../proxy/git-proxy";
 import { handleLlmProxyRequest } from "../proxy/llm-proxy";
 import { handleMcpProxyRequest } from "../proxy/mcp-proxy";
+import { verifyStripeWebhookSignature } from "../billing/platform-stripe";
 import { deliverStripeMeterBatch } from "../queues/stripe-meters";
 import { dispatchAlertToChannel } from "../queues/alerts";
 import { buildGithubAppManifest, createPkcePair } from "../connect/connect";
@@ -298,7 +299,7 @@ describe("@infrawrench/wakebox-worker", () => {
           agentId: "wb_1",
           orgId: "org_1",
           activeWakeEpoch: 2,
-          targetModel: "openai/gpt-5.2",
+          targetModel: "openai/gpt-6.3-astra",
           decryptedApiKey: "sk-real-byok-key",
           runtimeSecretValues: [runtimeSecret],
         }),
@@ -312,7 +313,7 @@ describe("@infrawrench/wakebox-worker", () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get("x-wakebox-stream-mode")).toBe("sentence-buffered");
-    expect(forwardedModel).toBe("gpt-5.2");
+    expect(forwardedModel).toBe("gpt-6.3-astra");
 
     const body = await res.text();
     const sentenceEvents = body
@@ -586,5 +587,31 @@ describe("@infrawrench/wakebox-worker", () => {
     expect(byo.runtime).toBe("byo_runner");
     expect(byo.containerRunning).toBe(false);
     expect(byo.proxyToken).toBe("wbt_byo");
+  });
+
+  it("verifies Stripe platform billing webhook HMAC-SHA256 signatures and rejects stale/tampered payloads", async () => {
+    const secret = "whsec_test_wakebox_billing_secret";
+    const body = JSON.stringify({
+      type: "checkout.session.completed",
+      data: { object: { id: "cs_1" } },
+    });
+    const ts = 1_797_093_000;
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      "raw",
+      enc.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(`${ts}.${body}`));
+    const hex = Array.from(new Uint8Array(sigBuf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const header = `t=${ts},v1=${hex}`;
+
+    expect(await verifyStripeWebhookSignature(body, header, secret, ts + 10)).toBe(true);
+    expect(await verifyStripeWebhookSignature(`${body} `, header, secret, ts + 10)).toBe(false);
+    expect(await verifyStripeWebhookSignature(body, header, secret, ts + 600)).toBe(false);
   });
 });

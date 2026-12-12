@@ -188,3 +188,48 @@ export const RunnerSchema = Schema.Struct({
   ),
   createdAt: Schema.String,
 });
+
+export const WakeboxPlanIdSchema = Schema.Literals(["starter", "platform", "enterprise"]);
+export const WakeboxSubscriptionStatusSchema = Schema.Literals([
+  "free",
+  "active",
+  "trialing",
+  "past_due",
+  "canceled",
+  "unpaid",
+]);
+
+export const PlatformSubscriptionSchema = Schema.Struct({
+  plan: WakeboxPlanIdSchema,
+  status: WakeboxSubscriptionStatusSchema,
+  stripeConfigured: Schema.Boolean,
+  hasStripeCustomer: Schema.Boolean,
+  monthlyBaseUsd: Schema.NullOr(Schema.Number),
+  includedAgents: Schema.Number,
+  activeAgents: Schema.Number,
+  includedCreditMicroUsd: Schema.Number,
+  periodGrossUsageMicroUsd: Schema.Number,
+  periodBillableUsageMicroUsd: Schema.Number,
+  currentPeriodStart: Schema.NullOr(Schema.String),
+  currentPeriodEnd: Schema.NullOr(Schema.String),
+  cancelAtPeriodEnd: Schema.Boolean,
+});
+
+export const CreatePlatformCheckoutPayloadSchema = Schema.Struct({
+  plan: Schema.optional(Schema.Literals(["platform"])),
+  successUrl: Schema.optional(Schema.String),
+  cancelUrl: Schema.optional(Schema.String),
+});
+
+export const PlatformCheckoutSessionSchema = Schema.Struct({
+  sessionId: Schema.String,
+  url: Schema.String,
+});
+
+export const PlatformBillingPortalPayloadSchema = Schema.Struct({
+  returnUrl: Schema.optional(Schema.String),
+});
+
+export const PlatformBillingPortalSchema = Schema.Struct({
+  url: Schema.String,
+});

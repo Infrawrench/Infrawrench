@@ -1,24 +1,41 @@
 /**
- * Anti-"Onion Election Machine" 3-field Agent Creation.
- * Strictly 3 fields: Name, Model (picker), System Prompt.
- * Every other guardrail (2m idle sleep, R2 persistence, public_internet egress
- * with metadata blocking, atomic budget caps, built-in tools) ships with smart defaults.
+ * 3-field Agent Creation wired directly to `POST /v1/agents`.
+ * Strictly 3 fields: Name, Model (custom searchable picker), System Prompt.
  */
 import { useState, type FormEvent } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { createWakeboxAgent, MODEL_CATALOG } from "../lib/store";
+import { MODEL_CATALOG } from "@infrawrench/wakebox-core";
+import { ModelPicker } from "../components/ModelPicker";
+import { createAgent, isAuthError } from "../lib/api";
 
 function NewAgentPage() {
   const navigate = useNavigate();
   const [name, setName] = useState("");
   const [model, setModel] = useState(MODEL_CATALOG[0]!.id);
   const [systemPrompt, setSystemPrompt] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    const created = createWakeboxAgent({ name, model, systemPrompt });
-    void navigate({ to: "/agents/$agentId", params: { agentId: created.id } });
+    if (!name.trim() || submitting) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      const created = await createAgent({
+        name: name.trim(),
+        model,
+        systemPrompt: systemPrompt.trim(),
+      });
+      void navigate({ to: "/agents/$agentId", params: { agentId: created.id } });
+    } catch (err) {
+      if (isAuthError(err)) {
+        window.location.assign("/auth/sign-in");
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to create agent.");
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -36,7 +53,16 @@ function NewAgentPage() {
         </p>
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-4 rounded-lg border border-border p-5">
+      {error ? (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      ) : null}
+
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="space-y-4 rounded-lg border border-border p-5"
+      >
         <div>
           <label htmlFor="agent-name" className="block text-xs font-medium text-on-surface">
             Name
@@ -56,18 +82,9 @@ function NewAgentPage() {
           <label htmlFor="agent-model" className="block text-xs font-medium text-on-surface">
             Model
           </label>
-          <select
-            id="agent-model"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            className="mt-1.5 w-full rounded-md border border-border bg-surface-raised px-3 py-2 font-mono text-xs text-on-surface focus:border-emerald-600 focus:outline-none"
-          >
-            {MODEL_CATALOG.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.displayName} ({m.id})
-              </option>
-            ))}
-          </select>
+          <div className="mt-1.5">
+            <ModelPicker id="agent-model" value={model} onChange={setModel} variant="full" />
+          </div>
           <p className="mt-1 text-[11px] text-on-surface-muted">
             Hot-swappable anytime with zero container restart.
           </p>
@@ -93,9 +110,10 @@ function NewAgentPage() {
           </span>
           <button
             type="submit"
-            className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700"
+            disabled={submitting}
+            className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
           >
-            Create agent
+            {submitting ? "Creating..." : "Create agent"}
           </button>
         </div>
       </form>

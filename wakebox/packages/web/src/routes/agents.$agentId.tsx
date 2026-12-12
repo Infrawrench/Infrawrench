@@ -1,28 +1,49 @@
 /**
- * Calm Agent Detail Page:
- *  - One clean header strip: Status pill (Sleeping / Awake), inline Model
- *    dropdown for zero-restart hot-swap, compact spend bar ($1.42 / $10.00),
- *    and primary Wake/Sleep action.
- *  - Six focused tabs: Runs (sentence-buffered streaming), Tools & Repos,
- *    Memories (editable without waking), Schedules, Secrets, Limits.
+ * Live Agent Detail Page wired to `/v1/agents/:id/*`:
+ *  - Calm header strip with live status pill, inline ModelPicker hot-swap,
+ *    30d spend bar, and Wake/Sleep control.
+ *  - Six tabs: Runs, Repos, Memories (editable while asleep), Schedules,
+ *    Secrets (write-only tmpfs/env/header), and Limits & Danger Zone.
  */
-import { useState, useSyncExternalStore, type FormEvent } from "react";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { INSTANCE_TIERS, type InstanceTier } from "@infrawrench/wakebox-core";
+import { SignInCard } from "../components/AppShell";
+import { ModelPicker } from "../components/ModelPicker";
 import {
-  addWakeboxMemory,
-  deleteWakeboxMemory,
-  getWakeboxStore,
-  MODEL_CATALOG,
-  runSentenceBufferedTurn,
-  subscribeWakeboxStore,
-  updateWakeboxAgent,
-} from "../lib/store";
+  createAgentMemory,
+  createAgentSchedule,
+  deleteAgent,
+  deleteAgentMemory,
+  deleteAgentSchedule,
+  deleteAgentSecret,
+  getAgent,
+  getAgentUsage,
+  isAuthError,
+  listAgentMemories,
+  listAgentRepos,
+  listAgentRuns,
+  listAgentSchedules,
+  listAgentSecrets,
+  putAgentSecret,
+  sendAgentMessage,
+  sleepAgent,
+  updateAgent,
+  wakeAgent,
+  type ApiAgentMemory,
+  type ApiAgentRecord,
+  type ApiAgentRepo,
+  type ApiAgentRun,
+  type ApiAgentSchedule,
+  type ApiAgentSecret,
+  type ApiAgentUsage,
+} from "../lib/api";
 
-type TabId = "runs" | "tools" | "memories" | "schedules" | "secrets" | "limits";
+type TabId = "runs" | "repos" | "memories" | "schedules" | "secrets" | "limits";
 
 const TABS: ReadonlyArray<{ readonly id: TabId; readonly label: string }> = [
   { id: "runs", label: "Runs" },
-  { id: "tools", label: "Tools & Repos" },
+  { id: "repos", label: "Repos" },
   { id: "memories", label: "Memories" },
   { id: "schedules", label: "Schedules" },
   { id: "secrets", label: "Secrets" },
@@ -31,18 +52,95 @@ const TABS: ReadonlyArray<{ readonly id: TabId; readonly label: string }> = [
 
 function AgentDetailPage() {
   const { agentId } = Route.useParams();
-  const store = useSyncExternalStore(subscribeWakeboxStore, getWakeboxStore);
+  const navigate = useNavigate();
+
+  const [agent, setAgent] = useState<ApiAgentRecord | null>(null);
+  const [usage, setUsage] = useState<ApiAgentUsage | null>(null);
+  const [runs, setRuns] = useState<ApiAgentRun[]>([]);
+  const [memories, setMemories] = useState<ApiAgentMemory[]>([]);
+  const [schedules, setSchedules] = useState<ApiAgentSchedule[]>([]);
+  const [secrets, setSecrets] = useState<ApiAgentSecret[]>([]);
+  const [repos, setRepos] = useState<ApiAgentRepo[]>([]);
+
+  const [loading, setLoading] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>("runs");
+  const [busy, setBusy] = useState<string | null>(null);
+
+  // Forms
   const [prompt, setPrompt] = useState("");
   const [memKey, setMemKey] = useState("");
   const [memContent, setMemContent] = useState("");
   const [memPinned, setMemPinned] = useState(true);
 
-  const agent = store.agents.find((a) => a.id === agentId);
+  const [schedName, setSchedName] = useState("");
+  const [schedCron, setSchedCron] = useState("0 9 * * 1-5");
+  const [schedTz, setSchedTz] = useState("UTC");
+  const [schedPrompt, setSchedPrompt] = useState("");
+
+  const [secretName, setSecretName] = useState("");
+  const [secretValue, setSecretValue] = useState("");
+  const [secretTarget, setSecretTarget] = useState<"file" | "env" | "http_header">("file");
+
+  const [budgetCapUsd, setBudgetCapUsd] = useState("10");
+
+  const loadAll = useCallback(async () => {
+    setError(null);
+    try {
+      const [a, u, r, m, sc, sec, rep] = await Promise.all([
+        getAgent(agentId),
+        getAgentUsage(agentId).catch(() => null),
+        listAgentRuns(agentId).catch(() => ({ runs: [] })),
+        listAgentMemories(agentId).catch(() => ({ memories: [] })),
+        listAgentSchedules(agentId).catch(() => ({ schedules: [] })),
+        listAgentSecrets(agentId).catch(() => ({ secrets: [] })),
+        listAgentRepos(agentId).catch(() => ({ repos: [] })),
+      ]);
+      setAgent(a);
+      setUsage(u);
+      setRuns(r.runs);
+      setMemories(m.memories);
+      setSchedules(sc.schedules);
+      setSecrets(sec.secrets);
+      setRepos(rep.repos);
+      setBudgetCapUsd(String((a.budget.max30dMicroUsd ?? 10_000_000) / 1_000_000));
+      setAuthRequired(false);
+    } catch (err) {
+      if (isAuthError(err)) {
+        setAuthRequired(true);
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to load agent.");
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [agentId]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  if (authRequired) {
+    return (
+      <div className="py-10">
+        <SignInCard />
+      </div>
+    );
+  }
+
+  if (loading) {
+    return (
+      <div className="rounded-lg border border-border p-8 text-center text-xs text-on-surface-muted">
+        Loading agent...
+      </div>
+    );
+  }
+
   if (!agent) {
     return (
       <div className="space-y-3">
-        <p className="text-xs text-on-surface-secondary">Agent not found.</p>
+        <p className="text-xs text-on-surface-secondary">{error ?? "Agent not found."}</p>
         <Link to="/agents" className="text-xs text-emerald-600 underline">
           Back to agents
         </Link>
@@ -51,42 +149,183 @@ function AgentDetailPage() {
   }
 
   const awake = agent.status === "running" || agent.status === "waking";
-  const spendPct = Math.min(
-    100,
-    Math.round((agent.spendUsd / Math.max(0.01, agent.budgetUsd)) * 100),
-  );
-  const agentRuns = store.runs.filter((r) => r.agentId === agent.id);
-  const agentMemories = store.memories.filter((m) => m.agentId === agent.id);
-  const agentSchedules = store.schedules.filter((s) => s.agentId === agent.id);
-  const agentSecrets = store.secrets.filter((s) => s.agentId === agent.id);
-  const agentTools = store.tools.filter((t) => t.agentId === agent.id);
-  const agentRepos = store.repos.filter((r) => r.agentId === agent.id);
+  const spendUsd = (usage?.window30dMicroUsd ?? 0) / 1_000_000;
+  const budgetUsd = (agent.budget.max30dMicroUsd ?? 10_000_000) / 1_000_000;
+  const spendPct = Math.min(100, Math.round((spendUsd / Math.max(0.01, budgetUsd)) * 100));
 
-  const handleSend = (e: FormEvent) => {
-    e.preventDefault();
-    if (!prompt.trim()) return;
-    runSentenceBufferedTurn(agent.id, prompt.trim());
-    setPrompt("");
+  const handleModelChange = async (nextModel: string) => {
+    setError(null);
+    try {
+      const updated = await updateAgent(agent.id, { model: nextModel });
+      setAgent(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to switch model.");
+    }
   };
 
-  const handleAddMemory = (e: FormEvent) => {
+  const handleToggleWake = async () => {
+    setBusy("wake");
+    setError(null);
+    try {
+      const updated = awake ? await sleepAgent(agent.id) : await wakeAgent(agent.id);
+      setAgent(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to toggle container state.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSend = async (e: FormEvent) => {
     e.preventDefault();
-    if (!memContent.trim()) return;
-    addWakeboxMemory({
-      agentId: agent.id,
-      scope: "agent",
-      namespace: "default",
-      key: memKey.trim() || "note",
-      content: memContent.trim(),
-      pinned: memPinned,
-    });
-    setMemKey("");
-    setMemContent("");
+    if (!prompt.trim() || busy) return;
+    setBusy("send");
+    setError(null);
+    try {
+      const run = await sendAgentMessage(agent.id, prompt.trim());
+      setRuns((prev) => [run, ...prev]);
+      setPrompt("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send message.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleAddMemory = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!memContent.trim() || busy) return;
+    setBusy("memory");
+    setError(null);
+    try {
+      const created = await createAgentMemory(agent.id, {
+        scope: "agent",
+        namespace: "default",
+        key: memKey.trim() || "note",
+        content: memContent.trim(),
+        pinned: memPinned,
+      });
+      setMemories((prev) => [created, ...prev]);
+      setMemKey("");
+      setMemContent("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save memory.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDeleteMemory = async (id: string) => {
+    setError(null);
+    try {
+      await deleteAgentMemory(agent.id, id);
+      setMemories((prev) => prev.filter((m) => m.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete memory.");
+    }
+  };
+
+  const handleAddSchedule = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!schedName.trim() || !schedPrompt.trim() || busy) return;
+    setBusy("schedule");
+    setError(null);
+    try {
+      const created = await createAgentSchedule(agent.id, {
+        name: schedName.trim(),
+        kind: "cron",
+        cronExpr: schedCron.trim(),
+        timezone: schedTz.trim() || "UTC",
+        prompt: schedPrompt.trim(),
+      });
+      setSchedules((prev) => [created, ...prev]);
+      setSchedName("");
+      setSchedPrompt("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create schedule.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDeleteSchedule = async (id: string) => {
+    setError(null);
+    try {
+      await deleteAgentSchedule(agent.id, id);
+      setSchedules((prev) => prev.filter((s) => s.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete schedule.");
+    }
+  };
+
+  const handlePutSecret = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!secretName.trim() || !secretValue.trim() || busy) return;
+    setBusy("secret");
+    setError(null);
+    try {
+      const saved = await putAgentSecret(agent.id, secretName.trim(), {
+        value: secretValue,
+        target: secretTarget,
+      });
+      setSecrets((prev) => [saved, ...prev.filter((s) => s.name !== saved.name)]);
+      setSecretName("");
+      setSecretValue("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save secret.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDeleteSecret = async (name: string) => {
+    setError(null);
+    try {
+      await deleteAgentSecret(agent.id, name);
+      setSecrets((prev) => prev.filter((s) => s.name !== name));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to revoke secret.");
+    }
+  };
+
+  const handleSaveLimits = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy("limits");
+    setError(null);
+    try {
+      const capMicros = Math.max(100_000, Math.round(Number(budgetCapUsd || "10") * 1_000_000));
+      const updated = await updateAgent(agent.id, {
+        budget: { ...agent.budget, max30dMicroUsd: capMicros },
+      });
+      setAgent(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update limits.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDeleteAgent = async () => {
+    if (!window.confirm(`Delete agent "${agent.name}" (${agent.id})?`)) return;
+    setBusy("delete");
+    try {
+      await deleteAgent(agent.id);
+      void navigate({ to: "/agents" });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete agent.");
+      setBusy(null);
+    }
   };
 
   return (
     <div className="space-y-5">
-      {/* Calm Header Strip */}
+      {error ? (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      ) : null}
+
+      {/* Header Strip */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border px-4 py-3">
         <div className="flex flex-wrap items-center gap-3">
           <Link to="/agents" className="text-xs text-on-surface-muted hover:text-on-surface">
@@ -106,28 +345,20 @@ function AgentDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {/* Inline Model hot-swap dropdown */}
-          <label className="flex items-center gap-1.5 text-[11px] text-on-surface-muted">
+          <div className="flex items-center gap-1.5 text-[11px] text-on-surface-muted">
             <span>Model</span>
-            <select
-              aria-label="Active model"
+            <ModelPicker
+              ariaLabel="Active model"
               value={agent.model}
-              onChange={(e) => updateWakeboxAgent(agent.id, { model: e.target.value })}
-              className="rounded-md border border-border bg-surface-raised px-2 py-1 font-mono text-xs text-on-surface"
-            >
-              {MODEL_CATALOG.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.displayName}
-                </option>
-              ))}
-            </select>
-          </label>
+              onChange={(nextModel) => void handleModelChange(nextModel)}
+              variant="compact"
+            />
+          </div>
 
-          {/* Compact spend bar */}
           <div className="w-32">
             <div className="flex justify-between font-mono text-[11px]">
-              <span className="text-on-surface">${agent.spendUsd.toFixed(2)}</span>
-              <span className="text-on-surface-muted">/ ${agent.budgetUsd.toFixed(2)}</span>
+              <span className="text-on-surface">${spendUsd.toFixed(2)}</span>
+              <span className="text-on-surface-muted">/ ${budgetUsd.toFixed(2)}</span>
             </div>
             <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-sunken">
               <div
@@ -139,16 +370,17 @@ function AgentDetailPage() {
 
           <button
             type="button"
-            onClick={() => updateWakeboxAgent(agent.id, { status: awake ? "sleeping" : "running" })}
-            className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
+            disabled={busy === "wake"}
+            onClick={() => void handleToggleWake()}
+            className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
           >
-            {awake ? "Checkpoint & Sleep" : "Wake"}
+            {busy === "wake" ? "..." : awake ? "Checkpoint & Sleep" : "Wake"}
           </button>
         </div>
       </div>
 
-      {/* Focused Tabs */}
-      <div className="flex gap-1 border-b border-border" role="tablist">
+      {/* Tabs */}
+      <div className="flex flex-wrap gap-1 border-b border-border" role="tablist">
         {TABS.map((t) => (
           <button
             key={t.id}
@@ -167,53 +399,58 @@ function AgentDetailPage() {
         ))}
       </div>
 
-      {/* Tab Content */}
+      {/* Runs */}
       {tab === "runs" ? (
         <div className="space-y-4">
-          <form onSubmit={handleSend} className="flex gap-2">
+          <form onSubmit={(e) => void handleSend(e)} className="flex gap-2">
             <input
               type="text"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder={`Send a message to ${agent.name} (streams buffered by sentence)...`}
+              placeholder={`Send a message to ${agent.name}...`}
               className="flex-1 rounded-md border border-border bg-surface-raised px-3 py-2 text-xs text-on-surface focus:border-emerald-600 focus:outline-none"
             />
             <button
               type="submit"
-              className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700"
+              disabled={busy === "send"}
+              className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
             >
-              Send
+              {busy === "send" ? "Sending..." : "Send"}
             </button>
           </form>
 
           <div className="divide-y divide-border rounded-lg border border-border">
-            {agentRuns.length === 0 ? (
+            {runs.length === 0 ? (
               <p className="p-4 text-xs text-on-surface-muted">
                 No runs yet. Send a message above to wake the container.
               </p>
             ) : (
-              agentRuns.map((run) => (
+              runs.map((run) => (
                 <div key={run.id} className="space-y-2 p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-on-surface-muted">
                     <div className="flex items-center gap-2">
                       <span className="font-mono text-on-surface">{run.id}</span>
                       <span className="font-mono">{run.model}</span>
                       <span className="rounded border border-border px-1.5 py-0.5 text-[10px]">
-                        {run.status === "streaming" ? "Streaming sentences..." : run.status}
+                        {run.status}
                       </span>
                     </div>
                     <span className="font-mono">
-                      ${run.costUsd.toFixed(4)} · {run.durationMs}ms · {run.createdAt}
+                      ${(run.costMicroUsd / 1_000_000).toFixed(4)}
+                      {run.durationMs != null ? ` · ${run.durationMs}ms` : ""} ·{" "}
+                      {new Date(run.createdAt).toLocaleString()}
                     </span>
                   </div>
                   <p className="text-xs font-medium text-on-surface">{run.prompt}</p>
-                  <div className="space-y-1 rounded-md border border-border bg-surface-inset p-3">
-                    {run.sentences.map((s, idx) => (
-                      <p key={idx} className="text-xs leading-relaxed text-on-surface-secondary">
-                        {s}
-                      </p>
-                    ))}
-                  </div>
+                  {run.responseText ? (
+                    <div className="rounded-md border border-border bg-surface-inset p-3 text-xs leading-relaxed whitespace-pre-wrap text-on-surface-secondary">
+                      {run.responseText}
+                    </div>
+                  ) : run.errorMessage ? (
+                    <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-700 dark:text-red-300">
+                      {run.errorMessage}
+                    </div>
+                  ) : null}
                 </div>
               ))
             )}
@@ -221,262 +458,347 @@ function AgentDetailPage() {
         </div>
       ) : null}
 
-      {tab === "tools" ? (
-        <div className="grid gap-4 md:grid-cols-2">
-          <div className="rounded-lg border border-border p-4">
-            <h2 className="text-xs font-semibold text-on-surface">Webhook MCP Tools</h2>
-            <p className="mt-1 text-[11px] text-on-surface-muted">
-              Served over proxy.wakebox.io/mcp with JSON Schema validation, SSRF guards, and HMAC
-              signing.
-            </p>
-            <div className="mt-3 divide-y divide-border">
-              {agentTools.length === 0 ? (
-                <p className="py-2 text-xs text-on-surface-muted">
-                  Built-in filesystem, shell, and memory tools active.
-                </p>
-              ) : (
-                agentTools.map((tool) => (
-                  <div key={tool.id} className="py-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-medium text-on-surface">
-                        {tool.name}
-                      </span>
-                      <span className="text-[11px] text-on-surface-muted">
-                        {tool.maxCallsPerMinute}/min
-                      </span>
+      {/* Repos */}
+      {tab === "repos" ? (
+        <div className="rounded-lg border border-border p-4">
+          <h2 className="text-xs font-semibold text-on-surface">Bound Git Repositories</h2>
+          <p className="mt-1 text-[11px] text-on-surface-muted">
+            Cloned through proxy.wakebox.io/git with single-repo scoping and zero tokens on disk.
+            Bind repos via API (<code className="font-mono">POST /v1/agents/{agent.id}/repos</code>)
+            or White-Label Git Connect.
+          </p>
+          <div className="mt-3 divide-y divide-border">
+            {repos.length === 0 ? (
+              <p className="py-3 text-xs text-on-surface-muted">No repositories bound yet.</p>
+            ) : (
+              repos.map((repo) => (
+                <div key={repo.id} className="flex items-center justify-between py-2.5 text-xs">
+                  <div>
+                    <div className="font-mono font-medium text-on-surface">
+                      {repo.repoOwner}/{repo.repoName}
                     </div>
-                    <p className="mt-0.5 text-xs text-on-surface-secondary">{tool.description}</p>
-                    <p className="mt-0.5 font-mono text-[11px] text-on-surface-muted">
-                      {tool.webhookUrl}
-                    </p>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-
-          <div className="rounded-lg border border-border p-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-semibold text-on-surface">Connected Git Repositories</h2>
-              <Link
-                to="/s/$sessionId"
-                params={{ sessionId: "wbcs_demo_acme" }}
-                className="text-xs text-emerald-600 hover:underline"
-              >
-                Connect repo
-              </Link>
-            </div>
-            <div className="mt-3 divide-y divide-border">
-              {agentRepos.length === 0 ? (
-                <p className="py-2 text-xs text-on-surface-muted">No repositories bound yet.</p>
-              ) : (
-                agentRepos.map((repo) => (
-                  <div key={repo.id} className="py-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-medium text-on-surface">
-                        {repo.repoFullName}
-                      </span>
-                      <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-on-surface-secondary">
-                        {repo.provider} · {repo.permissions}
-                      </span>
+                    <div className="mt-0.5 font-mono text-[11px] text-on-surface-muted">
+                      {repo.provider} · {repo.targetPath} ({repo.defaultBranch})
                     </div>
-                    <p className="mt-0.5 font-mono text-[11px] text-on-surface-muted">
-                      {repo.targetPath} ({repo.defaultBranch})
-                      {repo.allowedPushRefPrefix ? ` · push: ${repo.allowedPushRefPrefix}*` : ""}
-                    </p>
                   </div>
-                ))
-              )}
-            </div>
+                  <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-on-surface-secondary">
+                    {repo.permissions}
+                  </span>
+                </div>
+              ))
+            )}
           </div>
         </div>
       ) : null}
 
+      {/* Memories */}
       {tab === "memories" ? (
         <div className="space-y-4">
-          <div className="rounded-lg border border-border p-4">
-            <p className="text-xs text-on-surface-secondary">
-              Centralized in Neon Postgres — inspect, search, or curate memories without waking a
-              sleeping container.
-            </p>
-            <form onSubmit={handleAddMemory} className="mt-3 grid gap-2 sm:grid-cols-4">
+          <form
+            onSubmit={(e) => void handleAddMemory(e)}
+            className="space-y-3 rounded-lg border border-border p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-on-surface">
+                Add memory (works while agent is sleeping)
+              </h2>
+              <label className="flex items-center gap-1.5 text-xs text-on-surface-secondary">
+                <input
+                  type="checkbox"
+                  checked={memPinned}
+                  onChange={(e) => setMemPinned(e.target.checked)}
+                />
+                Pin into system prompt
+              </label>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-3">
               <input
                 type="text"
                 value={memKey}
                 onChange={(e) => setMemKey(e.target.value)}
-                placeholder="key (e.g. deploy-checklist)"
-                className="rounded-md border border-border bg-surface-raised px-2.5 py-1.5 font-mono text-xs text-on-surface"
+                placeholder="Key (e.g. refund_policy)"
+                className="rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
               />
               <input
                 type="text"
                 value={memContent}
                 onChange={(e) => setMemContent(e.target.value)}
-                placeholder="Durable fact or runbook..."
-                className="rounded-md border border-border bg-surface-raised px-2.5 py-1.5 text-xs text-on-surface sm:col-span-2"
+                placeholder="Memory fact or rule..."
+                className="rounded-md border border-border bg-surface-raised px-3 py-1.5 text-xs text-on-surface sm:col-span-2"
               />
-              <div className="flex items-center justify-between gap-2">
-                <label className="flex items-center gap-1.5 text-xs text-on-surface-secondary">
-                  <input
-                    type="checkbox"
-                    checked={memPinned}
-                    onChange={(e) => setMemPinned(e.target.checked)}
-                  />
-                  Pinned
-                </label>
-                <button
-                  type="submit"
-                  className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
-                >
-                  Add
-                </button>
-              </div>
-            </form>
-          </div>
+            </div>
+            <button
+              type="submit"
+              disabled={busy === "memory"}
+              className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {busy === "memory" ? "Saving..." : "Save memory"}
+            </button>
+          </form>
 
           <div className="divide-y divide-border rounded-lg border border-border">
-            {agentMemories.map((mem) => (
-              <div key={mem.id} className="flex items-start justify-between gap-4 p-4">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-on-surface-secondary">
-                      {mem.scope}
-                    </span>
-                    <span className="font-mono text-xs font-medium text-on-surface">
-                      {mem.namespace}/{mem.key}
-                    </span>
-                    {mem.pinned ? (
-                      <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-300">
-                        Pinned
-                      </span>
-                    ) : null}
-                    {mem.locked ? (
+            {memories.length === 0 ? (
+              <p className="p-4 text-xs text-on-surface-muted">No centralized memories yet.</p>
+            ) : (
+              memories.map((m) => (
+                <div key={m.id} className="flex items-start justify-between gap-3 p-4">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="font-mono font-medium text-on-surface">{m.key}</span>
                       <span className="rounded border border-border px-1.5 py-0.5 text-[10px] text-on-surface-muted">
-                        Locked
+                        {m.scope}
                       </span>
-                    ) : null}
+                      {m.pinned ? (
+                        <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                          pinned
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-1 text-xs text-on-surface-secondary">{m.content}</p>
                   </div>
-                  <p className="mt-1 text-xs leading-relaxed text-on-surface-secondary">
-                    {mem.content}
-                  </p>
-                </div>
-                {!mem.locked ? (
                   <button
                     type="button"
-                    onClick={() => deleteWakeboxMemory(mem.id)}
+                    onClick={() => void handleDeleteMemory(m.id)}
                     className="text-xs text-on-surface-muted hover:text-red-500"
                   >
                     Delete
                   </button>
-                ) : null}
-              </div>
-            ))}
+                </div>
+              ))
+            )}
           </div>
         </div>
       ) : null}
 
+      {/* Schedules */}
       {tab === "schedules" ? (
-        <div className="divide-y divide-border rounded-lg border border-border">
-          {agentSchedules.length === 0 ? (
-            <p className="p-4 text-xs text-on-surface-muted">
-              No crons scheduled. Durable Object Alarms keep scheduled agents asleep at $0 until
-              trigger time.
-            </p>
-          ) : (
-            agentSchedules.map((sched) => (
-              <div key={sched.id} className="flex flex-wrap items-center justify-between gap-3 p-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-medium text-on-surface">{sched.name}</span>
-                    <span className="font-mono text-[11px] text-on-surface-muted">
-                      {sched.expression} ({sched.timezone})
-                    </span>
-                    {sched.locked ? (
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[10px] text-on-surface-muted">
-                        Locked
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="mt-1 text-xs text-on-surface-secondary">{sched.prompt}</p>
-                </div>
-                <span className="text-xs text-on-surface-muted">Next: {sched.nextRunAt}</span>
-              </div>
-            ))
-          )}
-        </div>
-      ) : null}
-
-      {tab === "secrets" ? (
-        <div className="divide-y divide-border rounded-lg border border-border">
-          <div className="p-4 text-xs text-on-surface-secondary">
-            Write-only runtime secrets hydrate into RAM-only{" "}
-            <code className="font-mono">/run/secrets</code> tmpfs on wake, are excluded from R2
-            checkpoints, and feed the streaming output masker.
-          </div>
-          {agentSecrets.map((sec) => (
-            <div key={sec.id} className="flex flex-wrap items-center justify-between gap-3 p-4">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-xs font-medium text-on-surface">{sec.name}</span>
-                  <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-on-surface-secondary">
-                    {sec.target} · {sec.format}
-                  </span>
-                </div>
-                {sec.mountAlias ? (
-                  <p className="mt-0.5 font-mono text-[11px] text-on-surface-muted">
-                    {sec.mountAlias}
-                  </p>
-                ) : null}
-              </div>
-              <span className="text-xs text-on-surface-muted">
-                v{sec.version} · {sec.updatedAt}
-              </span>
-            </div>
-          ))}
-        </div>
-      ) : null}
-
-      {tab === "limits" ? (
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div className="space-y-3 rounded-lg border border-border p-4">
-            <h2 className="text-xs font-semibold text-on-surface">Hard Spend Cap</h2>
-            <p className="text-xs text-on-surface-secondary">
-              Atomic pre-flight reservation in AgentContainerDO SQLite. Breaching pauses the agent
-              immediately.
-            </p>
-            <label className="block text-xs text-on-surface">
-              Monthly budget (USD)
+        <div className="space-y-4">
+          <form
+            onSubmit={(e) => void handleAddSchedule(e)}
+            className="space-y-3 rounded-lg border border-border p-4"
+          >
+            <h2 className="text-xs font-semibold text-on-surface">
+              Add cron schedule (Durable Object Alarm)
+            </h2>
+            <div className="grid gap-2 sm:grid-cols-3">
               <input
-                type="number"
-                min={1}
-                step={1}
-                value={agent.budgetUsd}
-                onChange={(e) =>
-                  updateWakeboxAgent(agent.id, { budgetUsd: Math.max(1, Number(e.target.value)) })
-                }
-                className="mt-1 w-full rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
+                type="text"
+                required
+                value={schedName}
+                onChange={(e) => setSchedName(e.target.value)}
+                placeholder="Name (e.g. morning-digest)"
+                className="rounded-md border border-border bg-surface-raised px-3 py-1.5 text-xs text-on-surface"
               />
-            </label>
-          </div>
-
-          <div className="space-y-3 rounded-lg border border-border p-4">
-            <h2 className="text-xs font-semibold text-on-surface">Network Egress Policy</h2>
-            <p className="text-xs text-on-surface-secondary">
-              Public internet is enabled by default (strictly blocking RFC1918 & cloud metadata).
-              Switch to proxy-only for zero direct egress.
-            </p>
-            <select
-              aria-label="Network egress policy"
-              value={agent.egressPolicy}
-              onChange={(e) =>
-                updateWakeboxAgent(agent.id, {
-                  egressPolicy: e.target.value as "public_internet" | "proxy_only",
-                })
-              }
-              className="w-full rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
+              <input
+                type="text"
+                required
+                value={schedCron}
+                onChange={(e) => setSchedCron(e.target.value)}
+                placeholder="0 9 * * 1-5"
+                className="rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
+              />
+              <input
+                type="text"
+                value={schedTz}
+                onChange={(e) => setSchedTz(e.target.value)}
+                placeholder="UTC or America/New_York"
+                className="rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
+              />
+            </div>
+            <input
+              type="text"
+              required
+              value={schedPrompt}
+              onChange={(e) => setSchedPrompt(e.target.value)}
+              placeholder="Prompt to run when the schedule fires..."
+              className="w-full rounded-md border border-border bg-surface-raised px-3 py-1.5 text-xs text-on-surface"
+            />
+            <button
+              type="submit"
+              disabled={busy === "schedule"}
+              className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
             >
-              <option value="public_internet">public_internet (default, metadata blocked)</option>
-              <option value="proxy_only">proxy_only (proxy.wakebox.io only)</option>
-            </select>
+              {busy === "schedule" ? "Saving..." : "Create schedule"}
+            </button>
+          </form>
+
+          <div className="divide-y divide-border rounded-lg border border-border">
+            {schedules.length === 0 ? (
+              <p className="p-4 text-xs text-on-surface-muted">No schedules configured yet.</p>
+            ) : (
+              schedules.map((s) => (
+                <div key={s.id} className="flex items-start justify-between gap-3 p-4">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-medium text-on-surface">{s.name}</span>
+                      <span className="font-mono text-[11px] text-on-surface-muted">
+                        {s.cronExpr ?? s.kind} ({s.timezone})
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-on-surface-secondary">{s.prompt}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteSchedule(s.id)}
+                    className="text-xs text-on-surface-muted hover:text-red-500"
+                  >
+                    Delete
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Secrets */}
+      {tab === "secrets" ? (
+        <div className="space-y-4">
+          <form
+            onSubmit={(e) => void handlePutSecret(e)}
+            className="space-y-3 rounded-lg border border-border p-4"
+          >
+            <h2 className="text-xs font-semibold text-on-surface">
+              Store write-only container secret
+            </h2>
+            <p className="text-[11px] text-on-surface-muted">
+              Values are encrypted at rest and never returned in API responses.
+            </p>
+            <div className="grid gap-2 sm:grid-cols-3">
+              <input
+                type="text"
+                required
+                value={secretName}
+                onChange={(e) => setSecretName(e.target.value)}
+                placeholder="Name (e.g. LINEAR_API_KEY)"
+                className="rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
+              />
+              <select
+                value={secretTarget}
+                onChange={(e) => setSecretTarget(e.target.value as "file" | "env" | "http_header")}
+                className="rounded-md border border-border bg-surface-raised px-3 py-1.5 text-xs text-on-surface"
+              >
+                <option value="file">RAM tmpfs file (/run/secrets)</option>
+                <option value="env">Environment variable</option>
+                <option value="http_header">Proxy HTTP header</option>
+              </select>
+              <input
+                type="password"
+                required
+                value={secretValue}
+                onChange={(e) => setSecretValue(e.target.value)}
+                placeholder="Secret value..."
+                className="rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busy === "secret"}
+              className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {busy === "secret" ? "Encrypting..." : "Save secret"}
+            </button>
+          </form>
+
+          <div className="divide-y divide-border rounded-lg border border-border">
+            {secrets.length === 0 ? (
+              <p className="p-4 text-xs text-on-surface-muted">No container secrets stored yet.</p>
+            ) : (
+              secrets.map((sec) => (
+                <div key={sec.id} className="flex items-center justify-between gap-3 p-4 text-xs">
+                  <div>
+                    <div className="font-mono font-medium text-on-surface">{sec.name}</div>
+                    <div className="mt-0.5 font-mono text-[11px] text-on-surface-muted">
+                      target: {sec.target} · v{sec.version} · {sec.format}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteSecret(sec.name)}
+                    className="text-xs text-on-surface-muted hover:text-red-500"
+                  >
+                    Revoke
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Limits & Danger Zone */}
+      {tab === "limits" ? (
+        <div className="space-y-4">
+          <form
+            onSubmit={(e) => void handleSaveLimits(e)}
+            className="space-y-4 rounded-lg border border-border p-4 text-xs"
+          >
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="block text-xs text-on-surface">
+                30-Day Hard Budget Cap (USD)
+                <input
+                  type="number"
+                  min="0.1"
+                  step="0.5"
+                  value={budgetCapUsd}
+                  onChange={(e) => setBudgetCapUsd(e.target.value)}
+                  className="mt-1.5 w-full rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
+                />
+              </label>
+
+              <label className="block text-xs text-on-surface">
+                Managed Instance Tier
+                <select
+                  value={agent.instanceTier}
+                  onChange={(e) =>
+                    void updateAgent(agent.id, { instanceTier: e.target.value as InstanceTier })
+                      .then(setAgent)
+                      .catch((err) =>
+                        setError(err instanceof Error ? err.message : "Failed to update tier."),
+                      )
+                  }
+                  className="mt-1.5 w-full rounded-md border border-border bg-surface-raised px-3 py-1.5 font-mono text-xs text-on-surface"
+                >
+                  {INSTANCE_TIERS.map((tier) => (
+                    <option key={tier.id} value={tier.id}>
+                      {tier.id} ({tier.vcpus} vCPU, {tier.ramGib} GiB, $
+                      {tier.wakeboxHourlyUsd.toFixed(4)}/hr)
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between border-t border-border pt-3">
+              <span className="text-[11px] text-on-surface-muted">
+                Egress: <code className="font-mono">{agent.egressPolicy}</code> · Idle sleep:{" "}
+                {agent.sleepPolicy.idleTimeoutSeconds ?? 120}s
+              </span>
+              <button
+                type="submit"
+                disabled={busy === "limits"}
+                className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {busy === "limits" ? "Saving..." : "Save limits"}
+              </button>
+            </div>
+          </form>
+
+          <div className="flex items-center justify-between rounded-lg border border-red-500/30 bg-red-500/5 p-4 text-xs">
+            <div>
+              <div className="font-semibold text-on-surface">Delete agent</div>
+              <div className="mt-0.5 text-on-surface-secondary">
+                Stops container compute and stops base fee accrual immediately.
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy === "delete"}
+              onClick={() => void handleDeleteAgent()}
+              className="rounded-md border border-red-500/40 bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50"
+            >
+              {busy === "delete" ? "Deleting..." : "Delete agent"}
+            </button>
           </div>
         </div>
       ) : null}

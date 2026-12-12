@@ -18,12 +18,12 @@ describe("@infrawrench/wakebox-web", () => {
   it("creates an agent in 3 fields and hot-swaps models without losing state", () => {
     const agent = createWakeboxAgent({
       name: "support-bot",
-      model: "anthropic/claude-sonnet-4-5",
+      model: "anthropic/claude-sonnet-5-5",
       systemPrompt: "Be helpful.",
     });
     expect(agent.status).toBe("sleeping");
-    updateWakeboxAgent(agent.id, { model: "openai/gpt-5.2" });
+    updateWakeboxAgent(agent.id, { model: "openai/gpt-6.3-astra" });
     const updated = getWakeboxStore().agents.find((a) => a.id === agent.id);
-    expect(updated?.model).toBe("openai/gpt-5.2");
+    expect(updated?.model).toBe("openai/gpt-6.3-astra");
   });
 });

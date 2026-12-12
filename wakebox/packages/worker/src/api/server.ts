@@ -44,12 +44,21 @@ import {
   type WakeboxCallerValue,
 } from "@infrawrench/wakebox-contract";
 import {
+  computeAwakeCostMicroUsd,
   createSecretMasker,
   parseModelSpec,
   validateCronSchedule,
   validatePublicHttpsUrl,
+  type InstanceTier,
 } from "@infrawrench/wakebox-core";
 import { authenticateWakeboxRequest, SESSION_COOKIE_NAME } from "../auth/authenticate";
+import {
+  createPlatformBillingPortalSession,
+  createPlatformCheckoutSession,
+  getPlatformSubscriptionSummary,
+  recordAndReportPlatformUsage,
+  syncExtraActiveAgentsMeter,
+} from "../billing/platform-stripe";
 import { db, newId } from "../db/client";
 import { connectOrigin, proxyOrigin, siteOrigin, type Env } from "../env";
 import { discoverStripeBillingMeters } from "../queues/stripe-meters";
@@ -444,6 +453,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
     )
     .handle("createAgent", ({ payload }) =>
       Effect.gen(function* () {
+        const inv = yield* WakeboxInvocationRef;
         const orgId = yield* requireOrg(yield* WakeboxCaller);
         yield* Effect.try({
           try: () => parseModelSpec(payload.model),
@@ -507,6 +517,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
           }
         }
 
+        inv.waitUntil(syncExtraActiveAgentsMeter(inv.env, orgId));
         return serializeAgent(row!);
       }),
     )
@@ -587,6 +598,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
     )
     .handle("deleteAgent", ({ params }) =>
       Effect.gen(function* () {
+        const inv = yield* WakeboxInvocationRef;
         const orgId = yield* requireOrg(yield* WakeboxCaller);
         const updated = yield* Effect.promise(() =>
           db
@@ -602,6 +614,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
             .returning({ id: wakeboxAgents.id }),
         );
         if (updated.length === 0) return yield* notFound("Agent not found", "agent_not_found");
+        inv.waitUntil(syncExtraActiveAgentsMeter(inv.env, orgId));
         return { ok: true as const };
       }),
     )
@@ -779,8 +792,31 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
         if (inv.env.AGENT_CONTAINER) {
           const stub = inv.env.AGENT_CONTAINER.get(
             inv.env.AGENT_CONTAINER.idFromName(row.id),
-          ) as unknown as { sleepContainer(): Promise<unknown> };
-          yield* Effect.promise(() => stub.sleepContainer());
+          ) as unknown as {
+            sleepContainer(): Promise<{
+              readonly awakeDurationSeconds?: number;
+              readonly revokedEpoch?: number;
+            }>;
+          };
+          const slept = yield* Effect.promise(() => stub.sleepContainer());
+          const awakeSec = slept?.awakeDurationSeconds ?? 0;
+          if (row.runtimeMode === "managed" && awakeSec > 0) {
+            const costMicros = computeAwakeCostMicroUsd(
+              row.instanceTier as InstanceTier,
+              awakeSec,
+              awakeSec * 0.25,
+            );
+            inv.waitUntil(
+              recordAndReportPlatformUsage({
+                env: inv.env,
+                orgId,
+                agentId: row.id,
+                kind: "compute",
+                grossMicroUsd: costMicros,
+                idempotencySeed: `${row.id}_sleep_${slept?.revokedEpoch ?? row.activeWakeEpoch}`,
+              }),
+            );
+          }
         }
         return serializeAgent(row);
       }),
@@ -1989,6 +2025,54 @@ const BillingObservabilityHandlers = HttpApiBuilder.group(
   "billingObservability",
   (handlers) =>
     handlers
+      .handle("getPlatformSubscription", () =>
+        Effect.gen(function* () {
+          const inv = yield* WakeboxInvocationRef;
+          const orgId = yield* requireOrg(yield* WakeboxCaller);
+          return yield* Effect.promise(() => getPlatformSubscriptionSummary(orgId, inv.env));
+        }),
+      )
+      .handle("createPlatformCheckout", ({ payload }) =>
+        Effect.gen(function* () {
+          const inv = yield* WakeboxInvocationRef;
+          const caller = yield* WakeboxCaller;
+          const orgId = yield* requireOrg(caller);
+          if (!inv.env.STRIPE_SECRET_KEY || !inv.env.STRIPE_PLATFORM_PRICE_ID) {
+            return yield* serviceUnavailable("Stripe billing is not configured");
+          }
+          return yield* Effect.tryPromise({
+            try: () =>
+              createPlatformCheckoutSession({
+                orgId,
+                email: caller.email,
+                env: inv.env,
+                successUrl: payload.successUrl,
+                cancelUrl: payload.cancelUrl,
+              }),
+            catch: (err) =>
+              badRequest(err instanceof Error ? err.message : "Failed to start Stripe Checkout"),
+          });
+        }),
+      )
+      .handle("createPlatformBillingPortal", ({ payload }) =>
+        Effect.gen(function* () {
+          const inv = yield* WakeboxInvocationRef;
+          const orgId = yield* requireOrg(yield* WakeboxCaller);
+          if (!inv.env.STRIPE_SECRET_KEY) {
+            return yield* serviceUnavailable("Stripe billing is not configured");
+          }
+          return yield* Effect.tryPromise({
+            try: () =>
+              createPlatformBillingPortalSession({
+                orgId,
+                env: inv.env,
+                returnUrl: payload.returnUrl,
+              }),
+            catch: (err) =>
+              badRequest(err instanceof Error ? err.message : "Failed to open Billing Portal"),
+          });
+        }),
+      )
       .handle("getStripeIntegration", () =>
         Effect.gen(function* () {
           const orgId = yield* requireOrg(yield* WakeboxCaller);

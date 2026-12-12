@@ -79,6 +79,14 @@ export default {
       return new Response(res.body as unknown as BodyInit, { status: res.status, headers });
     }
 
+    if (url.pathname === "/v1/billing/stripe-webhook") {
+      const [{ withDb }, { handlePlatformStripeWebhook }] = await Promise.all([
+        database(),
+        import("./billing/platform-stripe"),
+      ]);
+      return withDb(env, ctx, () => handlePlatformStripeWebhook(request, env));
+    }
+
     if (isApiHost(host, env) || url.pathname.startsWith("/v1/")) {
       const [{ withDb }, handler] = await Promise.all([database(), api()]);
       return withDb(env, ctx, () => handler.handle(request, env, ctx));
@@ -96,18 +104,32 @@ export default {
         const code = url.searchParams.get("code");
         if (!code) return new Response("Missing code", { status: 400 });
         const auth = await exchangeCode(cfg, code);
+        const orgId = auth.organizationId ?? auth.user.id;
+        const displayName =
+          auth.user.firstName || auth.user.email.split("@")[0] || "Wakebox Workspace";
+        const [{ withDb, db }, { organizations }] = await Promise.all([
+          database(),
+          import("@infrawrench/server-core/db/core-schema"),
+        ]);
+        await withDb(env, ctx, async () => {
+          await db
+            .insert(organizations)
+            .values({ id: orgId, displayName })
+            .onConflictDoNothing({ target: organizations.id });
+        });
         const cookie = await sealSessionCookie(
           {
             userId: auth.user.id,
-            orgId: auth.organizationId ?? auth.user.id,
+            orgId,
             email: auth.user.email,
             exp: Math.floor(Date.now() / 1000) + 86400,
           },
           env.WORKOS_COOKIE_PASSWORD,
         );
+        const origin = env.SITE_ORIGIN || "https://wakebox.io";
         return new Response(null, {
           status: 302,
-          headers: { location: env.SITE_ORIGIN || "https://wakebox.io", "set-cookie": cookie },
+          headers: { location: `${origin}/agents`, "set-cookie": cookie },
         });
       }
     }

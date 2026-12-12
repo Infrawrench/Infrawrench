@@ -882,3 +882,61 @@ export const wakeboxStripeMeterOutbox = pgTable(
     ),
   }),
 );
+
+export type WakeboxPlanId = "starter" | "platform" | "enterprise";
+export type WakeboxSubscriptionStatus =
+  "free" | "active" | "trialing" | "past_due" | "canceled" | "unpaid";
+
+/** Wakebox platform billing subscription (Starter $0 / Platform $29/mo + metered usage). */
+export const wakeboxSubscriptions = pgTable(
+  "wakebox_subscriptions",
+  {
+    orgId: text("org_id")
+      .primaryKey()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    plan: text("plan").$type<WakeboxPlanId>().notNull().default("starter"),
+    status: text("status").$type<WakeboxSubscriptionStatus>().notNull().default("free"),
+    stripeCustomerId: text("stripe_customer_id"),
+    stripeSubscriptionId: text("stripe_subscription_id"),
+    stripePlatformPriceId: text("stripe_platform_price_id"),
+    /** Monthly included usage credit in micro-USD ($10.00 = 10_000_000 on Platform). */
+    includedCreditMicroUsd: bigint("included_credit_micro_usd", { mode: "number" })
+      .notNull()
+      .default(0),
+    includedAgents: integer("included_agents").notNull().default(3),
+    currentPeriodStart: timestamp("current_period_start"),
+    currentPeriodEnd: timestamp("current_period_end"),
+    cancelAtPeriodEnd: boolean("cancel_at_period_end").notNull().default(false),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    stripeCustomerIdx: index("wakebox_subscriptions_customer_idx").on(t.stripeCustomerId),
+    stripeSubIdx: index("wakebox_subscriptions_sub_idx").on(t.stripeSubscriptionId),
+  }),
+);
+
+export type WakeboxPlatformUsageKind = "compute" | "storage" | "memory" | "proxy" | "agent_fee";
+
+/** Idempotent platform usage outbox reported to Wakebox's own Stripe Billing Meters. */
+export const wakeboxPlatformUsageOutbox = pgTable(
+  "wakebox_platform_usage_outbox",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    agentId: text("agent_id").references(() => wakeboxAgents.id, { onDelete: "set null" }),
+    kind: text("kind").$type<WakeboxPlatformUsageKind>().notNull(),
+    grossMicroUsd: bigint("gross_micro_usd", { mode: "number" }).notNull(),
+    billableMicroUsd: bigint("billable_micro_usd", { mode: "number" }).notNull(),
+    stripeEventIdentifier: text("stripe_event_identifier").notNull(),
+    stripeReportedAt: timestamp("stripe_reported_at"),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    identUidx: uniqueIndex("wakebox_platform_usage_ident_uidx").on(t.stripeEventIdentifier),
+    orgCreatedIdx: index("wakebox_platform_usage_org_created_idx").on(t.orgId, t.createdAt),
+  }),
+);

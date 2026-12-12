@@ -41,6 +41,11 @@
     "OMBUD_ORIGIN": "https://ombud.io",
     "WORKOS_API_HOSTNAME": "auth-api.infrawrench.com",
     "AGENT_CONTAINER_IMAGE": "registry.infrawrench.com/wakebox-agent:latest",
+    "STRIPE_PLATFORM_PRICE_ID": "price_1UltEbGhao5k8TulL3rwtC2f",
+    "STRIPE_USAGE_PRICE_ID": "price_1UltEbGhao5k8TulCYEwD1Ci",
+    "STRIPE_AGENT_PRICE_ID": "price_1UltEcGhao5k8TulFOjR7oQk",
+    "STRIPE_USAGE_METER_EVENT": "wakebox_usage_micros",
+    "STRIPE_AGENTS_METER_EVENT": "wakebox_active_agents",
   },
   "secrets": {
     "required": [
