@@ -151,6 +151,39 @@ export class AgentContainerDO extends DurableObject<Env> {
     return { ...sleepState, stopped };
   }
 
+  /** Runs a shell command inside the running Cloudflare Container under `/workspace`. */
+  public async execCommand(
+    command: string,
+    cwd = "/workspace",
+  ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+    const container = this.ctx.container as
+      | (typeof this.ctx.container & {
+          exec?: (
+            cmd: string[],
+            opts?: { stdout?: string; stderr?: string },
+          ) => Promise<{
+            output(): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }>;
+          }>;
+        })
+      | undefined;
+    if (!container?.running || typeof container.exec !== "function") {
+      return { exitCode: 1, stdout: "", stderr: "Container is not running" };
+    }
+    const safeDir = cwd.startsWith("/") ? cwd : `/workspace/${cwd}`;
+    const escapedDir = safeDir.replace(/'/g, "'\\''");
+    const proc = await container.exec(
+      ["sh", "-lc", `mkdir -p '${escapedDir}' && cd '${escapedDir}' && ${command}`],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const out = await proc.output();
+    const decoder = new TextDecoder();
+    return {
+      exitCode: out.exitCode,
+      stdout: decoder.decode(out.stdout).slice(0, 16_000),
+      stderr: decoder.decode(out.stderr).slice(0, 8_000),
+    };
+  }
+
   /** Forwards an internal control request to `agent-supervisor` inside the Cloudflare Container. */
   public async fetchSupervisor(path: string, init?: RequestInit): Promise<Response> {
     const container = this.ctx.container;

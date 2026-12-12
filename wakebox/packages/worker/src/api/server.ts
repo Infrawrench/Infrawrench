@@ -59,9 +59,10 @@ import {
   recordAndReportPlatformUsage,
   syncExtraActiveAgentsMeter,
 } from "../billing/platform-stripe";
-import { db, newId } from "../db/client";
+import { db, newId, withDb } from "../db/client";
 import { connectOrigin, proxyOrigin, siteOrigin, type Env } from "../env";
 import { discoverStripeBillingMeters } from "../queues/stripe-meters";
+import { executeAgentTurn } from "../runtime/run-turn";
 
 export interface WakeboxInvocation {
   readonly env: Env;
@@ -740,6 +741,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
         }
         const activeModel = payload.model ?? agent.model;
         const runId = newId("wbr");
+        const sessionId = payload.sessionId ?? agent.activeSessionId ?? newId("wbs");
         const [run] = yield* Effect.promise(() =>
           db
             .insert(wakeboxAgentRuns)
@@ -747,16 +749,29 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
               id: runId,
               agentId: agent.id,
               orgId,
-              sessionId: payload.sessionId ?? agent.activeSessionId ?? newId("wbs"),
+              sessionId,
               trigger: "api",
               model: activeModel,
               promptPreview: payload.prompt.slice(0, 240),
-              status: "queued",
+              status: "running",
               stripeCustomerId:
                 payload.stripeCustomerId ?? agent.billingJson.stripeCustomerId ?? null,
               startedAt: new Date(),
             })
             .returning(),
+        );
+        inv.waitUntil(
+          withDb(inv.env, { waitUntil: inv.waitUntil }, () =>
+            executeAgentTurn({
+              env: inv.env,
+              orgId,
+              agent,
+              runId,
+              sessionId,
+              model: activeModel,
+              prompt: payload.prompt,
+            }),
+          ),
         );
         return serializeRun(run!);
       }),

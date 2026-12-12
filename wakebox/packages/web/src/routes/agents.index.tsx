@@ -87,16 +87,7 @@ function AgentsListPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-base font-semibold tracking-tight text-on-surface">Agents</h1>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-              <span className="relative flex h-1.5 w-1.5">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              </span>
-              Live
-            </span>
-          </div>
+          <h1 className="text-base font-semibold tracking-tight text-on-surface">Agents</h1>
           <p className="mt-0.5 text-xs text-on-surface-secondary">
             Addressable agent containers that sleep at $0 idle compute and wake on demand.
           </p>
