@@ -16,7 +16,7 @@
 import type { Container } from "@cloudflare/workers-types/index";
 import type { InstanceTier } from "@infrawrench/waitbox-core";
 
-export const DEFAULT_AGENT_CONTAINER_IMAGE = "registry.ombud.io/waitbox/agent:latest";
+export const DEFAULT_AGENT_CONTAINER_IMAGE = "registry.infrawrench.com/waitbox-agent:latest";
 export const SUPERVISOR_PORT = 8080;
 
 /**

@@ -1,6 +1,6 @@
 services:
   waitbox-runner:
-    image: registry.ombud.io/waitbox/runner:latest
+    image: registry.infrawrench.com/waitbox-runner:latest
     restart: unless-stopped
     environment:
       WAITBOX_RUNNER_BACKEND: oci

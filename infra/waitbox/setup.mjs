@@ -151,9 +151,25 @@ if (activeSteps.includes("hyperdrive")) {
 }
 
 if (activeSteps.includes("secrets")) {
+  // Check existing Worker secrets first so re-running setup in CI never rotates
+  // live cookie/proxy signing keys and never fails if the Worker is brand new.
+  let existing = new Set();
+  if (!options.dryRun) {
+    const listed = await cf(
+      "GET",
+      `/accounts/${accountId}/workers/scripts/${wrangler.name}/secrets`,
+    ).catch(() => ({ result: [] }));
+    existing = new Set((listed?.result ?? []).map((item) => item.name));
+  }
   for (const secretName of GENERATED_SECRETS) {
     if (options.dryRun) {
-      console.log(`[dry-run] wrangler secret put ${secretName} (generated 32-byte random secret)`);
+      console.log(
+        `[dry-run] ensure secret ${secretName} (generate 32-byte random secret if absent)`,
+      );
+      continue;
+    }
+    if (existing.has(secretName)) {
+      console.log(`Secret ${secretName} already present; keeping existing value.`);
       continue;
     }
     const secretVal = randomBytes(32).toString("base64url");
@@ -169,10 +185,14 @@ if (activeSteps.includes("secrets")) {
 if (activeSteps.includes("saas")) {
   console.log(`Ensuring Cloudflare for SaaS fallback origin connect-edge.${options.zone}`);
   const zones = await cf("GET", `/zones?name=${encodeURIComponent(options.zone)}`);
-  const zoneId = zones?.result?.[0]?.id ?? "<ZONE_ID>";
-  await cf("PUT", `/zones/${zoneId}/custom_hostnames/fallback_origin`, {
-    origin: `connect-edge.${options.zone}`,
-  });
+  const zoneId = zones?.result?.[0]?.id;
+  if (!options.dryRun && !zoneId) {
+    console.warn(`Zone ${options.zone} not found in Cloudflare account; skipping fallback origin.`);
+  } else {
+    await cf("PUT", `/zones/${zoneId ?? "<ZONE_ID>"}/custom_hostnames/fallback_origin`, {
+      origin: `connect-edge.${options.zone}`,
+    });
+  }
 }
 
 console.log("Waitbox Cloudflare setup complete.");

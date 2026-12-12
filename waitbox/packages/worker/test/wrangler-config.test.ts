@@ -46,7 +46,7 @@ describe("waitbox wrangler.jsonc", () => {
     });
 
     const vars = config["vars"] as Record<string, unknown> | undefined;
-    expect(vars?.["AGENT_CONTAINER_IMAGE"]).toBe("registry.ombud.io/waitbox/agent:latest");
+    expect(vars?.["AGENT_CONTAINER_IMAGE"]).toBe("registry.infrawrench.com/waitbox-agent:latest");
 
     const producers = (
       config["queues"] as { producers?: Array<{ binding?: string; queue?: string }> } | undefined

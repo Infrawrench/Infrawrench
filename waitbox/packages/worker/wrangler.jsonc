@@ -40,7 +40,7 @@
     "CONNECT_ORIGIN": "https://connect.waitbox.io",
     "OMBUD_ORIGIN": "https://ombud.io",
     "WORKOS_API_HOSTNAME": "auth-api.infrawrench.com",
-    "AGENT_CONTAINER_IMAGE": "registry.ombud.io/waitbox/agent:latest",
+    "AGENT_CONTAINER_IMAGE": "registry.infrawrench.com/waitbox-agent:latest",
   },
   "secrets": {
     "required": [

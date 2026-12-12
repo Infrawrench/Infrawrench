@@ -1,7 +1,14 @@
 # yaml-language-server: $schema=../../ci-runner/schema/ci.schema.json
 #
-# Waitbox (`waitbox.io`): TypeScript packages, Cloudflare Worker bundle &
-# wrangler assertions, Go supervisor & runner binaries, and OCI container image.
+# Waitbox (`waitbox.io`):
+#  - Pull requests: TypeScript packages, Vite SPA build, Wrangler dry-run bundle,
+#    Go supervisor & self-hosted runner tests, and Docker build + smoke test of
+#    both `waitbox-agent` and `waitbox-runner` images (no credentials required).
+#  - Push to main: builds & pushes multi-arch (`linux/amd64,linux/arm64`) images
+#    to `registry.infrawrench.com/{waitbox-agent,waitbox-runner}` (same registry
+#    credentials as `bastion-deploy.yml`), ensures Cloudflare R2/Queues/SaaS/
+#    generated secrets via `infra/waitbox/setup.mjs`, builds `waitbox/packages/web`,
+#    and deploys the `waitbox` Worker + Cloudflare Containers via `Infrawrench CF`.
 name: Waitbox
 
 on:
@@ -20,6 +27,7 @@ on:
       - pnpm-workspace.yaml
       - tsconfig.base.json
       - .infrawrench/ci/waitbox.yml
+      - .infrawrench/ci/binfmt-arm64.sh
   pull-request:
     paths: *inputs
 
@@ -76,3 +84,118 @@ jobs:
       set -euo pipefail
       (cd waitbox/packages/supervisor && go vet ./... && go build ./... && go test -v ./...)
       (cd waitbox/packages/runner && go vet ./... && go build ./... && go test -v ./...)
+
+  container-build:
+    name: Build & smoke-test container images (PR)
+    if: event == 'pull-request'
+    platform: linux
+    run: |
+      set -euo pipefail
+      iwci-dockerd
+      docker buildx build . \
+        --file waitbox/packages/container/Dockerfile \
+        --platform linux/amd64 \
+        --tag waitbox-agent:ci \
+        --load
+      docker run --rm --entrypoint /bin/bash waitbox-agent:ci -c '
+        test -x /usr/local/bin/agent-supervisor
+        test -x /usr/local/bin/git-credential-proxy
+        test -f /etc/opencode/opencode.json
+        test "$(git config --system credential.helper)" = "/usr/local/bin/git-credential-proxy"
+      '
+
+      docker buildx build . \
+        --file waitbox/packages/runner/Dockerfile \
+        --platform linux/amd64 \
+        --tag waitbox-runner:ci \
+        --load
+      docker run --rm --entrypoint /bin/sh waitbox-runner:ci -c '
+        test -x /usr/local/bin/waitbox-runner
+        docker --version
+      '
+    cpus: 4
+    memory: 6GiB
+    timeout: 25m
+
+  container-publish:
+    name: Build & push container images (amd64, arm64)
+    if: event == 'push'
+    needs: [go-runtime]
+    platform: linux
+    env:
+      AGENT_IMAGE: registry.infrawrench.com/waitbox-agent
+      RUNNER_IMAGE: registry.infrawrench.com/waitbox-runner
+      SHA: ${{ commit.sha }}
+      BRANCH: ${{ commit.branch }}
+      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+    run: |
+      set -euo pipefail
+      if [ "$BRANCH" != main ]; then
+        echo "error: waitbox images are published from main only (got $BRANCH)" >&2
+        exit 1
+      fi
+
+      .infrawrench/ci/binfmt-arm64.sh
+      iwci-dockerd
+      printf '%s' "$REGISTRY_PASSWORD" |
+        docker login registry.infrawrench.com --username "$REGISTRY_USERNAME" --password-stdin
+
+      docker buildx build . \
+        --file waitbox/packages/container/Dockerfile \
+        --platform linux/amd64,linux/arm64 \
+        --tag "$AGENT_IMAGE:$SHA" --tag "$AGENT_IMAGE:latest" \
+        --push
+      docker buildx imagetools inspect "$AGENT_IMAGE:$SHA"
+
+      docker buildx build . \
+        --file waitbox/packages/runner/Dockerfile \
+        --platform linux/amd64,linux/arm64 \
+        --tag "$RUNNER_IMAGE:$SHA" --tag "$RUNNER_IMAGE:latest" \
+        --push
+      docker buildx imagetools inspect "$RUNNER_IMAGE:$SHA"
+
+      docker logout registry.infrawrench.com
+    cpus: 4
+    memory: 6GiB
+    timeout: 30m
+
+  deploy:
+    name: Provision Cloudflare & deploy waitbox.io
+    if: event == 'push'
+    needs: [typescript, go-runtime, container-publish]
+    platform: linux
+    connections: [Infrawrench CF]
+    cache:
+      - key: waitbox-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: ["waitbox-pnpm-"]
+        paths: [/root/.cache/pnpm-store]
+    env:
+      BRANCH: ${{ commit.branch }}
+      VITE_POSTHOG_KEY: ${{ vars.POSTHOG_KEY }}
+      VITE_POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
+      WRANGLER_SEND_METRICS: "false"
+    run: |
+      set -euo pipefail
+      if [ "$BRANCH" != main ]; then
+        echo "error: waitbox deploys from main only (got $BRANCH)" >&2
+        exit 1
+      fi
+      corepack enable
+      pnpm install --frozen-lockfile --store-dir /root/.cache/pnpm-store \
+        --filter . \
+        --filter "@infrawrench/waitbox-*" \
+        --filter "@waitbox/*" \
+        --filter @infrawrench/server-core \
+        --filter @infrawrench/client-core \
+        --filter @infrawrench/plugin-base \
+        --filter @infrawrench/analytics \
+        --filter @infrawrench/ui
+      pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
+      node infra/waitbox/setup.mjs --only bucket,queues,hyperdrive,saas
+      pnpm --filter @infrawrench/waitbox-web run build
+      node infra/waitbox/setup.mjs --only secrets
+      pnpm --filter @infrawrench/waitbox-worker run deploy
+    cpus: 4
+    memory: 6GiB
+    timeout: 25m

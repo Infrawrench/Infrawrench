@@ -65,7 +65,7 @@ func (b *OciBackend) Name() string { return "oci" }
 func (b *OciBackend) BuildRunArgs(req WakeRequest) []string {
 	image := req.Image
 	if image == "" {
-		image = "registry.ombud.io/waitbox/agent:latest"
+		image = "registry.infrawrench.com/waitbox-agent:latest"
 	}
 	vcpus := req.VCPUs
 	if vcpus <= 0 {

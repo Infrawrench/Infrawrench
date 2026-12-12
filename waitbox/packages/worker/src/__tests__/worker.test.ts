@@ -562,7 +562,7 @@ describe("@infrawrench/waitbox-worker", () => {
     expect(managed.containerRunning).toBe(true);
     expect(inactivityMs).toBe(180_000);
     expect(startedOpts).toMatchObject({
-      image: "registry.ombud.io/waitbox/agent:latest",
+      image: "registry.infrawrench.com/waitbox-agent:latest",
       instance: "standard-1",
       enableInternet: false,
     });

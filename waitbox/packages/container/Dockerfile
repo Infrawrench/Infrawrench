@@ -1,14 +1,15 @@
 # syntax=docker/dockerfile:1.7
-# Published to registry.ombud.io/waitbox/agent ($0 R2 egress).
+# Published to registry.infrawrench.com/waitbox-agent ($0 R2 egress).
 # Shared identically by Waitbox's managed Cloudflare Containers runtime and
 # customer self-hosted waitbox-runner deployments.
 
-FROM golang:1.24-bookworm AS supervisor-build
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS supervisor-build
+ARG TARGETARCH
 WORKDIR /src/supervisor
 COPY waitbox/packages/supervisor/go.mod ./
 COPY waitbox/packages/supervisor/ ./
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/agent-supervisor ./cmd/agent-supervisor \
- && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/git-credential-proxy ./cmd/git-credential-proxy
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/agent-supervisor ./cmd/agent-supervisor \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/git-credential-proxy ./cmd/git-credential-proxy
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \

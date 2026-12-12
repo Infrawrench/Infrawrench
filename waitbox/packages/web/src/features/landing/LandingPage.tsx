@@ -464,10 +464,11 @@ export function LandingPage() {
             </h1>
             <div>
               <p className="text-[15px] leading-relaxed text-on-surface-muted">
-                Run addressable agent microVMs behind one REST API at{" "}
+                Give every customer in your app their own isolated agent container behind{" "}
                 <code className="font-mono text-[13px] text-on-surface">api.waitbox.io/v1</code>.
-                Bring your own Anthropic, OpenAI, or Google keys, stream sentence-buffered output,
-                hot-swap models mid-session, and cap spend atomically.
+                Enforce per-user spend caps, let end users connect repos under your own brand,
+                stream sentence-buffered replies, and pass usage straight into your Stripe Billing
+                Meters with zero idle compute when they are away.
               </p>
               <div className="mt-5 flex flex-wrap items-center gap-2.5">
                 <Link
