@@ -1068,7 +1068,6 @@ export const claimTemporaryAccount = async (input: {
             .set({
               organizationId: destinationOrgId,
               repoFullName: fullName,
-              updatedAt: now,
             })
             .where(eq(ciSchedules.gitRepositoryId, repo.id));
           await tx

@@ -44,7 +44,7 @@ describe.skipIf(!configured)("temporary account claim merging", () => {
         kind: "user",
         via: "token",
         userId: verified.userId,
-        tokenId: verified.tokenId,
+        credentialId: verified.id,
         scopes: verified.scopes,
       },
       body: { owner, name, visibility: "public" },
