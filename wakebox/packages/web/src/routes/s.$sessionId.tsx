@@ -108,6 +108,16 @@ function WhiteLabelConnectPage() {
                   Status: <span className="font-mono text-on-surface">{session.status}</span>
                 </div>
               </div>
+              {provider === "github" ? (
+                <a
+                  href={`/oauth/start/github?sessionId=${encodeURIComponent(session.id)}`}
+                  className="block w-full rounded-md bg-emerald-600 px-4 py-2 text-center text-xs font-medium text-white no-underline hover:bg-emerald-700"
+                >
+                  {session.status === "authorized"
+                    ? "Manage GitHub repositories"
+                    : "Continue with GitHub"}
+                </a>
+              ) : null}
             </>
           )}
         </div>

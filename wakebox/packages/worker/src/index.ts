@@ -63,6 +63,24 @@ export default {
     }
 
     if (isConnectHost(host, env)) {
+      if (url.pathname === "/oauth/start/github") {
+        const { handleGithubOAuthStart } = await import("./connect/github-app");
+        return handleGithubOAuthStart(request, env);
+      }
+      if (url.pathname === "/oauth/callback/github") {
+        const [{ withDb }, { handleGithubOAuthCallback }] = await Promise.all([
+          database(),
+          import("./connect/github-app"),
+        ]);
+        return withDb(env, ctx, () => handleGithubOAuthCallback(request, env));
+      }
+      if (url.pathname.startsWith("/webhooks/github/")) {
+        const [{ withDb }, { handleGithubWebhook }] = await Promise.all([
+          database(),
+          import("./connect/github-app"),
+        ]);
+        return withDb(env, ctx, () => handleGithubWebhook(request, env));
+      }
       const { CONNECT_PAGE_SECURITY_HEADERS, serveBrandingAsset } =
         await import("./connect/connect");
       if (url.pathname.startsWith("/assets/logo/")) {

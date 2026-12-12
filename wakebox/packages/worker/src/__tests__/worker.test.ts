@@ -6,6 +6,7 @@ import { handleGitProxyRequest } from "../proxy/git-proxy";
 import { handleLlmProxyRequest } from "../proxy/llm-proxy";
 import { handleMcpProxyRequest } from "../proxy/mcp-proxy";
 import { verifyStripeWebhookSignature } from "../billing/platform-stripe";
+import { verifyGithubWebhookSignature } from "../connect/github-app";
 import { deliverStripeMeterBatch } from "../queues/stripe-meters";
 import { dispatchAlertToChannel } from "../queues/alerts";
 import { buildGithubAppManifest, createPkcePair } from "../connect/connect";
@@ -644,5 +645,24 @@ describe("@infrawrench/wakebox-worker", () => {
     expect(await verifyStripeWebhookSignature(body, header, secret, ts + 10)).toBe(true);
     expect(await verifyStripeWebhookSignature(`${body} `, header, secret, ts + 10)).toBe(false);
     expect(await verifyStripeWebhookSignature(body, header, secret, ts + 600)).toBe(false);
+
+    // GitHub App X-Hub-Signature-256 verification
+    const ghSecret = "gh_webhook_test_secret";
+    const ghBody = JSON.stringify({ action: "deleted", installation: { id: 42 } });
+    const ghKey = await crypto.subtle.importKey(
+      "raw",
+      enc.encode(ghSecret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const ghSig = await crypto.subtle.sign("HMAC", ghKey, enc.encode(ghBody));
+    const ghHex = Array.from(new Uint8Array(ghSig))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    expect(await verifyGithubWebhookSignature(ghBody, `sha256=${ghHex}`, ghSecret)).toBe(true);
+    expect(await verifyGithubWebhookSignature(`${ghBody} `, `sha256=${ghHex}`, ghSecret)).toBe(
+      false,
+    );
   });
 });

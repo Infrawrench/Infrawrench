@@ -54,6 +54,7 @@ export interface Env {
   readonly OMBUD_ORIGIN: string;
   readonly WORKOS_API_HOSTNAME?: string;
   readonly AGENT_CONTAINER_IMAGE?: string;
+  readonly GITHUB_APP_SLUG?: string;
   readonly STRIPE_PLATFORM_PRICE_ID?: string;
   readonly STRIPE_USAGE_PRICE_ID?: string;
   readonly STRIPE_AGENT_PRICE_ID?: string;
@@ -75,6 +76,7 @@ export interface Env {
   readonly GITHUB_APP_ID?: string;
   readonly GITHUB_APP_CLIENT_ID?: string;
   readonly GITHUB_APP_CLIENT_SECRET?: string;
+  readonly GITHUB_APP_WEBHOOK_SECRET?: string;
   readonly GITHUB_APP_PRIVATE_KEY_PEM?: string;
   readonly OMBUD_OAUTH_CLIENT_ID?: string;
   readonly OMBUD_OAUTH_CLIENT_SECRET?: string;
