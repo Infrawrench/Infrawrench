@@ -1,11 +1,18 @@
 /**
  * Cloudflare Durable Object export for `AgentContainerDO` (SQLite-backed).
- * Wraps {@link AgentContainerEngine} and handles DO Alarms for zero-idle
- * scheduled agent triggers.
+ *
+ * Owns both:
+ *  1. Hot per-agent SQLite state ({@link AgentContainerEngine}): atomic budget
+ *     reservations, loop breaker, Stripe meter remainders, telemetry ring, and
+ *     Durable Object Alarms for zero-idle scheduled runs.
+ *  2. Managed Cloudflare Container lifecycle (`this.ctx.container` under
+ *     `scheduling_policy: "durable_object"`), while transparently supporting
+ *     self-hosted `byo_runner` agents using the exact same proxy protocol.
  */
 import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState } from "@cloudflare/workers-types/index";
-import type { Env } from "./env";
+import type { InstanceTier } from "@infrawrench/waitbox-core";
+import { proxyOrigin, type Env } from "./env";
 import {
   AgentContainerEngine,
   type DoScheduleRecord,
@@ -14,6 +21,23 @@ import {
   type SettleBudgetInput,
   type TelemetrySampleInput,
 } from "./do/agent-container-do";
+import {
+  DEFAULT_AGENT_CONTAINER_IMAGE,
+  SUPERVISOR_PORT,
+  sleepCloudflareContainer,
+  startManagedOrByoContainer,
+  type ContainerWakeResult,
+} from "./do/cloudflare-container";
+
+export interface WakeContainerOptions {
+  readonly agentId: string;
+  readonly runtimeMode: "managed" | "byo_runner";
+  readonly instanceTier: InstanceTier;
+  readonly egressPolicy: "public_internet" | "proxy_only";
+  readonly idleTimeoutSeconds: number;
+  readonly ttlSeconds?: number;
+  readonly extraEnv?: Readonly<Record<string, string>>;
+}
 
 export class AgentContainerDO extends DurableObject<Env> {
   private readonly engine: AgentContainerEngine;
@@ -21,18 +45,103 @@ export class AgentContainerDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.engine = new AgentContainerEngine(ctx.storage as unknown as DoStorageLike);
+    // A restarted Durable Object starts without the inactivity timeout that
+    // the running Cloudflare Container was previously given.
+    const container = ctx.container;
+    if (container?.running) {
+      void ctx.blockConcurrencyWhile(async () => {
+        const idleMs = await ctx.storage.get<number>("idleMs");
+        if (idleMs) await container.setInactivityTimeout(idleMs);
+      });
+    }
   }
 
   public getState() {
-    return this.engine.getState();
+    return {
+      ...this.engine.getState(),
+      containerRunning: this.ctx.container?.running ?? false,
+    };
   }
 
   public wake(agentId: string, ttlSeconds = 3600) {
     return this.engine.wake(agentId, this.env.WAITBOX_PROXY_SIGNING_KEY, Date.now(), ttlSeconds);
   }
 
+  /**
+   * Mints a fresh wake-epoch `PROXY_TOKEN` and starts the agent's Cloudflare
+   * Container (for `runtimeMode: "managed"`) or returns the token for a
+   * self-hosted `waitbox-runner` (`runtimeMode: "byo_runner"`).
+   */
+  public async wakeContainer(options: WakeContainerOptions): Promise<ContainerWakeResult> {
+    const { wakeEpoch, proxyToken } = await this.engine.wake(
+      options.agentId,
+      this.env.WAITBOX_PROXY_SIGNING_KEY,
+      Date.now(),
+      options.ttlSeconds ?? 3600,
+    );
+    return startManagedOrByoContainer(
+      this.ctx.container,
+      {
+        agentId: options.agentId,
+        runtimeMode: options.runtimeMode,
+        instanceTier: options.instanceTier,
+        egressPolicy: options.egressPolicy,
+        idleTimeoutSeconds: options.idleTimeoutSeconds,
+        proxyOrigin: proxyOrigin(this.env),
+        proxyToken,
+        wakeEpoch,
+        image: this.env.AGENT_CONTAINER_IMAGE || DEFAULT_AGENT_CONTAINER_IMAGE,
+        ...(options.extraEnv ? { extraEnv: options.extraEnv } : {}),
+      },
+      async (idleMs) => {
+        await this.ctx.storage.put("idleMs", idleMs);
+      },
+    );
+  }
+
   public sleep() {
     return this.engine.sleep();
+  }
+
+  public async sleepContainer(): Promise<{
+    readonly revokedEpoch: number;
+    readonly awakeDurationSeconds: number;
+    readonly stopped: boolean;
+  }> {
+    const { stopped } = await sleepCloudflareContainer(this.ctx.container, {
+      gracefulCheckpoint: true,
+    });
+    const sleepState = this.engine.sleep();
+    await this.ctx.storage.delete("idleMs");
+    return { ...sleepState, stopped };
+  }
+
+  public async killContainer(): Promise<{
+    readonly revokedEpoch: number;
+    readonly awakeDurationSeconds: number;
+    readonly stopped: boolean;
+  }> {
+    const sleepState = this.engine.sleep();
+    const { stopped } = await sleepCloudflareContainer(this.ctx.container, {
+      gracefulCheckpoint: false,
+    });
+    await this.ctx.storage.delete("idleMs");
+    return { ...sleepState, stopped };
+  }
+
+  /** Forwards an internal control request to `agent-supervisor` inside the Cloudflare Container. */
+  public async fetchSupervisor(path: string, init?: RequestInit): Promise<Response> {
+    const container = this.ctx.container;
+    if (!container?.running) {
+      return new Response(JSON.stringify({ error: "container_not_running" }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const normalized = path.startsWith("/") ? path : `/${path}`;
+    const port = container.getTcpPort(SUPERVISOR_PORT);
+    const res = await port.fetch(`http://127.0.0.1${normalized}`, init as never);
+    return res as unknown as Response;
   }
 
   public resumeFromBudgetPause() {

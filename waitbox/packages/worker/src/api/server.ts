@@ -707,6 +707,7 @@ const AgentsHandlers = HttpApiBuilder.group(WaitboxApi, "agents", (handlers) =>
     )
     .handle("wakeAgent", ({ params }) =>
       Effect.gen(function* () {
+        const inv = yield* WaitboxInvocationRef;
         const orgId = yield* requireOrg(yield* WaitboxCaller);
         const [row] = yield* Effect.promise(() =>
           db
@@ -727,11 +728,34 @@ const AgentsHandlers = HttpApiBuilder.group(WaitboxApi, "agents", (handlers) =>
             .returning(),
         );
         if (!row) return yield* notFound("Agent not found", "agent_not_found");
+        if (inv.env.AGENT_CONTAINER) {
+          const stub = inv.env.AGENT_CONTAINER.get(
+            inv.env.AGENT_CONTAINER.idFromName(row.id),
+          ) as unknown as {
+            wakeContainer(opts: {
+              agentId: string;
+              runtimeMode: "managed" | "byo_runner";
+              instanceTier: string;
+              egressPolicy: "public_internet" | "proxy_only";
+              idleTimeoutSeconds: number;
+            }): Promise<unknown>;
+          };
+          yield* Effect.promise(() =>
+            stub.wakeContainer({
+              agentId: row.id,
+              runtimeMode: row.runtimeMode,
+              instanceTier: row.instanceTier,
+              egressPolicy: row.egressPolicy,
+              idleTimeoutSeconds: row.sleepPolicyJson.idleTimeoutSeconds ?? 120,
+            }),
+          );
+        }
         return serializeAgent(row);
       }),
     )
     .handle("sleepAgent", ({ params }) =>
       Effect.gen(function* () {
+        const inv = yield* WaitboxInvocationRef;
         const orgId = yield* requireOrg(yield* WaitboxCaller);
         const [row] = yield* Effect.promise(() =>
           db
@@ -752,11 +776,18 @@ const AgentsHandlers = HttpApiBuilder.group(WaitboxApi, "agents", (handlers) =>
             .returning(),
         );
         if (!row) return yield* notFound("Agent not found", "agent_not_found");
+        if (inv.env.AGENT_CONTAINER) {
+          const stub = inv.env.AGENT_CONTAINER.get(
+            inv.env.AGENT_CONTAINER.idFromName(row.id),
+          ) as unknown as { sleepContainer(): Promise<unknown> };
+          yield* Effect.promise(() => stub.sleepContainer());
+        }
         return serializeAgent(row);
       }),
     )
     .handle("resumeAgent", ({ params }) =>
       Effect.gen(function* () {
+        const inv = yield* WaitboxInvocationRef;
         const orgId = yield* requireOrg(yield* WaitboxCaller);
         const [row] = yield* Effect.promise(() =>
           db
@@ -772,11 +803,18 @@ const AgentsHandlers = HttpApiBuilder.group(WaitboxApi, "agents", (handlers) =>
             .returning(),
         );
         if (!row) return yield* notFound("Agent not found", "agent_not_found");
+        if (inv.env.AGENT_CONTAINER) {
+          const stub = inv.env.AGENT_CONTAINER.get(
+            inv.env.AGENT_CONTAINER.idFromName(row.id),
+          ) as unknown as { resumeFromBudgetPause(): Promise<unknown> };
+          yield* Effect.promise(() => stub.resumeFromBudgetPause());
+        }
         return serializeAgent(row);
       }),
     )
     .handle("killAgent", ({ params }) =>
       Effect.gen(function* () {
+        const inv = yield* WaitboxInvocationRef;
         const orgId = yield* requireOrg(yield* WaitboxCaller);
         const [row] = yield* Effect.promise(() =>
           db
@@ -796,6 +834,12 @@ const AgentsHandlers = HttpApiBuilder.group(WaitboxApi, "agents", (handlers) =>
             .returning(),
         );
         if (!row) return yield* notFound("Agent not found", "agent_not_found");
+        if (inv.env.AGENT_CONTAINER) {
+          const stub = inv.env.AGENT_CONTAINER.get(
+            inv.env.AGENT_CONTAINER.idFromName(row.id),
+          ) as unknown as { killContainer(): Promise<unknown> };
+          yield* Effect.promise(() => stub.killContainer());
+        }
         return serializeAgent(row);
       }),
     )

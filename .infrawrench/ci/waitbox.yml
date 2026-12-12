@@ -10,7 +10,6 @@ on:
     paths: &inputs
       - waitbox/**
       - infra/waitbox/**
-      - infra/waitbox-hosts/**
       - app/packages/server-core/src/db/waitbox-schema.ts
       - app/packages/server-core/src/db/schema.ts
       - app/packages/server-core/src/encryption.ts

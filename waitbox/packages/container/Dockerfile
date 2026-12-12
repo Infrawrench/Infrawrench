@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Published to registry.ombud.io/waitbox/agent ($0 R2 egress).
-# Shared identically by Waitbox's managed bare-metal Firecracker fleet and
-# customer BYO waitbox-runner deployments.
+# Shared identically by Waitbox's managed Cloudflare Containers runtime and
+# customer self-hosted waitbox-runner deployments.
 
 FROM golang:1.24-bookworm AS supervisor-build
 WORKDIR /src/supervisor

@@ -1,6 +1,6 @@
 /**
- * Versioned LLM pricing tables, virtual provider routing, managed Firecracker
- * compute rates (75% of Cloudflare Containers list prices), and plan allowances.
+ * Versioned LLM pricing tables, virtual provider routing, managed container
+ * compute rates (powered by Cloudflare Containers), and plan allowances.
  *
  * All monetary figures are stored in integer micro-USD (1 USD = 1_000_000) to
  * avoid floating-point drift during atomic budget reservations and Stripe
@@ -279,8 +279,8 @@ export function estimatePreflightCostMicroUsd(
 }
 
 /**
- * Managed bare-metal Firecracker compute rates (75% of Cloudflare Containers
- * list prices, billed in 10ms increments only while awake).
+ * Managed container compute rates (powered by Cloudflare Containers,
+ * billed in 10ms increments only while awake).
  */
 export const MANAGED_COMPUTE_RATES = {
   /** $0.000015 / active vCPU-sec = 15 micro-USD / active vCPU-sec */

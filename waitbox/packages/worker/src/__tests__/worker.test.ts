@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mintProxyToken, ZERO_OID } from "@infrawrench/waitbox-core";
 import { AgentContainerEngine, type DoStorageLike } from "../do/agent-container-do";
+import { sleepCloudflareContainer, startManagedOrByoContainer } from "../do/cloudflare-container";
 import { handleGitProxyRequest } from "../proxy/git-proxy";
 import { handleLlmProxyRequest } from "../proxy/llm-proxy";
 import { handleMcpProxyRequest } from "../proxy/mcp-proxy";
@@ -512,5 +513,78 @@ describe("@infrawrench/waitbox-worker", () => {
     const pkce = await createPkcePair();
     expect(pkce.verifier.length).toBeGreaterThan(30);
     expect(pkce.challenge.length).toBeGreaterThan(30);
+  });
+
+  it("manages Cloudflare Containers for managed agents and tokens for self-hosted BYO runners", async () => {
+    let running = false;
+    let startedOpts: Record<string, unknown> | null = null;
+    let inactivityMs: number | null = null;
+    let checkpointCalled = false;
+    let destroyed = false;
+
+    const fakeContainer = {
+      get running() {
+        return running;
+      },
+      start(opts?: Record<string, unknown>) {
+        running = true;
+        startedOpts = opts ?? null;
+      },
+      async setInactivityTimeout(ms: number | bigint) {
+        inactivityMs = Number(ms);
+      },
+      getTcpPort(port: number) {
+        expect(port).toBe(8080);
+        return {
+          async fetch(url: string) {
+            if (url.endsWith("/checkpoint")) checkpointCalled = true;
+            return new Response("ok", { status: 200 });
+          },
+        };
+      },
+      async destroy() {
+        running = false;
+        destroyed = true;
+      },
+    };
+
+    const managed = await startManagedOrByoContainer(fakeContainer as never, {
+      agentId: "wb_cf_1",
+      runtimeMode: "managed",
+      instanceTier: "standard-1",
+      egressPolicy: "proxy_only",
+      idleTimeoutSeconds: 180,
+      proxyOrigin: "https://proxy.waitbox.io",
+      proxyToken: "wbt_test",
+      wakeEpoch: 2,
+    });
+    expect(managed.runtime).toBe("cloudflare_containers");
+    expect(managed.containerRunning).toBe(true);
+    expect(inactivityMs).toBe(180_000);
+    expect(startedOpts).toMatchObject({
+      image: "registry.ombud.io/waitbox/agent:latest",
+      instance: "standard-1",
+      enableInternet: false,
+    });
+
+    const slept = await sleepCloudflareContainer(fakeContainer as never);
+    expect(slept.stopped).toBe(true);
+    expect(checkpointCalled).toBe(true);
+    expect(destroyed).toBe(true);
+
+    // Self-hosted BYO runner mode skips Cloudflare Container boot and returns the wake token
+    const byo = await startManagedOrByoContainer(undefined, {
+      agentId: "wb_byo_1",
+      runtimeMode: "byo_runner",
+      instanceTier: "basic",
+      egressPolicy: "public_internet",
+      idleTimeoutSeconds: 120,
+      proxyOrigin: "https://proxy.waitbox.io",
+      proxyToken: "wbt_byo",
+      wakeEpoch: 1,
+    });
+    expect(byo.runtime).toBe("byo_runner");
+    expect(byo.containerRunning).toBe(false);
+    expect(byo.proxyToken).toBe("wbt_byo");
   });
 });

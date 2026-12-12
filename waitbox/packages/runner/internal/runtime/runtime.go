@@ -1,6 +1,7 @@
-// Package runtime implements the unified Waitbox ContainerRuntime interface
-// backing BOTH Waitbox's managed bare-metal Firecracker microVM fleet and
-// customer BYO OCI/Docker hosts.
+// Package runtime implements the Waitbox self-hosted / BYO ContainerRuntime
+// backends (OCI/Docker and optional Linux Firecracker) for customer hosts,
+// VPCs, and Kubernetes. Managed Waitbox compute runs natively on Cloudflare
+// Containers via AgentContainerDO.
 package runtime
 
 import (
@@ -138,8 +139,8 @@ func (b *OciBackend) ActiveCount() int {
 	return len(b.active)
 }
 
-// FirecrackerBackend manages hardware-virtualized microVMs on Waitbox's
-// dedicated bare-metal NVMe KVM hosts (`infra/waitbox-hosts/`).
+// FirecrackerBackend manages hardware-virtualized microVMs on self-hosted
+// customer KVM hosts alongside the default OCI/Docker backend.
 type FirecrackerBackend struct {
 	kernelPath string
 	rootfsPath string

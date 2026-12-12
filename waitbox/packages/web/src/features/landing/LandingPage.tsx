@@ -668,7 +668,9 @@ export function LandingPage() {
                 <code>{proxy.wireContent}</code>
               </pre>
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-[11px] text-on-surface-muted">
-                <span>Works identically on managed Firecracker hosts and BYO waitbox-runner.</span>
+                <span>
+                  Runs on Cloudflare Containers by default, or self-hosted via waitbox-runner.
+                </span>
                 <Link
                   to="/s/$sessionId"
                   params={{ sessionId: "wbcs_demo_acme" }}
@@ -725,8 +727,8 @@ export function LandingPage() {
             </h2>
             <p className="mt-1 text-xs text-on-surface-muted">
               0% markup on BYOK LLM tokens. $2.00 / agent / month after free included agents.
-              Managed bare-metal Firecracker compute priced at 75% of Cloudflare Containers, billed
-              only while awake.
+              Managed compute powered by Cloudflare Containers, billed only while awake ($0 while
+              sleeping), or $0 compute when self-hosting via waitbox-runner.
             </p>
           </div>
 
@@ -764,8 +766,8 @@ export function LandingPage() {
                     </li>
                     <li>
                       {plan.byoRunner
-                        ? "BYO waitbox-runner fleet ($0 compute)"
-                        : "Managed Firecracker microVM fleet"}
+                        ? "Self-hosted waitbox-runner support ($0 compute)"
+                        : "Managed Cloudflare Containers"}
                     </li>
                   </ul>
                 </div>
@@ -785,8 +787,7 @@ export function LandingPage() {
                 <tr className="border-b border-border bg-surface-inset text-on-surface-muted">
                   <th className="px-4 py-2.5 font-medium">Instance Tier</th>
                   <th className="px-4 py-2.5 font-medium">Specs</th>
-                  <th className="px-4 py-2.5 font-medium">Cloudflare / awake hr</th>
-                  <th className="px-4 py-2.5 font-medium">Waitbox / awake hr</th>
+                  <th className="px-4 py-2.5 font-medium">Awake / hr</th>
                   <th className="px-4 py-2.5 font-medium">Sleeping</th>
                 </tr>
               </thead>
@@ -803,9 +804,6 @@ export function LandingPage() {
                     </td>
                     <td className="px-4 py-2.5 text-on-surface-secondary">
                       {tier.vcpus} vCPU · {tier.ramGib} GiB RAM · {tier.diskGb} GB disk
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-on-surface-muted">
-                      ${tier.cfListHourlyUsd.toFixed(4)}
                     </td>
                     <td className="px-4 py-2.5 font-mono font-medium text-on-surface">
                       ${tier.waitboxHourlyUsd.toFixed(4)}

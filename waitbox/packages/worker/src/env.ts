@@ -53,6 +53,7 @@ export interface Env {
   readonly CONNECT_ORIGIN: string;
   readonly OMBUD_ORIGIN: string;
   readonly WORKOS_API_HOSTNAME?: string;
+  readonly AGENT_CONTAINER_IMAGE?: string;
 
   // Required secrets (asserted in test/wrangler-config.test.ts)
   readonly WORKOS_API_KEY: string;
@@ -61,15 +62,13 @@ export interface Env {
   readonly ENCRYPTION_MASTER_KEY: string;
   readonly WAITBOX_PROXY_SIGNING_KEY: string;
 
-  // Optional Waitbox-managed GitHub / Ombud app credentials & fleet dispatch URL
+  // Optional Waitbox-managed GitHub / Ombud app credentials
   readonly GITHUB_APP_ID?: string;
   readonly GITHUB_APP_CLIENT_ID?: string;
   readonly GITHUB_APP_CLIENT_SECRET?: string;
   readonly GITHUB_APP_PRIVATE_KEY_PEM?: string;
   readonly OMBUD_OAUTH_CLIENT_ID?: string;
   readonly OMBUD_OAUTH_CLIENT_SECRET?: string;
-  readonly MANAGED_FLEET_DISPATCH_URL?: string;
-  readonly MANAGED_FLEET_AUTH_KEY?: string;
 }
 
 export function siteOrigin(env: Pick<Env, "SITE_ORIGIN">): string {

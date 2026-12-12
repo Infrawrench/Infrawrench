@@ -75,7 +75,7 @@ describe("@infrawrench/waitbox-core", () => {
       expect(estimatePreflightCostMicroUsd("openai/gpt-5.2", 2000, 1000)).toBe(15_000);
     });
 
-    it("computes managed Firecracker awake cost at 75% of Cloudflare rates", () => {
+    it("computes managed container awake cost at Waitbox rates", () => {
       // basic tier: 0.25 vCPU, 1 GiB RAM, 4 GB disk; 1 hour awake at 25% CPU (225 active vCPU-sec)
       const cost = computeAwakeCostMicroUsd("basic", 3600, 225);
       // 225*15 + 3600*1*1.9 + 3600*4*0.052 = 3375 + 6840 + 748.8 = 10964 micro-USD (~$0.011/hr)

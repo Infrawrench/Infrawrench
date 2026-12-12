@@ -1,5 +1,6 @@
-// waitbox-runner is the unified host daemon powering BOTH Waitbox's managed
-// bare-metal Firecracker microVM fleet and customer BYO hosts/VPCs/Kubernetes.
+// waitbox-runner is Waitbox's self-hosting / BYO host daemon for running
+// Waitbox agent containers on customers' own Linux hosts, VPCs, or Kubernetes
+// (managed Waitbox compute runs natively on Cloudflare Containers).
 //
 // It maintains an outbound authenticated control loop to Waitbox's Control
 // Plane (`api.waitbox.io`) so customer infrastructure requires zero inbound

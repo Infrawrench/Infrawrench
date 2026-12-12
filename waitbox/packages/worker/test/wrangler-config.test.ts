@@ -37,6 +37,17 @@ describe("waitbox wrangler.jsonc", () => {
       "AgentContainerDO",
     );
 
+    const containers = config["containers"] as
+      Array<{ name?: string; class_name?: string; scheduling_policy?: string }> | undefined;
+    expect(containers?.find((c) => c.class_name === "AgentContainerDO")).toMatchObject({
+      name: "waitbox-agent",
+      class_name: "AgentContainerDO",
+      scheduling_policy: "durable_object",
+    });
+
+    const vars = config["vars"] as Record<string, unknown> | undefined;
+    expect(vars?.["AGENT_CONTAINER_IMAGE"]).toBe("registry.ombud.io/waitbox/agent:latest");
+
     const producers = (
       config["queues"] as { producers?: Array<{ binding?: string; queue?: string }> } | undefined
     )?.producers;
