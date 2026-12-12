@@ -16,7 +16,7 @@
 import type { Container } from "@cloudflare/workers-types/index";
 import type { InstanceTier } from "@infrawrench/wakebox-core";
 
-export const DEFAULT_AGENT_CONTAINER_IMAGE = "registry.infrawrench.com/wakebox-agent:latest";
+export const DEFAULT_AGENT_CONTAINER_IMAGE = "cloudflare/debian-trixie";
 export const SUPERVISOR_PORT = 8080;
 
 /**
@@ -27,6 +27,7 @@ export interface CloudflareContainerStartOptions {
   readonly image: string;
   readonly instance: InstanceTier;
   readonly enableInternet: boolean;
+  readonly entrypoint?: readonly string[];
   readonly env: Record<string, string>;
 }
 
@@ -58,10 +59,12 @@ export function buildCloudflareStartOptions(
   req: ContainerWakeRequest,
 ): CloudflareContainerStartOptions {
   const neverSleep = Boolean(req.neverSleep || req.idleTimeoutSeconds <= 0);
+  const image = req.image || DEFAULT_AGENT_CONTAINER_IMAGE;
   return {
-    image: req.image || DEFAULT_AGENT_CONTAINER_IMAGE,
+    image,
     instance: req.instanceTier,
     enableInternet: req.egressPolicy === "public_internet",
+    ...(image === DEFAULT_AGENT_CONTAINER_IMAGE ? { entrypoint: ["sleep", "infinity"] } : {}),
     env: {
       ...(req.extraEnv ?? {}),
       AGENT_ID: req.agentId,

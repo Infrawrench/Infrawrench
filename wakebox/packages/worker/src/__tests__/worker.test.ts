@@ -564,7 +564,7 @@ describe("@infrawrench/wakebox-worker", () => {
     expect(managed.containerRunning).toBe(true);
     expect(inactivityMs).toBe(180_000);
     expect(startedOpts).toMatchObject({
-      image: "registry.infrawrench.com/wakebox-agent:latest",
+      image: "cloudflare/debian-trixie",
       instance: "standard-1",
       enableInternet: false,
     });

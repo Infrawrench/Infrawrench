@@ -768,16 +768,21 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
               neverSleep?: boolean;
             }): Promise<unknown>;
           };
-          yield* Effect.promise(() =>
-            stub.wakeContainer({
-              agentId: row.id,
-              runtimeMode: row.runtimeMode,
-              instanceTier: row.instanceTier,
-              egressPolicy: row.egressPolicy,
-              idleTimeoutSeconds: row.sleepPolicyJson.idleTimeoutSeconds ?? 120,
-              neverSleep: Boolean(row.sleepPolicyJson.neverSleep),
-            }),
-          );
+          yield* Effect.tryPromise({
+            try: () =>
+              stub.wakeContainer({
+                agentId: row.id,
+                runtimeMode: row.runtimeMode,
+                instanceTier: row.instanceTier,
+                egressPolicy: row.egressPolicy,
+                idleTimeoutSeconds: row.sleepPolicyJson.idleTimeoutSeconds ?? 120,
+                neverSleep: Boolean(row.sleepPolicyJson.neverSleep),
+              }),
+            catch: (err) =>
+              serviceUnavailable(
+                err instanceof Error ? err.message : "Failed to start agent container",
+              ),
+          });
         }
         return serializeAgent(row);
       }),
@@ -814,7 +819,13 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
               readonly revokedEpoch?: number;
             }>;
           };
-          const slept = yield* Effect.promise(() => stub.sleepContainer());
+          const slept = yield* Effect.tryPromise({
+            try: () => stub.sleepContainer(),
+            catch: (err) =>
+              serviceUnavailable(
+                err instanceof Error ? err.message : "Failed to sleep agent container",
+              ),
+          });
           const awakeSec = slept?.awakeDurationSeconds ?? 0;
           if (row.runtimeMode === "managed" && awakeSec > 0) {
             const costMicros = computeAwakeCostMicroUsd(

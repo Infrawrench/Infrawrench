@@ -80,6 +80,9 @@ export class AgentContainerDO extends DurableObject<Env> {
       Date.now(),
       options.ttlSeconds ?? 3600,
     );
+    const containerWithImages = this.ctx.container as
+      (typeof this.ctx.container & { readonly images?: { readonly agent?: string } }) | undefined;
+    const cfManagedImage = containerWithImages?.images?.agent || DEFAULT_AGENT_CONTAINER_IMAGE;
     return startManagedOrByoContainer(
       this.ctx.container,
       {
@@ -92,7 +95,7 @@ export class AgentContainerDO extends DurableObject<Env> {
         proxyOrigin: proxyOrigin(this.env),
         proxyToken,
         wakeEpoch,
-        image: this.env.AGENT_CONTAINER_IMAGE || DEFAULT_AGENT_CONTAINER_IMAGE,
+        image: cfManagedImage,
         ...(options.extraEnv ? { extraEnv: options.extraEnv } : {}),
       },
       async (idleMs) => {

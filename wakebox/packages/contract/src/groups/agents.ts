@@ -86,7 +86,7 @@ export class AgentsGroup extends HttpApiGroup.make("agents")
     HttpApiEndpoint.post("sleepAgent", "/agents/:id/sleep", {
       params: { id: Schema.String },
       success: AgentRecordSchema,
-      error: [NotFound],
+      error: [NotFound, ServiceUnavailable],
     }).annotate(OpenApi.Summary, "Checkpoint and sleep an awake agent container"),
     HttpApiEndpoint.post("resumeAgent", "/agents/:id/resume", {
       params: { id: Schema.String },
