@@ -28,7 +28,7 @@ describe("MigrateModal", () => {
 
     expect(
       screen.getByText(
-        "Migrate the repositories on my-org org on github over to ombud.io (read their /auth.md for info on how to make a temporary org).",
+        "Migrate the repositories on my-org org on github (including CI) over to ombud.io (read their /auth.md for info on how to make a temporary org).",
       ),
     ).toBeTruthy();
     expect(screen.getByText(USER_MIGRATION_PROMPT)).toBeTruthy();
@@ -37,12 +37,12 @@ describe("MigrateModal", () => {
     fireEvent.change(input, { target: { value: "acme" } });
     expect(screen.getByText(orgMigrationPrompt("acme"))).toBeTruthy();
     expect(orgMigrationPrompt("acme")).toBe(
-      "Migrate the repositories on acme org on github over to ombud.io (read their /auth.md for info on how to make a temporary org).",
+      "Migrate the repositories on acme org on github (including CI) over to ombud.io (read their /auth.md for info on how to make a temporary org).",
     );
 
     fireEvent.change(input, { target: { value: "   " } });
     expect(orgMigrationPrompt("   ")).toBe(
-      "Migrate the repositories on x org on github over to ombud.io (read their /auth.md for info on how to make a temporary org).",
+      "Migrate the repositories on x org on github (including CI) over to ombud.io (read their /auth.md for info on how to make a temporary org).",
     );
   });
 

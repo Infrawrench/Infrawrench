@@ -103,6 +103,18 @@ export const TemporaryClaimRepoPreview = Schema.Struct({
 }).annotate({ identifier: "TemporaryClaimRepoPreview" });
 export type TemporaryClaimRepoPreview = typeof TemporaryClaimRepoPreview.Type;
 
+export const TemporaryClaimTargetKind = Schema.Literals(["new", "user", "org"]).annotate({
+  identifier: "TemporaryClaimTargetKind",
+});
+export type TemporaryClaimTargetKind = typeof TemporaryClaimTargetKind.Type;
+
+export const TemporaryClaimOrgTarget = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  namespace: Schema.String,
+}).annotate({ identifier: "TemporaryClaimOrgTarget" });
+export type TemporaryClaimOrgTarget = typeof TemporaryClaimOrgTarget.Type;
+
 export const TemporaryClaimLookup = Schema.Struct({
   id: Schema.String,
   kind: TemporaryAccountKind,
@@ -113,6 +125,7 @@ export const TemporaryClaimLookup = Schema.Struct({
   repositories: Schema.Array(TemporaryClaimRepoPreview),
   claimerHasUsername: Schema.Boolean,
   claimerUsername: Schema.NullOr(Schema.String),
+  claimerOrganizations: Schema.Array(TemporaryClaimOrgTarget),
 }).annotate({ identifier: "TemporaryClaimLookup" });
 export type TemporaryClaimLookup = typeof TemporaryClaimLookup.Type;
 
@@ -124,6 +137,17 @@ export const TemporaryClaimPayload = Schema.Struct({
         "Optional replacement non-OG slug (7+ characters) to apply immediately when adopting the temporary org or user.",
     }),
   ),
+  targetKind: Schema.optionalKey(
+    TemporaryClaimTargetKind.annotate({
+      description:
+        "Where to place the claimed account: `new` (keep as a new org or adopt as personal user), `user` (merge repos into the claimer's existing personal account), or `org` (merge repos into an existing organisation).",
+    }),
+  ),
+  targetOrganizationId: Schema.optionalKey(
+    Schema.String.annotate({
+      description: "Target Infrawrench organisation id when `targetKind` is `org`.",
+    }),
+  ),
 }).annotate({ identifier: "TemporaryClaimPayload" });
 export type TemporaryClaimPayload = typeof TemporaryClaimPayload.Type;
 
@@ -131,6 +155,7 @@ export const TemporaryClaimResult = Schema.Struct({
   kind: TemporaryAccountKind,
   namespace: Schema.String,
   organizationId: Schema.NullOr(Schema.String),
+  merged: Schema.Boolean,
   mergedIntoExistingUser: Schema.Boolean,
   repositoriesMoved: Schema.Int,
   renamedRepositories: Schema.Array(

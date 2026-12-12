@@ -89,12 +89,78 @@ export default defineMockHandlers({
         ],
         claimerHasUsername: true,
         claimerUsername: "mara",
+        claimerOrganizations: namespaces
+          .filter((n) => n.kind === "org" && n.organizationId !== null)
+          .map((n) => ({
+            id: n.organizationId!,
+            name: n.displayName ?? n.slug,
+            namespace: n.slug,
+          })),
       };
     },
     claim: ({ payload }) => {
       requireUser();
       const cleaned = payload.code.toUpperCase().replace(/[^A-Z0-9]/g, "");
       const isOrg = cleaned === "K7MP2Q9X";
+      const targetKind = payload.targetKind ?? (isOrg ? "new" : "user");
+      const mockRepos = [
+        { name: "api-server", visibility: "private" as const },
+        { name: "web-app", visibility: "private" as const },
+        { name: "docs", visibility: "public" as const },
+      ];
+
+      if (targetKind === "org") {
+        const target = namespaces.find(
+          (n) => n.kind === "org" && n.organizationId === payload.targetOrganizationId,
+        );
+        if (!target) throw notFound("No such organisation");
+        for (const repo of mockRepos) {
+          if (!repositories.some((r) => r.owner.slug === target.slug && r.name === repo.name)) {
+            createRepository({
+              owner: target.slug,
+              name: repo.name,
+              description: null,
+              visibility: repo.visibility,
+              fixture: null,
+              language: null,
+            });
+          }
+        }
+        return {
+          kind: "org",
+          namespace: target.slug,
+          organizationId: target.organizationId,
+          merged: true,
+          mergedIntoExistingUser: false,
+          repositoriesMoved: mockRepos.length,
+          renamedRepositories: [],
+        };
+      }
+
+      if (targetKind === "user") {
+        for (const repo of mockRepos) {
+          if (!repositories.some((r) => r.owner.slug === "mara" && r.name === repo.name)) {
+            createRepository({
+              owner: "mara",
+              name: repo.name,
+              description: null,
+              visibility: repo.visibility,
+              fixture: null,
+              language: null,
+            });
+          }
+        }
+        return {
+          kind: "user",
+          namespace: "mara",
+          organizationId: "org-temp-user-1",
+          merged: true,
+          mergedIntoExistingUser: true,
+          repositoriesMoved: mockRepos.length,
+          renamedRepositories: [],
+        };
+      }
+
       const slug = isOrg ? payload.newSlug?.trim() || "acme-temp-a1b2" : "mara";
       if (isOrg && !namespaces.some((n) => n.slug.toLowerCase() === slug.toLowerCase())) {
         namespaces.push({
@@ -113,11 +179,7 @@ export default defineMockHandlers({
           plan: "free",
           defaultVisibility: "public",
         });
-        for (const repo of [
-          { name: "api-server", visibility: "private" as const },
-          { name: "web-app", visibility: "private" as const },
-          { name: "docs", visibility: "public" as const },
-        ]) {
+        for (const repo of mockRepos) {
           if (!repositories.some((r) => r.owner.slug === slug && r.name === repo.name)) {
             createRepository({
               owner: slug,
@@ -134,8 +196,9 @@ export default defineMockHandlers({
         kind: isOrg ? "org" : "user",
         namespace: slug,
         organizationId: isOrg ? "org-temp-1" : "org-temp-user-1",
-        mergedIntoExistingUser: !isOrg,
-        repositoriesMoved: isOrg ? 0 : 3,
+        merged: false,
+        mergedIntoExistingUser: false,
+        repositoriesMoved: 0,
         renamedRepositories: [],
       };
     },

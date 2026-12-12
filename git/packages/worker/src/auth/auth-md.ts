@@ -71,7 +71,10 @@ both \`claimUrl\` and \`claimCode\`.
 
 ## Option A: Make a temporary organisation
 
-Use this when migrating a GitHub organisation (or starting a team namespace).
+Use this when migrating a GitHub organisation (including CI) or starting a team
+namespace. Infrawrench CI is enabled automatically with
+${FREE_CI_VCPU_MINUTES_PER_MONTH} vCPU-minutes/month free so workflows in
+\`.infrawrench/ci/*.yml\` run as soon as you push.
 
 \`\`\`sh
 curl -fsS -X POST ${base}/api/temporary/orgs \\
@@ -226,13 +229,16 @@ For example:
 > it anytime in Settings.
 
 What happens on claim:
-- **Temporary organisation**: the signed-in user becomes the sole owner of the
-  organisation, and the temporary migration token is revoked.
-- **Temporary user**: if the user does not have an Ombud username yet, they
-  adopt the temporary user's namespace and personal CI workspace. If they already
-  have an Ombud username, all migrated repositories are moved into their
-  existing personal namespace (disambiguating any name collisions) and their
-  personal CI workspace is connected if they did not already have one.
+- **Keep as a new organisation or adopt as personal account**: for a temporary
+  organisation, the signed-in user becomes the sole owner (with optional
+  rename). For a temporary user, if the user does not have an Ombud username
+  yet, they adopt the namespace and personal CI workspace.
+- **Merge into an existing organisation or personal account**: on the claim
+  page, the signed-in user can also choose to merge any temporary organisation
+  or temporary user directly into their existing personal account or into any
+  existing Ombud organisation they have write/admin access to (disambiguating
+  any repository name collisions and moving CI settings/history along).
+- In all cases, the temporary migration token is revoked immediately on claim.
 
 To check whether the user has claimed it (before the token is revoked):
 

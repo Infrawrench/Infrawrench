@@ -13,6 +13,7 @@ import {
   forbidden,
   notFound,
 } from "@infrawrench/git-contract";
+import { hasPermission } from "@infrawrench/server-core/permissions/catalog";
 import {
   TEMPORARY_ACCOUNT_TTL_DAYS,
   TemporaryAccountError,
@@ -171,11 +172,26 @@ export const TemporaryHandlers = HttpApiBuilder.group(GitApi, "temporary", (hand
       op(async (cx, { payload }) => {
         const userId = requireBrowserSession(cx);
         checkClaimThrottle(userId);
-        const preview = await lookupTemporaryClaim(payload.code, userId);
+        const [preview, viewer] = await Promise.all([
+          lookupTemporaryClaim(payload.code, userId),
+          cx.viewer(),
+        ]);
         if (!preview) {
           recordWrongClaimAttempt(userId);
           throw notFound("That claim code is invalid or expired");
         }
+        const claimerOrganizations = viewer.organizations
+          .filter(
+            (org) =>
+              org.namespace !== null &&
+              (hasPermission(org.permissions, "git:write") ||
+                hasPermission(org.permissions, "git:admin")),
+          )
+          .map((org) => ({
+            id: org.id,
+            name: org.name,
+            namespace: org.namespace!,
+          }));
         return {
           id: preview.id,
           kind: preview.kind,
@@ -186,6 +202,7 @@ export const TemporaryHandlers = HttpApiBuilder.group(GitApi, "temporary", (hand
           repositories: [...preview.repositories],
           claimerHasUsername: preview.claimerHasUsername,
           claimerUsername: preview.claimerUsername,
+          claimerOrganizations,
         };
       }),
     )
@@ -194,16 +211,42 @@ export const TemporaryHandlers = HttpApiBuilder.group(GitApi, "temporary", (hand
       op(async (cx, { payload }) => {
         const userId = requireBrowserSession(cx);
         checkClaimThrottle(userId);
+        if (payload.targetKind === "org") {
+          if (!payload.targetOrganizationId) {
+            throw badRequest("Choose an organisation to merge into");
+          }
+          const viewer = await cx.viewer();
+          const membership = viewer.organizations.find(
+            (org) => org.id === payload.targetOrganizationId,
+          );
+          if (!membership) {
+            throw forbidden("You are not a member of that organisation");
+          }
+          if (membership.namespace === null) {
+            throw badRequest("That organisation does not have an ombud.io name yet");
+          }
+          if (
+            !hasPermission(membership.permissions, "git:write") &&
+            !hasPermission(membership.permissions, "git:admin")
+          ) {
+            throw forbidden(
+              "You need git:write or git:admin in that organisation to merge into it",
+            );
+          }
+        }
         try {
           const result = await claimTemporaryAccount({
             code: payload.code,
             claimerUserId: userId,
             newSlug: payload.newSlug,
+            targetKind: payload.targetKind,
+            targetOrganizationId: payload.targetOrganizationId,
           });
           return {
             kind: result.kind,
             namespace: result.namespace,
             organizationId: result.organizationId,
+            merged: result.merged,
             mergedIntoExistingUser: result.mergedIntoExistingUser,
             repositoriesMoved: result.repositoriesMoved,
             renamedRepositories: [...result.renamedRepositories],

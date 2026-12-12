@@ -12,7 +12,7 @@
  * - Automatic 7-day expiry pruned by the Worker's hourly cron (destroying R2/DO
  *   repository storage before deleting the temporary rows).
  */
-import { and, count, desc, eq, gte, isNull, lte, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, gte, isNull, lte } from "drizzle-orm";
 import {
   FORGE_LIMITS,
   FREE_CI_VCPU_MINUTES_PER_MONTH,
@@ -26,6 +26,8 @@ import {
 } from "@infrawrench/git-contract";
 import {
   ciGitRepositories,
+  ciRuns,
+  ciSchedules,
   gitAccessTokens,
   gitNamespaces,
   gitRepositories,
@@ -35,6 +37,7 @@ import {
   organizations,
   users,
 } from "@infrawrench/server-core/db/schema";
+import { planAccess } from "@infrawrench/server-core/entitlements";
 import { gitUsernameHeld, gitUsernameReserved } from "@infrawrench/server-core/git/short-usernames";
 import {
   ensureSystemRoles,
@@ -46,7 +49,7 @@ import { type Env } from "../env";
 import { describeError } from "../http/log";
 import { type RepoReaderFactory, repoReaderFor } from "../repo/select";
 import { db, isUniqueViolation, newId } from "./client";
-import { getNamespaceForUser, isSlugTaken } from "./namespaces";
+import { getNamespaceForOrganization, getNamespaceForUser, isSlugTaken } from "./namespaces";
 
 export const TEMP_USER_PREFIX = "temp_git_";
 
@@ -559,6 +562,7 @@ export interface ClaimTemporaryOutcome {
   readonly kind: "org" | "user";
   readonly namespace: string;
   readonly organizationId: string | null;
+  readonly merged: boolean;
   readonly mergedIntoExistingUser: boolean;
   readonly repositoriesMoved: number;
   readonly renamedRepositories: ReadonlyArray<{ readonly from: string; readonly to: string }>;
@@ -586,6 +590,8 @@ export const claimTemporaryAccount = async (input: {
   readonly code: string;
   readonly claimerUserId: string;
   readonly newSlug?: string | undefined;
+  readonly targetKind?: "new" | "user" | "org" | undefined;
+  readonly targetOrganizationId?: string | undefined;
   readonly now?: Date | undefined;
 }): Promise<ClaimTemporaryOutcome> => {
   const now = input.now ?? new Date();
@@ -618,14 +624,105 @@ export const claimTemporaryAccount = async (input: {
     throw new TemporaryAccountError(404, "code_invalid", "That claim code is invalid or expired");
   }
 
-  // Validate optional newSlug before entering the claim transaction.
+  const existingClaimerNs = await getNamespaceForUser(input.claimerUserId);
+  const effectiveTarget: "new" | "user" | "org" =
+    input.targetKind ??
+    (preliminary.kind === "org" ? "new" : existingClaimerNs !== null ? "user" : "new");
+
+  if (effectiveTarget === "user" && existingClaimerNs === null) {
+    throw new TemporaryAccountError(
+      400,
+      "username_invalid",
+      "Choose a personal username first before merging into your personal account",
+    );
+  }
+  if (effectiveTarget === "new" && preliminary.kind === "user" && existingClaimerNs !== null) {
+    throw new TemporaryAccountError(
+      409,
+      "username_taken",
+      "You already have a personal username; merge into your account or an organisation instead",
+    );
+  }
+
+  let targetOrgNs: Awaited<ReturnType<typeof getNamespaceForOrganization>> = null;
+  if (effectiveTarget === "org") {
+    if (!input.targetOrganizationId) {
+      throw new TemporaryAccountError(400, "name_invalid", "Choose an organisation to merge into");
+    }
+    targetOrgNs = await getNamespaceForOrganization(input.targetOrganizationId);
+    if (!targetOrgNs) {
+      throw new TemporaryAccountError(
+        400,
+        "name_invalid",
+        "That organisation does not have an ombud.io name yet",
+      );
+    }
+  }
+
+  // Enforce private repository limits before merging into an existing user or free org.
+  if (effectiveTarget === "user" || effectiveTarget === "org") {
+    const [movingPrivateRow] = await db
+      .select({ n: count() })
+      .from(gitRepositories)
+      .where(
+        and(
+          eq(gitRepositories.namespaceId, preliminary.namespaceId),
+          eq(gitRepositories.visibility, "private"),
+        ),
+      );
+    const movingPrivate = Number(movingPrivateRow?.n ?? 0);
+    if (movingPrivate > 0) {
+      if (effectiveTarget === "user" && existingClaimerNs) {
+        const limit = FORGE_LIMITS.personal.privateRepositories;
+        if (limit !== null) {
+          const [existingPrivateRow] = await db
+            .select({ n: count() })
+            .from(gitRepositories)
+            .where(
+              and(
+                eq(gitRepositories.namespaceId, existingClaimerNs.id),
+                eq(gitRepositories.visibility, "private"),
+              ),
+            );
+          if (Number(existingPrivateRow?.n ?? 0) + movingPrivate > limit) {
+            throw new TemporaryAccountError(
+              402,
+              "plan_required",
+              `Your personal account holds up to ${limit} private repositories. Keep this as a separate organisation or merge into an organisation with room instead.`,
+            );
+          }
+        }
+      } else if (effectiveTarget === "org" && targetOrgNs && input.targetOrganizationId) {
+        const { paid } = await planAccess(input.targetOrganizationId);
+        const limit = paid
+          ? FORGE_LIMITS.paid.privateRepositories
+          : FORGE_LIMITS.free.privateRepositories;
+        if (limit !== null) {
+          const [existingPrivateRow] = await db
+            .select({ n: count() })
+            .from(gitRepositories)
+            .where(
+              and(
+                eq(gitRepositories.namespaceId, targetOrgNs.id),
+                eq(gitRepositories.visibility, "private"),
+              ),
+            );
+          if (Number(existingPrivateRow?.n ?? 0) + movingPrivate > limit) {
+            throw new TemporaryAccountError(
+              402,
+              "plan_required",
+              `That organisation's free plan holds up to ${limit} private repositories. Upgrade it to Pro or keep this as a separate organisation.`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Validate optional newSlug before entering the claim transaction (only when keeping as new).
   const trimmedNewSlug = input.newSlug?.trim();
-  const existingClaimerNs =
-    preliminary.kind === "user" ? await getNamespaceForUser(input.claimerUserId) : null;
   const wantsRename =
-    trimmedNewSlug !== undefined &&
-    trimmedNewSlug !== "" &&
-    !(preliminary.kind === "user" && existingClaimerNs !== null);
+    effectiveTarget === "new" && trimmedNewSlug !== undefined && trimmedNewSlug !== "";
   if (wantsRename) {
     const problem = namespaceSlugProblem(trimmedNewSlug);
     if (problem !== null) {
@@ -671,7 +768,7 @@ export const claimTemporaryAccount = async (input: {
           and(
             eq(gitTemporaryAccounts.id, preliminary.id),
             isNull(gitTemporaryAccounts.claimedAt),
-            sql`${gitTemporaryAccounts.expiresAt} > ${now}`,
+            gt(gitTemporaryAccounts.expiresAt, now),
           ),
         )
         .returning();
@@ -705,7 +802,8 @@ export const claimTemporaryAccount = async (input: {
           .where(and(eq(gitAccessTokens.id, claimed.tokenId), isNull(gitAccessTokens.revokedAt)));
       }
 
-      if (claimed.kind === "org") {
+      // Path 1: Keep temporary organisation as a new free-tier organisation.
+      if (effectiveTarget === "new" && claimed.kind === "org") {
         let finalSlug = tempNs.slug;
         if (wantsRename && trimmedNewSlug && trimmedNewSlug !== tempNs.slug) {
           if (await gitUsernameReserved(trimmedNewSlug, tx)) {
@@ -763,21 +861,15 @@ export const claimTemporaryAccount = async (input: {
           kind: "org",
           namespace: finalSlug,
           organizationId: claimed.organizationId,
+          merged: false,
           mergedIntoExistingUser: false,
           repositoriesMoved: 0,
           renamedRepositories: [],
         };
       }
 
-      // kind === "user"
-      const [claimerNs] = await tx
-        .select()
-        .from(gitNamespaces)
-        .where(eq(gitNamespaces.userId, input.claimerUserId))
-        .limit(1);
-
-      if (!claimerNs) {
-        // Adopt the temporary user namespace + personal CI workspace directly.
+      // Path 2: Adopt temporary user directly as claimer's personal namespace.
+      if (effectiveTarget === "new" && claimed.kind === "user") {
         let finalSlug = tempNs.slug;
         const slugUpdate =
           wantsRename && trimmedNewSlug && trimmedNewSlug !== tempNs.slug
@@ -856,52 +948,50 @@ export const claimTemporaryAccount = async (input: {
           kind: "user",
           namespace: finalSlug,
           organizationId: claimed.organizationId,
+          merged: false,
           mergedIntoExistingUser: false,
           repositoriesMoved: 0,
           renamedRepositories: [],
         };
       }
 
-      // Claimer already has a personal username: merge migrated repos into it.
-      const existingRepos = await tx
-        .select({ nameLower: gitRepositories.nameLower })
-        .from(gitRepositories)
-        .where(eq(gitRepositories.namespaceId, claimerNs.id));
-      const existingLower = new Set(existingRepos.map((r) => r.nameLower));
+      // Path 3 & 4: Merge any temporary org or temporary user into an existing
+      // personal user namespace or an existing organisation namespace.
+      const destinationNs =
+        effectiveTarget === "org"
+          ? (
+              await tx
+                .select()
+                .from(gitNamespaces)
+                .where(eq(gitNamespaces.organizationId, input.targetOrganizationId!))
+                .limit(1)
+            )[0]
+          : (
+              await tx
+                .select()
+                .from(gitNamespaces)
+                .where(eq(gitNamespaces.userId, input.claimerUserId))
+                .limit(1)
+            )[0];
 
-      const movingRepos = await tx
-        .select({ id: gitRepositories.id, name: gitRepositories.name })
-        .from(gitRepositories)
-        .where(eq(gitRepositories.namespaceId, tempNs.id));
-
-      const renamedRepositories: Array<{ from: string; to: string }> = [];
-      for (const repo of movingRepos) {
-        const nextName = pickNonCollidingRepoName(repo.name, existingLower);
-        if (nextName !== repo.name) {
-          renamedRepositories.push({ from: repo.name, to: nextName });
-        }
-        await tx
-          .update(gitRepositories)
-          .set({
-            namespaceId: claimerNs.id,
-            name: nextName,
-            nameLower: nextName.toLowerCase(),
-            createdByUserId: input.claimerUserId,
-            updatedAt: now,
-          })
-          .where(eq(gitRepositories.id, repo.id));
-        await tx
-          .update(ciGitRepositories)
-          .set({
-            namespace: claimerNs.slug,
-            name: nextName,
-          })
-          .where(eq(ciGitRepositories.gitRepositoryId, repo.id));
+      if (!destinationNs) {
+        throw new TemporaryAccountError(
+          400,
+          "name_invalid",
+          "The destination account or organisation no longer exists",
+        );
       }
 
-      // Connect the personal CI workspace org if the claimer didn't have one yet.
-      let attachedOrgId: string | null = claimerNs.workspaceOrganizationId;
-      if (claimerNs.workspaceOrganizationId === null) {
+      // Determine the CI organization for merged repositories.
+      let destinationOrgId: string | null =
+        effectiveTarget === "org"
+          ? input.targetOrganizationId!
+          : destinationNs.workspaceOrganizationId;
+      let keepTempOrg = false;
+
+      if (effectiveTarget === "user" && destinationOrgId === null) {
+        // Attach the temporary account's free CI org as the claimer's personal CI workspace.
+        keepTempOrg = true;
         await tx
           .insert(organizationMembers)
           .values({
@@ -931,19 +1021,79 @@ export const claimTemporaryAccount = async (input: {
         await tx
           .update(gitNamespaces)
           .set({ workspaceOrganizationId: claimed.organizationId, updatedAt: now })
-          .where(eq(gitNamespaces.id, claimerNs.id));
-        attachedOrgId = claimed.organizationId;
+          .where(eq(gitNamespaces.id, destinationNs.id));
+        destinationOrgId = claimed.organizationId;
       }
 
-      // Free the temporary username by deleting the now-empty temp namespace.
-      // Clear workspace FK first and remove the temporary user row cleanly.
+      const existingRepos = await tx
+        .select({ nameLower: gitRepositories.nameLower })
+        .from(gitRepositories)
+        .where(eq(gitRepositories.namespaceId, destinationNs.id));
+      const existingLower = new Set(existingRepos.map((r) => r.nameLower));
+
+      const movingRepos = await tx
+        .select({ id: gitRepositories.id, name: gitRepositories.name })
+        .from(gitRepositories)
+        .where(eq(gitRepositories.namespaceId, tempNs.id));
+
+      const renamedRepositories: Array<{ from: string; to: string }> = [];
+      for (const repo of movingRepos) {
+        const nextName = pickNonCollidingRepoName(repo.name, existingLower);
+        if (nextName !== repo.name) {
+          renamedRepositories.push({ from: repo.name, to: nextName });
+        }
+        await tx
+          .update(gitRepositories)
+          .set({
+            namespaceId: destinationNs.id,
+            name: nextName,
+            nameLower: nextName.toLowerCase(),
+            createdByUserId: input.claimerUserId,
+            updatedAt: now,
+          })
+          .where(eq(gitRepositories.id, repo.id));
+        if (destinationOrgId !== null) {
+          const fullName = `${destinationNs.slug}/${nextName}`;
+          await tx
+            .update(ciGitRepositories)
+            .set({
+              organizationId: destinationOrgId,
+              namespace: destinationNs.slug,
+              name: nextName,
+              updatedAt: now,
+            })
+            .where(eq(ciGitRepositories.gitRepositoryId, repo.id));
+          await tx
+            .update(ciSchedules)
+            .set({
+              organizationId: destinationOrgId,
+              repoFullName: fullName,
+              updatedAt: now,
+            })
+            .where(eq(ciSchedules.gitRepositoryId, repo.id));
+          await tx
+            .update(ciRuns)
+            .set({
+              organizationId: destinationOrgId,
+              repoFullName: fullName,
+              updatedAt: now,
+            })
+            .where(eq(ciRuns.gitRepositoryId, repo.id));
+        }
+      }
+
+      // Free the temporary namespace slug (and remove the unused temp org if not attached).
       await tx.delete(gitNamespaces).where(eq(gitNamespaces.id, tempNs.id));
+      if (!keepTempOrg) {
+        await tx.delete(organizations).where(eq(organizations.id, claimed.organizationId));
+      }
 
       return {
-        kind: "user",
-        namespace: claimerNs.slug,
-        organizationId: attachedOrgId,
-        mergedIntoExistingUser: true,
+        kind: effectiveTarget === "org" ? "org" : "user",
+        namespace: destinationNs.slug,
+        organizationId: destinationOrgId,
+        merged: true,
+        mergedIntoExistingUser: effectiveTarget === "user",
         repositoriesMoved: movingRepos.length,
         renamedRepositories,
       };

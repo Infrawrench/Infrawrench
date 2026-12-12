@@ -11,7 +11,7 @@ import { paths } from "../../lib/paths";
 
 export function orgMigrationPrompt(orgInput: string): string {
   const org = orgInput.trim() || "x";
-  return `Migrate the repositories on ${org} org on github over to ombud.io (read their /auth.md for info on how to make a temporary org).`;
+  return `Migrate the repositories on ${org} org on github (including CI) over to ombud.io (read their /auth.md for info on how to make a temporary org).`;
 }
 
 export const USER_MIGRATION_PROMPT =
@@ -92,7 +92,7 @@ export function MigrateModal({ open, onClose }: { open: boolean; onClose: () => 
           <div className="rounded-lg border border-border bg-surface-raised p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-on-surface">
-                Migrate a GitHub organisation
+                Migrate a GitHub organisation (including CI)
               </span>
               <label className="flex items-center gap-1.5 text-[11px] text-on-surface-muted">
                 <span>GitHub org:</span>
@@ -119,7 +119,8 @@ export function MigrateModal({ open, onClose }: { open: boolean; onClose: () => 
 
             <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] text-on-surface-muted">
-                Free non-OG org name (renamable anytime), 10 private repos, 100 vCPU-min/mo CI.
+                Converts GitHub Actions to Infrawrench CI. Free non-OG org name (renamable anytime),
+                10 private repos, 100 vCPU-min/mo CI.
               </span>
               <button
                 type="button"

@@ -18,7 +18,7 @@ import { invalidate } from "../../api/queries";
 import { AppLink, useGo } from "../../components/AppLink";
 import { Badge } from "../../components/Badge";
 import { Button, buttonClass } from "../../components/Button";
-import { Field, Input } from "../../components/forms";
+import { Field, Input, Select } from "../../components/forms";
 import { Icon } from "../../components/icons";
 import { InlineError } from "../../components/states";
 import { OmbudLogo } from "../../layout/SidebarShell";
@@ -52,22 +52,34 @@ export function ClaimPage({
   const [code, setCode] = useState(initialCode ?? "");
   const [preview, setPreview] = useState<TemporaryClaimLookup | null>(null);
   const [claimed, setClaimed] = useState<TemporaryClaimResult | null>(null);
+  const [destination, setDestination] = useState<string>("new");
   const [newSlug, setNewSlug] = useState("");
   const [autoLookedUp, setAutoLookedUp] = useState(false);
+
+  const defaultDestination = (data: TemporaryClaimLookup): string =>
+    data.kind === "org" ? "new" : data.claimerHasUsername ? "user" : "new";
 
   const lookup = useMutation({
     mutationFn: (value: string) => api.temporary.lookupClaim({ payload: { code: value.trim() } }),
     onSuccess: (data) => {
       setPreview(data);
+      setDestination(defaultDestination(data));
+      setNewSlug("");
     },
   });
+
+  const targetKind: "new" | "user" | "org" =
+    destination === "new" ? "new" : destination === "user" ? "user" : "org";
+  const targetOrganizationId = destination.startsWith("org:") ? destination.slice(4) : undefined;
 
   const claim = useMutation({
     mutationFn: () =>
       api.temporary.claim({
         payload: {
           code: code.trim(),
-          ...(newSlug.trim() !== "" ? { newSlug: newSlug.trim() } : {}),
+          targetKind,
+          ...(targetKind === "org" && targetOrganizationId ? { targetOrganizationId } : {}),
+          ...(targetKind === "new" && newSlug.trim() !== "" ? { newSlug: newSlug.trim() } : {}),
         },
       }),
     onSuccess: async (result) => {
@@ -91,9 +103,14 @@ export function ClaimPage({
   }, [signedIn, initialCode, autoLookedUp, preview, lookup]);
 
   const trimmedSlug = newSlug.trim();
-  const slugProblem = trimmedSlug === "" ? null : namespaceSlugProblem(trimmedSlug);
+  const canRenameAtClaim = preview !== null && targetKind === "new";
+  const slugProblem =
+    !canRenameAtClaim || trimmedSlug === "" ? null : namespaceSlugProblem(trimmedSlug);
   const slugTooShort =
-    trimmedSlug !== "" && slugProblem === null && trimmedSlug.length < MIN_FREE_SLUG;
+    canRenameAtClaim &&
+    trimmedSlug !== "" &&
+    slugProblem === null &&
+    trimmedSlug.length < MIN_FREE_SLUG;
   const slugError =
     slugProblem !== null
       ? nameProblemMessage(slugProblem, NAME_MAX_LENGTH)
@@ -101,8 +118,37 @@ export function ClaimPage({
         ? `Free names must be at least ${MIN_FREE_SLUG} characters (or leave blank to keep the current name)`
         : null;
 
-  const canRenameAtClaim =
-    preview !== null && !(preview.kind === "user" && preview.claimerHasUsername);
+  const destinationOptions: Array<{ value: string; label: string }> = preview
+    ? [
+        ...(preview.kind === "org"
+          ? [{ value: "new", label: `New organisation (${SITE_HOST}/${preview.namespace})` }]
+          : !preview.claimerHasUsername
+            ? [
+                {
+                  value: "new",
+                  label: `Adopt as my personal account (${SITE_HOST}/${preview.namespace})`,
+                },
+              ]
+            : []),
+        ...(preview.claimerHasUsername && preview.claimerUsername
+          ? [
+              {
+                value: "user",
+                label: `Merge into my personal account (${SITE_HOST}/${preview.claimerUsername})`,
+              },
+            ]
+          : []),
+        ...preview.claimerOrganizations.map((org) => ({
+          value: `org:${org.id}`,
+          label: `Merge into ${org.name} (${SITE_HOST}/${org.namespace})`,
+        })),
+      ]
+    : [];
+
+  const selectedOrg =
+    targetKind === "org" && targetOrganizationId
+      ? preview?.claimerOrganizations.find((o) => o.id === targetOrganizationId)
+      : undefined;
 
   const handleLookupSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -124,14 +170,6 @@ export function ClaimPage({
             <OmbudLogo size={22} />
             <span className="text-sm font-semibold tracking-tight">Ombud</span>
           </AppLink>
-          <a
-            href="/auth.md"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-xs text-on-surface-muted hover:text-on-surface"
-          >
-            /auth.md
-          </a>
         </div>
       </header>
 
@@ -141,15 +179,17 @@ export function ClaimPage({
             <div className="flex items-center gap-2 text-xs font-medium text-success">
               <Icon name="check" size={14} />
               <span>
-                {claimed.kind === "org"
-                  ? "Organisation claimed"
-                  : claimed.mergedIntoExistingUser
-                    ? `Imported ${claimed.repositoriesMoved} ${claimed.repositoriesMoved === 1 ? "repository" : "repositories"}`
+                {claimed.merged
+                  ? `Merged ${claimed.repositoriesMoved} ${claimed.repositoriesMoved === 1 ? "repository" : "repositories"}`
+                  : claimed.kind === "org"
+                    ? "Organisation claimed"
                     : "Account claimed"}
               </span>
             </div>
             <h1 className="mt-2 text-xl font-semibold tracking-tight text-on-surface">
-              {SITE_HOST}/{claimed.namespace} is yours
+              {claimed.merged
+                ? `Merged into ${SITE_HOST}/${claimed.namespace}`
+                : `${SITE_HOST}/${claimed.namespace} is yours`}
             </h1>
             {claimed.renamedRepositories.length > 0 ? (
               <p className="mt-2 text-xs text-on-surface-muted">
@@ -301,12 +341,37 @@ export function ClaimPage({
               )}
             </div>
 
+            {destinationOptions.length > 1 ? (
+              <div className="mt-4">
+                <Field label="Destination">
+                  {(control) => (
+                    <Select
+                      {...control}
+                      value={destination}
+                      onChange={(event) => {
+                        setDestination(event.target.value);
+                        if (claim.error) claim.reset();
+                      }}
+                    >
+                      {destinationOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </Select>
+                  )}
+                </Field>
+              </div>
+            ) : null}
+
             <p className="mt-4 text-xs leading-relaxed text-on-surface-muted">
-              {preview.kind === "org"
-                ? "Claiming makes you the sole owner of this free-tier organisation (unlimited public repos, 10 private repos, 100 vCPU-min/mo CI) and revokes the temporary migration token. You can rename it anytime in Settings > Organisations."
-                : preview.claimerHasUsername
-                  ? `You already have @${preview.claimerUsername}. Claiming will move all ${preview.repositoryCount} migrated repositories into your existing personal account, connect the free CI workspace if needed, and revoke the temporary token.`
-                  : "Claiming gives you ownership of this personal account and its free CI workspace (100 vCPU-min/mo), and revokes the temporary migration token. You can rename your username anytime in Settings."}
+              {targetKind === "org" && selectedOrg
+                ? `Merging moves all ${preview.repositoryCount} migrated ${preview.repositoryCount === 1 ? "repository" : "repositories"} (and CI settings) into ${selectedOrg.name} (${SITE_HOST}/${selectedOrg.namespace}) and revokes the temporary token.`
+                : targetKind === "user" && preview.claimerUsername
+                  ? `Merging moves all ${preview.repositoryCount} migrated ${preview.repositoryCount === 1 ? "repository" : "repositories"} into your personal account (${SITE_HOST}/${preview.claimerUsername}), connects the free CI workspace if needed, and revokes the temporary token.`
+                  : preview.kind === "org"
+                    ? "Claiming makes you the sole owner of this free-tier organisation (unlimited public repos, 10 private repos, 100 vCPU-min/mo CI) and revokes the temporary migration token. You can rename it anytime in Settings > Organisations."
+                    : "Claiming gives you ownership of this personal account and its free CI workspace (100 vCPU-min/mo), and revokes the temporary migration token. You can rename your username anytime in Settings."}
             </p>
 
             {canRenameAtClaim ? (
@@ -360,11 +425,13 @@ export function ClaimPage({
                   disabled={slugError !== null}
                   className="flex-1 justify-center"
                 >
-                  {preview.kind === "org"
-                    ? "Claim organisation"
-                    : preview.claimerHasUsername
-                      ? `Import into @${preview.claimerUsername}`
-                      : "Claim account"}
+                  {targetKind === "org" && selectedOrg
+                    ? `Merge into ${selectedOrg.name}`
+                    : targetKind === "user" && preview.claimerUsername
+                      ? `Merge into @${preview.claimerUsername}`
+                      : preview.kind === "org"
+                        ? "Claim organisation"
+                        : "Claim account"}
                 </Button>
               </div>
             </div>
