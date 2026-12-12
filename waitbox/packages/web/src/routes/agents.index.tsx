@@ -11,7 +11,7 @@ function AgentsListPage() {
         <div>
           <h1 className="text-base font-semibold tracking-tight text-on-surface">Agents</h1>
           <p className="mt-0.5 text-xs text-on-surface-secondary">
-            Addressable OpenCode containers that sleep at $0 idle compute and wake on demand.
+            Addressable agent containers that sleep at $0 idle compute and wake on demand.
           </p>
         </div>
         <Link

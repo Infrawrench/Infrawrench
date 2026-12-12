@@ -1,313 +1,733 @@
 /**
- * Waitbox (`waitbox.io`) signed-out landing page, following Ombud's calm,
- * hairline-first LandingPage aesthetic:
- *  - Opens with a live interactive container lifecycle simulator (watch a
- *    $0.00/hr sleeping container wake -> stream OpenCode output buffered by
- *    sentence -> call a signed webhook tool -> hot-swap Claude to GPT-5.2
- *    mid-session -> settle exact cost -> sleep back to $0.00/hr)
- *  - Calm focused showcases for Cred Proxy, White-Label Git Connect,
- *    Centralized Memories, Live Customer Stripe Metering, and DO Alarm Crons
- *  - Transparent pricing (unlimited seats, $2/agent/mo, 75% of CF compute)
+ * Waitbox (`waitbox.io`) API-first landing page.
+ *
+ * Mirrors Ombud's calm, hairline-first engineering layout (`max-w-[1080px]`,
+ * tight `-0.04em` headline, asymmetric hero, `#000` code surfaces in dark
+ * mode) and puts `https://api.waitbox.io/v1` front and center: real HTTP
+ * requests (`cURL` / `TypeScript` / `Python`), live sentence-buffered SSE
+ * responses, and interactive proxy wire contracts.
  */
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { openConsentPrompt } from "@infrawrench/analytics";
 import { INSTANCE_TIERS, WAITBOX_PLANS } from "@infrawrench/waitbox-core";
 import { WaitboxLogo } from "../../components/WaitboxLogo";
 
-interface DemoStep {
+type LangTab = "curl" | "ts" | "py";
+
+interface ApiExample {
   readonly id: string;
+  readonly method: "POST" | "PATCH" | "PUT" | "GET";
+  readonly path: string;
   readonly label: string;
-  readonly status: "Sleeping" | "Waking" | "Awake" | "Checkpointing";
-  readonly rateLabel: string;
-  readonly model: string;
-  readonly spendLabel: string;
-  readonly sentence: string;
-  readonly log: string;
+  readonly summary: string;
+  readonly responseStatus: string;
+  readonly responseHeaders: readonly string[];
+  readonly responseBody: string;
+  readonly snippets: Record<LangTab, string>;
 }
 
-const DEMO_STEPS: ReadonlyArray<DemoStep> = [
+const API_EXAMPLES: ReadonlyArray<ApiExample> = [
   {
-    id: "sleep-0",
-    label: "1. Sleeping ($0/hr)",
-    status: "Sleeping",
-    rateLabel: "$0.00 / hr compute",
-    model: "anthropic/claude-sonnet-4-5",
-    spendLabel: "$1.41 / $10.00",
-    sentence:
-      "Container wb_billing_ops is scaled to zero; memories & schedules remain inspectable via API.",
-    log: "state=sleeping  compute_rate=$0.00/hr  r2_checkpoint=cp_88a2  wbt_token=revoked",
+    id: "create",
+    method: "POST",
+    path: "/v1/agents",
+    label: "Create container",
+    summary:
+      "Provision an addressable agent microVM. Starts asleep at $0/hr with R2 /workspace persistence and atomic budget caps.",
+    responseStatus: "201 Created · 42ms",
+    responseHeaders: ["content-type: application/json", "cache-control: private, no-store"],
+    responseBody: `{
+  "id": "wb_billing_ops",
+  "status": "sleeping",
+  "model": "anthropic/claude-sonnet-4-5",
+  "instanceTier": "basic",
+  "egressPolicy": "public_internet",
+  "budget": { "max24hMicroUsd": 10000000 },
+  "sleepPolicy": { "idleTimeoutSeconds": 120 },
+  "activeWakeEpoch": 0
+}`,
+    snippets: {
+      curl: `curl -X POST https://api.waitbox.io/v1/agents \\
+  -H "Authorization: Bearer $WAITBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "name": "billing-ops",
+    "model": "anthropic/claude-sonnet-4-5",
+    "systemPrompt": "Handle refunds via webhook tools.",
+    "budget": { "max24hMicroUsd": 10000000 },
+    "billing": { "stripeCustomerId": "cus_acme_01" }
+  }'`,
+      ts: `const agent = await waitbox.agents.create({
+  name: "billing-ops",
+  model: "anthropic/claude-sonnet-4-5",
+  systemPrompt: "Handle refunds via webhook tools.",
+  budget: { max24hMicroUsd: 10_000_000 },
+  billing: { stripeCustomerId: "cus_acme_01" },
+});`,
+      py: `agent = waitbox.agents.create(
+    name="billing-ops",
+    model="anthropic/claude-sonnet-4-5",
+    system_prompt="Handle refunds via webhook tools.",
+    budget={"max24hMicroUsd": 10_000_000},
+    billing={"stripeCustomerId": "cus_acme_01"},
+)`,
+    },
   },
   {
-    id: "wake",
-    label: "2. Wake & Hydrate",
-    status: "Waking",
-    rateLabel: "$0.011 / awake hr",
-    model: "anthropic/claude-sonnet-4-5",
-    spendLabel: "$1.41 / $10.00",
-    sentence:
-      "Firecracker microVM booted in 390ms, hydrated /workspace + opencode.db from R2, and mounted RAM-only /run/secrets.",
-    log: "POST /v1/agents/wb_billing_ops/messages  ->  wake_epoch=20  wbt_wb_billing_ops.20... minted",
-  },
-  {
-    id: "webhook",
-    label: "3. Signed Webhook Tool",
-    status: "Awake",
-    rateLabel: "$0.011 / awake hr",
-    model: "anthropic/claude-sonnet-4-5",
-    spendLabel: "$1.416 / $10.00",
-    sentence:
-      "Verified invoice inv_9482 and called refund_invoice ($29.00) with HMAC-SHA256 signature and SSRF guard.",
-    log: "MCP tools/call refund_invoice  ->  200 OK (184ms)  X-Waitbox-Signature=t=1797086,v1=9f4a...",
+    id: "stream",
+    method: "POST",
+    path: "/v1/agents/:id/messages",
+    label: "Wake & stream SSE",
+    summary:
+      "Wakes the sleeping microVM from R2 in <500ms, mints a wake-epoch wbt_ token, and streams LLM output buffered by sentence.",
+    responseStatus: "200 OK · text/event-stream",
+    responseHeaders: [
+      "content-type: text/event-stream; charset=utf-8",
+      "x-waitbox-stream-mode: sentence-buffered",
+      "x-waitbox-model: anthropic/claude-sonnet-4-5",
+    ],
+    responseBody: `event: sentence
+data: {"index":0,"sentence":"Confirmed duplicate $29.00 seat charge on inv_9482. ","final":false}
+
+event: sentence
+data: {"index":1,"sentence":"Issued $29.00 refund via signed refund_invoice tool. ","final":false}
+
+event: sentence
+data: {"index":2,"sentence":"Saved note to memory and synced 14 credits to Stripe.","final":true}
+
+event: usage
+data: {"inputTokens":1840,"outputTokens":214,"costMicroUsd":8730}`,
+    snippets: {
+      curl: `curl -N https://api.waitbox.io/v1/agents/wb_billing_ops/messages \\
+  -H "Authorization: Bearer $WAITBOX_API_KEY" \\
+  -H "Accept: text/event-stream" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "prompt": "Refund duplicate charge on inv_9482.",
+    "stream": true
+  }'`,
+      ts: `const stream = await waitbox.agents.messages.stream("wb_billing_ops", {
+  prompt: "Check inv_9482 for a duplicate charge and issue a refund.",
+});
+
+for await (const event of stream) {
+  if (event.type === "sentence") console.log(event.sentence);
+}`,
+      py: `with waitbox.agents.messages.stream(
+    "wb_billing_ops",
+    prompt="Check inv_9482 for a duplicate charge and issue a refund.",
+) as stream:
+    for event in stream:
+        if event.type == "sentence":
+            print(event.sentence)`,
+    },
   },
   {
     id: "hotswap",
-    label: "4. Live Model Hot-Swap",
-    status: "Awake",
-    rateLabel: "$0.011 / awake hr",
-    model: "openai/gpt-5.2",
-    spendLabel: "$1.421 / $10.00",
-    sentence:
-      "Hot-swapped mid-session to openai/gpt-5.2 with zero container restart and streamed sentence-buffered summary to the caller.",
-    log: "PATCH /v1/agents/wb_billing_ops {model:'openai/gpt-5.2'}  ->  proxy rewrites upstream model, preserves session",
+    method: "PATCH",
+    path: "/v1/agents/:id",
+    label: "Hot-swap model",
+    summary:
+      "Switch providers mid-session (Claude -> GPT-5.2 -> Gemini) with zero container restart and zero config file edits.",
+    responseStatus: "200 OK · 19ms",
+    responseHeaders: ["content-type: application/json"],
+    responseBody: `{
+  "id": "wb_billing_ops",
+  "status": "running",
+  "model": "openai/gpt-5.2",
+  "activeWakeEpoch": 20,
+  "activeSessionId": "wbs_91c04f"
+}`,
+    snippets: {
+      curl: `curl -X PATCH https://api.waitbox.io/v1/agents/wb_billing_ops \\
+  -H "Authorization: Bearer $WAITBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "model": "openai/gpt-5.2" }'`,
+      ts: `await waitbox.agents.update("wb_billing_ops", {
+  model: "openai/gpt-5.2",
+});`,
+      py: `waitbox.agents.update(
+    "wb_billing_ops",
+    model="openai/gpt-5.2",
+)`,
+    },
   },
   {
-    id: "settle-sleep",
-    label: "5. Settle, Meter & Sleep",
-    status: "Sleeping",
-    rateLabel: "$0.00 / hr compute",
-    model: "openai/gpt-5.2",
-    spendLabel: "$1.421 / $10.00",
-    sentence:
-      "Settled $0.0114 in DO SQLite, pushed 14 credits to customer Stripe Billing Meter (sm_out_9a2), checkpointed /workspace, and slept.",
-    log: "stripe.meter_events(cus_acme, value=14, idempotency=sm_out_9a2)  ->  200 OK  state=sleeping",
+    id: "memories",
+    method: "POST",
+    path: "/v1/agents/:id/memories",
+    label: "Curate memories",
+    summary:
+      "Read, search, append, or pin centralized Postgres memories without waking a sleeping container. Pinned items inject automatically.",
+    responseStatus: "200 OK · 14ms (container stayed asleep)",
+    responseHeaders: ["content-type: application/json"],
+    responseBody: `{
+  "id": "wbmem_01",
+  "scope": "org",
+  "namespace": "runbooks",
+  "key": "refund-policy",
+  "pinned": true,
+  "locked": true,
+  "content": "Auto-approve partial refunds under $100; require approval above $100."
+}`,
+    snippets: {
+      curl: `curl -X POST https://api.waitbox.io/v1/agents/wb_billing_ops/memories \\
+  -H "Authorization: Bearer $WAITBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "scope": "org",
+    "namespace": "runbooks",
+    "key": "refund-policy",
+    "pinned": true,
+    "locked": true,
+    "content": "Auto-approve partial refunds under $100; require approval above $100."
+  }'`,
+      ts: `await waitbox.memories.upsert("wb_billing_ops", {
+  scope: "org",
+  namespace: "runbooks",
+  key: "refund-policy",
+  pinned: true,
+  locked: true,
+  content: "Auto-approve partial refunds under $100; require approval above $100.",
+});`,
+      py: `waitbox.memories.upsert(
+    "wb_billing_ops",
+    scope="org",
+    namespace="runbooks",
+    key="refund-policy",
+    pinned=True,
+    locked=True,
+    content="Auto-approve partial refunds under $100; require approval above $100.",
+)`,
+    },
+  },
+  {
+    id: "connect",
+    method: "POST",
+    path: "/v1/connect-sessions",
+    label: "Git Connect",
+    summary:
+      "Mint a white-labeled GitHub or Ombud popup session on your custom domain. Git tokens never enter containers.",
+    responseStatus: "200 OK · 28ms",
+    responseHeaders: ["content-type: application/json"],
+    responseBody: `{
+  "id": "wbcs_demo_acme",
+  "url": "https://connect.acme.dev/s/wbcs_demo_acme",
+  "permissions": "write_branch",
+  "allowedPushRefPrefix": "refs/heads/agent/",
+  "expiresAt": "2026-12-12T15:40:00Z"
+}`,
+    snippets: {
+      curl: `curl -X POST https://api.waitbox.io/v1/connect-sessions \\
+  -H "Authorization: Bearer $WAITBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "agentId": "wb_billing_ops",
+    "endUserId": "usr_acme_42",
+    "providers": ["github", "ombud"],
+    "permissions": "write_branch",
+    "allowedPushRefPrefix": "refs/heads/agent/"
+  }'`,
+      ts: `const session = await waitbox.connectSessions.create({
+  agentId: "wb_billing_ops",
+  endUserId: "usr_acme_42",
+  providers: ["github", "ombud"],
+  permissions: "write_branch",
+  allowedPushRefPrefix: "refs/heads/agent/",
+});`,
+      py: `session = waitbox.connect_sessions.create(
+    agent_id="wb_billing_ops",
+    end_user_id="usr_acme_42",
+    providers=["github", "ombud"],
+    permissions="write_branch",
+    allowed_push_ref_prefix="refs/heads/agent/",
+)`,
+    },
   },
 ];
 
+type ProxyPrimitiveId = "budget" | "mcp" | "git" | "stripe";
+
+interface ProxyPrimitive {
+  readonly id: ProxyPrimitiveId;
+  readonly title: string;
+  readonly route: string;
+  readonly description: string;
+  readonly wireHeading: string;
+  readonly wireContent: string;
+}
+
+const PROXY_PRIMITIVES: ReadonlyArray<ProxyPrimitive> = [
+  {
+    id: "budget",
+    title: "Atomic Budget & Loop Breaker",
+    route: "AgentContainerDO SQLite · inline pre-flight",
+    description:
+      "Reserves worst-case turn cost before forwarding upstream, settles exact token usage on stream end, and hard-stops runaway loops with HTTP 402.",
+    wireHeading: "HTTP/1.1 402 Payment Required",
+    wireContent: `{
+  "error": "Budget cap exceeded for 24h window (10042000 > 10000000 micro-USD)",
+  "code": "budget_exceeded",
+  "agentStatus": "paused_budget",
+  "wakeEpochRevoked": 20
+}`,
+  },
+  {
+    id: "mcp",
+    title: "Signed Webhook MCP Tools",
+    route: "POST proxy.waitbox.io/mcp -> customer webhook",
+    description:
+      "Validates tool arguments against JSON Schema, blocks private/metadata IPs with SSRF guards, signs requests with HMAC-SHA256, and masks secrets from output.",
+    wireHeading: "Outbound signed webhook POST",
+    wireContent: `POST /agent-tools/refund HTTP/1.1
+Host: api.customer.com
+Authorization: Bearer <decrypted-from-sec_vault>
+X-Waitbox-Agent-Id: wb_billing_ops
+X-Waitbox-Timestamp: 1797086400
+X-Waitbox-Signature: t=1797086400,v1=9f4a8e2c7d...
+
+{"tool":"refund_invoice","arguments":{"invoiceId":"inv_9482","amountCents":2900}}`,
+  },
+  {
+    id: "git",
+    title: "Git Smart HTTP Credential Proxy",
+    route: "proxy.waitbox.io/git/:bindingId.git",
+    description:
+      "Enforces a single-repo allowlist and parses git-receive-pack pkt-lines to block pushes to main, tags, or deletes in write_branch mode.",
+    wireHeading: "HTTP/1.1 403 Forbidden (protected ref)",
+    wireContent: `POST /git/wbrepo_01.git/git-receive-pack
+Authorization: Basic x-waitbox-token:wbt_wb_pr_triage.42...
+
+<- 403 Forbidden
+{
+  "error": "Ref \\"refs/heads/main\\" is outside allowed prefix \\"refs/heads/agent/\\"",
+  "code": "git_ref_forbidden"
+}`,
+  },
+  {
+    id: "stripe",
+    title: "Live Customer Stripe Metering",
+    route: "waitbox-stripe-meters -> api.stripe.com",
+    description:
+      "Carries exact BigInt sub-credit remainders in DO SQLite across tiny LLM calls and flushes idempotent sm_<outboxId> events into your own Stripe Billing Meters.",
+    wireHeading: "POST /v1/billing/meter_events",
+    wireContent: `Authorization: Bearer rk_live_...
+Idempotency-Key: sm_out_019b4c9e
+
+event_name=ai_credits
+identifier=sm_out_019b4c9e
+payload[stripe_customer_id]=cus_acme_01
+payload[value]=14
+payload[model]=openai/gpt-5.2`,
+  },
+];
+
+const CORE_ROUTES: ReadonlyArray<{
+  readonly method: string;
+  readonly path: string;
+  readonly purpose: string;
+}> = [
+  {
+    method: "POST",
+    path: "/v1/agents",
+    purpose: "Create an addressable agent container (managed or BYO runner)",
+  },
+  {
+    method: "PATCH",
+    path: "/v1/agents/:id",
+    purpose: "Hot-swap model, prompt, tools, budget, or egress with zero restart",
+  },
+  {
+    method: "POST",
+    path: "/v1/agents/:id/messages",
+    purpose: "Wake container and run a sentence-buffered streaming turn",
+  },
+  {
+    method: "PUT",
+    path: "/v1/agents/:id/secrets/:name",
+    purpose: "Hydrate or live-rotate RAM-only /run/secrets tmpfs or http_header proxy",
+  },
+  {
+    method: "POST",
+    path: "/v1/agents/:id/memories",
+    purpose: "Upsert, search, append, or pin centralized Postgres memories while asleep",
+  },
+  {
+    method: "POST",
+    path: "/v1/agents/:id/schedules",
+    purpose: "Register timezone-aware cron or one-shot Durable Object Alarm",
+  },
+  {
+    method: "POST",
+    path: "/v1/connect-sessions",
+    purpose: "Launch White-Label Git Connect popup (GitHub App + Ombud OAuth 2.1)",
+  },
+  {
+    method: "PUT",
+    path: "/v1/billing-integrations/stripe",
+    purpose: "Connect restricted Stripe key for live B2B2C Billing Meter sync",
+  },
+  {
+    method: "POST",
+    path: "/v1/runners/tokens",
+    purpose: "Enroll a self-hosted waitbox-runner in your VPC or Kubernetes ($0 compute)",
+  },
+];
+
+function methodColor(method: string): string {
+  switch (method) {
+    case "POST":
+      return "text-emerald-600 dark:text-emerald-400";
+    case "PATCH":
+    case "PUT":
+      return "text-amber-600 dark:text-amber-300";
+    default:
+      return "text-on-surface-secondary";
+  }
+}
+
 export function LandingPage() {
-  const [stepIndex, setStepIndex] = useState(0);
-  const [autoPlaying, setAutoPlaying] = useState(false);
+  const [selectedExampleId, setSelectedExampleId] = useState(API_EXAMPLES[0]!.id);
+  const [lang, setLang] = useState<LangTab>("curl");
+  const [copied, setCopied] = useState(false);
+  const [activeProxyId, setActiveProxyId] = useState<ProxyPrimitiveId>("budget");
 
-  useEffect(() => {
-    if (!autoPlaying) return;
-    const timer = window.setInterval(() => {
-      setStepIndex((prev) => {
-        if (prev >= DEMO_STEPS.length - 1) {
-          setAutoPlaying(false);
-          return prev;
-        }
-        return prev + 1;
-      });
-    }, 1700);
-    return () => window.clearInterval(timer);
-  }, [autoPlaying]);
+  const example = API_EXAMPLES.find((e) => e.id === selectedExampleId) ?? API_EXAMPLES[0]!;
+  const proxy = PROXY_PRIMITIVES.find((p) => p.id === activeProxyId) ?? PROXY_PRIMITIVES[0]!;
 
-  const step = DEMO_STEPS[stepIndex]!;
-  const statusPillColor =
-    step.status === "Sleeping"
-      ? "border-border bg-surface-sunken text-on-surface-secondary"
-      : step.status === "Waking"
-        ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300"
-        : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(example.snippets[lang]).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
 
   return (
-    <div className="min-h-screen bg-surface-raised text-on-surface">
-      {/* Top nav */}
-      <header className="border-b border-border">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
-          <Link
-            to="/"
-            className="flex items-center gap-2.5 font-semibold text-on-surface no-underline"
-          >
-            <WaitboxLogo size={24} />
-            <span className="text-sm tracking-tight">Waitbox</span>
-          </Link>
-          <div className="flex items-center gap-4 text-xs">
-            <a href="#capabilities" className="text-on-surface-secondary hover:text-on-surface">
-              Capabilities
+    <div className="flex min-h-screen flex-col bg-surface-raised text-on-surface">
+      {/* Header matching Ombud's calm sticky bar */}
+      <header className="sticky top-0 z-30 border-b border-border bg-surface-raised/85 backdrop-blur-md">
+        <div className="mx-auto flex h-14 max-w-[1080px] items-center justify-between gap-4 px-5 md:px-6">
+          <div className="flex items-center gap-2.5">
+            <Link to="/" className="flex items-center gap-2.5 text-on-surface no-underline">
+              <WaitboxLogo size={24} />
+              <span className="text-[15px] font-semibold tracking-tight">Waitbox</span>
+            </Link>
+            <a
+              href="https://infrawrench.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hidden rounded-full border border-border bg-surface px-2 py-0.5 text-[11px] text-on-surface-muted hover:text-on-surface sm:inline-flex"
+            >
+              by Infrawrench
             </a>
-            <a href="#pricing" className="text-on-surface-secondary hover:text-on-surface">
+          </div>
+
+          <nav aria-label="Primary" className="flex items-center gap-5 text-[13.5px]">
+            <a href="#api" className="hidden text-on-surface-muted hover:text-on-surface sm:inline">
+              API
+            </a>
+            <a
+              href="#proxy"
+              className="hidden text-on-surface-muted hover:text-on-surface sm:inline"
+            >
+              Proxy
+            </a>
+            <a
+              href="#pricing"
+              className="hidden text-on-surface-muted hover:text-on-surface sm:inline"
+            >
               Pricing
             </a>
-            <Link to="/agents" className="text-on-surface-secondary hover:text-on-surface">
+            <Link
+              to="/agents"
+              className="hidden text-on-surface-muted hover:text-on-surface sm:inline"
+            >
               Dashboard
             </Link>
             <Link
               to="/agents/new"
-              className="rounded-md bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700"
+              className="inline-flex h-8 items-center rounded-md bg-on-surface px-3 text-xs font-medium text-surface-raised hover:opacity-90"
             >
-              Launch agent
+              Create agent
             </Link>
-          </div>
+          </nav>
         </div>
       </header>
 
-      {/* Hero + Interactive Container Preview */}
-      <section className="mx-auto max-w-6xl px-4 pb-16 pt-12 sm:px-6 sm:pt-16">
-        <div className="max-w-2xl">
-          <p className="mb-3 inline-flex items-center gap-2 rounded-full border border-border px-3 py-1 text-xs text-on-surface-secondary">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            Addressable OpenCode microVMs · 75% of Cloudflare Containers compute
-          </p>
-          <h1 className="text-3xl font-semibold tracking-tight text-on-surface sm:text-4xl">
-            Long-lived OpenCode agent containers that sleep at $0.
-          </h1>
-          <p className="mt-4 text-sm leading-relaxed text-on-surface-secondary sm:text-base">
-            Bring your own Anthropic, OpenAI, or Google keys. Get isolated Firecracker microVMs with
-            zero secrets inside containers, live model hot-swapping, hard atomic spend caps,
-            sentence-buffered output streaming, white-label Git Connect, centralized memories, and
-            live customer Stripe Billing Meter sync.
-          </p>
-          <div className="mt-6 flex flex-wrap items-center gap-3">
-            <Link
-              to="/agents/new"
-              className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700"
-            >
-              Create an agent in 3 fields
-            </Link>
-            <Link
-              to="/agents"
-              className="rounded-md border border-border bg-surface-raised px-4 py-2 text-xs font-medium text-on-surface hover:bg-surface-sunken"
-            >
-              Open live dashboard
-            </Link>
-            <Link
-              to="/s/$sessionId"
-              params={{ sessionId: "wbcs_demo_acme" }}
-              className="rounded-md border border-border bg-surface-raised px-4 py-2 text-xs font-medium text-on-surface-secondary hover:text-on-surface"
-            >
-              Preview White-Label Git Connect
-            </Link>
-          </div>
-        </div>
-
-        {/* Interactive Container Lifecycle Preview */}
-        <div className="mt-10 overflow-hidden rounded-xl border border-border bg-surface-raised">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="font-mono text-xs font-medium text-on-surface">wb_billing_ops</span>
-              <span
-                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${statusPillColor}`}
-              >
-                {step.status}
-              </span>
-              <span className="rounded border border-border px-2 py-0.5 font-mono text-[11px] text-on-surface-secondary">
-                {step.model}
-              </span>
-              <span className="text-xs text-on-surface-muted">{step.rateLabel}</span>
-            </div>
-            <div className="flex items-center gap-3">
-              <span className="font-mono text-xs text-on-surface-secondary">{step.spendLabel}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setStepIndex(0);
-                  setAutoPlaying(true);
-                }}
-                className="rounded-md border border-border px-2.5 py-1 text-xs font-medium text-on-surface hover:bg-surface-sunken"
-              >
-                {autoPlaying ? "Playing..." : "Replay lifecycle"}
-              </button>
-            </div>
-          </div>
-
-          {/* Step rail */}
-          <div className="grid grid-cols-2 border-b border-border sm:grid-cols-5">
-            {DEMO_STEPS.map((item, idx) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setAutoPlaying(false);
-                  setStepIndex(idx);
-                }}
-                className={`border-r border-border px-3 py-2 text-left text-xs transition-colors last:border-r-0 ${
-                  idx === stepIndex
-                    ? "bg-surface-sunken font-medium text-on-surface"
-                    : "text-on-surface-muted hover:bg-surface-sunken/50 hover:text-on-surface"
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Streamed sentence output + telemetry wire */}
-          <div className="space-y-3 p-4">
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-on-surface-muted">
-                Sentence-buffered output stream
-              </div>
-              {DEMO_STEPS.slice(0, stepIndex + 1).map((s) => (
-                <p key={s.id} className="text-xs leading-relaxed text-on-surface">
-                  {s.sentence}
-                </p>
-              ))}
-            </div>
-            <pre className="code-surface overflow-x-auto rounded-lg border border-border bg-surface-inset px-3 py-2.5 font-mono text-[11px] text-on-surface-secondary">
-              <code>{step.log}</code>
-            </pre>
-          </div>
-        </div>
-      </section>
-
-      {/* Focused Capabilities */}
-      <section id="capabilities" className="border-t border-border py-14">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6">
-          <h2 className="text-lg font-semibold tracking-tight text-on-surface">
-            Built for production SaaS agents, without cockpit bloat
-          </h2>
-          <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {[
-              {
-                title: "Zero Secrets Inside Containers",
-                body: "BYOK LLM keys, webhook auth headers, Git tokens, and customer Stripe keys stay in the Credential Proxy. Containers only hold a wake-epoch wbt_ token.",
-              },
-              {
-                title: "Zero-Restart Model Hot-Swap",
-                body: "Switch an active session between Claude Sonnet 4.5, GPT-5.2, and Gemini 2.5 Pro with one PATCH call. Native SDK fidelity with zero container restart.",
-              },
-              {
-                title: "White-Label Git Connect",
-                body: "Drop-in GitHub & Ombud popup picker on your own domain via Cloudflare for SaaS, BYO GitHub App Manifest, and read / write_branch / write Smart HTTP enforcement.",
-              },
-              {
-                title: "Centralized Memories",
-                body: "Durable Postgres memories scoped by agent, end_user, or org. Pinned facts inject into OpenCode automatically and stay editable without waking sleeping containers.",
-              },
-              {
-                title: "Live Customer Stripe Metering",
-                body: "Stream AI tokens, USD credits with markup, compute seconds, and tool calls into your own Stripe Billing Meters with exact DO SQLite remainder carry-forward.",
-              },
-              {
-                title: "Bare-Metal Firecracker or BYO Runner",
-                body: "Run on Waitbox's managed bare-metal KVM fleet at 75% of Cloudflare Containers rates, or deploy waitbox-runner inside your own VPC or Kubernetes with zero inbound ports.",
-              },
-            ].map((item) => (
-              <div key={item.title} className="rounded-lg border border-border p-4">
-                <h3 className="text-xs font-semibold text-on-surface">{item.title}</h3>
-                <p className="mt-1.5 text-xs leading-relaxed text-on-surface-secondary">
-                  {item.body}
-                </p>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* Transparent Pricing */}
-      <section id="pricing" className="border-t border-border py-14">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <main className="mx-auto w-full max-w-[1080px] flex-1 px-5 md:px-6">
+        {/* Asymmetric Hero (no green dot pill) */}
+        <section className="pt-14 pb-14 md:pt-20 md:pb-16">
+          <div className="grid items-end gap-8 lg:grid-cols-[1.08fr_0.92fr] lg:gap-10">
+            <h1 className="text-balance text-4xl leading-[1.06] font-semibold tracking-[-0.04em] text-on-surface sm:text-[42px] md:text-[46px]">
+              An API for agent containers that sleep at&nbsp;$0
+            </h1>
             <div>
-              <h2 className="text-lg font-semibold tracking-tight text-on-surface">
-                Simple, usage-based pricing. Unlimited team seats.
+              <p className="text-[15px] leading-relaxed text-on-surface-muted">
+                Run addressable agent microVMs behind one REST API at{" "}
+                <code className="font-mono text-[13px] text-on-surface">api.waitbox.io/v1</code>.
+                Bring your own Anthropic, OpenAI, or Google keys, stream sentence-buffered output,
+                hot-swap models mid-session, and cap spend atomically.
+              </p>
+              <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                <Link
+                  to="/agents/new"
+                  className="inline-flex h-9 items-center rounded-lg bg-emerald-600 px-4 text-[13px] font-medium text-white hover:bg-emerald-700"
+                >
+                  Create an agent
+                </Link>
+                <Link
+                  to="/agents"
+                  className="inline-flex h-9 items-center rounded-lg border border-border bg-surface-raised px-4 text-[13px] font-medium text-on-surface hover:bg-surface-sunken"
+                >
+                  Open dashboard
+                </Link>
+                <a
+                  href="#endpoints"
+                  className="inline-flex h-9 items-center rounded-lg px-3 text-[13px] font-medium text-on-surface-muted hover:text-on-surface"
+                >
+                  Endpoint reference →
+                </a>
+              </div>
+            </div>
+          </div>
+
+          {/* Interactive API Workbench Stage */}
+          <div
+            id="api"
+            className="mt-10 overflow-hidden rounded-xl border border-border bg-surface"
+          >
+            {/* Endpoint Rail */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-raised px-3 py-2">
+              <div
+                className="flex flex-wrap items-center gap-1"
+                role="tablist"
+                aria-label="API examples"
+              >
+                {API_EXAMPLES.map((item) => {
+                  const active = item.id === example.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => {
+                        setSelectedExampleId(item.id);
+                        setCopied(false);
+                      }}
+                      className={`rounded-md px-2.5 py-1.5 text-xs transition-colors ${
+                        active
+                          ? "bg-surface-sunken font-medium text-on-surface ring-1 ring-border"
+                          : "text-on-surface-muted hover:text-on-surface"
+                      }`}
+                    >
+                      <span
+                        className={`mr-1.5 font-mono text-[10.5px] font-semibold ${methodColor(item.method)}`}
+                      >
+                        {item.method}
+                      </span>
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    ["curl", "cURL"],
+                    ["ts", "TypeScript"],
+                    ["py", "Python"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setLang(id);
+                      setCopied(false);
+                    }}
+                    className={`rounded px-2 py-1 text-[11px] font-medium ${
+                      lang === id
+                        ? "bg-surface-sunken text-on-surface ring-1 ring-border"
+                        : "text-on-surface-muted hover:text-on-surface"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Endpoint description bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`font-mono text-[11px] font-semibold ${methodColor(example.method)}`}
+                >
+                  {example.method}
+                </span>
+                <code className="font-mono text-xs text-on-surface">
+                  https://api.waitbox.io{example.path}
+                </code>
+              </div>
+              <span className="text-on-surface-muted">{example.summary}</span>
+            </div>
+
+            {/* Split Request + Live Response */}
+            <div className="grid divide-y divide-border lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+              <div className="flex flex-col">
+                <div className="flex items-center justify-between border-b border-border px-4 py-2 text-[11px] text-on-surface-muted">
+                  <span>Request</span>
+                  <button
+                    type="button"
+                    onClick={handleCopy}
+                    className="rounded border border-border px-2 py-0.5 text-[11px] text-on-surface-secondary hover:bg-surface-sunken hover:text-on-surface"
+                  >
+                    {copied ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <pre className="code-surface m-0 flex-1 overflow-x-auto p-4 font-mono text-[11.5px] leading-relaxed text-on-surface">
+                  <code>{example.snippets[lang]}</code>
+                </pre>
+              </div>
+
+              <div className="flex flex-col">
+                <div className="flex items-center justify-between border-b border-border px-4 py-2 text-[11px] text-on-surface-muted">
+                  <span>Response</span>
+                  <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                    {example.responseStatus}
+                  </span>
+                </div>
+                <div className="code-surface flex-1 overflow-x-auto p-4 font-mono text-[11.5px] leading-relaxed">
+                  <div className="mb-3 space-y-0.5 border-b border-border/60 pb-2 text-[10.5px] text-on-surface-muted">
+                    {example.responseHeaders.map((h) => (
+                      <div key={h}>{h}</div>
+                    ))}
+                  </div>
+                  <pre className="m-0 whitespace-pre-wrap break-words text-on-surface">
+                    <code>{example.responseBody}</code>
+                  </pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Built into proxy.waitbox.io: Split Wire Showcase */}
+        <section id="proxy" className="border-t border-border py-14 md:py-16">
+          <div className="grid gap-8 lg:grid-cols-[0.95fr_1.05fr] lg:items-start">
+            <div>
+              <h2 className="text-2xl font-semibold tracking-tight text-on-surface sm:text-[26px]">
+                Zero platform secrets inside the container
               </h2>
-              <p className="mt-1 text-xs text-on-surface-secondary">
-                0% markup on BYOK LLM tokens. $2.00 / agent / month after free included agents. $0
-                compute while sleeping.
+              <p className="mt-2.5 text-sm leading-relaxed text-on-surface-muted">
+                LLM API keys, webhook auth headers, Git tokens, and customer Stripe keys stay in{" "}
+                <code className="font-mono text-xs text-on-surface">proxy.waitbox.io</code>. Each
+                waking microVM receives only a wake-epoch{" "}
+                <code className="font-mono text-xs text-on-surface">wbt_...</code> token that is
+                revoked the moment it sleeps.
+              </p>
+
+              <div className="mt-6 divide-y divide-border rounded-lg border border-border">
+                {PROXY_PRIMITIVES.map((item) => {
+                  const active = item.id === proxy.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveProxyId(item.id)}
+                      className={`block w-full px-4 py-3 text-left transition-colors ${
+                        active ? "bg-surface-sunken" : "hover:bg-surface-sunken/50"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-on-surface">{item.title}</span>
+                        <span className="font-mono text-[10.5px] text-on-surface-muted">
+                          {item.route}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-on-surface-secondary">
+                        {item.description}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="overflow-hidden rounded-xl border border-border bg-surface">
+              <div className="flex items-center justify-between border-b border-border px-4 py-2.5 text-xs">
+                <span className="font-medium text-on-surface">{proxy.title}</span>
+                <span className="font-mono text-[11px] text-on-surface-muted">
+                  {proxy.wireHeading}
+                </span>
+              </div>
+              <pre className="code-surface m-0 overflow-x-auto whitespace-pre-wrap break-words p-5 font-mono text-xs leading-relaxed text-on-surface">
+                <code>{proxy.wireContent}</code>
+              </pre>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-[11px] text-on-surface-muted">
+                <span>Works identically on managed Firecracker hosts and BYO waitbox-runner.</span>
+                <Link
+                  to="/s/$sessionId"
+                  params={{ sessionId: "wbcs_demo_acme" }}
+                  className="font-medium text-on-surface hover:underline"
+                >
+                  Preview White-Label Connect →
+                </Link>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Core REST API Surface Table */}
+        <section id="endpoints" className="border-t border-border py-14 md:py-16">
+          <div className="flex flex-wrap items-baseline justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-semibold tracking-tight text-on-surface">
+                REST API surface
+              </h2>
+              <p className="mt-1 text-xs text-on-surface-muted">
+                Defined as an Effect HttpApi contract with typed OpenAPI, TypeScript, and Python
+                SDKs.
               </p>
             </div>
+            <span className="font-mono text-xs text-on-surface-muted">
+              Base URL: https://api.waitbox.io/v1
+            </span>
+          </div>
+
+          <div className="mt-5 overflow-x-auto rounded-lg border border-border">
+            <table className="w-full border-collapse text-left text-xs">
+              <tbody className="divide-y divide-border">
+                {CORE_ROUTES.map((r) => (
+                  <tr key={`${r.method}-${r.path}`} className="hover:bg-surface-sunken/30">
+                    <td
+                      className={`w-20 px-4 py-2.5 font-mono font-semibold ${methodColor(r.method)}`}
+                    >
+                      {r.method}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-on-surface">{r.path}</td>
+                    <td className="px-4 py-2.5 text-on-surface-secondary">{r.purpose}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* Pricing */}
+        <section id="pricing" className="border-t border-border py-14 md:py-16">
+          <div>
+            <h2 className="text-xl font-semibold tracking-tight text-on-surface">
+              Usage-based pricing. Unlimited team seats.
+            </h2>
+            <p className="mt-1 text-xs text-on-surface-muted">
+              0% markup on BYOK LLM tokens. $2.00 / agent / month after free included agents.
+              Managed bare-metal Firecracker compute priced at 75% of Cloudflare Containers, billed
+              only while awake.
+            </p>
           </div>
 
           <div className="mt-6 grid gap-4 md:grid-cols-3">
@@ -319,9 +739,7 @@ export function LandingPage() {
                 <div>
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold text-on-surface">{plan.name}</h3>
-                    <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-on-surface-muted">
-                      Unlimited seats
-                    </span>
+                    <span className="text-[11px] text-on-surface-muted">Unlimited seats</span>
                   </div>
                   <p className="mt-2 text-2xl font-semibold text-on-surface">
                     {plan.monthlyBaseUsd === null ? "Custom" : `$${plan.monthlyBaseUsd}`}
@@ -342,12 +760,12 @@ export function LandingPage() {
                     <li>
                       {plan.stripeMeterSync
                         ? "Live Customer Stripe Billing Meter sync"
-                        : "Real-time atomic budget caps & alerts"}
+                        : "Atomic budget caps & CPU/AI alerts"}
                     </li>
                     <li>
                       {plan.byoRunner
                         ? "BYO waitbox-runner fleet ($0 compute)"
-                        : "Managed bare-metal Firecracker fleet"}
+                        : "Managed Firecracker microVM fleet"}
                     </li>
                   </ul>
                 </div>
@@ -355,31 +773,30 @@ export function LandingPage() {
                   to="/agents/new"
                   className="mt-5 block rounded-md border border-border px-3 py-2 text-center text-xs font-medium text-on-surface hover:bg-surface-sunken"
                 >
-                  {plan.id === "enterprise" ? "Contact sales" : "Get started"}
+                  {plan.id === "enterprise" ? "Contact sales" : "Start building"}
                 </Link>
               </div>
             ))}
           </div>
 
-          {/* 75% of CF Compute Rates Table */}
           <div className="mt-8 overflow-x-auto rounded-lg border border-border">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-border bg-surface-inset text-on-surface-muted">
                   <th className="px-4 py-2.5 font-medium">Instance Tier</th>
                   <th className="px-4 py-2.5 font-medium">Specs</th>
-                  <th className="px-4 py-2.5 font-medium">Cloudflare List / awake hr</th>
-                  <th className="px-4 py-2.5 font-medium">Waitbox / awake hr (25% cheaper)</th>
-                  <th className="px-4 py-2.5 font-medium">While sleeping</th>
+                  <th className="px-4 py-2.5 font-medium">Cloudflare / awake hr</th>
+                  <th className="px-4 py-2.5 font-medium">Waitbox / awake hr</th>
+                  <th className="px-4 py-2.5 font-medium">Sleeping</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-border">
                 {INSTANCE_TIERS.map((tier) => (
-                  <tr key={tier.id} className="border-b border-border last:border-b-0">
+                  <tr key={tier.id}>
                     <td className="px-4 py-2.5 font-mono font-medium text-on-surface">
                       {tier.id}
                       {tier.id === "basic" ? (
-                        <span className="ml-2 rounded border border-border px-1.5 py-0.5 font-sans text-[10px] text-on-surface-muted">
+                        <span className="ml-2 text-[10.5px] font-sans font-normal text-on-surface-muted">
                           default
                         </span>
                       ) : null}
@@ -390,7 +807,7 @@ export function LandingPage() {
                     <td className="px-4 py-2.5 font-mono text-on-surface-muted">
                       ${tier.cfListHourlyUsd.toFixed(4)}
                     </td>
-                    <td className="px-4 py-2.5 font-mono font-medium text-emerald-600 dark:text-emerald-400">
+                    <td className="px-4 py-2.5 font-mono font-medium text-on-surface">
                       ${tier.waitboxHourlyUsd.toFixed(4)}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-on-surface-muted">$0.0000</td>
@@ -399,12 +816,12 @@ export function LandingPage() {
               </tbody>
             </table>
           </div>
-        </div>
-      </section>
+        </section>
+      </main>
 
-      <footer className="border-t border-border py-6">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 text-xs text-on-surface-muted sm:px-6">
-          <span>Waitbox by Infrawrench · waitbox.io</span>
+      <footer className="border-t border-border bg-surface">
+        <div className="mx-auto flex max-w-[1080px] flex-wrap items-center justify-between gap-4 px-5 py-6 text-xs text-on-surface-muted md:px-6">
+          <span>Waitbox by Infrawrench · © 2026 Infrawrench Services, Inc.</span>
           <div className="flex items-center gap-4">
             <Link to="/privacy" className="hover:text-on-surface">
               Privacy

@@ -232,7 +232,7 @@ function AgentDetailPage() {
             <div className="mt-3 divide-y divide-border">
               {agentTools.length === 0 ? (
                 <p className="py-2 text-xs text-on-surface-muted">
-                  Built-in OpenCode & memory tools active.
+                  Built-in filesystem, shell, and memory tools active.
                 </p>
               ) : (
                 agentTools.map((tool) => (

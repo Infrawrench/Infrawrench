@@ -48,7 +48,7 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
 
       <footer className="border-t border-border py-4">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 text-xs text-on-surface-muted sm:px-6">
-          <span>Waitbox by Infrawrench · OpenCode containers that sleep at $0</span>
+          <span>Waitbox by Infrawrench · © 2026 Infrawrench Services, Inc.</span>
           <div className="flex items-center gap-4">
             <Link to="/privacy" className="hover:text-on-surface">
               Privacy

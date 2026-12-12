@@ -166,7 +166,7 @@ const initialState: WaitboxStoreState = {
         "Woke container wb_billing_ops from R2 checkpoint in 410ms.",
         "Verified invoice inv_9482 via signed webhook tool refund_invoice ($29.00 approved).",
         "Recorded refund note in end_user memory and synced 18 credits to customer Stripe Billing Meter.",
-        "Container checkpointed /workspace + opencode.db and returned to $0/hr sleep.",
+        "Container checkpointed /workspace and session state, then returned to $0/hr sleep.",
       ],
       status: "completed",
       costUsd: 0.0114,
@@ -458,7 +458,7 @@ export function runSentenceBufferedTurn(agentId: string, prompt: string): string
     `and inspected /workspace `,
     `for "${prompt.slice(0, 60)}". `,
     `Executed turn cleanly under atomic DO budget reservation ($0.0042 settled). `,
-    `Checkpointed /workspace + opencode.db to R2 and ready to sleep at $0/hr.`,
+    `Checkpointed /workspace and session state to R2 and ready to sleep at $0/hr.`,
   ];
 
   const buffer = createSentenceStreamBuffer();
