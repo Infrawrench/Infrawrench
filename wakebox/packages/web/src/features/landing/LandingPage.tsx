@@ -323,55 +323,341 @@ payload[model]=openai/gpt-6.3-astra`,
   },
 ];
 
-const CORE_ROUTES: ReadonlyArray<{
-  readonly method: string;
+interface CoreRouteSpec {
+  readonly id: string;
+  readonly method: "POST" | "PATCH" | "PUT" | "GET" | "DELETE";
   readonly path: string;
+  readonly specPath: string;
   readonly purpose: string;
-}> = [
+  readonly details: string;
+  readonly auth: string;
+  readonly params?: ReadonlyArray<{ readonly name: string; readonly description: string }>;
+  readonly requestBody: string;
+  readonly responseStatus: string;
+  readonly responseBody: string;
+  readonly curl: string;
+}
+
+const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   {
+    id: "create-agent",
     method: "POST",
     path: "/v1/agents",
+    specPath: "/v1/agents",
     purpose: "Create an addressable agent container (managed or BYO runner)",
+    details:
+      "Provisions a durable agent identity backed by a Cloudflare Container (or enrolled wakebox-runner). Starts sleeping at $0/hr with R2 workspace snapshots, optional neverSleep always-on mode, and atomic micro-USD spend caps.",
+    auth: "Bearer wbk_... or session cookie",
+    requestBody: `{
+  "name": "billing-ops",
+  "model": "anthropic/claude-sonnet-5-5",
+  "systemPrompt": "Handle refunds via signed webhook tools.",
+  "instanceTier": "basic",
+  "egressPolicy": "public_internet",
+  "sleepPolicy": {
+    "idleTimeoutSeconds": 120,
+    "checkpointIntervalSeconds": 300,
+    "neverSleep": false
+  },
+  "budget": { "max24hMicroUsd": 10000000 },
+  "billing": { "stripeCustomerId": "cus_acme_01" }
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wb_billing_ops",
+  "name": "billing-ops",
+  "runtimeMode": "managed",
+  "instanceTier": "basic",
+  "model": "anthropic/claude-sonnet-5-5",
+  "status": "sleeping",
+  "activeWakeEpoch": 0,
+  "sleepPolicy": {
+    "idleTimeoutSeconds": 120,
+    "checkpointIntervalSeconds": 300,
+    "neverSleep": false
+  },
+  "budget": { "max24hMicroUsd": 10000000 }
+}`,
+    curl: `curl -X POST https://api.wakebox.io/v1/agents \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"name":"billing-ops","model":"anthropic/claude-sonnet-5-5","budget":{"max24hMicroUsd":10000000}}'`,
   },
   {
+    id: "update-agent",
     method: "PATCH",
     path: "/v1/agents/:id",
+    specPath: "/v1/agents/{id}",
     purpose: "Hot-swap model, prompt, tools, budget, or egress with zero restart",
+    details:
+      "Updates agent configuration immediately in Postgres and pushes new policy limits into the AgentContainerDO without killing an active container or interrupting its /workspace.",
+    auth: "Bearer wbk_... or session cookie",
+    params: [{ name: "id", description: "Agent identifier (e.g. wb_billing_ops)" }],
+    requestBody: `{
+  "model": "openai/gpt-6.3-astra",
+  "egressPolicy": "proxy_only",
+  "sleepPolicy": {
+    "idleTimeoutSeconds": 300,
+    "checkpointIntervalSeconds": 300,
+    "neverSleep": true
+  },
+  "budget": { "max24hMicroUsd": 25000000 }
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wb_billing_ops",
+  "model": "openai/gpt-6.3-astra",
+  "egressPolicy": "proxy_only",
+  "status": "sleeping",
+  "sleepPolicy": {
+    "idleTimeoutSeconds": 300,
+    "checkpointIntervalSeconds": 300,
+    "neverSleep": true
+  },
+  "budget": { "max24hMicroUsd": 25000000 }
+}`,
+    curl: `curl -X PATCH https://api.wakebox.io/v1/agents/wb_billing_ops \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"openai/gpt-6.3-astra","sleepPolicy":{"idleTimeoutSeconds":300,"checkpointIntervalSeconds":300,"neverSleep":true}}'`,
   },
   {
+    id: "send-message",
     method: "POST",
     path: "/v1/agents/:id/messages",
+    specPath: "/v1/agents/{id}/messages",
     purpose: "Wake container and run a sentence-buffered streaming turn",
+    details:
+      "Automatically wakes a sleeping container, mints a wake-epoch proxy token, executes the turn with atomic budget reservation, and returns the completed or streaming AgentRun record.",
+    auth: "Bearer wbk_... or session cookie",
+    params: [{ name: "id", description: "Agent identifier (e.g. wb_billing_ops)" }],
+    requestBody: `{
+  "prompt": "Summarize failed invoices from the last 24h and draft refund items.",
+  "model": "anthropic/claude-sonnet-5-5",
+  "maxCostMicroUsd": 250000,
+  "stream": false
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wbr_019b4c9e2a",
+  "agentId": "wb_billing_ops",
+  "trigger": "api",
+  "model": "anthropic/claude-sonnet-5-5",
+  "status": "completed",
+  "outputText": "Found 2 failed invoices totaling $58.00...",
+  "inputTokens": 1840,
+  "outputTokens": 412,
+  "costMicroUsd": 9860,
+  "computeActiveMs": 1420
+}`,
+    curl: `curl -X POST https://api.wakebox.io/v1/agents/wb_billing_ops/messages \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"prompt":"Summarize failed invoices from the last 24h."}'`,
   },
   {
+    id: "put-secret",
     method: "PUT",
     path: "/v1/agents/:id/secrets/:name",
+    specPath: "/v1/agents/{id}/secrets/{name}",
     purpose: "Hydrate or live-rotate RAM-only /run/secrets tmpfs or http_header proxy",
+    details:
+      "Encrypts write-only secret material with AES-256-GCM. Mount as a RAM-only /run/secrets file, container env var, or host-bound http_header injected exclusively by proxy.wakebox.io so raw credentials never enter container memory.",
+    auth: "Bearer wbk_... or session cookie",
+    params: [
+      { name: "id", description: "Agent identifier" },
+      { name: "name", description: "Secret name (e.g. stripe_key or internal_api)" },
+    ],
+    requestBody: `{
+  "target": "http_header",
+  "format": "raw",
+  "value": "Bearer sk_internal_98a7bc...",
+  "httpHostAllowlist": "api.customer.com",
+  "httpHeaderName": "Authorization",
+  "ttlSeconds": 86400
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wbs_019b4c9f",
+  "agentId": "wb_billing_ops",
+  "name": "internal_api",
+  "target": "http_header",
+  "format": "raw",
+  "httpHostAllowlist": "api.customer.com",
+  "httpHeaderName": "Authorization",
+  "version": 1,
+  "expiresAt": "2026-12-13T17:00:00.000Z"
+}`,
+    curl: `curl -X PUT https://api.wakebox.io/v1/agents/wb_billing_ops/secrets/internal_api \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"target":"http_header","value":"Bearer sk_internal_...","httpHostAllowlist":"api.customer.com","httpHeaderName":"Authorization"}'`,
   },
   {
+    id: "upsert-memory",
     method: "POST",
     path: "/v1/agents/:id/memories",
+    specPath: "/v1/agents/{id}/memories",
     purpose: "Upsert, search, append, or pin centralized Postgres memories while asleep",
+    details:
+      "Writes org, end_user, or agent-scoped memories directly to centralized Postgres without waking the container. Pinned memories are injected into the next turn; keyed writes perform idempotent upserts.",
+    auth: "Bearer wbk_... or session cookie",
+    params: [{ name: "id", description: "Agent identifier" }],
+    requestBody: `{
+  "key": "refund-policy",
+  "scope": "agent",
+  "namespace": "policies",
+  "content": "Auto-approve duplicate charge refunds under $50; escalate all others.",
+  "tags": ["billing", "policy"],
+  "pinned": true,
+  "locked": true
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wbm_019b4ca0",
+  "scope": "agent",
+  "agentId": "wb_billing_ops",
+  "namespace": "policies",
+  "key": "refund-policy",
+  "content": "Auto-approve duplicate charge refunds under $50; escalate all others.",
+  "tags": ["billing", "policy"],
+  "pinned": true,
+  "locked": true,
+  "origin": "customer"
+}`,
+    curl: `curl -X POST https://api.wakebox.io/v1/agents/wb_billing_ops/memories \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"key":"refund-policy","content":"Auto-approve duplicate charge refunds under $50.","pinned":true}'`,
   },
   {
+    id: "create-schedule",
     method: "POST",
     path: "/v1/agents/:id/schedules",
+    specPath: "/v1/agents/{id}/schedules",
     purpose: "Register timezone-aware cron or one-shot Durable Object Alarm",
+    details:
+      "Schedules recurring cron jobs or one-shot delayed runs directly on the agent's Durable Object Alarm. Wakes the container only when due, respects overlapPolicy, and enforces per-run cost limits.",
+    auth: "Bearer wbk_... or session cookie",
+    params: [{ name: "id", description: "Agent identifier" }],
+    requestBody: `{
+  "name": "daily-reconcile",
+  "kind": "cron",
+  "cronExpression": "0 8 * * 1-5",
+  "timezone": "America/New_York",
+  "prompt": "Reconcile Stripe payouts against open support tickets.",
+  "maxCostMicroUsd": 500000,
+  "sessionMode": "reuse_schedule_session",
+  "overlapPolicy": "skip"
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wbsch_019b4ca1",
+  "agentId": "wb_billing_ops",
+  "name": "daily-reconcile",
+  "kind": "cron",
+  "cronExpression": "0 8 * * 1-5",
+  "timezone": "America/New_York",
+  "enabled": true,
+  "origin": "customer",
+  "nextRunAt": "2026-12-14T13:00:00.000Z"
+}`,
+    curl: `curl -X POST https://api.wakebox.io/v1/agents/wb_billing_ops/schedules \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"name":"daily-reconcile","kind":"cron","cronExpression":"0 8 * * 1-5","timezone":"America/New_York","prompt":"Reconcile Stripe payouts."}'`,
   },
   {
+    id: "create-connect-session",
     method: "POST",
     path: "/v1/connect-sessions",
+    specPath: "/v1/connect-sessions",
     purpose: "Launch White-Label Git Connect popup (GitHub App + Ombud OAuth 2.1)",
+    details:
+      "Returns a short-lived hosted or custom-domain URL where your end user selects a single repository and grants scoped read or branch-prefixed push permissions without ever exposing their OAuth token to the container.",
+    auth: "Bearer wbk_... or session cookie",
+    requestBody: `{
+  "agentId": "wb_billing_ops",
+  "endUserId": "usr_acme_42",
+  "providers": ["github", "ombud"],
+  "permissions": "write_branch",
+  "allowedPushRefPrefix": "refs/heads/agent/",
+  "returnUrl": "https://app.acme.com/settings/git"
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wbcs_019b4ca2",
+  "agentId": "wb_billing_ops",
+  "endUserId": "usr_acme_42",
+  "providers": ["github", "ombud"],
+  "permissions": "write_branch",
+  "allowedPushRefPrefix": "refs/heads/agent/",
+  "status": "pending",
+  "url": "https://connect.wakebox.io/s/wbcs_019b4ca2",
+  "expiresAt": "2026-12-12T18:00:00.000Z"
+}`,
+    curl: `curl -X POST https://api.wakebox.io/v1/connect-sessions \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"agentId":"wb_billing_ops","endUserId":"usr_acme_42","providers":["github"],"permissions":"write_branch","allowedPushRefPrefix":"refs/heads/agent/"}'`,
   },
   {
+    id: "put-stripe-integration",
     method: "PUT",
     path: "/v1/billing-integrations/stripe",
+    specPath: "/v1/billing-integrations/stripe",
     purpose: "Connect restricted Stripe key for live B2B2C Billing Meter sync",
+    details:
+      "Stores an encrypted Restricted Stripe API key (rk_live_... or rk_test_...) with billing_meter_events write access so Wakebox can flush idempotent usage events into your own Stripe Billing Meters.",
+    auth: "Bearer wbk_... or session cookie",
+    requestBody: `{
+  "apiKey": "rk_live_51N...",
+  "deliveryMode": "v1_events",
+  "enabled": true
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "configured": true,
+  "keyHint": "rk_live_...9a4f",
+  "mode": "live",
+  "deliveryMode": "v1_events",
+  "enabled": true,
+  "lastVerifiedAt": "2026-12-12T17:30:00.000Z",
+  "lastError": null
+}`,
+    curl: `curl -X PUT https://api.wakebox.io/v1/billing-integrations/stripe \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"apiKey":"rk_live_...","deliveryMode":"v1_events","enabled":true}'`,
   },
   {
+    id: "create-runner-token",
     method: "POST",
     path: "/v1/runners/tokens",
+    specPath: "/v1/runners/tokens",
     purpose: "Enroll a self-hosted wakebox-runner in your VPC or Kubernetes ($0 compute)",
+    details:
+      "Mints a one-time enrollment token (wbr_...) for running wakebox-runner on your own Firecracker or OCI nodes. Agents pinned to runtimeMode: byo_runner keep all control-plane features with $0 managed compute.",
+    auth: "Bearer wbk_... or session cookie",
+    requestBody: `{
+  "name": "us-east-k8s-pool-1"
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "runner": {
+    "id": "wbrn_019b4ca3",
+    "name": "us-east-k8s-pool-1",
+    "tokenPrefix": "wbr_7f9a21c4",
+    "status": "pending",
+    "lastSeenAt": null,
+    "capacity": null
+  },
+  "enrollmentToken": "wbr_7f9a21c4e08b..."
+}`,
+    curl: `curl -X POST https://api.wakebox.io/v1/runners/tokens \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"name":"us-east-k8s-pool-1"}'`,
   },
 ];
 
@@ -382,6 +668,8 @@ function methodColor(method: string): string {
     case "PATCH":
     case "PUT":
       return "text-amber-600 dark:text-amber-300";
+    case "DELETE":
+      return "text-rose-600 dark:text-rose-400";
     default:
       return "text-on-surface-secondary";
   }
@@ -392,9 +680,39 @@ export function LandingPage() {
   const [lang, setLang] = useState<LangTab>("curl");
   const [copied, setCopied] = useState(false);
   const [activeProxyId, setActiveProxyId] = useState<ProxyPrimitiveId>("budget");
+  const [expandedRouteIds, setExpandedRouteIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [copiedRouteId, setCopiedRouteId] = useState<string | null>(null);
 
   const example = API_EXAMPLES.find((e) => e.id === selectedExampleId) ?? API_EXAMPLES[0]!;
   const proxy = PROXY_PRIMITIVES.find((p) => p.id === activeProxyId) ?? PROXY_PRIMITIVES[0]!;
+
+  const allRoutesExpanded = expandedRouteIds.size === CORE_ROUTES.length;
+
+  const toggleRoute = (id: string) => {
+    setExpandedRouteIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAllRoutes = () => {
+    if (allRoutesExpanded) {
+      setExpandedRouteIds(new Set());
+    } else {
+      setExpandedRouteIds(new Set(CORE_ROUTES.map((r) => r.id)));
+    }
+  };
+
+  const handleCopyRouteCurl = (route: CoreRouteSpec) => {
+    void navigator.clipboard?.writeText(route.curl).then(() => {
+      setCopiedRouteId(route.id);
+      window.setTimeout(() => {
+        setCopiedRouteId((curr) => (curr === route.id ? null : curr));
+      }, 1600);
+    });
+  };
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(example.snippets[lang]).then(() => {
@@ -427,6 +745,12 @@ export function LandingPage() {
             <a href="#api" className="hidden text-on-surface-muted hover:text-on-surface sm:inline">
               API
             </a>
+            <Link
+              to="/docs"
+              className="hidden text-on-surface-muted hover:text-on-surface sm:inline"
+            >
+              API Spec
+            </Link>
             <a
               href="#proxy"
               className="hidden text-on-surface-muted hover:text-on-surface sm:inline"
@@ -684,39 +1008,172 @@ export function LandingPage() {
           </div>
         </section>
 
-        {/* Core REST API Surface Table */}
+        {/* Core REST API Surface (Expandable) */}
         <section id="endpoints" className="border-t border-border py-14 md:py-16">
-          <div className="flex flex-wrap items-baseline justify-between gap-3">
+          <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
               <h2 className="text-xl font-semibold tracking-tight text-on-surface">
                 REST API surface
               </h2>
               <p className="mt-1 text-xs text-on-surface-muted">
-                Defined as an Effect HttpApi contract with typed OpenAPI, TypeScript, and Python
-                SDKs.
+                Defined as an Effect HttpApi contract with live OpenAPI 3.1, TypeScript, and Python
+                SDKs. Click any endpoint to inspect request and response payloads.
               </p>
             </div>
-            <span className="font-mono text-xs text-on-surface-muted">
-              Base URL: https://api.wakebox.io/v1
-            </span>
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="font-mono text-on-surface-muted">
+                Base URL: https://api.wakebox.io/v1
+              </span>
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
+              <Link
+                to="/docs"
+                className="font-medium text-on-surface underline-offset-4 hover:underline"
+              >
+                Full API spec →
+              </Link>
+              <a
+                href="https://api.wakebox.io/v1/openapi.json"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-md border border-border bg-surface px-2.5 py-1 font-mono text-[11px] text-on-surface-secondary no-underline hover:bg-surface-sunken hover:text-on-surface"
+              >
+                OpenAPI 3.1 JSON ↗
+              </a>
+              <button
+                type="button"
+                onClick={toggleAllRoutes}
+                className="cursor-pointer rounded-md border border-border bg-transparent px-2.5 py-1 text-[11px] font-medium text-on-surface-muted hover:bg-surface-sunken hover:text-on-surface"
+              >
+                {allRoutesExpanded ? "Collapse all" : "Expand all"}
+              </button>
+            </div>
           </div>
 
-          <div className="mt-5 overflow-x-auto rounded-lg border border-border">
-            <table className="w-full border-collapse text-left text-xs">
-              <tbody className="divide-y divide-border">
-                {CORE_ROUTES.map((r) => (
-                  <tr key={`${r.method}-${r.path}`} className="hover:bg-surface-sunken/30">
-                    <td
-                      className={`w-20 px-4 py-2.5 font-mono font-semibold ${methodColor(r.method)}`}
-                    >
+          <div className="mt-5 divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface">
+            {CORE_ROUTES.map((r) => {
+              const isExpanded = expandedRouteIds.has(r.id);
+              const routeHash = `${r.method.toLowerCase()}-${r.specPath.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "")}`;
+              return (
+                <div key={r.id}>
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    aria-controls={`route-panel-${r.id}`}
+                    onClick={() => toggleRoute(r.id)}
+                    className="grid w-full cursor-pointer grid-cols-[4.25rem_minmax(0,1fr)_auto] items-center gap-3 bg-transparent px-4 py-3 text-left text-xs transition-colors hover:bg-surface-sunken/40 md:grid-cols-[4.5rem_17rem_minmax(0,1fr)_auto]"
+                  >
+                    <span className={`font-mono font-semibold ${methodColor(r.method)}`}>
                       {r.method}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-on-surface">{r.path}</td>
-                    <td className="px-4 py-2.5 text-on-surface-secondary">{r.purpose}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    </span>
+                    <span className="truncate font-mono text-on-surface">{r.path}</span>
+                    <span className="col-span-2 text-on-surface-secondary md:col-span-1">
+                      {r.purpose}
+                    </span>
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                      className={`shrink-0 text-on-surface-muted transition-transform duration-150 ${
+                        isExpanded ? "rotate-90 text-on-surface" : ""
+                      }`}
+                    >
+                      <path
+                        d="M6 3.5L10.5 8L6 12.5"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </button>
+
+                  {isExpanded ? (
+                    <div
+                      id={`route-panel-${r.id}`}
+                      className="border-t border-border bg-surface-inset/50 px-4 py-4 md:px-5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <p className="max-w-2xl text-xs leading-relaxed text-on-surface-secondary">
+                          {r.details}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <span className="rounded border border-border bg-surface px-2 py-0.5 font-mono text-on-surface-muted">
+                            Auth: {r.auth}
+                          </span>
+                          <Link
+                            to="/docs"
+                            hash={routeHash}
+                            className="font-medium text-on-surface hover:underline"
+                          >
+                            View in full spec →
+                          </Link>
+                        </div>
+                      </div>
+
+                      {r.params && r.params.length > 0 ? (
+                        <div className="mt-3 flex flex-wrap gap-2 text-[11px]">
+                          {r.params.map((p) => (
+                            <span
+                              key={p.name}
+                              className="inline-flex items-center gap-1.5 rounded border border-border bg-surface px-2 py-0.5 text-on-surface-secondary"
+                            >
+                              <code className="font-mono text-on-surface">:{p.name}</code>
+                              <span className="text-on-surface-muted">{p.description}</span>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      <div className="mt-4 grid gap-3 lg:grid-cols-2">
+                        <div className="overflow-hidden rounded-lg border border-border bg-surface">
+                          <div className="flex items-center justify-between border-b border-border px-3 py-1.5 text-[11px] text-on-surface-muted">
+                            <span className="font-medium text-on-surface-secondary">
+                              Request payload
+                            </span>
+                            <span className="font-mono">application/json</span>
+                          </div>
+                          <pre className="code-surface m-0 overflow-x-auto p-3.5 font-mono text-[11.5px] leading-relaxed text-on-surface">
+                            <code>{r.requestBody}</code>
+                          </pre>
+                        </div>
+
+                        <div className="overflow-hidden rounded-lg border border-border bg-surface">
+                          <div className="flex items-center justify-between border-b border-border px-3 py-1.5 text-[11px] text-on-surface-muted">
+                            <span className="font-medium text-on-surface-secondary">Response</span>
+                            <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                              {r.responseStatus}
+                            </span>
+                          </div>
+                          <pre className="code-surface m-0 overflow-x-auto p-3.5 font-mono text-[11.5px] leading-relaxed text-on-surface">
+                            <code>{r.responseBody}</code>
+                          </pre>
+                        </div>
+                      </div>
+
+                      <div className="mt-3 overflow-hidden rounded-lg border border-border bg-surface">
+                        <div className="flex items-center justify-between border-b border-border px-3 py-1.5 text-[11px] text-on-surface-muted">
+                          <span className="font-mono">cURL</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyRouteCurl(r)}
+                            className="cursor-pointer rounded border border-border bg-transparent px-2 py-0.5 text-[11px] text-on-surface-muted hover:text-on-surface"
+                          >
+                            {copiedRouteId === r.id ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                        <pre className="code-surface m-0 overflow-x-auto p-3.5 font-mono text-[11.5px] leading-relaxed text-on-surface">
+                          <code>{r.curl}</code>
+                        </pre>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         </section>
 
@@ -838,6 +1295,17 @@ export function LandingPage() {
         <div className="mx-auto flex max-w-[1080px] flex-wrap items-center justify-between gap-4 px-5 py-6 text-xs text-on-surface-muted md:px-6">
           <span>Wakebox by Infrawrench · © 2026 Infrawrench Services, Inc.</span>
           <div className="flex items-center gap-4">
+            <Link to="/docs" className="hover:text-on-surface">
+              API Spec
+            </Link>
+            <a
+              href="https://api.wakebox.io/v1/openapi.json"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-on-surface"
+            >
+              OpenAPI JSON
+            </a>
             <Link to="/privacy" className="hover:text-on-surface">
               Privacy
             </Link>

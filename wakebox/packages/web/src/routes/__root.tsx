@@ -13,7 +13,7 @@ function Root() {
     startWakeboxAnalytics(pathname);
   }, [pathname]);
 
-  const fullBleed = pathname === "/" || isWhiteLabel;
+  const fullBleed = pathname === "/" || pathname === "/docs" || isWhiteLabel;
 
   return (
     <>

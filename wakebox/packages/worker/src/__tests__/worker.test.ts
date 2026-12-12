@@ -10,6 +10,7 @@ import { verifyGithubWebhookSignature } from "../connect/github-app";
 import { deliverStripeMeterBatch } from "../queues/stripe-meters";
 import { dispatchAlertToChannel } from "../queues/alerts";
 import { buildGithubAppManifest, createPkcePair } from "../connect/connect";
+import { serveOpenApiResponse } from "../api/openapi";
 
 const SIGNING_KEY = "wakebox-test-signing-key-32-bytes-minimum";
 
@@ -664,5 +665,32 @@ describe("@infrawrench/wakebox-worker", () => {
     expect(await verifyGithubWebhookSignature(`${ghBody} `, `sha256=${ghHex}`, ghSecret)).toBe(
       false,
     );
+  });
+
+  it("serves a complete OpenAPI 3.1 JSON spec with CORS headers", async () => {
+    const res = serveOpenApiResponse(new Request("https://api.wakebox.io/v1/openapi.json"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect(res.headers.get("access-control-allow-origin")).toBe("*");
+
+    const doc = (await res.json()) as {
+      openapi: string;
+      info: { title: string; version: string };
+      servers: Array<{ url: string }>;
+      paths: Record<string, unknown>;
+      components?: { securitySchemes?: Record<string, unknown> };
+    };
+    expect(doc.openapi).toMatch(/^3\.1/);
+    expect(doc.info.title).toBe("Wakebox Control Plane API");
+    expect(doc.servers?.[0]?.url).toBe("https://api.wakebox.io");
+    expect(doc.components?.securitySchemes?.bearerAuth).toBeDefined();
+    expect(Object.keys(doc.paths)).toContain("/v1/agents");
+    expect(Object.keys(doc.paths)).toContain("/v1/agents/{id}/messages");
+    expect(Object.keys(doc.paths)).toContain("/v1/billing/subscription");
+
+    const preflight = serveOpenApiResponse(
+      new Request("https://api.wakebox.io/v1/openapi.json", { method: "OPTIONS" }),
+    );
+    expect(preflight.status).toBe(204);
   });
 });

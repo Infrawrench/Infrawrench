@@ -105,6 +105,14 @@ export default {
       return withDb(env, ctx, () => handlePlatformStripeWebhook(request, env));
     }
 
+    if (
+      url.pathname === "/v1/openapi.json" ||
+      (isApiHost(host, env) && url.pathname === "/openapi.json")
+    ) {
+      const { serveOpenApiResponse } = await import("./api/openapi");
+      return serveOpenApiResponse(request);
+    }
+
     if (isApiHost(host, env) || url.pathname.startsWith("/v1/")) {
       const [{ withDb }, handler] = await Promise.all([database(), api()]);
       return withDb(env, ctx, () => handler.handle(request, env, ctx));

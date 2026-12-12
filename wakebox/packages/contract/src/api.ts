@@ -1,4 +1,4 @@
-import { HttpApi } from "effect/http-api";
+import { HttpApi, OpenApi } from "effect/http-api";
 import { withWakeboxApiDefaults } from "./http/auth";
 import { AgentsGroup } from "./groups/agents";
 import { BillingObservabilityGroup } from "./groups/billing";
@@ -23,5 +23,12 @@ export class WakeboxApi extends withWakeboxApiDefaults(
     .add(AgentsGroup)
     .add(MemoriesGroup)
     .add(ConnectGroup)
-    .add(BillingObservabilityGroup),
+    .add(BillingObservabilityGroup)
+    .annotate(OpenApi.Title, "Wakebox Control Plane API")
+    .annotate(OpenApi.Version, "1.0.0")
+    .annotate(
+      OpenApi.Description,
+      "Addressable agent containers that sleep at $0. Manage agents, streaming runs, RAM-only secrets, centralized memories, schedules, White-Label Git Connect, Stripe billing meters, alerts, and BYO runners.",
+    )
+    .annotate(OpenApi.Servers, [{ url: "https://api.wakebox.io", description: "Production API" }]),
 ) {}
