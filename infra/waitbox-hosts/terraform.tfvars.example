@@ -1,0 +1,12 @@
+hosts = [
+  {
+    name         = "wb-iad-01"
+    ssh_host     = "203.0.113.10"
+    region       = "us-east-2"
+    max_microvms = 128
+  }
+]
+
+runner_binary_path = "../../waitbox/packages/runner/waitbox-runner-linux-amd64"
+control_url        = "https://api.waitbox.io"
+runner_token       = "wbr_replace_with_fleet_token"

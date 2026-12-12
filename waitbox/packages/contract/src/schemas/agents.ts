@@ -1,0 +1,295 @@
+import { Schema } from "effect";
+import {
+  AgentStatusSchema,
+  EgressPolicySchema,
+  InstanceTierSchema,
+  JsonObjectSchema,
+  OverlapPolicySchema,
+  RuntimeModeSchema,
+  ScheduleKindSchema,
+  ScopeAccessSchema,
+  SecretFormatSchema,
+  SecretTargetSchema,
+  SessionModeSchema,
+} from "./common";
+
+export const BuiltinToolsSchema = Schema.Struct({
+  bash: Schema.Boolean,
+  read: Schema.Boolean,
+  write: Schema.Boolean,
+  edit: Schema.Boolean,
+  webfetch: Schema.Boolean,
+});
+
+export const SleepPolicySchema = Schema.Struct({
+  idleTimeoutSeconds: Schema.Number,
+  checkpointIntervalSeconds: Schema.Number,
+  maxContinuousWakeSeconds: Schema.optional(Schema.Number),
+});
+
+export const BudgetConfigSchema = Schema.Struct({
+  maxPerTurnMicroUsd: Schema.optional(Schema.Number),
+  max1hMicroUsd: Schema.optional(Schema.Number),
+  max24hMicroUsd: Schema.optional(Schema.Number),
+  max30dMicroUsd: Schema.optional(Schema.Number),
+  maxLifetimeMicroUsd: Schema.optional(Schema.Number),
+  maxLlmCallsPerMinute: Schema.optional(Schema.Number),
+  maxToolErrorStreak: Schema.optional(Schema.Number),
+});
+
+export const SchedulingPolicySchema = Schema.Struct({
+  allowAgentSelfSchedule: Schema.Boolean,
+  maxSchedules: Schema.Number,
+  minIntervalSeconds: Schema.Number,
+  maxRunsPerDay: Schema.Number,
+});
+
+export const MemoryPolicySchema = Schema.Struct({
+  enabled: Schema.Boolean,
+  agentAccess: ScopeAccessSchema,
+  endUserAccess: ScopeAccessSchema,
+  orgAccess: ScopeAccessSchema,
+  maxMemories: Schema.Number,
+  maxBytesPerMemory: Schema.Number,
+  maxPinnedTokens: Schema.Number,
+  semanticSearchEnabled: Schema.optional(Schema.Boolean),
+});
+
+export const AgentBillingSchema = Schema.Struct({
+  stripeCustomerId: Schema.optional(Schema.String),
+  endUserId: Schema.optional(Schema.String),
+});
+
+export const WebhookToolAuthSchema = Schema.Struct({
+  type: Schema.Literals(["none", "bearer", "header"]),
+  headerName: Schema.optional(Schema.String),
+  secretRef: Schema.optional(Schema.String),
+});
+
+export const WebhookToolInputSchema = Schema.Struct({
+  name: Schema.String,
+  description: Schema.String,
+  inputSchema: JsonObjectSchema,
+  webhook: Schema.Struct({
+    url: Schema.String,
+    method: Schema.optional(Schema.Literals(["POST", "PUT"])),
+    timeoutMs: Schema.optional(Schema.Number),
+    auth: Schema.optional(WebhookToolAuthSchema),
+  }),
+  policy: Schema.optional(
+    Schema.Struct({
+      maxCallsPerMinute: Schema.optional(Schema.Number),
+      maxResponseBytes: Schema.optional(Schema.Number),
+      requireApproval: Schema.optional(Schema.Boolean),
+    }),
+  ),
+});
+
+export const InlineScheduleInputSchema = Schema.Struct({
+  name: Schema.String,
+  kind: ScheduleKindSchema,
+  cronExpression: Schema.optional(Schema.String),
+  timezone: Schema.optional(Schema.String),
+  runAt: Schema.optional(Schema.String),
+  delaySeconds: Schema.optional(Schema.Number),
+  prompt: Schema.String,
+  modelOverride: Schema.optional(Schema.String),
+  maxCostMicroUsd: Schema.optional(Schema.Number),
+  sessionMode: Schema.optional(SessionModeSchema),
+  overlapPolicy: Schema.optional(OverlapPolicySchema),
+  callbackUrl: Schema.optional(Schema.String),
+  locked: Schema.optional(Schema.Boolean),
+});
+
+export const InlineSecretInputSchema = Schema.Struct({
+  name: Schema.String,
+  target: Schema.optional(SecretTargetSchema),
+  format: Schema.optional(SecretFormatSchema),
+  value: Schema.optional(Schema.String),
+  secretRef: Schema.optional(Schema.String),
+  mountAlias: Schema.optional(Schema.String),
+  fileMode: Schema.optional(Schema.String),
+  httpHostAllowlist: Schema.optional(Schema.String),
+  httpHeaderName: Schema.optional(Schema.String),
+  ttlSeconds: Schema.optional(Schema.Number),
+});
+
+export const AgentRecordSchema = Schema.Struct({
+  id: Schema.String,
+  orgId: Schema.String,
+  name: Schema.String,
+  runtimeMode: RuntimeModeSchema,
+  instanceTier: InstanceTierSchema,
+  runnerId: Schema.NullOr(Schema.String),
+  model: Schema.String,
+  systemPrompt: Schema.String,
+  egressPolicy: EgressPolicySchema,
+  builtinTools: BuiltinToolsSchema,
+  sleepPolicy: SleepPolicySchema,
+  budget: BudgetConfigSchema,
+  schedulingPolicy: SchedulingPolicySchema,
+  memoryPolicy: MemoryPolicySchema,
+  billing: AgentBillingSchema,
+  status: AgentStatusSchema,
+  activeWakeEpoch: Schema.Number,
+  activeSessionId: Schema.NullOr(Schema.String),
+  lastWokeAt: Schema.NullOr(Schema.String),
+  lastSleptAt: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+
+export const CreateAgentPayloadSchema = Schema.Struct({
+  name: Schema.String,
+  model: Schema.String,
+  systemPrompt: Schema.optional(Schema.String),
+  runtimeMode: Schema.optional(RuntimeModeSchema),
+  instanceTier: Schema.optional(InstanceTierSchema),
+  runnerId: Schema.optional(Schema.String),
+  providerKeyId: Schema.optional(Schema.String),
+  egressPolicy: Schema.optional(EgressPolicySchema),
+  builtinTools: Schema.optional(BuiltinToolsSchema),
+  sleepPolicy: Schema.optional(SleepPolicySchema),
+  budget: Schema.optional(BudgetConfigSchema),
+  schedulingPolicy: Schema.optional(SchedulingPolicySchema),
+  memoryPolicy: Schema.optional(MemoryPolicySchema),
+  billing: Schema.optional(AgentBillingSchema),
+  tools: Schema.optional(Schema.Array(WebhookToolInputSchema)),
+  schedules: Schema.optional(Schema.Array(InlineScheduleInputSchema)),
+  secrets: Schema.optional(Schema.Array(InlineSecretInputSchema)),
+});
+
+export const UpdateAgentPayloadSchema = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+  systemPrompt: Schema.optional(Schema.String),
+  instanceTier: Schema.optional(InstanceTierSchema),
+  providerKeyId: Schema.optional(Schema.NullOr(Schema.String)),
+  egressPolicy: Schema.optional(EgressPolicySchema),
+  builtinTools: Schema.optional(BuiltinToolsSchema),
+  sleepPolicy: Schema.optional(SleepPolicySchema),
+  budget: Schema.optional(BudgetConfigSchema),
+  schedulingPolicy: Schema.optional(SchedulingPolicySchema),
+  memoryPolicy: Schema.optional(MemoryPolicySchema),
+  billing: Schema.optional(AgentBillingSchema),
+  tools: Schema.optional(Schema.Array(WebhookToolInputSchema)),
+});
+
+export const SendMessagePayloadSchema = Schema.Struct({
+  prompt: Schema.String,
+  sessionId: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+  maxCostMicroUsd: Schema.optional(Schema.Number),
+  stream: Schema.optional(Schema.Boolean),
+  callbackUrl: Schema.optional(Schema.String),
+  stripeCustomerId: Schema.optional(Schema.String),
+  ephemeralSecrets: Schema.optional(Schema.Array(InlineSecretInputSchema)),
+});
+
+export const AgentRunSchema = Schema.Struct({
+  id: Schema.String,
+  agentId: Schema.String,
+  sessionId: Schema.NullOr(Schema.String),
+  scheduleId: Schema.NullOr(Schema.String),
+  trigger: Schema.Literals(["api", "schedule", "webhook"]),
+  model: Schema.String,
+  promptPreview: Schema.String,
+  outputText: Schema.NullOr(Schema.String),
+  status: Schema.Literals([
+    "queued",
+    "waking",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+    "budget_exceeded",
+    "skipped_budget",
+  ]),
+  errorMessage: Schema.NullOr(Schema.String),
+  inputTokens: Schema.Number,
+  outputTokens: Schema.Number,
+  cachedTokens: Schema.Number,
+  reasoningTokens: Schema.Number,
+  costMicroUsd: Schema.Number,
+  computeActiveMs: Schema.Number,
+  toolCallsCount: Schema.Number,
+  startedAt: Schema.NullOr(Schema.String),
+  completedAt: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+});
+
+export const AgentSecretSummarySchema = Schema.Struct({
+  id: Schema.String,
+  agentId: Schema.String,
+  name: Schema.String,
+  target: SecretTargetSchema,
+  format: SecretFormatSchema,
+  mountAlias: Schema.NullOr(Schema.String),
+  fileMode: Schema.String,
+  httpHostAllowlist: Schema.NullOr(Schema.String),
+  httpHeaderName: Schema.NullOr(Schema.String),
+  secretRefId: Schema.NullOr(Schema.String),
+  version: Schema.Number,
+  expiresAt: Schema.NullOr(Schema.String),
+  updatedAt: Schema.String,
+});
+
+export const PutAgentSecretPayloadSchema = Schema.Struct({
+  target: Schema.optional(SecretTargetSchema),
+  format: Schema.optional(SecretFormatSchema),
+  value: Schema.optional(Schema.String),
+  secretRef: Schema.optional(Schema.String),
+  mountAlias: Schema.optional(Schema.String),
+  fileMode: Schema.optional(Schema.String),
+  httpHostAllowlist: Schema.optional(Schema.String),
+  httpHeaderName: Schema.optional(Schema.String),
+  ttlSeconds: Schema.optional(Schema.Number),
+});
+
+export const WorkspaceCheckpointSchema = Schema.Struct({
+  id: Schema.String,
+  agentId: Schema.String,
+  sizeBytes: Schema.Number,
+  trigger: Schema.Literals(["turn_end", "periodic", "pre_sleep", "manual"]),
+  sha256: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+});
+
+export const AgentScheduleSchema = Schema.Struct({
+  id: Schema.String,
+  agentId: Schema.String,
+  name: Schema.String,
+  kind: ScheduleKindSchema,
+  cronExpression: Schema.NullOr(Schema.String),
+  timezone: Schema.String,
+  runAt: Schema.NullOr(Schema.String),
+  prompt: Schema.String,
+  modelOverride: Schema.NullOr(Schema.String),
+  maxCostMicroUsd: Schema.NullOr(Schema.Number),
+  sessionMode: SessionModeSchema,
+  overlapPolicy: OverlapPolicySchema,
+  callbackUrl: Schema.NullOr(Schema.String),
+  locked: Schema.Boolean,
+  enabled: Schema.Boolean,
+  origin: Schema.Literals(["customer", "agent"]),
+  nextRunAt: Schema.NullOr(Schema.String),
+  lastRunAt: Schema.NullOr(Schema.String),
+  lastStatus: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+
+export const UpdateSchedulePayloadSchema = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  cronExpression: Schema.optional(Schema.String),
+  timezone: Schema.optional(Schema.String),
+  runAt: Schema.optional(Schema.String),
+  prompt: Schema.optional(Schema.String),
+  modelOverride: Schema.optional(Schema.NullOr(Schema.String)),
+  maxCostMicroUsd: Schema.optional(Schema.NullOr(Schema.Number)),
+  sessionMode: Schema.optional(SessionModeSchema),
+  overlapPolicy: Schema.optional(OverlapPolicySchema),
+  callbackUrl: Schema.optional(Schema.NullOr(Schema.String)),
+  locked: Schema.optional(Schema.Boolean),
+  enabled: Schema.optional(Schema.Boolean),
+});

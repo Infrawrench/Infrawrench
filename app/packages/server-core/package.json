@@ -8,6 +8,8 @@
     "./env-loader": "./env-loader.mjs",
     "./db/client": "./src/db/client.ts",
     "./db/schema": "./src/db/schema.ts",
+    "./db/waitbox-schema": "./src/db/waitbox-schema.ts",
+    "./db/core-schema": "./src/db/core-schema.ts",
     "./encryption": "./src/encryption.ts",
     "./secret-states": "./src/secret-states.ts",
     "./created-resource": "./src/created-resource.ts",
