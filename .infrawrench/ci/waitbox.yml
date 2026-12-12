@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=../../ci-runner/schema/ci.schema.json
+#
+# Waitbox (`waitbox.io`): TypeScript packages, Cloudflare Worker bundle &
+# wrangler assertions, Go supervisor & runner binaries, and OCI container image.
+name: Waitbox
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - waitbox/**
+      - infra/waitbox/**
+      - infra/waitbox-hosts/**
+      - app/packages/server-core/src/db/waitbox-schema.ts
+      - app/packages/server-core/src/db/schema.ts
+      - app/packages/server-core/src/encryption.ts
+      - app/packages/client-core/**
+      - app/packages/analytics/**
+      - app/packages/ui/src/theme.css
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - tsconfig.base.json
+      - .infrawrench/ci/waitbox.yml
+  pull-request:
+    paths: *inputs
+
+concurrency:
+  group: waitbox-${{ commit.branch }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: Waitbox TypeScript & Worker bundle
+    platform: linux
+    run: |
+      corepack enable
+      pnpm install --frozen-lockfile --filter "@infrawrench/waitbox-*" --filter "@waitbox/*" --filter "@infrawrench/client-core" --filter "@infrawrench/server-core"
+      pnpm turbo run build typecheck test \
+        --filter=@infrawrench/waitbox-core \
+        --filter=@infrawrench/waitbox-contract \
+        --filter=@infrawrench/waitbox-worker \
+        --filter=@infrawrench/waitbox-web \
+        --filter=@waitbox/connect-js
+
+  go-runtime:
+    name: Waitbox Go supervisor & runner
+    platform: linux
+    run: |
+      (cd waitbox/packages/supervisor && go vet ./... && go build ./... && go test -v ./...)
+      (cd waitbox/packages/runner && go vet ./... && go build ./... && go test -v ./...)
