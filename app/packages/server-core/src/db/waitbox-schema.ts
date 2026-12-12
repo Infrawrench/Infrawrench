@@ -77,17 +77,17 @@ export interface WaitboxBuiltinToolsConfig {
 export interface WaitboxSleepPolicyConfig {
   readonly idleTimeoutSeconds: number;
   readonly checkpointIntervalSeconds: number;
-  readonly maxContinuousWakeSeconds?: number;
+  readonly maxContinuousWakeSeconds?: number | undefined;
 }
 
 export interface WaitboxBudgetConfig {
-  readonly maxPerTurnMicroUsd?: number;
-  readonly max1hMicroUsd?: number;
-  readonly max24hMicroUsd?: number;
-  readonly max30dMicroUsd?: number;
-  readonly maxLifetimeMicroUsd?: number;
-  readonly maxLlmCallsPerMinute?: number;
-  readonly maxToolErrorStreak?: number;
+  readonly maxPerTurnMicroUsd?: number | undefined;
+  readonly max1hMicroUsd?: number | undefined;
+  readonly max24hMicroUsd?: number | undefined;
+  readonly max30dMicroUsd?: number | undefined;
+  readonly maxLifetimeMicroUsd?: number | undefined;
+  readonly maxLlmCallsPerMinute?: number | undefined;
+  readonly maxToolErrorStreak?: number | undefined;
 }
 
 export interface WaitboxSchedulingPolicyConfig {
@@ -105,23 +105,25 @@ export interface WaitboxMemoryPolicyConfig {
   readonly maxMemories: number;
   readonly maxBytesPerMemory: number;
   readonly maxPinnedTokens: number;
-  readonly semanticSearchEnabled?: boolean;
+  readonly semanticSearchEnabled?: boolean | undefined;
 }
 
 export interface WaitboxAgentBillingConfig {
-  readonly stripeCustomerId?: string;
-  readonly endUserId?: string;
+  readonly stripeCustomerId?: string | undefined;
+  readonly endUserId?: string | undefined;
 }
 
 export interface WaitboxToolWebhookConfig {
   readonly url: string;
   readonly method: "POST" | "PUT";
   readonly timeoutMs: number;
-  readonly auth?: {
-    readonly type: "none" | "bearer" | "header";
-    readonly headerName?: string;
-    readonly secretRef?: string;
-  };
+  readonly auth?:
+    | {
+        readonly type: "none" | "bearer" | "header";
+        readonly headerName?: string | undefined;
+        readonly secretRef?: string | undefined;
+      }
+    | undefined;
 }
 
 export interface WaitboxToolPolicyConfig {
@@ -135,7 +137,7 @@ export interface WaitboxBrandingTheme {
   readonly surfaceColor: string;
   readonly textColor: string;
   readonly borderRadius: string;
-  readonly fontFamily?: string;
+  readonly fontFamily?: string | undefined;
   readonly colorScheme: "light" | "dark" | "auto";
 }
 
@@ -713,10 +715,10 @@ export const waitboxConnectSessions = pgTable(
     allowedPushRefPrefix: text("allowed_push_ref_prefix"),
     cloneConfigJson: jsonb("clone_config_json")
       .$type<{
-        readonly targetPath?: string;
-        readonly branch?: string;
-        readonly depth?: number;
-        readonly autoClone?: boolean;
+        readonly targetPath?: string | undefined;
+        readonly branch?: string | undefined;
+        readonly depth?: number | undefined;
+        readonly autoClone?: boolean | undefined;
       }>()
       .notNull()
       .default({}),

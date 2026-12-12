@@ -236,9 +236,9 @@ export function parseModelSpec(model: string): ParsedModelSpec {
 export interface LlmTokenUsage {
   readonly inputTokens: number;
   readonly outputTokens: number;
-  readonly cachedInputTokens?: number;
-  readonly cacheCreationTokens?: number;
-  readonly reasoningTokens?: number;
+  readonly cachedInputTokens?: number | undefined;
+  readonly cacheCreationTokens?: number | undefined;
+  readonly reasoningTokens?: number | undefined;
 }
 
 /** Computes exact integer micro-USD cost (rounded up to protect hard caps). */
