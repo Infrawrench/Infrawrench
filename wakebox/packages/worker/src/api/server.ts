@@ -436,10 +436,45 @@ const CredentialsHandlers = HttpApiBuilder.group(WakeboxApi, "credentials", (han
     ),
 );
 
+async function reconcileLiveAgentStatus(
+  rows: ReadonlyArray<typeof wakeboxAgents.$inferSelect>,
+  env: Env,
+  waitUntil: (promise: Promise<unknown>) => void,
+): Promise<Array<typeof wakeboxAgents.$inferSelect>> {
+  if (!env.AGENT_CONTAINER || rows.length === 0) return [...rows];
+  return Promise.all(
+    rows.map(async (row) => {
+      if (row.runtimeMode !== "managed") return row;
+      if (row.status !== "running" && row.status !== "waking") return row;
+      try {
+        const stub = env.AGENT_CONTAINER.get(env.AGENT_CONTAINER.idFromName(row.id)) as unknown as {
+          getState(): Promise<{ readonly containerRunning?: boolean }>;
+        };
+        const state = await stub.getState();
+        if (state && state.containerRunning === false) {
+          const now = new Date();
+          waitUntil(
+            db
+              .update(wakeboxAgents)
+              .set({ status: "sleeping", lastSleptAt: now, updatedAt: now })
+              .where(eq(wakeboxAgents.id, row.id))
+              .catch(() => {}),
+          );
+          return { ...row, status: "sleeping" as const, lastSleptAt: now };
+        }
+      } catch {
+        // Keep DB status if DO probe fails transiently.
+      }
+      return row;
+    }),
+  );
+}
+
 const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
   handlers
     .handle("listAgents", () =>
       Effect.gen(function* () {
+        const inv = yield* WakeboxInvocationRef;
         const orgId = yield* requireOrg(yield* WakeboxCaller);
         const rows = yield* Effect.promise(() =>
           db
@@ -448,7 +483,10 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
             .where(and(eq(wakeboxAgents.orgId, orgId), isNull(wakeboxAgents.deletedAt)))
             .orderBy(desc(wakeboxAgents.createdAt)),
         );
-        return { agents: rows.map(serializeAgent) };
+        const liveRows = yield* Effect.promise(() =>
+          reconcileLiveAgentStatus(rows, inv.env, inv.waitUntil),
+        );
+        return { agents: liveRows.map(serializeAgent) };
       }),
     )
     .handle("createAgent", ({ payload }) =>
@@ -523,6 +561,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
     )
     .handle("getAgent", ({ params }) =>
       Effect.gen(function* () {
+        const inv = yield* WakeboxInvocationRef;
         const orgId = yield* requireOrg(yield* WakeboxCaller);
         const [row] = yield* Effect.promise(() =>
           db
@@ -538,7 +577,10 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
             .limit(1),
         );
         if (!row) return yield* notFound("Agent not found", "agent_not_found");
-        return serializeAgent(row);
+        const [live] = yield* Effect.promise(() =>
+          reconcileLiveAgentStatus([row], inv.env, inv.waitUntil),
+        );
+        return serializeAgent(live ?? row);
       }),
     )
     .handle("updateAgent", ({ params, payload }) =>
@@ -634,6 +676,7 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
     )
     .handle("sendMessage", ({ params, payload }) =>
       Effect.gen(function* () {
+        const inv = yield* WakeboxInvocationRef;
         const orgId = yield* requireOrg(yield* WakeboxCaller);
         const [agent] = yield* Effect.promise(() =>
           db
@@ -653,6 +696,46 @@ const AgentsHandlers = HttpApiBuilder.group(WakeboxApi, "agents", (handlers) =>
           return yield* paymentRequired(
             "Agent is paused due to budget limit",
             "agent_paused_budget",
+          );
+        }
+        if (agent.runtimeMode === "managed" && inv.env.AGENT_CONTAINER) {
+          const stub = inv.env.AGENT_CONTAINER.get(
+            inv.env.AGENT_CONTAINER.idFromName(agent.id),
+          ) as unknown as {
+            wakeContainer(opts: {
+              agentId: string;
+              runtimeMode: "managed" | "byo_runner";
+              instanceTier: string;
+              egressPolicy: "public_internet" | "proxy_only";
+              idleTimeoutSeconds: number;
+              neverSleep?: boolean;
+            }): Promise<unknown>;
+          };
+          yield* Effect.tryPromise({
+            try: () =>
+              stub.wakeContainer({
+                agentId: agent.id,
+                runtimeMode: agent.runtimeMode,
+                instanceTier: agent.instanceTier,
+                egressPolicy: agent.egressPolicy,
+                idleTimeoutSeconds: agent.sleepPolicyJson.idleTimeoutSeconds ?? 120,
+                neverSleep: Boolean(agent.sleepPolicyJson.neverSleep),
+              }),
+            catch: (err) =>
+              serviceUnavailable(
+                err instanceof Error ? err.message : "Failed to wake agent container",
+              ),
+          });
+          yield* Effect.promise(() =>
+            db
+              .update(wakeboxAgents)
+              .set({
+                status: "running",
+                activeWakeEpoch: sql`${wakeboxAgents.activeWakeEpoch} + 1`,
+                lastWokeAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(wakeboxAgents.id, agent.id)),
           );
         }
         const activeModel = payload.model ?? agent.model;

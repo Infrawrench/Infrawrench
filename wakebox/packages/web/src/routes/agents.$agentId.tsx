@@ -87,43 +87,69 @@ function AgentDetailPage() {
   const [neverSleep, setNeverSleep] = useState(false);
   const [idleTimeoutSec, setIdleTimeoutSec] = useState("120");
 
-  const loadAll = useCallback(async () => {
-    setError(null);
-    try {
-      const [a, u, r, m, sc, sec, rep] = await Promise.all([
-        getAgent(agentId),
-        getAgentUsage(agentId).catch(() => null),
-        listAgentRuns(agentId).catch(() => ({ runs: [] })),
-        listAgentMemories(agentId).catch(() => ({ memories: [] })),
-        listAgentSchedules(agentId).catch(() => ({ schedules: [] })),
-        listAgentSecrets(agentId).catch(() => ({ secrets: [] })),
-        listAgentRepos(agentId).catch(() => ({ repos: [] })),
-      ]);
-      setAgent(a);
-      setUsage(u);
-      setRuns(r.runs);
-      setMemories(m.memories);
-      setSchedules(sc.schedules);
-      setSecrets(sec.secrets);
-      setRepos(rep.repos);
-      setBudgetCapUsd(String((a.budget.max30dMicroUsd ?? 10_000_000) / 1_000_000));
-      setNeverSleep(Boolean(a.sleepPolicy.neverSleep));
-      setIdleTimeoutSec(String(a.sleepPolicy.idleTimeoutSeconds || 120));
-      setAuthRequired(false);
-    } catch (err) {
-      if (isAuthError(err)) {
-        setAuthRequired(true);
-      } else {
-        setError(err instanceof Error ? err.message : "Failed to load agent.");
+  const loadAll = useCallback(
+    async (silent = false) => {
+      if (!silent) setError(null);
+      try {
+        const [a, u, r, m, sc, sec, rep] = await Promise.all([
+          getAgent(agentId),
+          getAgentUsage(agentId).catch(() => null),
+          listAgentRuns(agentId).catch(() => ({ runs: [] })),
+          listAgentMemories(agentId).catch(() => ({ memories: [] })),
+          listAgentSchedules(agentId).catch(() => ({ schedules: [] })),
+          listAgentSecrets(agentId).catch(() => ({ secrets: [] })),
+          listAgentRepos(agentId).catch(() => ({ repos: [] })),
+        ]);
+        setAgent(a);
+        setUsage(u);
+        setRuns(r.runs);
+        setMemories(m.memories);
+        setSchedules(sc.schedules);
+        setSecrets(sec.secrets);
+        setRepos(rep.repos);
+        if (!silent) {
+          setBudgetCapUsd(String((a.budget.max30dMicroUsd ?? 10_000_000) / 1_000_000));
+          setNeverSleep(Boolean(a.sleepPolicy.neverSleep));
+          setIdleTimeoutSec(String(a.sleepPolicy.idleTimeoutSeconds || 120));
+        }
+        setAuthRequired(false);
+      } catch (err) {
+        if (isAuthError(err)) {
+          setAuthRequired(true);
+        } else if (!silent) {
+          setError(err instanceof Error ? err.message : "Failed to load agent.");
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [agentId]);
+    },
+    [agentId],
+  );
 
   useEffect(() => {
-    void loadAll();
+    void loadAll(false);
   }, [loadAll]);
+
+  const hasActiveRun = runs.some(
+    (r) => r.status === "queued" || r.status === "waking" || r.status === "running",
+  );
+  const isAwake = agent?.status === "running" || agent?.status === "waking";
+  const pollIntervalMs = isAwake || hasActiveRun ? 2000 : 5000;
+
+  useEffect(() => {
+    if (authRequired || loading) return;
+    const poll = () => {
+      if (document.visibilityState === "visible") void loadAll(true);
+    };
+    const timer = window.setInterval(poll, pollIntervalMs);
+    document.addEventListener("visibilitychange", poll);
+    window.addEventListener("focus", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+      window.removeEventListener("focus", poll);
+    };
+  }, [authRequired, loadAll, loading, pollIntervalMs]);
 
   if (loading) {
     return <PageSkeleton rows={4} />;
@@ -185,6 +211,7 @@ function AgentDetailPage() {
       const run = await sendAgentMessage(agent.id, prompt.trim());
       setRuns((prev) => [run, ...prev]);
       setPrompt("");
+      void loadAll(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to send message.");
     } finally {
@@ -356,6 +383,13 @@ function AgentDetailPage() {
               Always-on
             </span>
           ) : null}
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+            <span className="relative flex h-1.5 w-1.5">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            </span>
+            Live
+          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">

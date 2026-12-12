@@ -106,7 +106,7 @@ export interface ApiAgentRecord {
     readonly max30dMicroUsd?: number;
     readonly maxLifetimeMicroUsd?: number;
   };
-  readonly lastWokenAt: string | null;
+  readonly lastWokeAt: string | null;
   readonly lastSleptAt: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
