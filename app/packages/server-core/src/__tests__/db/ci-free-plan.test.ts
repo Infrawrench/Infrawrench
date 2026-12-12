@@ -148,12 +148,14 @@ describe.skipIf(!configured)("CI on the free plan, against a real Postgres", () 
       repoKey: "acme/web",
       event: "push",
       branch: "main",
+      headRef: "main",
+      defaultBranch: "main",
       sha: "a".repeat(40),
       status: "passed",
       dedupeKey: `exhaust-${randomUUID()}`,
       vcpuSeconds: GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
       finishedAt: new Date(),
-    } as typeof schema.ciRuns.$inferInsert);
+    });
 
     const refusal = await accounts.setCiAccount(orgId, installationId, true, userId).then(
       () => null,

@@ -284,14 +284,15 @@ describe.skipIf(!configured)("visibility, against a real Postgres", () => {
     });
 
     const free = await world.organization("free", { members: [[erin, "owner"]] });
-    // The free plan includes three private repositories; the fourth is refused.
-    for (const name of ["hidden-1", "hidden-2", "hidden-3"]) {
-      expect((await create(erin, { owner: free.slug, name, visibility: "private" })).status).toBe(
-        200,
-      );
+    // The free plan includes ten private repositories; the eleventh is refused.
+    for (let i = 1; i <= 10; i++) {
+      expect(
+        (await create(erin, { owner: free.slug, name: `hidden-${i}`, visibility: "private" }))
+          .status,
+      ).toBe(200);
     }
     expect(
-      await create(erin, { owner: free.slug, name: "hidden-4", visibility: "private" }),
+      await create(erin, { owner: free.slug, name: "hidden-11", visibility: "private" }),
     ).toMatchObject({ status: 402, body: { code: "plan_required" } });
     expect((await create(erin, { owner: free.slug, name: "shown" })).status).toBe(200);
   });
@@ -476,20 +477,20 @@ describe.skipIf(!configured)("visibility, against a real Postgres", () => {
       200,
     );
 
-    // The trial ends: the namespace stays, and a second claim is still a 409.
+    // The trial ends: the renamed namespace stays, and a second claim is still a 409.
     await db
       .update(organizations)
       .set({ trialExpiresAt: new Date(Date.now() - 86_400_000) })
       .where(eq(organizations.id, free.id));
     expect(await entry()).toMatchObject({
-      namespace: free.slug,
+      namespace: shortSlug,
       namespacePlanRefusal: null,
       canClaimNamespace: false,
     });
     expect(
       await world.call("POST", path, { as: erin, body: { slug: `${free.slug}-2` } }),
     ).toMatchObject({ status: 409, body: { code: "namespace_already_claimed" } });
-    expect((await world.call("GET", `/api/namespaces/${free.slug}`, { as: erin })).status).toBe(
+    expect((await world.call("GET", `/api/namespaces/${shortSlug}`, { as: erin })).status).toBe(
       200,
     );
   });

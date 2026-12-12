@@ -11,6 +11,10 @@
  */
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  GIT_FREE_CI_EXHAUSTED,
+  GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
+} from "@infrawrench/client-core";
 
 const configured = !!process.env["DATABASE_URL"];
 
@@ -356,18 +360,44 @@ describe.skipIf(!configured)("a person's namespace connected to an organization"
     await db.delete(schema.accounts).where(orm.eq(schema.accounts.id, accountId));
   });
 
-  it("needs the organization's paid plan, as its own repositories do", async () => {
+  it("runs in a free organization up to the monthly free CI allowance, then stops", async () => {
+    const { db, schema, orm } = await modules();
     fake.paid = new Set([other]);
-    expect(await push("unpaid")).toBeNull();
-    fake.paid = new Set([acme, other]);
-    const accepted = await push("lapsed");
-    fake.paid = new Set([other]);
-    await dispatch(accepted!.id);
-    expect(await row(accepted!.id)).toMatchObject({
-      status: "error",
-      statusReason: "CI needs a paid plan.",
+    expect((await push("free-ok"))?.status).toBe("queued");
+
+    const exhaustId = randomUUID();
+    await db.insert(schema.ciRuns).values({
+      id: exhaustId,
+      organizationId: acme,
+      installationId: 0,
+      gitRepositoryId: repositoryId,
+      repoFullName: `${username}/dotfiles`,
+      ownerKey: `ombud.io-${username}`,
+      repoKey: "dotfiles",
+      event: "push",
+      branch: "main",
+      headRef: "main",
+      defaultBranch: "main",
+      sha: nextCommit(),
+      status: "passed",
+      dedupeKey: `exhaust-${exhaustId}`,
+      vcpuSeconds: GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
+      finishedAt: new Date(),
     });
-    expect(sentRuns()).toEqual([]);
+    try {
+      expect(await push("unpaid")).toBeNull();
+      fake.paid = new Set([acme, other]);
+      const accepted = await push("lapsed");
+      fake.paid = new Set([other]);
+      await dispatch(accepted!.id);
+      expect(await row(accepted!.id)).toMatchObject({
+        status: "error",
+        statusReason: `${GIT_FREE_CI_EXHAUSTED}.`,
+      });
+      expect(sentRuns()).toEqual([]);
+    } finally {
+      await db.delete(schema.ciRuns).where(orm.eq(schema.ciRuns.id, exhaustId));
+    }
   });
 
   it("sends nothing as the organization's once the person has left it", async () => {

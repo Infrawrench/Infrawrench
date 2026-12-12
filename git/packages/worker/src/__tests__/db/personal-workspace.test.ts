@@ -204,12 +204,14 @@ describe.skipIf(!configured)("a person's namespace connected to an organisation"
       repoKey: `${alice.username}/own`,
       event: "push",
       branch: "main",
+      headRef: "main",
+      defaultBranch: "main",
       sha: "f".repeat(40),
       status: "passed",
       dedupeKey: `exhaust-${newId()}`,
       vcpuSeconds: GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
       finishedAt: new Date(),
-    } as typeof ciRuns.$inferInsert);
+    });
 
     expect(await push()).toBeNull();
     // The CI tab says the free allowance is exhausted, with billing in the app for a member.

@@ -11,7 +11,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { verifyGitJobToken } from "@infrawrench/client-core";
+import { GIT_FREE_CI_VCPU_SECONDS_PER_MONTH, verifyGitJobToken } from "@infrawrench/client-core";
 
 const configured = !!process.env["DATABASE_URL"];
 
@@ -508,20 +508,60 @@ describe.skipIf(!configured)("CI for an ombud.io repository, against a real Post
     expect(await events.acceptGitEvent({ ...push, after: nextCommit() })).not.toBeNull();
   });
 
-  it("records nothing for an organization without a paid plan", async () => {
-    const { events } = await modules();
+  it("runs on the free plan up to the monthly free CI allowance, then records nothing", async () => {
+    const { events, db, schema } = await modules();
+    const { eq } = await import("drizzle-orm");
     fake.paid = false;
+    // Under the monthly free CI allowance, a free org still queues runs.
     expect(
-      await events.acceptGitEvent({
-        kind: "push",
-        repository,
-        ref: "refs/heads/main",
-        before: null,
-        after: nextCommit(),
-        forced: false,
-        pusher: "octo",
-      }),
-    ).toBeNull();
+      (
+        await events.acceptGitEvent({
+          kind: "push",
+          repository,
+          ref: "refs/heads/main",
+          before: null,
+          after: nextCommit(),
+          forced: false,
+          pusher: "octo",
+        })
+      )?.status,
+    ).toBe("queued");
+
+    // Once the monthly free allowance is exhausted, pushes record nothing.
+    const exhaustId = randomUUID();
+    await db.insert(schema.ciRuns).values({
+      id: exhaustId,
+      organizationId: orgId,
+      installationId: 0,
+      gitRepositoryId: repositoryId,
+      repoFullName: `${namespace}/web`,
+      ownerKey: `ombud.io-${namespace}`,
+      repoKey: "web",
+      event: "push",
+      branch: "main",
+      headRef: "main",
+      defaultBranch: "main",
+      sha: nextCommit(),
+      status: "passed",
+      dedupeKey: `exhaust-${exhaustId}`,
+      vcpuSeconds: GIT_FREE_CI_VCPU_SECONDS_PER_MONTH,
+      finishedAt: new Date(),
+    });
+    try {
+      expect(
+        await events.acceptGitEvent({
+          kind: "push",
+          repository,
+          ref: "refs/heads/main",
+          before: null,
+          after: nextCommit(),
+          forced: false,
+          pusher: "octo",
+        }),
+      ).toBeNull();
+    } finally {
+      await db.delete(schema.ciRuns).where(eq(schema.ciRuns.id, exhaustId));
+    }
   });
 
   it("leaves a run queued, saying why, when the server cannot sign a job token", async () => {
