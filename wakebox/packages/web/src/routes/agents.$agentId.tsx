@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { INSTANCE_TIERS, type InstanceTier } from "@infrawrench/wakebox-core";
-import { SignInCard } from "../components/AppShell";
+import { PageSkeleton, SignInCard } from "../components/AppShell";
 import { ModelPicker } from "../components/ModelPicker";
 import {
   createAgentMemory,
@@ -121,18 +121,14 @@ function AgentDetailPage() {
     void loadAll();
   }, [loadAll]);
 
+  if (loading) {
+    return <PageSkeleton rows={4} />;
+  }
+
   if (authRequired) {
     return (
       <div className="py-10">
         <SignInCard />
-      </div>
-    );
-  }
-
-  if (loading) {
-    return (
-      <div className="rounded-lg border border-border p-8 text-center text-xs text-on-surface-muted">
-        Loading agent...
       </div>
     );
   }
@@ -234,7 +230,7 @@ function AgentDetailPage() {
       const created = await createAgentSchedule(agent.id, {
         name: schedName.trim(),
         kind: "cron",
-        cronExpr: schedCron.trim(),
+        cronExpression: schedCron.trim(),
         timezone: schedTz.trim() || "UTC",
         prompt: schedPrompt.trim(),
       });
@@ -437,14 +433,14 @@ function AgentDetailPage() {
                     </div>
                     <span className="font-mono">
                       ${(run.costMicroUsd / 1_000_000).toFixed(4)}
-                      {run.durationMs != null ? ` · ${run.durationMs}ms` : ""} ·{" "}
+                      {run.computeActiveMs > 0 ? ` · ${run.computeActiveMs}ms` : ""} ·{" "}
                       {new Date(run.createdAt).toLocaleString()}
                     </span>
                   </div>
-                  <p className="text-xs font-medium text-on-surface">{run.prompt}</p>
-                  {run.responseText ? (
+                  <p className="text-xs font-medium text-on-surface">{run.promptPreview}</p>
+                  {run.outputText ? (
                     <div className="rounded-md border border-border bg-surface-inset p-3 text-xs leading-relaxed whitespace-pre-wrap text-on-surface-secondary">
-                      {run.responseText}
+                      {run.outputText}
                     </div>
                   ) : run.errorMessage ? (
                     <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-700 dark:text-red-300">
@@ -632,7 +628,7 @@ function AgentDetailPage() {
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="font-medium text-on-surface">{s.name}</span>
                       <span className="font-mono text-[11px] text-on-surface-muted">
-                        {s.cronExpr ?? s.kind} ({s.timezone})
+                        {s.cronExpression ?? s.kind} ({s.timezone})
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-on-surface-secondary">{s.prompt}</p>

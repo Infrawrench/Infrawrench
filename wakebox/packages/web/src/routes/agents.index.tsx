@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { MODEL_CATALOG } from "@infrawrench/wakebox-core";
-import { SignInCard } from "../components/AppShell";
+import { PageSkeleton, SignInCard } from "../components/AppShell";
 import { isAuthError, listAgents, sleepAgent, wakeAgent, type ApiAgentRecord } from "../lib/api";
 
 function formatRelative(iso: string | null): string {
@@ -60,6 +60,10 @@ function AgentsListPage() {
     }
   };
 
+  if (loading) {
+    return <PageSkeleton rows={3} />;
+  }
+
   if (authRequired) {
     return (
       <div className="py-10">
@@ -91,11 +95,7 @@ function AgentsListPage() {
         </div>
       ) : null}
 
-      {loading ? (
-        <div className="rounded-lg border border-border p-8 text-center text-xs text-on-surface-muted">
-          Loading agents...
-        </div>
-      ) : agents.length === 0 ? (
+      {agents.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border p-10 text-center">
           <h2 className="text-sm font-semibold text-on-surface">No agents yet</h2>
           <p className="mx-auto mt-1 max-w-md text-xs text-on-surface-secondary">

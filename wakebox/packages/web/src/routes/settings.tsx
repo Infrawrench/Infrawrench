@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { INSTANCE_TIERS, WAKEBOX_PLANS, type ProviderFamily } from "@infrawrench/wakebox-core";
-import { SignInCard } from "../components/AppShell";
+import { PageSkeleton, SignInCard } from "../components/AppShell";
 import {
   createAlertChannel,
   createApiKey,
@@ -108,7 +108,7 @@ function SettingsPage() {
   const [rkInput, setRkInput] = useState("");
   const [deliveryMode, setDeliveryMode] = useState<"v1_events" | "v2_stream">("v1_events");
   const [ruleName, setRuleName] = useState("");
-  const [ruleMetric, setRuleMetric] = useState("llm_cost_micro_usd");
+  const [ruleMetric, setRuleMetric] = useState("ai_cost_microusd");
   const [ruleEventName, setRuleEventName] = useState("");
   const [ruleDivisor, setRuleDivisor] = useState("1000");
   const [ruleMarkupPct, setRuleMarkupPct] = useState("0");
@@ -167,6 +167,10 @@ function SettingsPage() {
   useEffect(() => {
     void loadWorkspaceSettings();
   }, [loadWorkspaceSettings]);
+
+  if (loading) {
+    return <PageSkeleton rows={4} />;
+  }
 
   if (authRequired) {
     return (
@@ -509,12 +513,6 @@ function SettingsPage() {
       {error ? (
         <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-300">
           {error}
-        </div>
-      ) : null}
-
-      {loading ? (
-        <div className="rounded-lg border border-border p-8 text-center text-xs text-on-surface-muted">
-          Loading workspace settings...
         </div>
       ) : null}
 
@@ -925,11 +923,11 @@ function SettingsPage() {
                   onChange={(e) => setRuleMetric(e.target.value)}
                   className="rounded-md border border-border bg-surface-raised px-3 py-1.5 text-xs text-on-surface"
                 >
-                  <option value="llm_cost_micro_usd">LLM Cost (micro-USD)</option>
-                  <option value="llm_tokens_total">Total Tokens</option>
-                  <option value="compute_active_seconds">Awake Compute Seconds</option>
-                  <option value="agent_runs">Agent Runs</option>
-                  <option value="tool_calls">Tool Calls</option>
+                  <option value="ai_cost_microusd">AI Cost (micro-USD)</option>
+                  <option value="ai_total_tokens">Total AI Tokens</option>
+                  <option value="container_active_seconds">Awake Compute Seconds</option>
+                  <option value="agent_turns">Agent Turns</option>
+                  <option value="webhook_tool_calls">Webhook Tool Calls</option>
                 </select>
                 {discoveredMeters.length > 0 ? (
                   <select

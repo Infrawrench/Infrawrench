@@ -2,19 +2,47 @@
  * 3-field Agent Creation wired directly to `POST /v1/agents`.
  * Strictly 3 fields: Name, Model (custom searchable picker), System Prompt.
  */
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { MODEL_CATALOG } from "@infrawrench/wakebox-core";
+import { PageSkeleton, SignInCard } from "../components/AppShell";
 import { ModelPicker } from "../components/ModelPicker";
-import { createAgent, isAuthError } from "../lib/api";
+import { createAgent, getSession, isAuthError } from "../lib/api";
 
 function NewAgentPage() {
   const navigate = useNavigate();
+  const [authState, setAuthState] = useState<"checking" | "authed" | "unauthed">("checking");
   const [name, setName] = useState("");
   const [model, setModel] = useState(MODEL_CATALOG[0]!.id);
   const [systemPrompt, setSystemPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getSession()
+      .then((s) => {
+        if (!cancelled) setAuthState(s.user ? "authed" : "unauthed");
+      })
+      .catch(() => {
+        if (!cancelled) setAuthState("unauthed");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (authState === "checking") {
+    return <PageSkeleton rows={2} />;
+  }
+
+  if (authState === "unauthed") {
+    return (
+      <div className="py-10">
+        <SignInCard />
+      </div>
+    );
+  }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();

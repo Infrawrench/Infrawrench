@@ -4,6 +4,33 @@ import { openConsentPrompt } from "@infrawrench/analytics";
 import { getSession, signOut, type WakeboxSession } from "../lib/api";
 import { WakeboxLogo } from "./WakeboxLogo";
 
+export function PageSkeleton({ rows = 3 }: { readonly rows?: number }) {
+  return (
+    <div className="animate-pulse space-y-5" aria-busy="true" aria-label="Loading">
+      <div className="flex items-center justify-between gap-4">
+        <div className="space-y-2">
+          <div className="h-5 w-36 rounded bg-surface-sunken" />
+          <div className="h-3 w-72 rounded bg-surface-sunken" />
+        </div>
+        <div className="h-8 w-24 rounded-md bg-surface-sunken" />
+      </div>
+      <div className="overflow-hidden rounded-lg border border-border">
+        <div className="divide-y divide-border">
+          {Array.from({ length: rows }).map((_, i) => (
+            <div key={i} className="flex items-center justify-between gap-4 px-4 py-4">
+              <div className="space-y-2">
+                <div className="h-3.5 w-44 rounded bg-surface-sunken" />
+                <div className="h-3 w-64 rounded bg-surface-sunken" />
+              </div>
+              <div className="h-7 w-20 rounded-md bg-surface-sunken" />
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SignInCard({
   title = "Sign in to your Wakebox workspace",
   description = "Sign in with WorkOS to create agents, manage BYOK provider keys, configure Stripe billing, and view live runs.",
@@ -40,8 +67,9 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
         if (!cancelled) setSession(s);
       })
       .catch(() => {
-        if (!cancelled)
-          setSession({ authenticated: false, userId: null, orgId: null, email: null });
+        if (!cancelled) {
+          setSession({ user: null, organization: null, signInUrl: "/auth/sign-in" });
+        }
       });
     return () => {
       cancelled = true;
@@ -88,10 +116,12 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2.5">
-            {session?.authenticated ? (
+            {session === null ? (
+              <div className="h-7 w-24 animate-pulse rounded-md bg-surface-sunken" />
+            ) : session.user ? (
               <>
                 <span className="hidden text-xs text-on-surface-muted sm:inline">
-                  {session.email}
+                  {session.user.email}
                 </span>
                 <button
                   type="button"
@@ -102,14 +132,14 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
                   Sign out
                 </button>
               </>
-            ) : session ? (
+            ) : (
               <a
-                href="/auth/sign-in"
+                href={session.signInUrl || "/auth/sign-in"}
                 className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-on-surface no-underline hover:bg-surface-sunken"
               >
                 Sign in
               </a>
-            ) : null}
+            )}
             <Link
               to="/agents/new"
               className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white no-underline hover:bg-emerald-700"

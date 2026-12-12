@@ -45,7 +45,9 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
     const msg =
       (typeof obj?.["message"] === "string" && obj["message"]) ||
+      (typeof obj?.["detail"] === "string" && obj["detail"]) ||
       (typeof obj?.["error"] === "string" && obj["error"]) ||
+      (text && text.length < 200 ? text : null) ||
       `Request failed (${res.status})`;
     const code = typeof obj?.["code"] === "string" ? obj["code"] : undefined;
     throw new WakeboxApiError(res.status, msg, code);
@@ -58,10 +60,16 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 // ---------------------------------------------------------------------------
 
 export interface WakeboxSession {
-  readonly authenticated: boolean;
-  readonly userId: string | null;
-  readonly orgId: string | null;
-  readonly email: string | null;
+  readonly user: {
+    readonly id: string;
+    readonly email: string;
+    readonly displayName: string | null;
+  } | null;
+  readonly organization: {
+    readonly id: string;
+    readonly displayName: string;
+  } | null;
+  readonly signInUrl: string;
 }
 
 export const getSession = () => apiFetch<WakeboxSession>("/v1/session");
@@ -105,16 +113,24 @@ export interface ApiAgentRecord {
 export interface ApiAgentRun {
   readonly id: string;
   readonly agentId: string;
-  readonly status: "queued" | "running" | "completed" | "failed" | "cancelled" | "budget_exceeded";
+  readonly status:
+    | "queued"
+    | "waking"
+    | "running"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "budget_exceeded"
+    | "skipped_budget";
   readonly model: string;
-  readonly prompt: string;
-  readonly responseText: string | null;
+  readonly promptPreview: string;
+  readonly outputText: string | null;
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cachedTokens: number;
   readonly reasoningTokens: number;
   readonly costMicroUsd: number;
-  readonly durationMs: number | null;
+  readonly computeActiveMs: number;
   readonly errorMessage: string | null;
   readonly createdAt: string;
 }
@@ -151,7 +167,7 @@ export interface ApiAgentSchedule {
   readonly agentId: string;
   readonly name: string;
   readonly kind: "cron" | "once";
-  readonly cronExpr: string | null;
+  readonly cronExpression: string | null;
   readonly timezone: string;
   readonly prompt: string;
   readonly locked: boolean;
@@ -217,10 +233,10 @@ export const wakeAgent = (id: string) =>
   apiFetch<ApiAgentRecord>(`/v1/agents/${id}/wake`, { method: "POST" });
 export const sleepAgent = (id: string) =>
   apiFetch<ApiAgentRecord>(`/v1/agents/${id}/sleep`, { method: "POST" });
-export const sendAgentMessage = (id: string, message: string) =>
+export const sendAgentMessage = (id: string, prompt: string) =>
   apiFetch<ApiAgentRun>(`/v1/agents/${id}/messages`, {
     method: "POST",
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ prompt }),
   });
 export const listAgentRuns = (id: string) =>
   apiFetch<{ runs: ApiAgentRun[] }>(`/v1/agents/${id}/runs`);
@@ -250,7 +266,7 @@ export const createAgentSchedule = (
   payload: {
     name: string;
     kind: "cron" | "once";
-    cronExpr?: string;
+    cronExpression?: string;
     timezone?: string;
     prompt: string;
   },
