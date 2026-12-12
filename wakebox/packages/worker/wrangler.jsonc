@@ -1,0 +1,104 @@
+// Wakebox (wakebox.io) Control Plane, Proxy, Connect & Durable Objects Worker.
+// `src/env.ts` types every binding and required secret declared here;
+// `test/wrangler-config.test.ts` asserts they never drift.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "wakebox",
+  "main": "dist/index.js",
+  "no_bundle": true,
+  "find_additional_modules": true,
+  "base_dir": "dist",
+  "build": {
+    "command": "node scripts/build.mjs",
+    "watch_dir": ["src", "../contract/src", "../core/src", "../../../app/packages/server-core/src"],
+  },
+  "compatibility_date": "2026-11-20",
+  "compatibility_flags": ["nodejs_compat", "webcrypto_modern_algorithms"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "wakebox.io", "custom_domain": true },
+    { "pattern": "www.wakebox.io", "custom_domain": true },
+    { "pattern": "api.wakebox.io", "custom_domain": true },
+    { "pattern": "proxy.wakebox.io", "custom_domain": true },
+    { "pattern": "connect.wakebox.io", "custom_domain": true },
+  ],
+  "observability": { "enabled": true, "redact_query_string": true },
+  "limits": { "cpu_ms": 300000 },
+  "placement": { "region": "aws:us-east-2" },
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js"] }],
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/*", "!/assets/*", "!/favicon.svg", "!/favicon.png"],
+  },
+  "vars": {
+    "SITE_ORIGIN": "https://wakebox.io",
+    "API_ORIGIN": "https://api.wakebox.io",
+    "PROXY_ORIGIN": "https://proxy.wakebox.io",
+    "CONNECT_ORIGIN": "https://connect.wakebox.io",
+    "OMBUD_ORIGIN": "https://ombud.io",
+    "WORKOS_API_HOSTNAME": "auth-api.infrawrench.com",
+    "AGENT_CONTAINER_IMAGE": "registry.infrawrench.com/wakebox-agent:latest",
+  },
+  "secrets": {
+    "required": [
+      "WORKOS_API_KEY",
+      "WORKOS_CLIENT_ID",
+      "WORKOS_COOKIE_PASSWORD",
+      "ENCRYPTION_MASTER_KEY",
+      "WAKEBOX_PROXY_SIGNING_KEY",
+    ],
+  },
+  // Shared Neon Postgres Hyperdrive binding (uncached, matching Ombud).
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "0cd6725dd92e4ea4966237ee1f503780" }],
+  "r2_buckets": [{ "binding": "STATE_BUCKET", "bucket_name": "wakebox-state" }],
+  "durable_objects": {
+    "bindings": [{ "name": "AGENT_CONTAINER", "class_name": "AgentContainerDO" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AgentContainerDO"] }],
+  // Managed agent containers run directly on Cloudflare Containers under the
+  // `durable_object` scheduling policy, sized per agent (`lite`, `basic`,
+  // `standard-1`..`standard-4`) from `AGENT_CONTAINER_IMAGE`. Self-hosted
+  // agents (`runtimeMode: "byo_runner"`) run on customers' own `wakebox-runner`
+  // hosts using the same OCI image and proxy protocol.
+  "containers": [
+    {
+      "name": "wakebox-agent",
+      "class_name": "AgentContainerDO",
+      "scheduling_policy": "durable_object",
+    },
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "STRIPE_METERS", "queue": "wakebox-stripe-meters" },
+      { "binding": "ALERTS", "queue": "wakebox-alerts" },
+      { "binding": "WEBHOOKS", "queue": "wakebox-webhooks" },
+    ],
+    "consumers": [
+      {
+        "queue": "wakebox-stripe-meters",
+        "max_batch_size": 25,
+        "max_batch_timeout": 2,
+        "max_concurrency": 4,
+        "max_retries": 5,
+        "dead_letter_queue": "wakebox-stripe-meters-dlq",
+      },
+      {
+        "queue": "wakebox-alerts",
+        "max_batch_size": 10,
+        "max_batch_timeout": 2,
+        "max_retries": 4,
+        "dead_letter_queue": "wakebox-alerts-dlq",
+      },
+      {
+        "queue": "wakebox-webhooks",
+        "max_batch_size": 10,
+        "max_batch_timeout": 2,
+        "max_retries": 4,
+        "dead_letter_queue": "wakebox-webhooks-dlq",
+      },
+    ],
+  },
+}

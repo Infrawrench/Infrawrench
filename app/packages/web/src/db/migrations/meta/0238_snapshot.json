@@ -54390,8 +54390,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_agent_repo_bindings": {
-      "name": "waitbox_agent_repo_bindings",
+    "public.wakebox_agent_repo_bindings": {
+      "name": "wakebox_agent_repo_bindings",
       "schema": "",
       "columns": {
         "id": {
@@ -54490,8 +54490,8 @@
         }
       },
       "indexes": {
-        "waitbox_agent_repo_bindings_agent_idx": {
-          "name": "waitbox_agent_repo_bindings_agent_idx",
+        "wakebox_agent_repo_bindings_agent_idx": {
+          "name": "wakebox_agent_repo_bindings_agent_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -54505,8 +54505,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_agent_repo_bindings_conn_idx": {
-          "name": "waitbox_agent_repo_bindings_conn_idx",
+        "wakebox_agent_repo_bindings_conn_idx": {
+          "name": "wakebox_agent_repo_bindings_conn_idx",
           "columns": [
             {
               "expression": "connection_id",
@@ -54522,9 +54522,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_agent_repo_bindings_org_id_organizations_id_fk": {
-          "name": "waitbox_agent_repo_bindings_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_agent_repo_bindings",
+        "wakebox_agent_repo_bindings_org_id_organizations_id_fk": {
+          "name": "wakebox_agent_repo_bindings_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_agent_repo_bindings",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -54535,10 +54535,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_agent_repo_bindings_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_agent_repo_bindings_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_agent_repo_bindings",
-          "tableTo": "waitbox_agents",
+        "wakebox_agent_repo_bindings_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_agent_repo_bindings_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_agent_repo_bindings",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -54548,10 +54548,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_agent_repo_bindings_connection_id_waitbox_git_connections_id_fk": {
-          "name": "waitbox_agent_repo_bindings_connection_id_waitbox_git_connections_id_fk",
-          "tableFrom": "waitbox_agent_repo_bindings",
-          "tableTo": "waitbox_git_connections",
+        "wakebox_agent_repo_bindings_connection_id_wakebox_git_connections_id_fk": {
+          "name": "wakebox_agent_repo_bindings_connection_id_wakebox_git_connections_id_fk",
+          "tableFrom": "wakebox_agent_repo_bindings",
+          "tableTo": "wakebox_git_connections",
           "columnsFrom": [
             "connection_id"
           ],
@@ -54568,8 +54568,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_agent_runs": {
-      "name": "waitbox_agent_runs",
+    "public.wakebox_agent_runs": {
+      "name": "wakebox_agent_runs",
       "schema": "",
       "columns": {
         "id": {
@@ -54716,8 +54716,8 @@
         }
       },
       "indexes": {
-        "waitbox_agent_runs_agent_created_idx": {
-          "name": "waitbox_agent_runs_agent_created_idx",
+        "wakebox_agent_runs_agent_created_idx": {
+          "name": "wakebox_agent_runs_agent_created_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -54737,8 +54737,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_agent_runs_org_created_idx": {
-          "name": "waitbox_agent_runs_org_created_idx",
+        "wakebox_agent_runs_org_created_idx": {
+          "name": "wakebox_agent_runs_org_created_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -54760,10 +54760,10 @@
         }
       },
       "foreignKeys": {
-        "waitbox_agent_runs_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_agent_runs_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_agent_runs",
-          "tableTo": "waitbox_agents",
+        "wakebox_agent_runs_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_agent_runs_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_agent_runs",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -54773,9 +54773,9 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_agent_runs_org_id_organizations_id_fk": {
-          "name": "waitbox_agent_runs_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_agent_runs",
+        "wakebox_agent_runs_org_id_organizations_id_fk": {
+          "name": "wakebox_agent_runs_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_agent_runs",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -54786,10 +54786,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_agent_runs_schedule_id_waitbox_agent_schedules_id_fk": {
-          "name": "waitbox_agent_runs_schedule_id_waitbox_agent_schedules_id_fk",
-          "tableFrom": "waitbox_agent_runs",
-          "tableTo": "waitbox_agent_schedules",
+        "wakebox_agent_runs_schedule_id_wakebox_agent_schedules_id_fk": {
+          "name": "wakebox_agent_runs_schedule_id_wakebox_agent_schedules_id_fk",
+          "tableFrom": "wakebox_agent_runs",
+          "tableTo": "wakebox_agent_schedules",
           "columnsFrom": [
             "schedule_id"
           ],
@@ -54806,8 +54806,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_agent_schedules": {
-      "name": "waitbox_agent_schedules",
+    "public.wakebox_agent_schedules": {
+      "name": "wakebox_agent_schedules",
       "schema": "",
       "columns": {
         "id": {
@@ -54946,8 +54946,8 @@
         }
       },
       "indexes": {
-        "waitbox_agent_schedules_agent_idx": {
-          "name": "waitbox_agent_schedules_agent_idx",
+        "wakebox_agent_schedules_agent_idx": {
+          "name": "wakebox_agent_schedules_agent_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -54961,8 +54961,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_agent_schedules_next_run_idx": {
-          "name": "waitbox_agent_schedules_next_run_idx",
+        "wakebox_agent_schedules_next_run_idx": {
+          "name": "wakebox_agent_schedules_next_run_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -54984,10 +54984,10 @@
         }
       },
       "foreignKeys": {
-        "waitbox_agent_schedules_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_agent_schedules_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_agent_schedules",
-          "tableTo": "waitbox_agents",
+        "wakebox_agent_schedules_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_agent_schedules_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_agent_schedules",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -55004,8 +55004,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_agent_secrets": {
-      "name": "waitbox_agent_secrets",
+    "public.wakebox_agent_secrets": {
+      "name": "wakebox_agent_secrets",
       "schema": "",
       "columns": {
         "id": {
@@ -55112,8 +55112,8 @@
         }
       },
       "indexes": {
-        "waitbox_agent_secrets_agent_name_uidx": {
-          "name": "waitbox_agent_secrets_agent_name_uidx",
+        "wakebox_agent_secrets_agent_name_uidx": {
+          "name": "wakebox_agent_secrets_agent_name_uidx",
           "columns": [
             {
               "expression": "agent_id",
@@ -55135,10 +55135,10 @@
         }
       },
       "foreignKeys": {
-        "waitbox_agent_secrets_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_agent_secrets_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_agent_secrets",
-          "tableTo": "waitbox_agents",
+        "wakebox_agent_secrets_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_agent_secrets_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_agent_secrets",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -55148,10 +55148,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_agent_secrets_secret_ref_id_waitbox_org_secrets_id_fk": {
-          "name": "waitbox_agent_secrets_secret_ref_id_waitbox_org_secrets_id_fk",
-          "tableFrom": "waitbox_agent_secrets",
-          "tableTo": "waitbox_org_secrets",
+        "wakebox_agent_secrets_secret_ref_id_wakebox_org_secrets_id_fk": {
+          "name": "wakebox_agent_secrets_secret_ref_id_wakebox_org_secrets_id_fk",
+          "tableFrom": "wakebox_agent_secrets",
+          "tableTo": "wakebox_org_secrets",
           "columnsFrom": [
             "secret_ref_id"
           ],
@@ -55168,8 +55168,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_agent_tools": {
-      "name": "waitbox_agent_tools",
+    "public.wakebox_agent_tools": {
+      "name": "wakebox_agent_tools",
       "schema": "",
       "columns": {
         "id": {
@@ -55250,8 +55250,8 @@
         }
       },
       "indexes": {
-        "waitbox_agent_tools_agent_name_uidx": {
-          "name": "waitbox_agent_tools_agent_name_uidx",
+        "wakebox_agent_tools_agent_name_uidx": {
+          "name": "wakebox_agent_tools_agent_name_uidx",
           "columns": [
             {
               "expression": "agent_id",
@@ -55273,10 +55273,10 @@
         }
       },
       "foreignKeys": {
-        "waitbox_agent_tools_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_agent_tools_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_agent_tools",
-          "tableTo": "waitbox_agents",
+        "wakebox_agent_tools_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_agent_tools_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_agent_tools",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -55293,8 +55293,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_agents": {
-      "name": "waitbox_agents",
+    "public.wakebox_agents": {
+      "name": "wakebox_agents",
       "schema": "",
       "columns": {
         "id": {
@@ -55457,8 +55457,8 @@
         }
       },
       "indexes": {
-        "waitbox_agents_org_idx": {
-          "name": "waitbox_agents_org_idx",
+        "wakebox_agents_org_idx": {
+          "name": "wakebox_agents_org_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -55472,8 +55472,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_agents_org_active_idx": {
-          "name": "waitbox_agents_org_active_idx",
+        "wakebox_agents_org_active_idx": {
+          "name": "wakebox_agents_org_active_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -55489,16 +55489,16 @@
             }
           ],
           "isUnique": false,
-          "where": "\"waitbox_agents\".\"deleted_at\" is null",
+          "where": "\"wakebox_agents\".\"deleted_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
         }
       },
       "foreignKeys": {
-        "waitbox_agents_org_id_organizations_id_fk": {
-          "name": "waitbox_agents_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_agents",
+        "wakebox_agents_org_id_organizations_id_fk": {
+          "name": "wakebox_agents_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_agents",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -55509,10 +55509,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_agents_runner_id_waitbox_runners_id_fk": {
-          "name": "waitbox_agents_runner_id_waitbox_runners_id_fk",
-          "tableFrom": "waitbox_agents",
-          "tableTo": "waitbox_runners",
+        "wakebox_agents_runner_id_wakebox_runners_id_fk": {
+          "name": "wakebox_agents_runner_id_wakebox_runners_id_fk",
+          "tableFrom": "wakebox_agents",
+          "tableTo": "wakebox_runners",
           "columnsFrom": [
             "runner_id"
           ],
@@ -55522,10 +55522,10 @@
           "onDelete": "set null",
           "onUpdate": "no action"
         },
-        "waitbox_agents_provider_key_id_waitbox_provider_keys_id_fk": {
-          "name": "waitbox_agents_provider_key_id_waitbox_provider_keys_id_fk",
-          "tableFrom": "waitbox_agents",
-          "tableTo": "waitbox_provider_keys",
+        "wakebox_agents_provider_key_id_wakebox_provider_keys_id_fk": {
+          "name": "wakebox_agents_provider_key_id_wakebox_provider_keys_id_fk",
+          "tableFrom": "wakebox_agents",
+          "tableTo": "wakebox_provider_keys",
           "columnsFrom": [
             "provider_key_id"
           ],
@@ -55542,8 +55542,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_alert_channels": {
-      "name": "waitbox_alert_channels",
+    "public.wakebox_alert_channels": {
+      "name": "wakebox_alert_channels",
       "schema": "",
       "columns": {
         "id": {
@@ -55605,8 +55605,8 @@
         }
       },
       "indexes": {
-        "waitbox_alert_channels_org_idx": {
-          "name": "waitbox_alert_channels_org_idx",
+        "wakebox_alert_channels_org_idx": {
+          "name": "wakebox_alert_channels_org_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -55622,9 +55622,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_alert_channels_org_id_organizations_id_fk": {
-          "name": "waitbox_alert_channels_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_alert_channels",
+        "wakebox_alert_channels_org_id_organizations_id_fk": {
+          "name": "wakebox_alert_channels_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_alert_channels",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -55642,8 +55642,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_alert_events": {
-      "name": "waitbox_alert_events",
+    "public.wakebox_alert_events": {
+      "name": "wakebox_alert_events",
       "schema": "",
       "columns": {
         "id": {
@@ -55711,8 +55711,8 @@
         }
       },
       "indexes": {
-        "waitbox_alert_events_org_created_idx": {
-          "name": "waitbox_alert_events_org_created_idx",
+        "wakebox_alert_events_org_created_idx": {
+          "name": "wakebox_alert_events_org_created_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -55732,8 +55732,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_alert_events_agent_rule_idx": {
-          "name": "waitbox_alert_events_agent_rule_idx",
+        "wakebox_alert_events_agent_rule_idx": {
+          "name": "wakebox_alert_events_agent_rule_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -55761,9 +55761,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_alert_events_org_id_organizations_id_fk": {
-          "name": "waitbox_alert_events_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_alert_events",
+        "wakebox_alert_events_org_id_organizations_id_fk": {
+          "name": "wakebox_alert_events_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_alert_events",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -55774,10 +55774,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_alert_events_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_alert_events_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_alert_events",
-          "tableTo": "waitbox_agents",
+        "wakebox_alert_events_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_alert_events_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_alert_events",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -55787,10 +55787,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_alert_events_rule_id_waitbox_alert_rules_id_fk": {
-          "name": "waitbox_alert_events_rule_id_waitbox_alert_rules_id_fk",
-          "tableFrom": "waitbox_alert_events",
-          "tableTo": "waitbox_alert_rules",
+        "wakebox_alert_events_rule_id_wakebox_alert_rules_id_fk": {
+          "name": "wakebox_alert_events_rule_id_wakebox_alert_rules_id_fk",
+          "tableFrom": "wakebox_alert_events",
+          "tableTo": "wakebox_alert_rules",
           "columnsFrom": [
             "rule_id"
           ],
@@ -55807,8 +55807,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_alert_rules": {
-      "name": "waitbox_alert_rules",
+    "public.wakebox_alert_rules": {
+      "name": "wakebox_alert_rules",
       "schema": "",
       "columns": {
         "id": {
@@ -55891,8 +55891,8 @@
         }
       },
       "indexes": {
-        "waitbox_alert_rules_org_idx": {
-          "name": "waitbox_alert_rules_org_idx",
+        "wakebox_alert_rules_org_idx": {
+          "name": "wakebox_alert_rules_org_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -55906,8 +55906,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_alert_rules_agent_idx": {
-          "name": "waitbox_alert_rules_agent_idx",
+        "wakebox_alert_rules_agent_idx": {
+          "name": "wakebox_alert_rules_agent_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -55923,9 +55923,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_alert_rules_org_id_organizations_id_fk": {
-          "name": "waitbox_alert_rules_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_alert_rules",
+        "wakebox_alert_rules_org_id_organizations_id_fk": {
+          "name": "wakebox_alert_rules_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_alert_rules",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -55936,10 +55936,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_alert_rules_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_alert_rules_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_alert_rules",
-          "tableTo": "waitbox_agents",
+        "wakebox_alert_rules_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_alert_rules_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_alert_rules",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -55956,8 +55956,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_api_keys": {
-      "name": "waitbox_api_keys",
+    "public.wakebox_api_keys": {
+      "name": "wakebox_api_keys",
       "schema": "",
       "columns": {
         "id": {
@@ -56024,8 +56024,8 @@
         }
       },
       "indexes": {
-        "waitbox_api_keys_hash_uidx": {
-          "name": "waitbox_api_keys_hash_uidx",
+        "wakebox_api_keys_hash_uidx": {
+          "name": "wakebox_api_keys_hash_uidx",
           "columns": [
             {
               "expression": "key_hash",
@@ -56039,8 +56039,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_api_keys_org_idx": {
-          "name": "waitbox_api_keys_org_idx",
+        "wakebox_api_keys_org_idx": {
+          "name": "wakebox_api_keys_org_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -56056,9 +56056,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_api_keys_org_id_organizations_id_fk": {
-          "name": "waitbox_api_keys_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_api_keys",
+        "wakebox_api_keys_org_id_organizations_id_fk": {
+          "name": "wakebox_api_keys_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_api_keys",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -56069,9 +56069,9 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_api_keys_created_by_user_id_users_id_fk": {
-          "name": "waitbox_api_keys_created_by_user_id_users_id_fk",
-          "tableFrom": "waitbox_api_keys",
+        "wakebox_api_keys_created_by_user_id_users_id_fk": {
+          "name": "wakebox_api_keys_created_by_user_id_users_id_fk",
+          "tableFrom": "wakebox_api_keys",
           "tableTo": "users",
           "columnsFrom": [
             "created_by_user_id"
@@ -56089,8 +56089,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_branding_profiles": {
-      "name": "waitbox_branding_profiles",
+    "public.wakebox_branding_profiles": {
+      "name": "wakebox_branding_profiles",
       "schema": "",
       "columns": {
         "id": {
@@ -56251,8 +56251,8 @@
         }
       },
       "indexes": {
-        "waitbox_branding_profiles_org_idx": {
-          "name": "waitbox_branding_profiles_org_idx",
+        "wakebox_branding_profiles_org_idx": {
+          "name": "wakebox_branding_profiles_org_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -56266,8 +56266,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_branding_profiles_domain_uidx": {
-          "name": "waitbox_branding_profiles_domain_uidx",
+        "wakebox_branding_profiles_domain_uidx": {
+          "name": "wakebox_branding_profiles_domain_uidx",
           "columns": [
             {
               "expression": "custom_domain",
@@ -56277,16 +56277,16 @@
             }
           ],
           "isUnique": true,
-          "where": "\"waitbox_branding_profiles\".\"custom_domain\" is not null",
+          "where": "\"wakebox_branding_profiles\".\"custom_domain\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
         }
       },
       "foreignKeys": {
-        "waitbox_branding_profiles_org_id_organizations_id_fk": {
-          "name": "waitbox_branding_profiles_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_branding_profiles",
+        "wakebox_branding_profiles_org_id_organizations_id_fk": {
+          "name": "wakebox_branding_profiles_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_branding_profiles",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -56304,8 +56304,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_connect_sessions": {
-      "name": "waitbox_connect_sessions",
+    "public.wakebox_connect_sessions": {
+      "name": "wakebox_connect_sessions",
       "schema": "",
       "columns": {
         "id": {
@@ -56417,8 +56417,8 @@
         }
       },
       "indexes": {
-        "waitbox_connect_sessions_org_idx": {
-          "name": "waitbox_connect_sessions_org_idx",
+        "wakebox_connect_sessions_org_idx": {
+          "name": "wakebox_connect_sessions_org_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -56432,8 +56432,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_connect_sessions_agent_idx": {
-          "name": "waitbox_connect_sessions_agent_idx",
+        "wakebox_connect_sessions_agent_idx": {
+          "name": "wakebox_connect_sessions_agent_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -56449,9 +56449,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_connect_sessions_org_id_organizations_id_fk": {
-          "name": "waitbox_connect_sessions_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_connect_sessions",
+        "wakebox_connect_sessions_org_id_organizations_id_fk": {
+          "name": "wakebox_connect_sessions_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_connect_sessions",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -56462,10 +56462,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_connect_sessions_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_connect_sessions_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_connect_sessions",
-          "tableTo": "waitbox_agents",
+        "wakebox_connect_sessions_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_connect_sessions_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_connect_sessions",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -56475,10 +56475,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_connect_sessions_branding_id_waitbox_branding_profiles_id_fk": {
-          "name": "waitbox_connect_sessions_branding_id_waitbox_branding_profiles_id_fk",
-          "tableFrom": "waitbox_connect_sessions",
-          "tableTo": "waitbox_branding_profiles",
+        "wakebox_connect_sessions_branding_id_wakebox_branding_profiles_id_fk": {
+          "name": "wakebox_connect_sessions_branding_id_wakebox_branding_profiles_id_fk",
+          "tableFrom": "wakebox_connect_sessions",
+          "tableTo": "wakebox_branding_profiles",
           "columnsFrom": [
             "branding_id"
           ],
@@ -56495,8 +56495,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_git_connections": {
-      "name": "waitbox_git_connections",
+    "public.wakebox_git_connections": {
+      "name": "wakebox_git_connections",
       "schema": "",
       "columns": {
         "id": {
@@ -56582,8 +56582,8 @@
         }
       },
       "indexes": {
-        "waitbox_git_connections_org_user_idx": {
-          "name": "waitbox_git_connections_org_user_idx",
+        "wakebox_git_connections_org_user_idx": {
+          "name": "wakebox_git_connections_org_user_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -56605,9 +56605,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_git_connections_org_id_organizations_id_fk": {
-          "name": "waitbox_git_connections_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_git_connections",
+        "wakebox_git_connections_org_id_organizations_id_fk": {
+          "name": "wakebox_git_connections_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_git_connections",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -56618,10 +56618,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_git_connections_branding_id_waitbox_branding_profiles_id_fk": {
-          "name": "waitbox_git_connections_branding_id_waitbox_branding_profiles_id_fk",
-          "tableFrom": "waitbox_git_connections",
-          "tableTo": "waitbox_branding_profiles",
+        "wakebox_git_connections_branding_id_wakebox_branding_profiles_id_fk": {
+          "name": "wakebox_git_connections_branding_id_wakebox_branding_profiles_id_fk",
+          "tableFrom": "wakebox_git_connections",
+          "tableTo": "wakebox_branding_profiles",
           "columnsFrom": [
             "branding_id"
           ],
@@ -56638,8 +56638,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_llm_usage_ledger": {
-      "name": "waitbox_llm_usage_ledger",
+    "public.wakebox_llm_usage_ledger": {
+      "name": "wakebox_llm_usage_ledger",
       "schema": "",
       "columns": {
         "id": {
@@ -56749,8 +56749,8 @@
         }
       },
       "indexes": {
-        "waitbox_llm_usage_agent_created_idx": {
-          "name": "waitbox_llm_usage_agent_created_idx",
+        "wakebox_llm_usage_agent_created_idx": {
+          "name": "wakebox_llm_usage_agent_created_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -56770,8 +56770,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_llm_usage_org_created_idx": {
-          "name": "waitbox_llm_usage_org_created_idx",
+        "wakebox_llm_usage_org_created_idx": {
+          "name": "wakebox_llm_usage_org_created_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -56793,9 +56793,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_llm_usage_ledger_org_id_organizations_id_fk": {
-          "name": "waitbox_llm_usage_ledger_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_llm_usage_ledger",
+        "wakebox_llm_usage_ledger_org_id_organizations_id_fk": {
+          "name": "wakebox_llm_usage_ledger_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_llm_usage_ledger",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -56806,10 +56806,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_llm_usage_ledger_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_llm_usage_ledger_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_llm_usage_ledger",
-          "tableTo": "waitbox_agents",
+        "wakebox_llm_usage_ledger_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_llm_usage_ledger_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_llm_usage_ledger",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -56819,10 +56819,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_llm_usage_ledger_run_id_waitbox_agent_runs_id_fk": {
-          "name": "waitbox_llm_usage_ledger_run_id_waitbox_agent_runs_id_fk",
-          "tableFrom": "waitbox_llm_usage_ledger",
-          "tableTo": "waitbox_agent_runs",
+        "wakebox_llm_usage_ledger_run_id_wakebox_agent_runs_id_fk": {
+          "name": "wakebox_llm_usage_ledger_run_id_wakebox_agent_runs_id_fk",
+          "tableFrom": "wakebox_llm_usage_ledger",
+          "tableTo": "wakebox_agent_runs",
           "columnsFrom": [
             "run_id"
           ],
@@ -56839,8 +56839,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_memories": {
-      "name": "waitbox_memories",
+    "public.wakebox_memories": {
+      "name": "wakebox_memories",
       "schema": "",
       "columns": {
         "id": {
@@ -56954,8 +56954,8 @@
         }
       },
       "indexes": {
-        "waitbox_memories_org_scope_idx": {
-          "name": "waitbox_memories_org_scope_idx",
+        "wakebox_memories_org_scope_idx": {
+          "name": "wakebox_memories_org_scope_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -56975,8 +56975,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_memories_agent_idx": {
-          "name": "waitbox_memories_agent_idx",
+        "wakebox_memories_agent_idx": {
+          "name": "wakebox_memories_agent_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -56996,8 +56996,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_memories_end_user_idx": {
-          "name": "waitbox_memories_end_user_idx",
+        "wakebox_memories_end_user_idx": {
+          "name": "wakebox_memories_end_user_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -57017,8 +57017,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_memories_scope_key_uidx": {
-          "name": "waitbox_memories_scope_key_uidx",
+        "wakebox_memories_scope_key_uidx": {
+          "name": "wakebox_memories_scope_key_uidx",
           "columns": [
             {
               "expression": "org_id",
@@ -57058,16 +57058,16 @@
             }
           ],
           "isUnique": true,
-          "where": "\"waitbox_memories\".\"key\" is not null",
+          "where": "\"wakebox_memories\".\"key\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
         }
       },
       "foreignKeys": {
-        "waitbox_memories_org_id_organizations_id_fk": {
-          "name": "waitbox_memories_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_memories",
+        "wakebox_memories_org_id_organizations_id_fk": {
+          "name": "wakebox_memories_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_memories",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -57078,10 +57078,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_memories_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_memories_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_memories",
-          "tableTo": "waitbox_agents",
+        "wakebox_memories_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_memories_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_memories",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -57098,8 +57098,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_org_secrets": {
-      "name": "waitbox_org_secrets",
+    "public.wakebox_org_secrets": {
+      "name": "wakebox_org_secrets",
       "schema": "",
       "columns": {
         "id": {
@@ -57161,8 +57161,8 @@
         }
       },
       "indexes": {
-        "waitbox_org_secrets_org_name_uidx": {
-          "name": "waitbox_org_secrets_org_name_uidx",
+        "wakebox_org_secrets_org_name_uidx": {
+          "name": "wakebox_org_secrets_org_name_uidx",
           "columns": [
             {
               "expression": "org_id",
@@ -57184,9 +57184,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_org_secrets_org_id_organizations_id_fk": {
-          "name": "waitbox_org_secrets_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_org_secrets",
+        "wakebox_org_secrets_org_id_organizations_id_fk": {
+          "name": "wakebox_org_secrets_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_org_secrets",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -57204,8 +57204,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_provider_keys": {
-      "name": "waitbox_provider_keys",
+    "public.wakebox_provider_keys": {
+      "name": "wakebox_provider_keys",
       "schema": "",
       "columns": {
         "id": {
@@ -57273,8 +57273,8 @@
         }
       },
       "indexes": {
-        "waitbox_provider_keys_org_provider_idx": {
-          "name": "waitbox_provider_keys_org_provider_idx",
+        "wakebox_provider_keys_org_provider_idx": {
+          "name": "wakebox_provider_keys_org_provider_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -57296,9 +57296,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_provider_keys_org_id_organizations_id_fk": {
-          "name": "waitbox_provider_keys_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_provider_keys",
+        "wakebox_provider_keys_org_id_organizations_id_fk": {
+          "name": "wakebox_provider_keys_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_provider_keys",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -57316,8 +57316,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_runners": {
-      "name": "waitbox_runners",
+    "public.wakebox_runners": {
+      "name": "wakebox_runners",
       "schema": "",
       "columns": {
         "id": {
@@ -57390,8 +57390,8 @@
         }
       },
       "indexes": {
-        "waitbox_runners_token_hash_uidx": {
-          "name": "waitbox_runners_token_hash_uidx",
+        "wakebox_runners_token_hash_uidx": {
+          "name": "wakebox_runners_token_hash_uidx",
           "columns": [
             {
               "expression": "token_hash",
@@ -57405,8 +57405,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_runners_org_idx": {
-          "name": "waitbox_runners_org_idx",
+        "wakebox_runners_org_idx": {
+          "name": "wakebox_runners_org_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -57422,9 +57422,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_runners_org_id_organizations_id_fk": {
-          "name": "waitbox_runners_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_runners",
+        "wakebox_runners_org_id_organizations_id_fk": {
+          "name": "wakebox_runners_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_runners",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -57442,8 +57442,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_stripe_integrations": {
-      "name": "waitbox_stripe_integrations",
+    "public.wakebox_stripe_integrations": {
+      "name": "wakebox_stripe_integrations",
       "schema": "",
       "columns": {
         "org_id": {
@@ -57520,9 +57520,9 @@
       },
       "indexes": {},
       "foreignKeys": {
-        "waitbox_stripe_integrations_org_id_organizations_id_fk": {
-          "name": "waitbox_stripe_integrations_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_stripe_integrations",
+        "wakebox_stripe_integrations_org_id_organizations_id_fk": {
+          "name": "wakebox_stripe_integrations_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_stripe_integrations",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -57540,8 +57540,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_stripe_meter_outbox": {
-      "name": "waitbox_stripe_meter_outbox",
+    "public.wakebox_stripe_meter_outbox": {
+      "name": "wakebox_stripe_meter_outbox",
       "schema": "",
       "columns": {
         "id": {
@@ -57639,8 +57639,8 @@
         }
       },
       "indexes": {
-        "waitbox_stripe_meter_outbox_ident_uidx": {
-          "name": "waitbox_stripe_meter_outbox_ident_uidx",
+        "wakebox_stripe_meter_outbox_ident_uidx": {
+          "name": "wakebox_stripe_meter_outbox_ident_uidx",
           "columns": [
             {
               "expression": "identifier",
@@ -57654,8 +57654,8 @@
           "method": "btree",
           "with": {}
         },
-        "waitbox_stripe_meter_outbox_org_status_idx": {
-          "name": "waitbox_stripe_meter_outbox_org_status_idx",
+        "wakebox_stripe_meter_outbox_org_status_idx": {
+          "name": "wakebox_stripe_meter_outbox_org_status_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -57683,9 +57683,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_stripe_meter_outbox_org_id_organizations_id_fk": {
-          "name": "waitbox_stripe_meter_outbox_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_stripe_meter_outbox",
+        "wakebox_stripe_meter_outbox_org_id_organizations_id_fk": {
+          "name": "wakebox_stripe_meter_outbox_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_stripe_meter_outbox",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -57696,10 +57696,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_stripe_meter_outbox_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_stripe_meter_outbox_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_stripe_meter_outbox",
-          "tableTo": "waitbox_agents",
+        "wakebox_stripe_meter_outbox_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_stripe_meter_outbox_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_stripe_meter_outbox",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -57709,10 +57709,10 @@
           "onDelete": "set null",
           "onUpdate": "no action"
         },
-        "waitbox_stripe_meter_outbox_rule_id_waitbox_stripe_meter_rules_id_fk": {
-          "name": "waitbox_stripe_meter_outbox_rule_id_waitbox_stripe_meter_rules_id_fk",
-          "tableFrom": "waitbox_stripe_meter_outbox",
-          "tableTo": "waitbox_stripe_meter_rules",
+        "wakebox_stripe_meter_outbox_rule_id_wakebox_stripe_meter_rules_id_fk": {
+          "name": "wakebox_stripe_meter_outbox_rule_id_wakebox_stripe_meter_rules_id_fk",
+          "tableFrom": "wakebox_stripe_meter_outbox",
+          "tableTo": "wakebox_stripe_meter_rules",
           "columnsFrom": [
             "rule_id"
           ],
@@ -57729,8 +57729,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_stripe_meter_rules": {
-      "name": "waitbox_stripe_meter_rules",
+    "public.wakebox_stripe_meter_rules": {
+      "name": "wakebox_stripe_meter_rules",
       "schema": "",
       "columns": {
         "id": {
@@ -57827,8 +57827,8 @@
         }
       },
       "indexes": {
-        "waitbox_stripe_meter_rules_org_idx": {
-          "name": "waitbox_stripe_meter_rules_org_idx",
+        "wakebox_stripe_meter_rules_org_idx": {
+          "name": "wakebox_stripe_meter_rules_org_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -57844,9 +57844,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_stripe_meter_rules_org_id_organizations_id_fk": {
-          "name": "waitbox_stripe_meter_rules_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_stripe_meter_rules",
+        "wakebox_stripe_meter_rules_org_id_organizations_id_fk": {
+          "name": "wakebox_stripe_meter_rules_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_stripe_meter_rules",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -57864,8 +57864,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_tool_call_logs": {
-      "name": "waitbox_tool_call_logs",
+    "public.wakebox_tool_call_logs": {
+      "name": "wakebox_tool_call_logs",
       "schema": "",
       "columns": {
         "id": {
@@ -57938,8 +57938,8 @@
         }
       },
       "indexes": {
-        "waitbox_tool_call_logs_agent_idx": {
-          "name": "waitbox_tool_call_logs_agent_idx",
+        "wakebox_tool_call_logs_agent_idx": {
+          "name": "wakebox_tool_call_logs_agent_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -57961,9 +57961,9 @@
         }
       },
       "foreignKeys": {
-        "waitbox_tool_call_logs_org_id_organizations_id_fk": {
-          "name": "waitbox_tool_call_logs_org_id_organizations_id_fk",
-          "tableFrom": "waitbox_tool_call_logs",
+        "wakebox_tool_call_logs_org_id_organizations_id_fk": {
+          "name": "wakebox_tool_call_logs_org_id_organizations_id_fk",
+          "tableFrom": "wakebox_tool_call_logs",
           "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
@@ -57974,10 +57974,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_tool_call_logs_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_tool_call_logs_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_tool_call_logs",
-          "tableTo": "waitbox_agents",
+        "wakebox_tool_call_logs_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_tool_call_logs_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_tool_call_logs",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],
@@ -57987,10 +57987,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "waitbox_tool_call_logs_run_id_waitbox_agent_runs_id_fk": {
-          "name": "waitbox_tool_call_logs_run_id_waitbox_agent_runs_id_fk",
-          "tableFrom": "waitbox_tool_call_logs",
-          "tableTo": "waitbox_agent_runs",
+        "wakebox_tool_call_logs_run_id_wakebox_agent_runs_id_fk": {
+          "name": "wakebox_tool_call_logs_run_id_wakebox_agent_runs_id_fk",
+          "tableFrom": "wakebox_tool_call_logs",
+          "tableTo": "wakebox_agent_runs",
           "columnsFrom": [
             "run_id"
           ],
@@ -58007,8 +58007,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.waitbox_workspace_checkpoints": {
-      "name": "waitbox_workspace_checkpoints",
+    "public.wakebox_workspace_checkpoints": {
+      "name": "wakebox_workspace_checkpoints",
       "schema": "",
       "columns": {
         "id": {
@@ -58063,8 +58063,8 @@
         }
       },
       "indexes": {
-        "waitbox_workspace_checkpoints_agent_idx": {
-          "name": "waitbox_workspace_checkpoints_agent_idx",
+        "wakebox_workspace_checkpoints_agent_idx": {
+          "name": "wakebox_workspace_checkpoints_agent_idx",
           "columns": [
             {
               "expression": "agent_id",
@@ -58086,10 +58086,10 @@
         }
       },
       "foreignKeys": {
-        "waitbox_workspace_checkpoints_agent_id_waitbox_agents_id_fk": {
-          "name": "waitbox_workspace_checkpoints_agent_id_waitbox_agents_id_fk",
-          "tableFrom": "waitbox_workspace_checkpoints",
-          "tableTo": "waitbox_agents",
+        "wakebox_workspace_checkpoints_agent_id_wakebox_agents_id_fk": {
+          "name": "wakebox_workspace_checkpoints_agent_id_wakebox_agents_id_fk",
+          "tableFrom": "wakebox_workspace_checkpoints",
+          "tableTo": "wakebox_agents",
           "columnsFrom": [
             "agent_id"
           ],

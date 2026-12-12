@@ -238,7 +238,7 @@ jobs:
           "!app/packages/web",
           "!app/packages/server-core",
           "!git/packages/*",
-          "!waitbox/packages/*",
+          "!wakebox/packages/*",
         ]
     needs: &test-needs [prep, bundle, reads, "^bundle", "^source"]
     using: env:bash-node@24.0.18
@@ -453,9 +453,9 @@ jobs:
     run: |
       shopt -s dotglob nullglob
       paths=()
-      for p in * app/* plugin-architecture/* git/* waitbox/*; do
+      for p in * app/* plugin-architecture/* git/* wakebox/*; do
         case "$p" in
-          app | plugin-architecture | git | waitbox | app/packages | plugin-architecture/packages | git/packages | waitbox/packages | plugingen | node_modules | .git) ;;
+          app | plugin-architecture | git | wakebox | app/packages | plugin-architecture/packages | git/packages | wakebox/packages | plugingen | node_modules | .git) ;;
           *) paths+=("$p") ;;
         esac
       done
@@ -475,7 +475,7 @@ jobs:
         - "!app/packages/*/**"
         - "!plugin-architecture/packages/*/**"
         - "!git/packages/*/**"
-        - "!waitbox/packages/*/**"
+        - "!wakebox/packages/*/**"
         - "!plugingen/**"
         - "!terraform-provider-infrawrench/docs/**"
         - "!**/*.rs"

@@ -5494,7 +5494,7 @@ importers:
         specifier: ^4.1.10
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.20.1)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@2.3.0))(vite@8.3.8(@types/node@22.20.1)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.11)(yaml@2.9.0))
 
-  waitbox/packages/connect-js:
+  wakebox/packages/connect-js:
     devDependencies:
       '@types/react':
         specifier: ^19.2.18
@@ -5512,7 +5512,7 @@ importers:
         specifier: ^4.1.10
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@26.2.0)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@2.3.0))(vite@8.3.8(@types/node@26.2.0)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.11)(yaml@2.9.0))
 
-  waitbox/packages/contract:
+  wakebox/packages/contract:
     dependencies:
       '@infrawrench/client-core':
         specifier: workspace:*
@@ -5531,7 +5531,7 @@ importers:
         specifier: ^4.1.10
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.20.1)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@2.3.0))(vite@8.3.8(@types/node@22.20.1)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.11)(yaml@2.9.0))
 
-  waitbox/packages/core:
+  wakebox/packages/core:
     dependencies:
       '@infrawrench/client-core':
         specifier: workspace:*
@@ -5547,7 +5547,7 @@ importers:
         specifier: ^4.1.10
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.20.1)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@2.3.0))(vite@8.3.8(@types/node@22.20.1)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.11)(yaml@2.9.0))
 
-  waitbox/packages/web:
+  wakebox/packages/web:
     dependencies:
       '@infrawrench/analytics':
         specifier: workspace:*
@@ -5555,10 +5555,10 @@ importers:
       '@infrawrench/ui':
         specifier: workspace:*
         version: link:../../../app/packages/ui
-      '@infrawrench/waitbox-contract':
+      '@infrawrench/wakebox-contract':
         specifier: workspace:*
         version: link:../contract
-      '@infrawrench/waitbox-core':
+      '@infrawrench/wakebox-core':
         specifier: workspace:*
         version: link:../core
       '@tanstack/react-query':
@@ -5608,7 +5608,7 @@ importers:
         specifier: ^4.1.10
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@26.2.0)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@2.3.0))(vite@6.4.6(@types/node@26.2.0)(jiti@2.7.0)(lightningcss@1.33.0)(terser@5.51.2)(tsx@4.23.11)(yaml@2.9.0))
 
-  waitbox/packages/worker:
+  wakebox/packages/worker:
     dependencies:
       '@infrawrench/client-core':
         specifier: workspace:*
@@ -5616,10 +5616,10 @@ importers:
       '@infrawrench/server-core':
         specifier: workspace:*
         version: link:../../../app/packages/server-core
-      '@infrawrench/waitbox-contract':
+      '@infrawrench/wakebox-contract':
         specifier: workspace:*
         version: link:../contract
-      '@infrawrench/waitbox-core':
+      '@infrawrench/wakebox-core':
         specifier: workspace:*
         version: link:../core
       drizzle-orm:

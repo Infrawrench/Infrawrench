@@ -8,7 +8,7 @@
     "./env-loader": "./env-loader.mjs",
     "./db/client": "./src/db/client.ts",
     "./db/schema": "./src/db/schema.ts",
-    "./db/waitbox-schema": "./src/db/waitbox-schema.ts",
+    "./db/wakebox-schema": "./src/db/wakebox-schema.ts",
     "./db/core-schema": "./src/db/core-schema.ts",
     "./encryption": "./src/encryption.ts",
     "./secret-states": "./src/secret-states.ts",
