@@ -6207,3 +6207,4 @@ export * from "./git-hosting-schema.js";
 export * from "./analytics-schema.js";
 export * from "./terraform-schema.js";
 export * from "./open-source-schema.js";
+export * from "./wakebox-schema.js";

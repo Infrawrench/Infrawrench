@@ -1,0 +1,51 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "proxy-anthropic": {
+      "npm": "@ai-sdk/anthropic",
+      "options": {
+        "baseURL": "{env:PROXY_BASE_URL}/anthropic/v1",
+        "apiKey": "{env:PROXY_TOKEN}"
+      },
+      "models": {
+        "managed": {
+          "name": "Managed Claude"
+        }
+      }
+    },
+    "proxy-openai": {
+      "npm": "@ai-sdk/openai",
+      "options": {
+        "baseURL": "{env:PROXY_BASE_URL}/openai/v1",
+        "apiKey": "{env:PROXY_TOKEN}"
+      },
+      "models": {
+        "managed": {
+          "name": "Managed OpenAI"
+        }
+      }
+    },
+    "proxy-google": {
+      "npm": "@ai-sdk/google",
+      "options": {
+        "baseURL": "{env:PROXY_BASE_URL}/google/v1beta",
+        "apiKey": "{env:PROXY_TOKEN}"
+      },
+      "models": {
+        "managed": {
+          "name": "Managed Gemini"
+        }
+      }
+    }
+  },
+  "model": "proxy-anthropic/managed",
+  "mcp": {
+    "wakebox": {
+      "type": "remote",
+      "url": "{env:PROXY_BASE_URL}/mcp",
+      "headers": {
+        "Authorization": "Bearer {env:PROXY_TOKEN}"
+      }
+    }
+  }
+}

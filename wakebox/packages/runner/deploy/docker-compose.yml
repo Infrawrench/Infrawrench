@@ -1,0 +1,11 @@
+services:
+  wakebox-runner:
+    image: registry.infrawrench.com/wakebox-runner:latest
+    restart: unless-stopped
+    environment:
+      WAKEBOX_RUNNER_BACKEND: oci
+      WAKEBOX_CONTROL_URL: https://api.wakebox.io
+      WAKEBOX_RUNNER_TOKEN: ${WAKEBOX_RUNNER_TOKEN:?set WAKEBOX_RUNNER_TOKEN}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Zero inbound ports required: wakebox-runner maintains an outbound control channel.

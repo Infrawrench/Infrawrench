@@ -232,7 +232,14 @@ jobs:
     name: Test ${{ package.name }}
     packages:
       scripts: { test: "*vitest run*" }
-      only: ["**", "!app/packages/web", "!app/packages/server-core", "!git/packages/*"]
+      only:
+        [
+          "**",
+          "!app/packages/web",
+          "!app/packages/server-core",
+          "!git/packages/*",
+          "!wakebox/packages/*",
+        ]
     needs: &test-needs [prep, bundle, reads, "^bundle", "^source"]
     using: env:bash-node@24.0.18
     env: &test-env
@@ -446,9 +453,9 @@ jobs:
     run: |
       shopt -s dotglob nullglob
       paths=()
-      for p in * app/* plugin-architecture/* git/*; do
+      for p in * app/* plugin-architecture/* git/* wakebox/*; do
         case "$p" in
-          app | plugin-architecture | git | app/packages | plugin-architecture/packages | git/packages | plugingen | node_modules | .git) ;;
+          app | plugin-architecture | git | wakebox | app/packages | plugin-architecture/packages | git/packages | wakebox/packages | plugingen | node_modules | .git) ;;
           *) paths+=("$p") ;;
         esac
       done
@@ -468,6 +475,7 @@ jobs:
         - "!app/packages/*/**"
         - "!plugin-architecture/packages/*/**"
         - "!git/packages/*/**"
+        - "!wakebox/packages/*/**"
         - "!plugingen/**"
         - "!terraform-provider-infrawrench/docs/**"
         - "!**/*.rs"
