@@ -22,6 +22,7 @@ const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]>
   ["/server-core/src/plugin-registry", "the plugin registry"],
   ["/server-core/src/drivers.ts", "the socket drivers"],
   ["/server-core/src/host-services.ts", "the plugin host services"],
+  // ci-reads-ignore: a fragment matched against the bundle's module list, not a path read here
   ["/plugin-architecture/packages/", "a plugin or driver package"],
 ];
 
