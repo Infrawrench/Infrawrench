@@ -10,7 +10,11 @@
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { openConsentPrompt } from "@infrawrench/analytics";
-import { INSTANCE_TIERS, WAKEBOX_PLANS } from "@infrawrench/wakebox-core";
+import {
+  COMPUTE_DOWNRAMP_THRESHOLD_HOURS,
+  INSTANCE_TIERS,
+  WAKEBOX_PLANS,
+} from "@infrawrench/wakebox-core";
 import { WakeboxLogo } from "../../components/WakeboxLogo";
 
 type LangTab = "curl" | "ts" | "py";
@@ -31,10 +35,10 @@ const API_EXAMPLES: ReadonlyArray<ApiExample> = [
   {
     id: "create",
     method: "POST",
-    path: "/v1/agents",
-    label: "Create container",
+    path: "/v1/machines",
+    label: "Create machine",
     summary:
-      "Provision an addressable agent microVM. Starts asleep at $0/hr with R2 /workspace persistence and atomic budget caps.",
+      "Provision an addressable machine microVM. Starts asleep at $0/hr with R2 /workspace persistence and atomic budget caps.",
     responseStatus: "201 Created · 42ms",
     responseHeaders: ["content-type: application/json", "cache-control: private, no-store"],
     responseBody: `{
@@ -44,11 +48,11 @@ const API_EXAMPLES: ReadonlyArray<ApiExample> = [
   "instanceTier": "basic",
   "egressPolicy": "public_internet",
   "budget": { "max24hMicroUsd": 10000000 },
-  "sleepPolicy": { "idleTimeoutSeconds": 120 },
+  "sleepPolicy": { "idleTimeoutSeconds": 120, "neverSleep": false },
   "activeWakeEpoch": 0
 }`,
     snippets: {
-      curl: `curl -X POST https://api.wakebox.io/v1/agents \\
+      curl: `curl -X POST https://api.wakebox.io/v1/machines \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -58,14 +62,14 @@ const API_EXAMPLES: ReadonlyArray<ApiExample> = [
     "budget": { "max24hMicroUsd": 10000000 },
     "billing": { "stripeCustomerId": "cus_acme_01" }
   }'`,
-      ts: `const agent = await wakebox.agents.create({
+      ts: `const machine = await wakebox.machines.create({
   name: "billing-ops",
   model: "anthropic/claude-sonnet-5-5",
   systemPrompt: "Handle refunds via webhook tools.",
   budget: { max24hMicroUsd: 10_000_000 },
   billing: { stripeCustomerId: "cus_acme_01" },
 });`,
-      py: `agent = wakebox.agents.create(
+      py: `machine = wakebox.machines.create(
     name="billing-ops",
     model="anthropic/claude-sonnet-5-5",
     system_prompt="Handle refunds via webhook tools.",
@@ -77,10 +81,10 @@ const API_EXAMPLES: ReadonlyArray<ApiExample> = [
   {
     id: "stream",
     method: "POST",
-    path: "/v1/agents/:id/messages",
-    label: "Wake & stream SSE",
+    path: "/v1/machines/:id/threads/:threadId/messages",
+    label: "Run thread turn",
     summary:
-      "Wakes the sleeping microVM from R2 in <500ms, mints a wake-epoch wbt_ token, and streams LLM output buffered by sentence.",
+      "Wakes the sleeping microVM from R2 in <500ms, replays full thread history, and streams output buffered by sentence.",
     responseStatus: "200 OK · text/event-stream",
     responseHeaders: [
       "content-type: text/event-stream; charset=utf-8",
@@ -97,9 +101,9 @@ event: sentence
 data: {"index":2,"sentence":"Saved note to memory and synced 14 credits to Stripe.","final":true}
 
 event: usage
-data: {"inputTokens":1840,"outputTokens":214,"costMicroUsd":8730}`,
+data: {"threadId":"wbt_inv_9482","inputTokens":1840,"outputTokens":214,"costMicroUsd":8730}`,
     snippets: {
-      curl: `curl -N https://api.wakebox.io/v1/agents/wb_billing_ops/messages \\
+      curl: `curl -N https://api.wakebox.io/v1/machines/wb_billing_ops/threads/wbt_inv_9482/messages \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Accept: text/event-stream" \\
   -H "Content-Type: application/json" \\
@@ -107,15 +111,18 @@ data: {"inputTokens":1840,"outputTokens":214,"costMicroUsd":8730}`,
     "prompt": "Refund duplicate charge on inv_9482.",
     "stream": true
   }'`,
-      ts: `const stream = await wakebox.agents.messages.stream("wb_billing_ops", {
-  prompt: "Check inv_9482 for a duplicate charge and issue a refund.",
-});
+      ts: `const stream = await wakebox.machines.threads.messages.stream(
+  "wb_billing_ops",
+  "wbt_inv_9482",
+  { prompt: "Check inv_9482 for a duplicate charge and issue a refund." },
+);
 
 for await (const event of stream) {
   if (event.type === "sentence") console.log(event.sentence);
 }`,
-      py: `with wakebox.agents.messages.stream(
+      py: `with wakebox.machines.threads.messages.stream(
     "wb_billing_ops",
+    "wbt_inv_9482",
     prompt="Check inv_9482 for a duplicate charge and issue a refund.",
 ) as stream:
     for event in stream:
@@ -126,10 +133,10 @@ for await (const event of stream) {
   {
     id: "hotswap",
     method: "PATCH",
-    path: "/v1/agents/:id",
+    path: "/v1/machines/:id",
     label: "Hot-swap model",
     summary:
-      "Switch providers mid-session (Claude -> GPT-5.2 -> Gemini) with zero container restart and zero config file edits.",
+      "Switch providers mid-session (Claude -> GPT-6.3 Astra -> Gemini 4) with zero container restart and zero config edits.",
     responseStatus: "200 OK · 19ms",
     responseHeaders: ["content-type: application/json"],
     responseBody: `{
@@ -140,14 +147,14 @@ for await (const event of stream) {
   "activeSessionId": "wbs_91c04f"
 }`,
     snippets: {
-      curl: `curl -X PATCH https://api.wakebox.io/v1/agents/wb_billing_ops \\
+      curl: `curl -X PATCH https://api.wakebox.io/v1/machines/wb_billing_ops \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{ "model": "openai/gpt-6.3-astra" }'`,
-      ts: `await wakebox.agents.update("wb_billing_ops", {
+      ts: `await wakebox.machines.update("wb_billing_ops", {
   model: "openai/gpt-6.3-astra",
 });`,
-      py: `wakebox.agents.update(
+      py: `wakebox.machines.update(
     "wb_billing_ops",
     model="openai/gpt-6.3-astra",
 )`,
@@ -156,11 +163,11 @@ for await (const event of stream) {
   {
     id: "memories",
     method: "POST",
-    path: "/v1/agents/:id/memories",
+    path: "/v1/machines/:id/memories",
     label: "Curate memories",
     summary:
-      "Read, search, append, or pin centralized Postgres memories without waking a sleeping container. Pinned items inject automatically.",
-    responseStatus: "200 OK · 14ms (container stayed asleep)",
+      "Read, search, append, or pin centralized Postgres memories without waking a sleeping machine. Pinned items inject automatically.",
+    responseStatus: "200 OK · 14ms (machine stayed asleep)",
     responseHeaders: ["content-type: application/json"],
     responseBody: `{
   "id": "wbmem_01",
@@ -172,7 +179,7 @@ for await (const event of stream) {
   "content": "Auto-approve partial refunds under $100; require approval above $100."
 }`,
     snippets: {
-      curl: `curl -X POST https://api.wakebox.io/v1/agents/wb_billing_ops/memories \\
+      curl: `curl -X POST https://api.wakebox.io/v1/machines/wb_billing_ops/memories \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -212,8 +219,8 @@ for await (const event of stream) {
     responseStatus: "200 OK · 28ms",
     responseHeaders: ["content-type: application/json"],
     responseBody: `{
-  "id": "wbcs_demo_acme",
-  "url": "https://connect.acme.dev/s/wbcs_demo_acme",
+  "id": "wbcs_019b4ca2",
+  "url": "https://connect.acme.dev/s/wbcs_019b4ca2",
   "permissions": "write_branch",
   "allowedPushRefPrefix": "refs/heads/agent/",
   "expiresAt": "2026-12-12T15:40:00Z"
@@ -223,21 +230,21 @@ for await (const event of stream) {
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "agentId": "wb_billing_ops",
+    "machineId": "wb_billing_ops",
     "endUserId": "usr_acme_42",
     "providers": ["github", "ombud"],
     "permissions": "write_branch",
     "allowedPushRefPrefix": "refs/heads/agent/"
   }'`,
       ts: `const session = await wakebox.connectSessions.create({
-  agentId: "wb_billing_ops",
+  machineId: "wb_billing_ops",
   endUserId: "usr_acme_42",
   providers: ["github", "ombud"],
   permissions: "write_branch",
   allowedPushRefPrefix: "refs/heads/agent/",
 });`,
       py: `session = wakebox.connect_sessions.create(
-    agent_id="wb_billing_ops",
+    machine_id="wb_billing_ops",
     end_user_id="usr_acme_42",
     providers=["github", "ombud"],
     permissions="write_branch",
@@ -269,7 +276,7 @@ const PROXY_PRIMITIVES: ReadonlyArray<ProxyPrimitive> = [
     wireContent: `{
   "error": "Budget cap exceeded for 24h window (10042000 > 10000000 micro-USD)",
   "code": "budget_exceeded",
-  "agentStatus": "paused_budget",
+  "machineStatus": "paused_budget",
   "wakeEpochRevoked": 20
 }`,
   },
@@ -280,10 +287,10 @@ const PROXY_PRIMITIVES: ReadonlyArray<ProxyPrimitive> = [
     description:
       "Validates tool arguments against JSON Schema, blocks private/metadata IPs with SSRF guards, signs requests with HMAC-SHA256, and masks secrets from output.",
     wireHeading: "Outbound signed webhook POST",
-    wireContent: `POST /agent-tools/refund HTTP/1.1
+    wireContent: `POST /machine-tools/refund HTTP/1.1
 Host: api.customer.com
 Authorization: Bearer <decrypted-from-sec_vault>
-X-Wakebox-Agent-Id: wb_billing_ops
+X-Wakebox-Machine-Id: wb_billing_ops
 X-Wakebox-Timestamp: 1797086400
 X-Wakebox-Signature: t=1797086400,v1=9f4a8e2c7d...
 
@@ -340,13 +347,13 @@ interface CoreRouteSpec {
 
 const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   {
-    id: "create-agent",
+    id: "create-machine",
     method: "POST",
-    path: "/v1/agents",
-    specPath: "/v1/agents",
-    purpose: "Create an addressable agent container (managed or BYO runner)",
+    path: "/v1/machines",
+    specPath: "/v1/machines",
+    purpose: "Create an addressable machine container (managed or BYO runner)",
     details:
-      "Provisions a durable agent identity backed by a Cloudflare Container (or enrolled wakebox-runner). Starts sleeping at $0/hr with R2 workspace snapshots, optional neverSleep always-on mode, and atomic micro-USD spend caps.",
+      "Provisions a durable machine identity backed by a Cloudflare Container (or enrolled wakebox-runner). Starts sleeping at $0/hr with R2 workspace snapshots, optional neverSleep always-on mode, and atomic micro-USD spend caps.",
     auth: "Bearer wbk_... or session cookie",
     requestBody: `{
   "name": "billing-ops",
@@ -378,21 +385,88 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   },
   "budget": { "max24hMicroUsd": 10000000 }
 }`,
-    curl: `curl -X POST https://api.wakebox.io/v1/agents \\
+    curl: `curl -X POST https://api.wakebox.io/v1/machines \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"name":"billing-ops","model":"anthropic/claude-sonnet-5-5","budget":{"max24hMicroUsd":10000000}}'`,
   },
   {
-    id: "update-agent",
-    method: "PATCH",
-    path: "/v1/agents/:id",
-    specPath: "/v1/agents/{id}",
-    purpose: "Hot-swap model, prompt, tools, budget, or egress with zero restart",
+    id: "create-thread",
+    method: "POST",
+    path: "/v1/machines/:id/threads",
+    specPath: "/v1/machines/{id}/threads",
+    purpose: "Create an isolated conversation thread inside a machine",
     details:
-      "Updates agent configuration immediately in Postgres and pushes new policy limits into the AgentContainerDO without killing an active container or interrupting its /workspace.",
+      "Creates a persistent multi-turn thread sharing the machine's /workspace filesystem and tools while keeping its own conversation history and optional per-thread model or system prompt override.",
     auth: "Bearer wbk_... or session cookie",
-    params: [{ name: "id", description: "Agent identifier (e.g. wb_billing_ops)" }],
+    params: [{ name: "id", description: "Machine identifier (e.g. wb_billing_ops)" }],
+    requestBody: `{
+  "title": "Invoice #9482 refund triage",
+  "modelOverride": "anthropic/claude-sonnet-5-5",
+  "metadata": { "ticketId": "sup_9482" }
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wbt_019b4c9d",
+  "machineId": "wb_billing_ops",
+  "title": "Invoice #9482 refund triage",
+  "status": "active",
+  "modelOverride": "anthropic/claude-sonnet-5-5",
+  "messageCount": 0
+}`,
+    curl: `curl -X POST https://api.wakebox.io/v1/machines/wb_billing_ops/threads \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"title":"Invoice #9482 refund triage"}'`,
+  },
+  {
+    id: "send-thread-message",
+    method: "POST",
+    path: "/v1/machines/:id/threads/:threadId/messages",
+    specPath: "/v1/machines/{id}/threads/{threadId}/messages",
+    purpose: "Wake machine and run a multi-turn message inside a thread",
+    details:
+      "Automatically wakes a sleeping machine, replays full prior turns in the thread, executes tools inside the container with atomic budget reservation, and returns the completed MachineRun record (or SSE stream).",
+    auth: "Bearer wbk_... or session cookie",
+    params: [
+      { name: "id", description: "Machine identifier (e.g. wb_billing_ops)" },
+      { name: "threadId", description: "Thread identifier (e.g. wbt_019b4c9d)" },
+    ],
+    requestBody: `{
+  "prompt": "Summarize failed invoices from the last 24h and draft refund items.",
+  "model": "anthropic/claude-sonnet-5-5",
+  "maxCostMicroUsd": 250000,
+  "stream": false
+}`,
+    responseStatus: "200 OK",
+    responseBody: `{
+  "id": "wbr_019b4c9e2a",
+  "machineId": "wb_billing_ops",
+  "threadId": "wbt_019b4c9d",
+  "trigger": "api",
+  "model": "anthropic/claude-sonnet-5-5",
+  "status": "completed",
+  "outputText": "Found 2 failed invoices totaling $58.00...",
+  "inputTokens": 1840,
+  "outputTokens": 412,
+  "costMicroUsd": 9860,
+  "computeActiveMs": 1420
+}`,
+    curl: `curl -X POST https://api.wakebox.io/v1/machines/wb_billing_ops/threads/wbt_019b4c9d/messages \\
+  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"prompt":"Summarize failed invoices from the last 24h."}'`,
+  },
+  {
+    id: "update-machine",
+    method: "PATCH",
+    path: "/v1/machines/:id",
+    specPath: "/v1/machines/{id}",
+    purpose: "Hot-swap model, prompt, tools, tier, budget, or egress with zero restart",
+    details:
+      "Updates machine configuration immediately in Postgres and pushes new policy limits into the AgentContainerDO without killing an active container or interrupting its /workspace.",
+    auth: "Bearer wbk_... or session cookie",
+    params: [{ name: "id", description: "Machine identifier (e.g. wb_billing_ops)" }],
     requestBody: `{
   "model": "openai/gpt-6.3-astra",
   "egressPolicy": "proxy_only",
@@ -416,56 +490,22 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   },
   "budget": { "max24hMicroUsd": 25000000 }
 }`,
-    curl: `curl -X PATCH https://api.wakebox.io/v1/agents/wb_billing_ops \\
+    curl: `curl -X PATCH https://api.wakebox.io/v1/machines/wb_billing_ops \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"openai/gpt-6.3-astra","sleepPolicy":{"idleTimeoutSeconds":300,"checkpointIntervalSeconds":300,"neverSleep":true}}'`,
   },
   {
-    id: "send-message",
-    method: "POST",
-    path: "/v1/agents/:id/messages",
-    specPath: "/v1/agents/{id}/messages",
-    purpose: "Wake container and run a sentence-buffered streaming turn",
-    details:
-      "Automatically wakes a sleeping container, mints a wake-epoch proxy token, executes the turn with atomic budget reservation, and returns the completed or streaming AgentRun record.",
-    auth: "Bearer wbk_... or session cookie",
-    params: [{ name: "id", description: "Agent identifier (e.g. wb_billing_ops)" }],
-    requestBody: `{
-  "prompt": "Summarize failed invoices from the last 24h and draft refund items.",
-  "model": "anthropic/claude-sonnet-5-5",
-  "maxCostMicroUsd": 250000,
-  "stream": false
-}`,
-    responseStatus: "200 OK",
-    responseBody: `{
-  "id": "wbr_019b4c9e2a",
-  "agentId": "wb_billing_ops",
-  "trigger": "api",
-  "model": "anthropic/claude-sonnet-5-5",
-  "status": "completed",
-  "outputText": "Found 2 failed invoices totaling $58.00...",
-  "inputTokens": 1840,
-  "outputTokens": 412,
-  "costMicroUsd": 9860,
-  "computeActiveMs": 1420
-}`,
-    curl: `curl -X POST https://api.wakebox.io/v1/agents/wb_billing_ops/messages \\
-  -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{"prompt":"Summarize failed invoices from the last 24h."}'`,
-  },
-  {
     id: "put-secret",
     method: "PUT",
-    path: "/v1/agents/:id/secrets/:name",
-    specPath: "/v1/agents/{id}/secrets/{name}",
+    path: "/v1/machines/:id/secrets/:name",
+    specPath: "/v1/machines/{id}/secrets/{name}",
     purpose: "Hydrate or live-rotate RAM-only /run/secrets tmpfs or http_header proxy",
     details:
       "Encrypts write-only secret material with AES-256-GCM. Mount as a RAM-only /run/secrets file, container env var, or host-bound http_header injected exclusively by proxy.wakebox.io so raw credentials never enter container memory.",
     auth: "Bearer wbk_... or session cookie",
     params: [
-      { name: "id", description: "Agent identifier" },
+      { name: "id", description: "Machine identifier" },
       { name: "name", description: "Secret name (e.g. stripe_key or internal_api)" },
     ],
     requestBody: `{
@@ -479,7 +519,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
     responseStatus: "200 OK",
     responseBody: `{
   "id": "wbs_019b4c9f",
-  "agentId": "wb_billing_ops",
+  "machineId": "wb_billing_ops",
   "name": "internal_api",
   "target": "http_header",
   "format": "raw",
@@ -488,7 +528,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   "version": 1,
   "expiresAt": "2026-12-13T17:00:00.000Z"
 }`,
-    curl: `curl -X PUT https://api.wakebox.io/v1/agents/wb_billing_ops/secrets/internal_api \\
+    curl: `curl -X PUT https://api.wakebox.io/v1/machines/wb_billing_ops/secrets/internal_api \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"target":"http_header","value":"Bearer sk_internal_...","httpHostAllowlist":"api.customer.com","httpHeaderName":"Authorization"}'`,
@@ -496,16 +536,16 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   {
     id: "upsert-memory",
     method: "POST",
-    path: "/v1/agents/:id/memories",
-    specPath: "/v1/agents/{id}/memories",
+    path: "/v1/machines/:id/memories",
+    specPath: "/v1/machines/{id}/memories",
     purpose: "Upsert, search, append, or pin centralized Postgres memories while asleep",
     details:
-      "Writes org, end_user, or agent-scoped memories directly to centralized Postgres without waking the container. Pinned memories are injected into the next turn; keyed writes perform idempotent upserts.",
+      "Writes org, end_user, or machine-scoped memories directly to centralized Postgres without waking the container. Pinned memories are injected into the next turn; keyed writes perform idempotent upserts.",
     auth: "Bearer wbk_... or session cookie",
-    params: [{ name: "id", description: "Agent identifier" }],
+    params: [{ name: "id", description: "Machine identifier" }],
     requestBody: `{
   "key": "refund-policy",
-  "scope": "agent",
+  "scope": "machine",
   "namespace": "policies",
   "content": "Auto-approve duplicate charge refunds under $50; escalate all others.",
   "tags": ["billing", "policy"],
@@ -515,8 +555,8 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
     responseStatus: "200 OK",
     responseBody: `{
   "id": "wbm_019b4ca0",
-  "scope": "agent",
-  "agentId": "wb_billing_ops",
+  "scope": "machine",
+  "machineId": "wb_billing_ops",
   "namespace": "policies",
   "key": "refund-policy",
   "content": "Auto-approve duplicate charge refunds under $50; escalate all others.",
@@ -525,7 +565,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   "locked": true,
   "origin": "customer"
 }`,
-    curl: `curl -X POST https://api.wakebox.io/v1/agents/wb_billing_ops/memories \\
+    curl: `curl -X POST https://api.wakebox.io/v1/machines/wb_billing_ops/memories \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"key":"refund-policy","content":"Auto-approve duplicate charge refunds under $50.","pinned":true}'`,
@@ -533,13 +573,13 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   {
     id: "create-schedule",
     method: "POST",
-    path: "/v1/agents/:id/schedules",
-    specPath: "/v1/agents/{id}/schedules",
+    path: "/v1/machines/:id/schedules",
+    specPath: "/v1/machines/{id}/schedules",
     purpose: "Register timezone-aware cron or one-shot Durable Object Alarm",
     details:
-      "Schedules recurring cron jobs or one-shot delayed runs directly on the agent's Durable Object Alarm. Wakes the container only when due, respects overlapPolicy, and enforces per-run cost limits.",
+      "Schedules recurring cron jobs or one-shot delayed runs directly on the machine's Durable Object Alarm. Wakes the container only when due, respects overlapPolicy, and enforces per-run cost limits.",
     auth: "Bearer wbk_... or session cookie",
-    params: [{ name: "id", description: "Agent identifier" }],
+    params: [{ name: "id", description: "Machine identifier" }],
     requestBody: `{
   "name": "daily-reconcile",
   "kind": "cron",
@@ -553,7 +593,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
     responseStatus: "200 OK",
     responseBody: `{
   "id": "wbsch_019b4ca1",
-  "agentId": "wb_billing_ops",
+  "machineId": "wb_billing_ops",
   "name": "daily-reconcile",
   "kind": "cron",
   "cronExpression": "0 8 * * 1-5",
@@ -562,7 +602,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
   "origin": "customer",
   "nextRunAt": "2026-12-14T13:00:00.000Z"
 }`,
-    curl: `curl -X POST https://api.wakebox.io/v1/agents/wb_billing_ops/schedules \\
+    curl: `curl -X POST https://api.wakebox.io/v1/machines/wb_billing_ops/schedules \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"name":"daily-reconcile","kind":"cron","cronExpression":"0 8 * * 1-5","timezone":"America/New_York","prompt":"Reconcile Stripe payouts."}'`,
@@ -577,7 +617,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
       "Returns a short-lived hosted or custom-domain URL where your end user selects a single repository and grants scoped read or branch-prefixed push permissions without ever exposing their OAuth token to the container.",
     auth: "Bearer wbk_... or session cookie",
     requestBody: `{
-  "agentId": "wb_billing_ops",
+  "machineId": "wb_billing_ops",
   "endUserId": "usr_acme_42",
   "providers": ["github", "ombud"],
   "permissions": "write_branch",
@@ -587,7 +627,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
     responseStatus: "200 OK",
     responseBody: `{
   "id": "wbcs_019b4ca2",
-  "agentId": "wb_billing_ops",
+  "machineId": "wb_billing_ops",
   "endUserId": "usr_acme_42",
   "providers": ["github", "ombud"],
   "permissions": "write_branch",
@@ -599,7 +639,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
     curl: `curl -X POST https://api.wakebox.io/v1/connect-sessions \\
   -H "Authorization: Bearer $WAKEBOX_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"agentId":"wb_billing_ops","endUserId":"usr_acme_42","providers":["github"],"permissions":"write_branch","allowedPushRefPrefix":"refs/heads/agent/"}'`,
+  -d '{"machineId":"wb_billing_ops","endUserId":"usr_acme_42","providers":["github"],"permissions":"write_branch","allowedPushRefPrefix":"refs/heads/agent/"}'`,
   },
   {
     id: "put-stripe-integration",
@@ -637,7 +677,7 @@ const CORE_ROUTES: ReadonlyArray<CoreRouteSpec> = [
     specPath: "/v1/runners/tokens",
     purpose: "Enroll a self-hosted wakebox-runner in your VPC or Kubernetes ($0 compute)",
     details:
-      "Mints a one-time enrollment token (wbr_...) for running wakebox-runner on your own Firecracker or OCI nodes. Agents pinned to runtimeMode: byo_runner keep all control-plane features with $0 managed compute.",
+      "Mints a one-time enrollment token (wbr_...) for running wakebox-runner on your own Firecracker or OCI nodes. Machines pinned to runtimeMode: byo_runner keep all control-plane features with $0 managed compute.",
     auth: "Bearer wbk_... or session cookie",
     requestBody: `{
   "name": "us-east-k8s-pool-1"
@@ -764,16 +804,16 @@ export function LandingPage() {
               Pricing
             </a>
             <Link
-              to="/agents"
+              to="/machines"
               className="hidden text-on-surface-muted hover:text-on-surface sm:inline"
             >
               Dashboard
             </Link>
             <Link
-              to="/agents/new"
+              to="/machines/new"
               className="inline-flex h-8 items-center rounded-md bg-on-surface px-3 text-xs font-medium text-surface-raised hover:opacity-90"
             >
-              Create agent
+              Create machine
             </Link>
           </nav>
         </div>
@@ -784,11 +824,12 @@ export function LandingPage() {
         <section className="pt-14 pb-14 md:pt-20 md:pb-16">
           <div className="grid items-end gap-8 lg:grid-cols-[1.08fr_0.92fr] lg:gap-10">
             <h1 className="text-balance text-4xl leading-[1.06] font-semibold tracking-[-0.04em] text-on-surface sm:text-[42px] md:text-[46px]">
-              An API for agent containers that sleep at&nbsp;$0
+              An API for agent machines that sleep at&nbsp;$0
             </h1>
             <div>
               <p className="text-[15px] leading-relaxed text-on-surface-muted">
-                Give every customer in your app their own isolated agent container behind{" "}
+                Give every customer in your app their own isolated machine with persistent threads
+                behind{" "}
                 <code className="font-mono text-[13px] text-on-surface">api.wakebox.io/v1</code>.
                 Enforce per-user spend caps, let end users connect repos under your own brand,
                 stream sentence-buffered replies, and pass usage straight into your Stripe Billing
@@ -796,13 +837,13 @@ export function LandingPage() {
               </p>
               <div className="mt-5 flex flex-wrap items-center gap-2.5">
                 <Link
-                  to="/agents/new"
+                  to="/machines/new"
                   className="inline-flex h-9 items-center rounded-lg bg-emerald-600 px-4 text-[13px] font-medium text-white hover:bg-emerald-700"
                 >
-                  Create an agent
+                  Create a machine
                 </Link>
                 <Link
-                  to="/agents"
+                  to="/machines"
                   className="inline-flex h-9 items-center rounded-lg border border-border bg-surface-raised px-4 text-[13px] font-medium text-on-surface hover:bg-surface-sunken"
                 >
                   Open dashboard
@@ -996,12 +1037,8 @@ export function LandingPage() {
                 <span>
                   Runs on Cloudflare Containers by default, or self-hosted via wakebox-runner.
                 </span>
-                <Link
-                  to="/s/$sessionId"
-                  params={{ sessionId: "wbcs_demo_acme" }}
-                  className="font-medium text-on-surface hover:underline"
-                >
-                  Preview White-Label Connect →
+                <Link to="/docs" className="font-medium text-on-surface hover:underline">
+                  Explore full API spec →
                 </Link>
               </div>
             </div>
@@ -1184,9 +1221,10 @@ export function LandingPage() {
               Usage-based pricing. Unlimited team seats.
             </h2>
             <p className="mt-1 text-xs text-on-surface-muted">
-              0% markup on BYOK LLM tokens. $2.00 / agent / month after free included agents.
+              0% markup on BYOK LLM tokens. $2.00 / machine / month after free included machines.
               Managed compute powered by Cloudflare Containers, billed only while awake ($0 while
-              sleeping), or $0 compute when self-hosting via wakebox-runner.
+              sleeping) with an automatic volume down-ramp after {COMPUTE_DOWNRAMP_THRESHOLD_HOURS}{" "}
+              hours/month, or $0 compute when self-hosting via wakebox-runner.
             </p>
           </div>
 
@@ -1208,7 +1246,7 @@ export function LandingPage() {
                     ) : null}
                   </p>
                   <ul className="mt-4 space-y-1.5 text-xs text-on-surface-secondary">
-                    <li>{plan.includedAgents} agents included ($2/agent/mo thereafter)</li>
+                    <li>{plan.includedMachines} machines included ($2/machine/mo thereafter)</li>
                     {plan.includedUsageCreditUsd > 0 ? (
                       <li>Includes ${plan.includedUsageCreditUsd}/mo usage credit</li>
                     ) : null}
@@ -1245,7 +1283,7 @@ export function LandingPage() {
                   </Link>
                 ) : (
                   <Link
-                    to="/agents/new"
+                    to="/machines/new"
                     className="mt-5 block rounded-md border border-border px-3 py-2 text-center text-xs font-medium text-on-surface no-underline hover:bg-surface-sunken"
                   >
                     Start building
@@ -1261,7 +1299,13 @@ export function LandingPage() {
                 <tr className="border-b border-border bg-surface-inset text-on-surface-muted">
                   <th className="px-4 py-2.5 font-medium">Instance Tier</th>
                   <th className="px-4 py-2.5 font-medium">Specs</th>
-                  <th className="px-4 py-2.5 font-medium">Awake / hr</th>
+                  <th className="px-4 py-2.5 font-medium">
+                    First {COMPUTE_DOWNRAMP_THRESHOLD_HOURS}h / hr
+                  </th>
+                  <th className="px-4 py-2.5 font-medium">
+                    After {COMPUTE_DOWNRAMP_THRESHOLD_HOURS}h / hr
+                  </th>
+                  <th className="px-4 py-2.5 font-medium">24/7 Month (730h)</th>
                   <th className="px-4 py-2.5 font-medium">Sleeping</th>
                 </tr>
               </thead>
@@ -1282,12 +1326,24 @@ export function LandingPage() {
                     <td className="px-4 py-2.5 font-mono font-medium text-on-surface">
                       ${tier.wakeboxHourlyUsd.toFixed(4)}
                     </td>
+                    <td className="px-4 py-2.5 font-mono font-medium text-emerald-600 dark:text-emerald-400">
+                      ${tier.after30hHourlyUsd.toFixed(4)}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono font-medium text-on-surface">
+                      ${tier.monthly24x7Usd.toFixed(2)}/mo
+                    </td>
                     <td className="px-4 py-2.5 font-mono text-on-surface-muted">$0.0000</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          <p className="mt-2.5 text-[11.5px] text-on-surface-muted">
+            Down-ramp applies automatically per machine each calendar month once it passes{" "}
+            {COMPUTE_DOWNRAMP_THRESHOLD_HOURS} awake hours. Even the largest{" "}
+            <code className="font-mono text-on-surface">standard-4</code> tier (4 vCPU, 12 GiB RAM)
+            stays under $50/mo running 24/7.
+          </p>
         </section>
       </main>
 

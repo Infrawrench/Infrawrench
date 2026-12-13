@@ -1,9 +1,9 @@
 import { Schema } from "effect";
 import {
-  AgentStatusSchema,
   EgressPolicySchema,
   InstanceTierSchema,
   JsonObjectSchema,
+  MachineStatusSchema,
   OverlapPolicySchema,
   RuntimeModeSchema,
   ScheduleKindSchema,
@@ -11,6 +11,7 @@ import {
   SecretFormatSchema,
   SecretTargetSchema,
   SessionModeSchema,
+  ThreadStatusSchema,
 } from "./common";
 
 export const BuiltinToolsSchema = Schema.Struct({
@@ -39,7 +40,7 @@ export const BudgetConfigSchema = Schema.Struct({
 });
 
 export const SchedulingPolicySchema = Schema.Struct({
-  allowAgentSelfSchedule: Schema.Boolean,
+  allowSelfSchedule: Schema.Boolean,
   maxSchedules: Schema.Number,
   minIntervalSeconds: Schema.Number,
   maxRunsPerDay: Schema.Number,
@@ -47,7 +48,7 @@ export const SchedulingPolicySchema = Schema.Struct({
 
 export const MemoryPolicySchema = Schema.Struct({
   enabled: Schema.Boolean,
-  agentAccess: ScopeAccessSchema,
+  machineAccess: ScopeAccessSchema,
   endUserAccess: ScopeAccessSchema,
   orgAccess: ScopeAccessSchema,
   maxMemories: Schema.Number,
@@ -56,7 +57,7 @@ export const MemoryPolicySchema = Schema.Struct({
   semanticSearchEnabled: Schema.optional(Schema.Boolean),
 });
 
-export const AgentBillingSchema = Schema.Struct({
+export const MachineBillingSchema = Schema.Struct({
   stripeCustomerId: Schema.optional(Schema.String),
   endUserId: Schema.optional(Schema.String),
 });
@@ -115,7 +116,7 @@ export const InlineSecretInputSchema = Schema.Struct({
   ttlSeconds: Schema.optional(Schema.Number),
 });
 
-export const AgentRecordSchema = Schema.Struct({
+export const MachineRecordSchema = Schema.Struct({
   id: Schema.String,
   orgId: Schema.String,
   name: Schema.String,
@@ -130,17 +131,18 @@ export const AgentRecordSchema = Schema.Struct({
   budget: BudgetConfigSchema,
   schedulingPolicy: SchedulingPolicySchema,
   memoryPolicy: MemoryPolicySchema,
-  billing: AgentBillingSchema,
-  status: AgentStatusSchema,
+  billing: MachineBillingSchema,
+  status: MachineStatusSchema,
   activeWakeEpoch: Schema.Number,
   activeSessionId: Schema.NullOr(Schema.String),
+  periodAwakeSeconds: Schema.Number,
   lastWokeAt: Schema.NullOr(Schema.String),
   lastSleptAt: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
 
-export const CreateAgentPayloadSchema = Schema.Struct({
+export const CreateMachinePayloadSchema = Schema.Struct({
   name: Schema.String,
   model: Schema.String,
   systemPrompt: Schema.optional(Schema.String),
@@ -154,13 +156,13 @@ export const CreateAgentPayloadSchema = Schema.Struct({
   budget: Schema.optional(BudgetConfigSchema),
   schedulingPolicy: Schema.optional(SchedulingPolicySchema),
   memoryPolicy: Schema.optional(MemoryPolicySchema),
-  billing: Schema.optional(AgentBillingSchema),
+  billing: Schema.optional(MachineBillingSchema),
   tools: Schema.optional(Schema.Array(WebhookToolInputSchema)),
   schedules: Schema.optional(Schema.Array(InlineScheduleInputSchema)),
   secrets: Schema.optional(Schema.Array(InlineSecretInputSchema)),
 });
 
-export const UpdateAgentPayloadSchema = Schema.Struct({
+export const UpdateMachinePayloadSchema = Schema.Struct({
   name: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
   systemPrompt: Schema.optional(Schema.String),
@@ -172,12 +174,42 @@ export const UpdateAgentPayloadSchema = Schema.Struct({
   budget: Schema.optional(BudgetConfigSchema),
   schedulingPolicy: Schema.optional(SchedulingPolicySchema),
   memoryPolicy: Schema.optional(MemoryPolicySchema),
-  billing: Schema.optional(AgentBillingSchema),
+  billing: Schema.optional(MachineBillingSchema),
   tools: Schema.optional(Schema.Array(WebhookToolInputSchema)),
+});
+
+export const MachineThreadSchema = Schema.Struct({
+  id: Schema.String,
+  machineId: Schema.String,
+  title: Schema.String,
+  modelOverride: Schema.NullOr(Schema.String),
+  systemPromptOverride: Schema.NullOr(Schema.String),
+  metadata: JsonObjectSchema,
+  status: ThreadStatusSchema,
+  messageCount: Schema.Number,
+  lastMessageAt: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+
+export const CreateThreadPayloadSchema = Schema.Struct({
+  title: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+  systemPrompt: Schema.optional(Schema.String),
+  metadata: Schema.optional(JsonObjectSchema),
+});
+
+export const UpdateThreadPayloadSchema = Schema.Struct({
+  title: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.NullOr(Schema.String)),
+  systemPrompt: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(ThreadStatusSchema),
+  metadata: Schema.optional(JsonObjectSchema),
 });
 
 export const SendMessagePayloadSchema = Schema.Struct({
   prompt: Schema.String,
+  threadId: Schema.optional(Schema.String),
   sessionId: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
   maxCostMicroUsd: Schema.optional(Schema.Number),
@@ -187,9 +219,10 @@ export const SendMessagePayloadSchema = Schema.Struct({
   ephemeralSecrets: Schema.optional(Schema.Array(InlineSecretInputSchema)),
 });
 
-export const AgentRunSchema = Schema.Struct({
+export const MachineRunSchema = Schema.Struct({
   id: Schema.String,
-  agentId: Schema.String,
+  machineId: Schema.String,
+  threadId: Schema.NullOr(Schema.String),
   sessionId: Schema.NullOr(Schema.String),
   scheduleId: Schema.NullOr(Schema.String),
   trigger: Schema.Literals(["api", "schedule", "webhook"]),
@@ -219,9 +252,9 @@ export const AgentRunSchema = Schema.Struct({
   createdAt: Schema.String,
 });
 
-export const AgentSecretSummarySchema = Schema.Struct({
+export const MachineSecretSummarySchema = Schema.Struct({
   id: Schema.String,
-  agentId: Schema.String,
+  machineId: Schema.String,
   name: Schema.String,
   target: SecretTargetSchema,
   format: SecretFormatSchema,
@@ -235,7 +268,7 @@ export const AgentSecretSummarySchema = Schema.Struct({
   updatedAt: Schema.String,
 });
 
-export const PutAgentSecretPayloadSchema = Schema.Struct({
+export const PutMachineSecretPayloadSchema = Schema.Struct({
   target: Schema.optional(SecretTargetSchema),
   format: Schema.optional(SecretFormatSchema),
   value: Schema.optional(Schema.String),
@@ -249,16 +282,16 @@ export const PutAgentSecretPayloadSchema = Schema.Struct({
 
 export const WorkspaceCheckpointSchema = Schema.Struct({
   id: Schema.String,
-  agentId: Schema.String,
+  machineId: Schema.String,
   sizeBytes: Schema.Number,
   trigger: Schema.Literals(["turn_end", "periodic", "pre_sleep", "manual"]),
   sha256: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
 });
 
-export const AgentScheduleSchema = Schema.Struct({
+export const MachineScheduleSchema = Schema.Struct({
   id: Schema.String,
-  agentId: Schema.String,
+  machineId: Schema.String,
   name: Schema.String,
   kind: ScheduleKindSchema,
   cronExpression: Schema.NullOr(Schema.String),
@@ -272,7 +305,7 @@ export const AgentScheduleSchema = Schema.Struct({
   callbackUrl: Schema.NullOr(Schema.String),
   locked: Schema.Boolean,
   enabled: Schema.Boolean,
-  origin: Schema.Literals(["customer", "agent"]),
+  origin: Schema.Literals(["customer", "machine"]),
   nextRunAt: Schema.NullOr(Schema.String),
   lastRunAt: Schema.NullOr(Schema.String),
   lastStatus: Schema.NullOr(Schema.String),

@@ -68,12 +68,30 @@ export async function handleHttpHeaderProxyRequest(
     redirect: "error",
   });
 
+  const MAX_RESPONSE_BYTES = 512 * 1024;
   const masker = createSecretMasker([binding.decryptedHeaderValue]);
-  const text = await upstreamRes.text();
+  const buf = await upstreamRes.arrayBuffer();
+  const sliced = buf.byteLength > MAX_RESPONSE_BYTES ? buf.slice(0, MAX_RESPONSE_BYTES) : buf;
+  const ctHeader = upstreamRes.headers.get("content-type") ?? "application/json";
+  const isTextLike =
+    ctHeader.includes("json") ||
+    ctHeader.includes("text/") ||
+    ctHeader.includes("xml") ||
+    ctHeader.includes("javascript");
+  if (!isTextLike) {
+    return new Response(sliced, {
+      status: upstreamRes.status,
+      headers: {
+        "content-type": ctHeader,
+        "cache-control": "no-store",
+      },
+    });
+  }
+  const text = new TextDecoder().decode(sliced);
   return new Response(masker.mask(text), {
     status: upstreamRes.status,
     headers: {
-      "content-type": upstreamRes.headers.get("content-type") ?? "application/json",
+      "content-type": ctHeader,
       "cache-control": "no-store",
     },
   });

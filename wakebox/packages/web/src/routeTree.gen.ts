@@ -13,9 +13,9 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as DocsRouteImport } from './routes/docs'
 import { Route as PrivacyRouteImport } from './routes/privacy'
 import { Route as SettingsRouteImport } from './routes/settings'
-import { Route as AgentsIndexRouteImport } from './routes/agents.index'
-import { Route as AgentsAgentIdRouteImport } from './routes/agents.$agentId'
-import { Route as AgentsNewRouteImport } from './routes/agents.new'
+import { Route as MachinesIndexRouteImport } from './routes/machines.index'
+import { Route as MachinesMachineIdRouteImport } from './routes/machines.$machineId'
+import { Route as MachinesNewRouteImport } from './routes/machines.new'
 import { Route as SSessionIdRouteImport } from './routes/s.$sessionId'
 
 const IndexRoute = IndexRouteImport.update({
@@ -38,19 +38,19 @@ const SettingsRoute = SettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AgentsIndexRoute = AgentsIndexRouteImport.update({
-  id: '/agents/',
-  path: '/agents/',
+const MachinesIndexRoute = MachinesIndexRouteImport.update({
+  id: '/machines/',
+  path: '/machines/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AgentsAgentIdRoute = AgentsAgentIdRouteImport.update({
-  id: '/agents/$agentId',
-  path: '/agents/$agentId',
+const MachinesMachineIdRoute = MachinesMachineIdRouteImport.update({
+  id: '/machines/$machineId',
+  path: '/machines/$machineId',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AgentsNewRoute = AgentsNewRouteImport.update({
-  id: '/agents/new',
-  path: '/agents/new',
+const MachinesNewRoute = MachinesNewRouteImport.update({
+  id: '/machines/new',
+  path: '/machines/new',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SSessionIdRoute = SSessionIdRouteImport.update({
@@ -64,20 +64,20 @@ export interface FileRoutesByFullPath {
   '/docs': typeof DocsRoute
   '/privacy': typeof PrivacyRoute
   '/settings': typeof SettingsRoute
-  '/agents/$agentId': typeof AgentsAgentIdRoute
-  '/agents/new': typeof AgentsNewRoute
+  '/machines/$machineId': typeof MachinesMachineIdRoute
+  '/machines/new': typeof MachinesNewRoute
   '/s/$sessionId': typeof SSessionIdRoute
-  '/agents/': typeof AgentsIndexRoute
+  '/machines/': typeof MachinesIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/docs': typeof DocsRoute
   '/privacy': typeof PrivacyRoute
   '/settings': typeof SettingsRoute
-  '/agents/$agentId': typeof AgentsAgentIdRoute
-  '/agents/new': typeof AgentsNewRoute
+  '/machines/$machineId': typeof MachinesMachineIdRoute
+  '/machines/new': typeof MachinesNewRoute
   '/s/$sessionId': typeof SSessionIdRoute
-  '/agents': typeof AgentsIndexRoute
+  '/machines': typeof MachinesIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -85,10 +85,10 @@ export interface FileRoutesById {
   '/docs': typeof DocsRoute
   '/privacy': typeof PrivacyRoute
   '/settings': typeof SettingsRoute
-  '/agents/$agentId': typeof AgentsAgentIdRoute
-  '/agents/new': typeof AgentsNewRoute
+  '/machines/$machineId': typeof MachinesMachineIdRoute
+  '/machines/new': typeof MachinesNewRoute
   '/s/$sessionId': typeof SSessionIdRoute
-  '/agents/': typeof AgentsIndexRoute
+  '/machines/': typeof MachinesIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -97,30 +97,30 @@ export interface FileRouteTypes {
     | '/docs'
     | '/privacy'
     | '/settings'
-    | '/agents/$agentId'
-    | '/agents/new'
+    | '/machines/$machineId'
+    | '/machines/new'
     | '/s/$sessionId'
-    | '/agents/'
+    | '/machines/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/docs'
     | '/privacy'
     | '/settings'
-    | '/agents/$agentId'
-    | '/agents/new'
+    | '/machines/$machineId'
+    | '/machines/new'
     | '/s/$sessionId'
-    | '/agents'
+    | '/machines'
   id:
     | '__root__'
     | '/'
     | '/docs'
     | '/privacy'
     | '/settings'
-    | '/agents/$agentId'
-    | '/agents/new'
+    | '/machines/$machineId'
+    | '/machines/new'
     | '/s/$sessionId'
-    | '/agents/'
+    | '/machines/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -128,10 +128,10 @@ export interface RootRouteChildren {
   DocsRoute: typeof DocsRoute
   PrivacyRoute: typeof PrivacyRoute
   SettingsRoute: typeof SettingsRoute
-  AgentsAgentIdRoute: typeof AgentsAgentIdRoute
-  AgentsNewRoute: typeof AgentsNewRoute
+  MachinesMachineIdRoute: typeof MachinesMachineIdRoute
+  MachinesNewRoute: typeof MachinesNewRoute
   SSessionIdRoute: typeof SSessionIdRoute
-  AgentsIndexRoute: typeof AgentsIndexRoute
+  MachinesIndexRoute: typeof MachinesIndexRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -164,25 +164,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/agents/': {
-      id: '/agents/'
-      path: '/agents'
-      fullPath: '/agents/'
-      preLoaderRoute: typeof AgentsIndexRouteImport
+    '/machines/': {
+      id: '/machines/'
+      path: '/machines'
+      fullPath: '/machines/'
+      preLoaderRoute: typeof MachinesIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/agents/$agentId': {
-      id: '/agents/$agentId'
-      path: '/agents/$agentId'
-      fullPath: '/agents/$agentId'
-      preLoaderRoute: typeof AgentsAgentIdRouteImport
+    '/machines/$machineId': {
+      id: '/machines/$machineId'
+      path: '/machines/$machineId'
+      fullPath: '/machines/$machineId'
+      preLoaderRoute: typeof MachinesMachineIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/agents/new': {
-      id: '/agents/new'
-      path: '/agents/new'
-      fullPath: '/agents/new'
-      preLoaderRoute: typeof AgentsNewRouteImport
+    '/machines/new': {
+      id: '/machines/new'
+      path: '/machines/new'
+      fullPath: '/machines/new'
+      preLoaderRoute: typeof MachinesNewRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/s/$sessionId': {
@@ -200,10 +200,10 @@ const rootRouteChildren: RootRouteChildren = {
   DocsRoute: DocsRoute,
   PrivacyRoute: PrivacyRoute,
   SettingsRoute: SettingsRoute,
-  AgentsAgentIdRoute: AgentsAgentIdRoute,
-  AgentsNewRoute: AgentsNewRoute,
+  MachinesMachineIdRoute: MachinesMachineIdRoute,
+  MachinesNewRoute: MachinesNewRoute,
   SSessionIdRoute: SSessionIdRoute,
-  AgentsIndexRoute: AgentsIndexRoute,
+  MachinesIndexRoute: MachinesIndexRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

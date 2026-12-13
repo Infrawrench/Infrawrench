@@ -684,8 +684,10 @@ describe("@infrawrench/wakebox-worker", () => {
     expect(doc.info.title).toBe("Wakebox Control Plane API");
     expect(doc.servers?.[0]?.url).toBe("https://api.wakebox.io");
     expect(doc.components?.securitySchemes?.bearerAuth).toBeDefined();
-    expect(Object.keys(doc.paths)).toContain("/v1/agents");
-    expect(Object.keys(doc.paths)).toContain("/v1/agents/{id}/messages");
+    expect(Object.keys(doc.paths)).toContain("/v1/machines");
+    expect(Object.keys(doc.paths)).toContain("/v1/machines/{id}/threads");
+    expect(Object.keys(doc.paths)).toContain("/v1/machines/{id}/threads/{threadId}/messages");
+    expect(Object.keys(doc.paths)).toContain("/v1/machines/{id}/messages");
     expect(Object.keys(doc.paths)).toContain("/v1/billing/subscription");
 
     const preflight = serveOpenApiResponse(

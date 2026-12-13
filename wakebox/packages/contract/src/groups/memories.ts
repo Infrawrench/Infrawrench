@@ -9,8 +9,8 @@ import {
   MemoryRecordSchema,
   SearchMemoriesPayloadSchema,
   UpdateMemoryPayloadSchema,
-  UpsertAgentMemoryPayloadSchema,
   UpsertGlobalMemoryPayloadSchema,
+  UpsertMachineMemoryPayloadSchema,
 } from "../schemas/memories";
 
 const MemoryListQuery = {
@@ -23,67 +23,67 @@ const MemoryListQuery = {
 
 export class MemoriesGroup extends HttpApiGroup.make("memories")
   .add(
-    // Agent-scoped memories
-    HttpApiEndpoint.get("listAgentMemories", "/agents/:id/memories", {
+    // Machine-scoped memories
+    HttpApiEndpoint.get("listMachineMemories", "/machines/:id/memories", {
       params: { id: Schema.String },
       query: MemoryListQuery,
       success: Schema.Struct({ memories: Schema.Array(MemoryRecordSchema) }),
       error: [NotFound],
     }).annotate(
       OpenApi.Summary,
-      "List visible centralized memories for an agent without waking it",
+      "List visible centralized memories for a machine without waking it",
     ),
-    HttpApiEndpoint.post("upsertAgentMemory", "/agents/:id/memories", {
+    HttpApiEndpoint.post("upsertMachineMemory", "/machines/:id/memories", {
       params: { id: Schema.String },
-      payload: UpsertAgentMemoryPayloadSchema,
+      payload: UpsertMachineMemoryPayloadSchema,
       success: MemoryRecordSchema,
       error: [BadRequest, Forbidden, NotFound, UnprocessableEntity],
-    }).annotate(OpenApi.Summary, "Add or keyed-upsert a memory visible to an agent"),
-    HttpApiEndpoint.get("getAgentMemory", "/agents/:id/memories/:memoryId", {
+    }).annotate(OpenApi.Summary, "Add or keyed-upsert a memory visible to a machine"),
+    HttpApiEndpoint.get("getMachineMemory", "/machines/:id/memories/:memoryId", {
       params: { id: Schema.String, memoryId: Schema.String },
       success: MemoryRecordSchema,
       error: [NotFound],
-    }).annotate(OpenApi.Summary, "Inspect one agent-visible memory"),
-    HttpApiEndpoint.patch("updateAgentMemory", "/agents/:id/memories/:memoryId", {
+    }).annotate(OpenApi.Summary, "Inspect one machine-visible memory"),
+    HttpApiEndpoint.patch("updateMachineMemory", "/machines/:id/memories/:memoryId", {
       params: { id: Schema.String, memoryId: Schema.String },
       payload: UpdateMemoryPayloadSchema,
       success: MemoryRecordSchema,
       error: [BadRequest, Forbidden, NotFound],
     }).annotate(OpenApi.Summary, "Edit a memory in place"),
-    HttpApiEndpoint.delete("deleteAgentMemory", "/agents/:id/memories/:memoryId", {
+    HttpApiEndpoint.delete("deleteMachineMemory", "/machines/:id/memories/:memoryId", {
       params: { id: Schema.String, memoryId: Schema.String },
       success: OkResponse,
       error: [Forbidden, NotFound],
-    }).annotate(OpenApi.Summary, "Delete an agent-visible memory"),
-    HttpApiEndpoint.post("appendAgentMemory", "/agents/:id/memories/:memoryId/append", {
+    }).annotate(OpenApi.Summary, "Delete a machine-visible memory"),
+    HttpApiEndpoint.post("appendMachineMemory", "/machines/:id/memories/:memoryId/append", {
       params: { id: Schema.String, memoryId: Schema.String },
       payload: AppendMemoryPayloadSchema,
       success: MemoryRecordSchema,
       error: [BadRequest, Forbidden, NotFound],
     }).annotate(OpenApi.Summary, "Race-free append to an existing memory"),
-    HttpApiEndpoint.post("searchAgentMemories", "/agents/:id/memories/search", {
+    HttpApiEndpoint.post("searchMachineMemories", "/machines/:id/memories/search", {
       params: { id: Schema.String },
       payload: SearchMemoriesPayloadSchema,
       success: Schema.Struct({ memories: Schema.Array(MemoryRecordSchema) }),
       error: [BadRequest, NotFound],
     }).annotate(
       OpenApi.Summary,
-      "Hybrid full-text and optional semantic search over agent-visible memories",
+      "Hybrid full-text and optional semantic search over machine-visible memories",
     ),
 
-    // Global org / end_user / agent memories
+    // Global org / end_user / machine memories
     HttpApiEndpoint.get("listMemories", "/memories", {
       query: { ...MemoryListQuery, endUserId: Schema.optional(Schema.String) },
       success: Schema.Struct({ memories: Schema.Array(MemoryRecordSchema) }),
     }).annotate(
       OpenApi.Summary,
-      "List centralized memories across org, end_user, and agent scopes",
+      "List centralized memories across org, end_user, and machine scopes",
     ),
     HttpApiEndpoint.post("upsertMemory", "/memories", {
       payload: UpsertGlobalMemoryPayloadSchema,
       success: MemoryRecordSchema,
       error: [BadRequest, UnprocessableEntity],
-    }).annotate(OpenApi.Summary, "Add or keyed-upsert a global org/end_user/agent memory"),
+    }).annotate(OpenApi.Summary, "Add or keyed-upsert a global org/end_user/machine memory"),
     HttpApiEndpoint.post("batchUpsertMemories", "/memories/batch", {
       payload: BatchMemoriesPayloadSchema,
       success: Schema.Struct({ count: Schema.Number, memories: Schema.Array(MemoryRecordSchema) }),

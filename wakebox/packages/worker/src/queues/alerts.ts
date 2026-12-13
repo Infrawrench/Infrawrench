@@ -64,7 +64,7 @@ export async function dispatchAlertToChannel(
   }
 
   if (channel.type === "slack") {
-    const url = String(channel.config["webhookUrl"] ?? "");
+    const url = String(channel.config["webhookUrl"] ?? channel.config["url"] ?? "");
     const guard = validatePublicHttpsUrl(url);
     if (!guard.ok) return { ok: false, error: `SSRF blocked: ${guard.reason}` };
     const prefix = alert.state === "resolved" ? "[RESOLVED]" : "[ALERT]";

@@ -106,7 +106,7 @@ export const UpsertStripeMeterRulePayloadSchema = Schema.Struct({
 
 export const StripeDeliverySchema = Schema.Struct({
   id: Schema.String,
-  agentId: Schema.NullOr(Schema.String),
+  machineId: Schema.NullOr(Schema.String),
   ruleId: Schema.NullOr(Schema.String),
   identifier: Schema.String,
   stripeCustomerId: Schema.String,
@@ -136,7 +136,7 @@ export const CreateAlertChannelPayloadSchema = Schema.Struct({
 
 export const AlertEventSchema = Schema.Struct({
   id: Schema.String,
-  agentId: Schema.NullOr(Schema.String),
+  machineId: Schema.NullOr(Schema.String),
   ruleId: Schema.NullOr(Schema.String),
   signal: AlertSignalSchema,
   state: Schema.Literals(["firing", "resolved"]),
@@ -146,8 +146,8 @@ export const AlertEventSchema = Schema.Struct({
   createdAt: Schema.String,
 });
 
-export const AgentUsageSummarySchema = Schema.Struct({
-  agentId: Schema.String,
+export const MachineUsageSummarySchema = Schema.Struct({
+  machineId: Schema.String,
   totalCostMicroUsd: Schema.Number,
   window1hMicroUsd: Schema.Number,
   window24hMicroUsd: Schema.Number,
@@ -160,7 +160,7 @@ export const AgentUsageSummarySchema = Schema.Struct({
   computeActiveSeconds: Schema.Number,
 });
 
-export const AgentMetricSampleSchema = Schema.Struct({
+export const MachineMetricSampleSchema = Schema.Struct({
   timestampMs: Schema.Number,
   cpuPercent: Schema.Number,
   memoryBytes: Schema.Number,
@@ -205,8 +205,8 @@ export const PlatformSubscriptionSchema = Schema.Struct({
   stripeConfigured: Schema.Boolean,
   hasStripeCustomer: Schema.Boolean,
   monthlyBaseUsd: Schema.NullOr(Schema.Number),
-  includedAgents: Schema.Number,
-  activeAgents: Schema.Number,
+  includedMachines: Schema.Number,
+  activeMachines: Schema.Number,
   includedCreditMicroUsd: Schema.Number,
   periodGrossUsageMicroUsd: Schema.Number,
   periodBillableUsageMicroUsd: Schema.Number,

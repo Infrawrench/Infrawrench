@@ -138,7 +138,41 @@ export class AgentContainerEngine {
         runs_today INTEGER NOT NULL DEFAULT 0,
         runs_day TEXT NOT NULL DEFAULT ''
       );
+      CREATE TABLE IF NOT EXISTS do_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `);
+    this.hydrateMeta();
+  }
+
+  private hydrateMeta(): void {
+    try {
+      const rows = this.storage.sql.exec("SELECT key, value FROM do_meta").toArray();
+      for (const row of rows) {
+        const k = String(row["key"] ?? "");
+        const v = String(row["value"] ?? "");
+        if (k === "pausedBudget") this.pausedBudget = v === "1";
+        else if (k === "activeWakeEpoch") this.activeWakeEpoch = Number(v) || 0;
+        else if (k === "wokeAtMs") this.wokeAtMs = v === "" ? null : Number(v) || null;
+        else if (k === "consecutiveToolErrors") this.consecutiveToolErrors = Number(v) || 0;
+        else if (k === "lastToolErrorSignature") this.lastToolErrorSignature = v;
+      }
+    } catch {
+      // Compatible with lightweight in-memory test SQL shims.
+    }
+  }
+
+  private persistMeta(key: string, value: string): void {
+    try {
+      this.storage.sql.exec(
+        "INSERT OR REPLACE INTO do_meta (key, value) VALUES (?, ?)",
+        key,
+        value,
+      );
+    } catch {
+      // Compatible with lightweight in-memory test SQL shims.
+    }
   }
 
   public getState(): {
@@ -161,6 +195,8 @@ export class AgentContainerEngine {
   ): Promise<{ readonly wakeEpoch: number; readonly proxyToken: string }> {
     this.activeWakeEpoch += 1;
     this.wokeAtMs = nowMs;
+    this.persistMeta("activeWakeEpoch", String(this.activeWakeEpoch));
+    this.persistMeta("wokeAtMs", String(nowMs));
     const exp = Math.floor(nowMs / 1000) + ttlSeconds;
     const proxyToken = await mintProxyToken(
       { agentId, wakeEpoch: this.activeWakeEpoch, exp },
@@ -175,18 +211,26 @@ export class AgentContainerEngine {
       this.wokeAtMs !== null ? Math.max(0, Math.round((Date.now() - this.wokeAtMs) / 1000)) : 0;
     this.activeWakeEpoch += 1; // Invalidates every token minted for the prior wake epoch
     this.wokeAtMs = null;
+    this.persistMeta("activeWakeEpoch", String(this.activeWakeEpoch));
+    this.persistMeta("wokeAtMs", "");
     return { revokedEpoch: revoked, awakeDurationSeconds };
   }
 
   public resumeFromBudgetPause(): void {
     this.pausedBudget = false;
     this.consecutiveToolErrors = 0;
+    this.lastToolErrorSignature = "";
+    this.persistMeta("pausedBudget", "0");
+    this.persistMeta("consecutiveToolErrors", "0");
+    this.persistMeta("lastToolErrorSignature", "");
   }
 
   public recordToolOutcome(toolName: string, errorSignature: string | null): void {
     if (!errorSignature) {
       this.consecutiveToolErrors = 0;
       this.lastToolErrorSignature = "";
+      this.persistMeta("consecutiveToolErrors", "0");
+      this.persistMeta("lastToolErrorSignature", "");
       return;
     }
     const sig = `${toolName}:${errorSignature}`;
@@ -196,6 +240,8 @@ export class AgentContainerEngine {
       this.lastToolErrorSignature = sig;
       this.consecutiveToolErrors = 1;
     }
+    this.persistMeta("consecutiveToolErrors", String(this.consecutiveToolErrors));
+    this.persistMeta("lastToolErrorSignature", this.lastToolErrorSignature);
   }
 
   public checkToolRateLimit(
@@ -270,6 +316,7 @@ export class AgentContainerEngine {
     );
     if (loop.tripped) {
       this.pausedBudget = true;
+      this.persistMeta("pausedBudget", "1");
       return {
         ok: false,
         code: "loop_breaker_tripped",
@@ -290,6 +337,7 @@ export class AgentContainerEngine {
     const check = evaluateBudgetCaps(input.caps, spend, input.reserveMicroUsd);
     if (!check.allowed) {
       this.pausedBudget = true;
+      this.persistMeta("pausedBudget", "1");
       return {
         ok: false,
         code: "budget_exceeded",

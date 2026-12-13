@@ -1,8 +1,7 @@
 /**
  * Live Control Plane HTTP client for Wakebox (`wakebox.io`).
  * Calls the same-origin `/v1/*` API (routed by the `wakebox` Worker) using the
- * HttpOnly WorkOS session cookie. Zero hardcoded demo/mock data ever leaks into
- * production accounts.
+ * HttpOnly WorkOS session cookie.
  */
 import type { InstanceTier, ProviderFamily } from "@infrawrench/wakebox-core";
 
@@ -77,22 +76,23 @@ export const signOut = () =>
   apiFetch<{ ok: true; redirectTo: string }>("/v1/session/sign-out", { method: "POST" });
 
 // ---------------------------------------------------------------------------
-// Agents, Runs, Memories, Schedules, Secrets, Repos
+// Machines, Threads, Runs, Memories, Schedules, Secrets, Repos
 // ---------------------------------------------------------------------------
 
-export interface ApiAgentRecord {
+export interface ApiMachineRecord {
   readonly id: string;
   readonly orgId: string;
   readonly name: string;
   readonly model: string;
   readonly systemPrompt: string;
-  readonly status: "sleeping" | "waking" | "running" | "stopping" | "paused_budget" | "error";
+  readonly status: "sleeping" | "waking" | "running" | "checkpointing" | "paused_budget" | "killed";
   readonly runtimeMode: "managed" | "byo_runner";
   readonly instanceTier: InstanceTier;
   readonly runnerId: string | null;
-  readonly providerKeyId: string | null;
   readonly egressPolicy: "public_internet" | "proxy_only";
   readonly activeWakeEpoch: number;
+  readonly activeSessionId: string | null;
+  readonly periodAwakeSeconds: number;
   readonly sleepPolicy: {
     readonly idleTimeoutSeconds: number;
     readonly checkpointIntervalSeconds: number;
@@ -112,9 +112,27 @@ export interface ApiAgentRecord {
   readonly updatedAt: string;
 }
 
-export interface ApiAgentRun {
+export interface ApiMachineThread {
   readonly id: string;
-  readonly agentId: string;
+  readonly machineId: string;
+  readonly title: string;
+  readonly modelOverride: string | null;
+  readonly systemPromptOverride: string | null;
+  readonly metadata: Record<string, unknown>;
+  readonly status: "active" | "archived";
+  readonly messageCount: number;
+  readonly lastMessageAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ApiMachineRun {
+  readonly id: string;
+  readonly machineId: string;
+  readonly threadId: string | null;
+  readonly sessionId: string | null;
+  readonly scheduleId: string | null;
+  readonly trigger: "api" | "schedule" | "webhook";
   readonly status:
     | "queued"
     | "waking"
@@ -133,12 +151,13 @@ export interface ApiAgentRun {
   readonly reasoningTokens: number;
   readonly costMicroUsd: number;
   readonly computeActiveMs: number;
+  readonly toolCallsCount: number;
   readonly errorMessage: string | null;
   readonly createdAt: string;
 }
 
-export interface ApiAgentUsage {
-  readonly agentId: string;
+export interface ApiMachineUsage {
+  readonly machineId: string;
   readonly totalCostMicroUsd: number;
   readonly window1hMicroUsd: number;
   readonly window24hMicroUsd: number;
@@ -151,22 +170,22 @@ export interface ApiAgentUsage {
   readonly computeActiveSeconds: number;
 }
 
-export interface ApiAgentMemory {
+export interface ApiMachineMemory {
   readonly id: string;
-  readonly agentId: string | null;
-  readonly scope: "agent" | "end_user" | "org";
+  readonly machineId: string | null;
+  readonly scope: "machine" | "end_user" | "org";
   readonly namespace: string;
-  readonly key: string;
+  readonly key: string | null;
   readonly content: string;
   readonly pinned: boolean;
   readonly locked: boolean;
-  readonly origin: "customer" | "agent";
+  readonly origin: "customer" | "machine";
   readonly updatedAt: string;
 }
 
-export interface ApiAgentSchedule {
+export interface ApiMachineSchedule {
   readonly id: string;
-  readonly agentId: string;
+  readonly machineId: string;
   readonly name: string;
   readonly kind: "cron" | "once";
   readonly cronExpression: string | null;
@@ -175,21 +194,28 @@ export interface ApiAgentSchedule {
   readonly locked: boolean;
   readonly enabled: boolean;
   readonly nextRunAt: string | null;
+  readonly lastRunAt: string | null;
+  readonly lastStatus: string | null;
   readonly createdAt: string;
 }
 
-export interface ApiAgentSecret {
+export interface ApiMachineSecret {
   readonly id: string;
+  readonly machineId: string;
   readonly name: string;
   readonly target: "file" | "env" | "http_header";
   readonly format: "raw" | "dotenv" | "json" | "base64";
   readonly mountAlias: string | null;
+  readonly httpHostAllowlist: string | null;
+  readonly httpHeaderName: string | null;
   readonly version: number;
   readonly updatedAt: string;
 }
 
-export interface ApiAgentRepo {
+export interface ApiMachineRepo {
   readonly id: string;
+  readonly machineId: string;
+  readonly connectionId: string;
   readonly provider: "github" | "ombud";
   readonly repoOwner: string;
   readonly repoName: string;
@@ -199,112 +225,278 @@ export interface ApiAgentRepo {
   readonly allowedPushRefPrefix: string | null;
   readonly proxyRemoteUrl: string;
   readonly lastSyncedAt: string | null;
+  readonly createdAt: string;
 }
 
-export const listAgents = () => apiFetch<{ agents: ApiAgentRecord[] }>("/v1/agents");
-export const getAgent = (id: string) => apiFetch<ApiAgentRecord>(`/v1/agents/${id}`);
-export const createAgent = (payload: {
+export interface ApiConnectSession {
+  readonly id: string;
+  readonly machineId: string;
+  readonly endUserId: string;
+  readonly brandingId: string | null;
+  readonly providers: readonly ("github" | "ombud")[];
+  readonly permissions: "read" | "write_branch" | "write";
+  readonly allowedPushRefPrefix: string | null;
+  readonly status: string;
+  readonly url: string;
+  readonly embedToken?: string;
+  readonly expiresAt: string;
+  readonly createdAt: string;
+}
+
+export const listMachines = () => apiFetch<{ machines: ApiMachineRecord[] }>("/v1/machines");
+export const getMachine = (id: string) =>
+  apiFetch<ApiMachineRecord>(`/v1/machines/${encodeURIComponent(id)}`);
+export const createMachine = (payload: {
   name: string;
   model: string;
   systemPrompt?: string;
   instanceTier?: InstanceTier;
   runtimeMode?: "managed" | "byo_runner";
-  sleepPolicy?: ApiAgentRecord["sleepPolicy"];
-}) =>
-  apiFetch<ApiAgentRecord>("/v1/agents", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-export const updateAgent = (
+  egressPolicy?: "public_internet" | "proxy_only";
+  sleepPolicy?: {
+    idleTimeoutSeconds: number;
+    checkpointIntervalSeconds: number;
+    maxContinuousWakeSeconds?: number;
+    neverSleep?: boolean;
+  };
+  budget?: { max30dMicroUsd?: number; max24hMicroUsd?: number };
+}) => apiFetch<ApiMachineRecord>("/v1/machines", { method: "POST", body: JSON.stringify(payload) });
+
+export const updateMachine = (
   id: string,
-  payload: Partial<{
-    name: string;
-    model: string;
-    systemPrompt: string;
-    instanceTier: InstanceTier;
-    egressPolicy: "public_internet" | "proxy_only";
-    sleepPolicy: ApiAgentRecord["sleepPolicy"];
-    budget: ApiAgentRecord["budget"];
-  }>,
+  payload: {
+    name?: string;
+    model?: string;
+    systemPrompt?: string;
+    instanceTier?: InstanceTier;
+    egressPolicy?: "public_internet" | "proxy_only";
+    sleepPolicy?: {
+      idleTimeoutSeconds: number;
+      checkpointIntervalSeconds: number;
+      maxContinuousWakeSeconds?: number;
+      neverSleep?: boolean;
+    };
+    budget?: {
+      maxPerTurnMicroUsd?: number;
+      max1hMicroUsd?: number;
+      max24hMicroUsd?: number;
+      max30dMicroUsd?: number;
+      maxLifetimeMicroUsd?: number;
+    };
+  },
 ) =>
-  apiFetch<ApiAgentRecord>(`/v1/agents/${id}`, {
+  apiFetch<ApiMachineRecord>(`/v1/machines/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
-export const deleteAgent = (id: string) =>
-  apiFetch<{ ok: true }>(`/v1/agents/${id}`, { method: "DELETE" });
-export const wakeAgent = (id: string) =>
-  apiFetch<ApiAgentRecord>(`/v1/agents/${id}/wake`, { method: "POST" });
-export const sleepAgent = (id: string) =>
-  apiFetch<ApiAgentRecord>(`/v1/agents/${id}/sleep`, { method: "POST" });
-export const sendAgentMessage = (id: string, prompt: string) =>
-  apiFetch<ApiAgentRun>(`/v1/agents/${id}/messages`, {
+
+export const deleteMachine = (id: string) =>
+  apiFetch<{ ok: true }>(`/v1/machines/${encodeURIComponent(id)}`, { method: "DELETE" });
+
+export const wakeMachine = (id: string) =>
+  apiFetch<ApiMachineRecord>(`/v1/machines/${encodeURIComponent(id)}/wake`, { method: "POST" });
+
+export const sleepMachine = (id: string) =>
+  apiFetch<ApiMachineRecord>(`/v1/machines/${encodeURIComponent(id)}/sleep`, { method: "POST" });
+
+export const resumeMachine = (id: string) =>
+  apiFetch<ApiMachineRecord>(`/v1/machines/${encodeURIComponent(id)}/resume`, { method: "POST" });
+
+// ---- Threads ----
+
+export const listMachineThreads = (machineId: string) =>
+  apiFetch<{ threads: ApiMachineThread[] }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/threads`,
+  );
+
+export const createMachineThread = (
+  machineId: string,
+  payload: { title?: string; model?: string; systemPrompt?: string } = {},
+) =>
+  apiFetch<ApiMachineThread>(`/v1/machines/${encodeURIComponent(machineId)}/threads`, {
     method: "POST",
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify(payload),
   });
-export const listAgentRuns = (id: string) =>
-  apiFetch<{ runs: ApiAgentRun[] }>(`/v1/agents/${id}/runs`);
-export const getAgentUsage = (id: string) => apiFetch<ApiAgentUsage>(`/v1/agents/${id}/usage`);
-export const listAgentMemories = (id: string) =>
-  apiFetch<{ memories: ApiAgentMemory[] }>(`/v1/agents/${id}/memories`);
-export const createAgentMemory = (
-  id: string,
+
+export const updateMachineThread = (
+  machineId: string,
+  threadId: string,
+  payload: { title?: string; model?: string | null; status?: "active" | "archived" },
+) =>
+  apiFetch<ApiMachineThread>(
+    `/v1/machines/${encodeURIComponent(machineId)}/threads/${encodeURIComponent(threadId)}`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+  );
+
+export const deleteMachineThread = (machineId: string, threadId: string) =>
+  apiFetch<{ ok: true }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/threads/${encodeURIComponent(threadId)}`,
+    { method: "DELETE" },
+  );
+
+export const listThreadRuns = (machineId: string, threadId: string) =>
+  apiFetch<{ runs: ApiMachineRun[] }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/threads/${encodeURIComponent(threadId)}/runs`,
+  );
+
+export const sendThreadMessage = (
+  machineId: string,
+  threadId: string,
+  prompt: string,
+  model?: string,
+) =>
+  apiFetch<ApiMachineRun>(
+    `/v1/machines/${encodeURIComponent(machineId)}/threads/${encodeURIComponent(threadId)}/messages`,
+    { method: "POST", body: JSON.stringify({ prompt, ...(model ? { model } : {}) }) },
+  );
+
+export const sendMachineMessage = (machineId: string, prompt: string, threadId?: string) =>
+  apiFetch<ApiMachineRun>(`/v1/machines/${encodeURIComponent(machineId)}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ prompt, ...(threadId ? { threadId } : {}) }),
+  });
+
+export const listMachineRuns = (machineId: string, threadId?: string) =>
+  apiFetch<{ runs: ApiMachineRun[] }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/runs${threadId ? `?threadId=${encodeURIComponent(threadId)}` : ""}`,
+  );
+
+export const cancelMachineRun = (machineId: string, runId: string) =>
+  apiFetch<ApiMachineRun>(
+    `/v1/machines/${encodeURIComponent(machineId)}/runs/${encodeURIComponent(runId)}/cancel`,
+    { method: "POST" },
+  );
+
+export const getMachineUsage = (machineId: string) =>
+  apiFetch<ApiMachineUsage>(`/v1/machines/${encodeURIComponent(machineId)}/usage`);
+
+export const listMachineMemories = (machineId: string) =>
+  apiFetch<{ memories: ApiMachineMemory[] }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/memories`,
+  );
+
+export const createMachineMemory = (
+  machineId: string,
   payload: {
-    scope: "agent" | "end_user" | "org";
+    scope?: "machine" | "end_user" | "org";
     namespace?: string;
-    key: string;
+    key?: string;
     content: string;
     pinned?: boolean;
   },
 ) =>
-  apiFetch<ApiAgentMemory>(`/v1/agents/${id}/memories`, {
+  apiFetch<ApiMachineMemory>(`/v1/machines/${encodeURIComponent(machineId)}/memories`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
-export const deleteAgentMemory = (agentId: string, memoryId: string) =>
-  apiFetch<{ ok: true }>(`/v1/agents/${agentId}/memories/${memoryId}`, { method: "DELETE" });
-export const listAgentSchedules = (id: string) =>
-  apiFetch<{ schedules: ApiAgentSchedule[] }>(`/v1/agents/${id}/schedules`);
-export const createAgentSchedule = (
-  id: string,
+
+export const deleteMachineMemory = (machineId: string, memoryId: string) =>
+  apiFetch<{ ok: true }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/memories/${encodeURIComponent(memoryId)}`,
+    { method: "DELETE" },
+  );
+
+export const listMachineSchedules = (machineId: string) =>
+  apiFetch<{ schedules: ApiMachineSchedule[] }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/schedules`,
+  );
+
+export const createMachineSchedule = (
+  machineId: string,
   payload: {
     name: string;
     kind: "cron" | "once";
     cronExpression?: string;
     timezone?: string;
+    runAt?: string;
     prompt: string;
   },
 ) =>
-  apiFetch<ApiAgentSchedule>(`/v1/agents/${id}/schedules`, {
+  apiFetch<ApiMachineSchedule>(`/v1/machines/${encodeURIComponent(machineId)}/schedules`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
-export const deleteAgentSchedule = (agentId: string, scheduleId: string) =>
-  apiFetch<{ ok: true }>(`/v1/agents/${agentId}/schedules/${scheduleId}`, { method: "DELETE" });
-export const listAgentSecrets = (id: string) =>
-  apiFetch<{ secrets: ApiAgentSecret[] }>(`/v1/agents/${id}/secrets`);
-export const putAgentSecret = (
-  agentId: string,
+
+export const updateMachineSchedule = (
+  machineId: string,
+  scheduleId: string,
+  payload: { enabled?: boolean; cronExpression?: string; prompt?: string },
+) =>
+  apiFetch<ApiMachineSchedule>(
+    `/v1/machines/${encodeURIComponent(machineId)}/schedules/${encodeURIComponent(scheduleId)}`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+  );
+
+export const triggerMachineSchedule = (machineId: string, scheduleId: string) =>
+  apiFetch<ApiMachineRun>(
+    `/v1/machines/${encodeURIComponent(machineId)}/schedules/${encodeURIComponent(scheduleId)}/trigger`,
+    { method: "POST" },
+  );
+
+export const deleteMachineSchedule = (machineId: string, scheduleId: string) =>
+  apiFetch<{ ok: true }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/schedules/${encodeURIComponent(scheduleId)}`,
+    { method: "DELETE" },
+  );
+
+export const listMachineSecrets = (machineId: string) =>
+  apiFetch<{ secrets: ApiMachineSecret[] }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/secrets`,
+  );
+
+export const putMachineSecret = (
+  machineId: string,
   name: string,
   payload: {
     value: string;
     target?: "file" | "env" | "http_header";
     format?: "raw" | "dotenv" | "json" | "base64";
+    httpHostAllowlist?: string;
+    httpHeaderName?: string;
   },
 ) =>
-  apiFetch<ApiAgentSecret>(`/v1/agents/${agentId}/secrets/${encodeURIComponent(name)}`, {
-    method: "PUT",
+  apiFetch<ApiMachineSecret>(
+    `/v1/machines/${encodeURIComponent(machineId)}/secrets/${encodeURIComponent(name)}`,
+    { method: "PUT", body: JSON.stringify(payload) },
+  );
+
+export const deleteMachineSecret = (machineId: string, name: string) =>
+  apiFetch<{ ok: true }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/secrets/${encodeURIComponent(name)}`,
+    { method: "DELETE" },
+  );
+
+export const listMachineRepos = (machineId: string) =>
+  apiFetch<{ repos: ApiMachineRepo[] }>(`/v1/machines/${encodeURIComponent(machineId)}/repos`);
+
+export const unbindMachineRepo = (machineId: string, bindingId: string) =>
+  apiFetch<{ ok: true }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/repos/${encodeURIComponent(bindingId)}`,
+    { method: "DELETE" },
+  );
+
+export const syncMachineRepo = (machineId: string, bindingId: string) =>
+  apiFetch<{ ok: true }>(
+    `/v1/machines/${encodeURIComponent(machineId)}/repos/${encodeURIComponent(bindingId)}/sync`,
+    { method: "POST" },
+  );
+
+export const createConnectSession = (payload: {
+  machineId: string;
+  endUserId: string;
+  providers?: ("github" | "ombud")[];
+  permissions?: "read" | "write_branch" | "write";
+  allowedPushRefPrefix?: string;
+  returnUrl?: string;
+  brandingId?: string;
+}) =>
+  apiFetch<ApiConnectSession>("/v1/connect-sessions", {
+    method: "POST",
     body: JSON.stringify(payload),
   });
-export const deleteAgentSecret = (agentId: string, name: string) =>
-  apiFetch<{ ok: true }>(`/v1/agents/${agentId}/secrets/${encodeURIComponent(name)}`, {
-    method: "DELETE",
-  });
-export const listAgentRepos = (id: string) =>
-  apiFetch<{ repos: ApiAgentRepo[] }>(`/v1/agents/${id}/repos`);
 
 // ---------------------------------------------------------------------------
-// Platform Billing
+// Platform Billing (Stripe Checkout, Portal, Usage)
 // ---------------------------------------------------------------------------
 
 export interface PlatformSubscription {
@@ -313,8 +505,8 @@ export interface PlatformSubscription {
   readonly stripeConfigured: boolean;
   readonly hasStripeCustomer: boolean;
   readonly monthlyBaseUsd: number | null;
-  readonly includedAgents: number;
-  readonly activeAgents: number;
+  readonly includedMachines: number;
+  readonly activeMachines: number;
   readonly includedCreditMicroUsd: number;
   readonly periodGrossUsageMicroUsd: number;
   readonly periodBillableUsageMicroUsd: number;
@@ -325,8 +517,9 @@ export interface PlatformSubscription {
 
 export const getPlatformSubscription = () =>
   apiFetch<PlatformSubscription>("/v1/billing/subscription");
+
 export const createPlatformCheckout = (payload: {
-  plan: "platform";
+  plan?: "platform";
   successUrl?: string;
   cancelUrl?: string;
 }) =>
@@ -334,6 +527,7 @@ export const createPlatformCheckout = (payload: {
     method: "POST",
     body: JSON.stringify(payload),
   });
+
 export const createPlatformBillingPortal = (returnUrl?: string) =>
   apiFetch<{ url: string }>("/v1/billing/portal", {
     method: "POST",
@@ -341,7 +535,7 @@ export const createPlatformBillingPortal = (returnUrl?: string) =>
   });
 
 // ---------------------------------------------------------------------------
-// Provider Keys & API Keys
+// Credentials (Provider Keys, API Keys)
 // ---------------------------------------------------------------------------
 
 export interface ApiProviderKey {
@@ -353,6 +547,18 @@ export interface ApiProviderKey {
   readonly createdAt: string;
 }
 
+export const listProviderKeys = () =>
+  apiFetch<{ providerKeys: ApiProviderKey[] }>("/v1/provider-keys");
+export const createProviderKey = (payload: {
+  provider: ProviderFamily;
+  label: string;
+  apiKey: string;
+  isDefault?: boolean;
+}) =>
+  apiFetch<ApiProviderKey>("/v1/provider-keys", { method: "POST", body: JSON.stringify(payload) });
+export const deleteProviderKey = (id: string) =>
+  apiFetch<{ ok: true }>(`/v1/provider-keys/${encodeURIComponent(id)}`, { method: "DELETE" });
+
 export interface ApiProgrammaticKey {
   readonly id: string;
   readonly name: string;
@@ -362,21 +568,6 @@ export interface ApiProgrammaticKey {
   readonly createdAt: string;
 }
 
-export const listProviderKeys = () =>
-  apiFetch<{ providerKeys: ApiProviderKey[] }>("/v1/provider-keys");
-export const createProviderKey = (payload: {
-  provider: ProviderFamily;
-  label: string;
-  apiKey: string;
-  isDefault?: boolean;
-}) =>
-  apiFetch<ApiProviderKey>("/v1/provider-keys", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-export const deleteProviderKey = (id: string) =>
-  apiFetch<{ ok: true }>(`/v1/provider-keys/${id}`, { method: "DELETE" });
-
 export const listApiKeys = () => apiFetch<{ apiKeys: ApiProgrammaticKey[] }>("/v1/api-keys");
 export const createApiKey = (payload: { name: string; scopes?: string[] }) =>
   apiFetch<{ apiKey: ApiProgrammaticKey; token: string }>("/v1/api-keys", {
@@ -384,10 +575,10 @@ export const createApiKey = (payload: { name: string; scopes?: string[] }) =>
     body: JSON.stringify(payload),
   });
 export const deleteApiKey = (id: string) =>
-  apiFetch<{ ok: true }>(`/v1/api-keys/${id}`, { method: "DELETE" });
+  apiFetch<{ ok: true }>(`/v1/api-keys/${encodeURIComponent(id)}`, { method: "DELETE" });
 
 // ---------------------------------------------------------------------------
-// Customer Stripe Billing Meter Sync (B2B2C Rebilling)
+// Customer Stripe Billing Meter Integration (B2B2C)
 // ---------------------------------------------------------------------------
 
 export interface ApiStripeIntegration {
@@ -419,12 +610,14 @@ export interface ApiStripeMeterRule {
   readonly valuePayloadKey: string;
   readonly unitDivisor: number;
   readonly markupBps: number;
+  readonly dimensions: readonly string[];
   readonly enabled: boolean;
   readonly createdAt: string;
 }
 
 export interface ApiStripeDelivery {
   readonly id: string;
+  readonly machineId: string | null;
   readonly identifier: string;
   readonly stripeCustomerId: string;
   readonly eventName: string;
@@ -459,24 +652,29 @@ export const listStripeMeterRules = () =>
 export const createStripeMeterRule = (payload: {
   name: string;
   metric: string;
-  stripeMeterId?: string;
   eventName: string;
-  customerPayloadKey?: string;
-  valuePayloadKey?: string;
   unitDivisor?: number;
   markupBps?: number;
+  dimensions?: string[];
 }) =>
   apiFetch<ApiStripeMeterRule>("/v1/billing-integrations/stripe/rules", {
     method: "POST",
     body: JSON.stringify(payload),
   });
 export const deleteStripeMeterRule = (id: string) =>
-  apiFetch<{ ok: true }>(`/v1/billing-integrations/stripe/rules/${id}`, { method: "DELETE" });
+  apiFetch<{ ok: true }>(`/v1/billing-integrations/stripe/rules/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
 export const listStripeDeliveries = () =>
   apiFetch<{ deliveries: ApiStripeDelivery[] }>("/v1/billing-integrations/stripe/deliveries");
+export const replayStripeDeliveries = (ids?: string[]) =>
+  apiFetch<{ replayed: number }>("/v1/billing-integrations/stripe/deliveries/replay", {
+    method: "POST",
+    body: JSON.stringify(ids ? { ids } : {}),
+  });
 
 // ---------------------------------------------------------------------------
-// White-Label Git Connect Branding Profiles
+// White-Label Branding, Alert Channels, BYO Runners
 // ---------------------------------------------------------------------------
 
 export interface ApiBrandingProfile {
@@ -485,18 +683,8 @@ export interface ApiBrandingProfile {
   readonly displayName: string;
   readonly customDomain: string | null;
   readonly customDomainStatus: "none" | "pending" | "active" | "failed";
-  readonly supportUrl: string | null;
-  readonly privacyUrl: string | null;
   readonly hidePoweredBy: boolean;
-  readonly theme: {
-    readonly accentColor: string;
-    readonly surfaceColor: string;
-    readonly textColor: string;
-    readonly borderRadius: string;
-    readonly colorScheme: "light" | "dark" | "auto";
-  };
-  readonly byoGithubConfigured: boolean;
-  readonly byoOmbudConfigured: boolean;
+  readonly supportUrl: string | null;
   readonly createdAt: string;
 }
 
@@ -506,19 +694,15 @@ export const createBrandingProfile = (payload: {
   name: string;
   displayName: string;
   customDomain?: string | null;
-  supportUrl?: string | null;
   hidePoweredBy?: boolean;
+  supportUrl?: string | null;
 }) =>
   apiFetch<ApiBrandingProfile>("/v1/branding-profiles", {
     method: "POST",
     body: JSON.stringify(payload),
   });
 export const deleteBrandingProfile = (id: string) =>
-  apiFetch<{ ok: true }>(`/v1/branding-profiles/${id}`, { method: "DELETE" });
-
-// ---------------------------------------------------------------------------
-// Alert Channels
-// ---------------------------------------------------------------------------
+  apiFetch<{ ok: true }>(`/v1/branding-profiles/${encodeURIComponent(id)}`, { method: "DELETE" });
 
 export interface ApiAlertChannel {
   readonly id: string;
@@ -534,18 +718,13 @@ export const createAlertChannel = (payload: {
   name: string;
   type: "webhook" | "slack" | "email" | "pagerduty";
   config: Record<string, unknown>;
-  enabled?: boolean;
 }) =>
   apiFetch<ApiAlertChannel>("/v1/alert-channels", {
     method: "POST",
     body: JSON.stringify(payload),
   });
 export const deleteAlertChannel = (id: string) =>
-  apiFetch<{ ok: true }>(`/v1/alert-channels/${id}`, { method: "DELETE" });
-
-// ---------------------------------------------------------------------------
-// BYO Runners
-// ---------------------------------------------------------------------------
+  apiFetch<{ ok: true }>(`/v1/alert-channels/${encodeURIComponent(id)}`, { method: "DELETE" });
 
 export interface ApiRunner {
   readonly id: string;
@@ -564,4 +743,4 @@ export const createRunnerToken = (name: string) =>
     body: JSON.stringify({ name }),
   });
 export const revokeRunnerToken = (id: string) =>
-  apiFetch<{ ok: true }>(`/v1/runners/tokens/${id}`, { method: "DELETE" });
+  apiFetch<{ ok: true }>(`/v1/runners/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });

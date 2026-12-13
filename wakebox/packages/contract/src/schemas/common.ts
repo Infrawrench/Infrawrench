@@ -15,7 +15,7 @@ export const InstanceTierSchema = Schema.Literals([
   "standard-4",
 ]);
 export const EgressPolicySchema = Schema.Literals(["public_internet", "proxy_only"]);
-export const AgentStatusSchema = Schema.Literals([
+export const MachineStatusSchema = Schema.Literals([
   "sleeping",
   "waking",
   "running",
@@ -23,7 +23,8 @@ export const AgentStatusSchema = Schema.Literals([
   "paused_budget",
   "killed",
 ]);
-export const MemoryScopeSchema = Schema.Literals(["agent", "end_user", "org"]);
+export const ThreadStatusSchema = Schema.Literals(["active", "archived"]);
+export const MemoryScopeSchema = Schema.Literals(["machine", "end_user", "org"]);
 export const ScopeAccessSchema = Schema.Literals(["read_write", "read_only", "disabled"]);
 export const SecretTargetSchema = Schema.Literals(["file", "env", "http_header"]);
 export const SecretFormatSchema = Schema.Literals(["raw", "base64", "dotenv", "json"]);
@@ -56,7 +57,7 @@ export const MeterMetricSchema = Schema.Literals([
   "container_active_seconds",
   "container_cpu_seconds",
   "webhook_tool_calls",
-  "agent_turns",
+  "machine_turns",
 ]);
 
 export const JsonObjectSchema = Schema.Record(Schema.String, Schema.Unknown);

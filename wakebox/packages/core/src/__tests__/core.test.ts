@@ -3,12 +3,14 @@ import {
   accumulateMeterDelta,
   buildMemorySystemPromptBlock,
   buildStripeMeterPayload,
+  COMPUTE_DOWNRAMP_THRESHOLD_SECONDS,
   computeAwakeCostMicroUsd,
   computeLlmCostMicroUsd,
   createSecretMasker,
   createSentenceStreamBuffer,
   createSentenceTransformStream,
   crossedBudgetThresholds,
+  estimateMonthlyComputeUsd,
   estimatePreflightCostMicroUsd,
   evaluateBudgetCaps,
   evaluateLoopBreaker,
@@ -77,11 +79,35 @@ describe("@infrawrench/wakebox-core", () => {
       expect(estimatePreflightCostMicroUsd("openai/gpt-6.2-sol", 2000, 1000)).toBe(14_000);
     });
 
-    it("computes managed container awake cost at Wakebox rates", () => {
+    it("computes managed container awake cost at Wakebox rates with 30h down-ramp", () => {
       // basic tier: 0.25 vCPU, 1 GiB RAM, 4 GB disk; 1 hour awake at 25% CPU (225 active vCPU-sec)
-      const cost = computeAwakeCostMicroUsd("basic", 3600, 225);
+      const firstHourCost = computeAwakeCostMicroUsd("basic", 3600, 225, 0);
       // 225*15 + 3600*1*1.9 + 3600*4*0.052 = 3375 + 6840 + 748.8 = 10964 micro-USD (~$0.011/hr)
-      expect(cost).toBe(10_964);
+      expect(firstHourCost).toBe(10_964);
+
+      // Hours beyond 30h/mo down-ramp sharply (~53% discount)
+      const after30hCost = computeAwakeCostMicroUsd(
+        "basic",
+        3600,
+        225,
+        COMPUTE_DOWNRAMP_THRESHOLD_SECONDS,
+      );
+      expect(after30hCost).toBeLessThan(firstHourCost * 0.5);
+
+      // Spanning the 30h boundary splits seamlessly
+      const straddleCost = computeAwakeCostMicroUsd(
+        "basic",
+        3600,
+        225,
+        COMPUTE_DOWNRAMP_THRESHOLD_SECONDS - 1800,
+      );
+      expect(straddleCost).toBeGreaterThan(after30hCost);
+      expect(straddleCost).toBeLessThan(firstHourCost);
+
+      // Largest tier (standard-4) 24/7 full month (730h) is ~$50/mo
+      expect(estimateMonthlyComputeUsd("standard-4", 730)).toBeCloseTo(49.97, 2);
+      // First 30 hours unchanged at $0.1398/hr -> $4.19
+      expect(estimateMonthlyComputeUsd("standard-4", 30)).toBeCloseTo(4.19, 2);
     });
   });
 

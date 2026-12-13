@@ -4,13 +4,13 @@ import { WakeboxAuth } from "../http/auth";
 import { BadRequest, Conflict, Forbidden, NotFound } from "../http/errors";
 import { OkResponse } from "../schemas/common";
 import {
-  AgentRepoBindingSchema,
-  BindAgentRepoPayloadSchema,
+  BindMachineRepoPayloadSchema,
   BrandingProfileSchema,
   ConnectSessionSchema,
   CreateConnectSessionPayloadSchema,
   GitConnectionSchema,
   GitRemoteRepoSchema,
+  MachineRepoBindingSchema,
   UpsertBrandingProfilePayloadSchema,
 } from "../schemas/connect";
 
@@ -69,28 +69,28 @@ export class ConnectGroup extends HttpApiGroup.make("connect")
       error: [NotFound, Forbidden],
     }).annotate(OpenApi.Summary, "List repositories accessible to an end-user Git connection"),
 
-    // Agent repo bindings
-    HttpApiEndpoint.get("listAgentRepos", "/agents/:id/repos", {
+    // Machine repo bindings
+    HttpApiEndpoint.get("listMachineRepos", "/machines/:id/repos", {
       params: { id: Schema.String },
-      success: Schema.Struct({ repos: Schema.Array(AgentRepoBindingSchema) }),
+      success: Schema.Struct({ repos: Schema.Array(MachineRepoBindingSchema) }),
       error: [NotFound],
-    }).annotate(OpenApi.Summary, "List repositories bound to an agent"),
-    HttpApiEndpoint.post("bindAgentRepo", "/agents/:id/repos", {
+    }).annotate(OpenApi.Summary, "List repositories bound to a machine"),
+    HttpApiEndpoint.post("bindMachineRepo", "/machines/:id/repos", {
       params: { id: Schema.String },
-      payload: BindAgentRepoPayloadSchema,
-      success: AgentRepoBindingSchema,
+      payload: BindMachineRepoPayloadSchema,
+      success: MachineRepoBindingSchema,
       error: [BadRequest, NotFound],
-    }).annotate(OpenApi.Summary, "Bind a single GitHub or Ombud repository to an agent"),
-    HttpApiEndpoint.delete("unbindAgentRepo", "/agents/:id/repos/:bindingId", {
+    }).annotate(OpenApi.Summary, "Bind a single GitHub or Ombud repository to a machine"),
+    HttpApiEndpoint.delete("unbindMachineRepo", "/machines/:id/repos/:bindingId", {
       params: { id: Schema.String, bindingId: Schema.String },
       success: OkResponse,
       error: [NotFound],
     }).annotate(OpenApi.Summary, "Unbind a repository and block its Git proxy route"),
-    HttpApiEndpoint.post("syncAgentRepo", "/agents/:id/repos/:bindingId/sync", {
+    HttpApiEndpoint.post("syncMachineRepo", "/machines/:id/repos/:bindingId/sync", {
       params: { id: Schema.String, bindingId: Schema.String },
       success: OkResponse,
       error: [NotFound],
-    }).annotate(OpenApi.Summary, "Trigger a git fetch/clone sync inside the agent container"),
+    }).annotate(OpenApi.Summary, "Trigger a git fetch/clone sync inside the machine container"),
   )
   .prefix("/v1")
   .middleware(WakeboxAuth)

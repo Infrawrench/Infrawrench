@@ -3,12 +3,12 @@ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
 import { WakeboxAuth } from "../http/auth";
 import { BadRequest, NotFound, ServiceUnavailable } from "../http/errors";
 import {
-  AgentMetricSampleSchema,
-  AgentUsageSummarySchema,
   AlertChannelSchema,
   AlertEventSchema,
   CreateAlertChannelPayloadSchema,
   CreatePlatformCheckoutPayloadSchema,
+  MachineMetricSampleSchema,
+  MachineUsageSummarySchema,
   PlatformBillingPortalPayloadSchema,
   PlatformBillingPortalSchema,
   PlatformCheckoutSessionSchema,
@@ -95,21 +95,24 @@ export class BillingObservabilityGroup extends HttpApiGroup.make("billingObserva
     ).annotate(OpenApi.Summary, "Replay failed or DLQ Stripe meter deliveries"),
 
     // Observability & Alerts
-    HttpApiEndpoint.get("getAgentUsage", "/agents/:id/usage", {
+    HttpApiEndpoint.get("getMachineUsage", "/machines/:id/usage", {
       params: { id: Schema.String },
-      success: AgentUsageSummarySchema,
+      success: MachineUsageSummarySchema,
       error: [NotFound],
-    }).annotate(OpenApi.Summary, "Get real-time LLM spend and active compute summary for an agent"),
-    HttpApiEndpoint.get("getAgentMetrics", "/agents/:id/metrics", {
+    }).annotate(
+      OpenApi.Summary,
+      "Get real-time LLM spend and active compute summary for a machine",
+    ),
+    HttpApiEndpoint.get("getMachineMetrics", "/machines/:id/metrics", {
       params: { id: Schema.String },
-      success: Schema.Struct({ samples: Schema.Array(AgentMetricSampleSchema) }),
+      success: Schema.Struct({ samples: Schema.Array(MachineMetricSampleSchema) }),
       error: [NotFound],
     }).annotate(OpenApi.Summary, "Get rolling cgroup v2 CPU/memory samples from AgentContainerDO"),
-    HttpApiEndpoint.get("getAgentEvents", "/agents/:id/events", {
+    HttpApiEndpoint.get("getMachineEvents", "/machines/:id/events", {
       params: { id: Schema.String },
       success: Schema.Struct({ events: Schema.Array(JsonObjectSchema) }),
       error: [NotFound],
-    }).annotate(OpenApi.Summary, "Get recent lifecycle, tool, and alert events for an agent"),
+    }).annotate(OpenApi.Summary, "Get recent lifecycle, tool, and alert events for a machine"),
     HttpApiEndpoint.get("listAlertChannels", "/alert-channels", {
       success: Schema.Struct({ channels: Schema.Array(AlertChannelSchema) }),
     }).annotate(OpenApi.Summary, "List alert notification channels"),

@@ -104,6 +104,11 @@ export async function authenticateWakeboxRequest(
         .where(and(eq(wakeboxApiKeys.keyHash, hash), isNull(wakeboxApiKeys.revokedAt)))
         .limit(1);
       if (row) {
+        void db
+          .update(wakeboxApiKeys)
+          .set({ lastUsedAt: new Date() })
+          .where(eq(wakeboxApiKeys.id, row.id))
+          .catch(() => {});
         return {
           userId: row.createdByUserId,
           orgId: row.orgId,

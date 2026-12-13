@@ -5,7 +5,7 @@ export const MemoryRecordSchema = Schema.Struct({
   id: Schema.String,
   orgId: Schema.String,
   scope: MemoryScopeSchema,
-  agentId: Schema.NullOr(Schema.String),
+  machineId: Schema.NullOr(Schema.String),
   endUserId: Schema.NullOr(Schema.String),
   namespace: Schema.String,
   key: Schema.NullOr(Schema.String),
@@ -13,13 +13,13 @@ export const MemoryRecordSchema = Schema.Struct({
   tags: Schema.Array(Schema.String),
   pinned: Schema.Boolean,
   locked: Schema.Boolean,
-  origin: Schema.Literals(["customer", "agent"]),
+  origin: Schema.Literals(["customer", "machine"]),
   expiresAt: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
 
-export const UpsertAgentMemoryPayloadSchema = Schema.Struct({
+export const UpsertMachineMemoryPayloadSchema = Schema.Struct({
   key: Schema.optional(Schema.String),
   scope: Schema.optional(MemoryScopeSchema),
   endUserId: Schema.optional(Schema.String),
@@ -33,7 +33,7 @@ export const UpsertAgentMemoryPayloadSchema = Schema.Struct({
 
 export const UpsertGlobalMemoryPayloadSchema = Schema.Struct({
   scope: MemoryScopeSchema,
-  agentId: Schema.optional(Schema.String),
+  machineId: Schema.optional(Schema.String),
   endUserId: Schema.optional(Schema.String),
   namespace: Schema.optional(Schema.String),
   key: Schema.optional(Schema.String),

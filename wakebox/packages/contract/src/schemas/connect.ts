@@ -50,7 +50,7 @@ export const UpsertBrandingProfilePayloadSchema = Schema.Struct({
 });
 
 export const CreateConnectSessionPayloadSchema = Schema.Struct({
-  agentId: Schema.String,
+  machineId: Schema.String,
   endUserId: Schema.String,
   providers: Schema.optional(Schema.Array(GitProviderSchema)),
   permissions: Schema.optional(GitPermissionSchema),
@@ -70,7 +70,7 @@ export const CreateConnectSessionPayloadSchema = Schema.Struct({
 
 export const ConnectSessionSchema = Schema.Struct({
   id: Schema.String,
-  agentId: Schema.String,
+  machineId: Schema.String,
   endUserId: Schema.String,
   brandingId: Schema.NullOr(Schema.String),
   providers: Schema.Array(GitProviderSchema),
@@ -104,9 +104,9 @@ export const GitRemoteRepoSchema = Schema.Struct({
   pushedAt: Schema.NullOr(Schema.String),
 });
 
-export const AgentRepoBindingSchema = Schema.Struct({
+export const MachineRepoBindingSchema = Schema.Struct({
   id: Schema.String,
-  agentId: Schema.String,
+  machineId: Schema.String,
   connectionId: Schema.String,
   provider: GitProviderSchema,
   repoOwner: Schema.String,
@@ -120,7 +120,7 @@ export const AgentRepoBindingSchema = Schema.Struct({
   createdAt: Schema.String,
 });
 
-export const BindAgentRepoPayloadSchema = Schema.Struct({
+export const BindMachineRepoPayloadSchema = Schema.Struct({
   connectionId: Schema.String,
   repoOwner: Schema.String,
   repoName: Schema.String,

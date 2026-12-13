@@ -1,5 +1,5 @@
 import type { MessageBatch } from "@cloudflare/workers-types/index";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { buildAad, decrypt } from "@infrawrench/server-core/encryption";
 import {
   wakeboxAlertChannels,
@@ -7,8 +7,9 @@ import {
   wakeboxStripeIntegrations,
   wakeboxStripeMeterOutbox,
 } from "@infrawrench/server-core/db/wakebox-schema";
+import { validatePublicHttpsUrl } from "@infrawrench/wakebox-core";
 import { db, newId } from "../db/client";
-import type { AlertQueueMessage, Env, StripeMeterQueueMessage } from "../env";
+import type { AlertQueueMessage, Env, StripeMeterQueueMessage, WebhookQueueMessage } from "../env";
 import { dispatchAlertToChannel } from "./alerts";
 import { deliverStripeMeterBatch } from "./stripe-meters";
 
@@ -16,13 +17,25 @@ export async function handleStripeMeterQueueBatch(
   batch: MessageBatch<StripeMeterQueueMessage>,
   env: Env,
 ): Promise<void> {
-  const ids = batch.messages.map((m) => m.body.outboxId);
+  const msgByOutboxId = new Map<
+    string,
+    MessageBatch<StripeMeterQueueMessage>["messages"][number]
+  >();
+  for (const m of batch.messages) {
+    msgByOutboxId.set(m.body.outboxId, m);
+  }
+  const ids = Array.from(msgByOutboxId.keys());
   if (ids.length === 0) return;
 
   const rows = await db
     .select()
     .from(wakeboxStripeMeterOutbox)
-    .where(inArray(wakeboxStripeMeterOutbox.id, ids));
+    .where(
+      and(
+        inArray(wakeboxStripeMeterOutbox.id, ids),
+        ne(wakeboxStripeMeterOutbox.status, "delivered"),
+      ),
+    );
 
   const byOrg = new Map<string, typeof rows>();
   for (const row of rows) {
@@ -66,20 +79,31 @@ export async function handleStripeMeterQueueBatch(
     });
 
     for (const outcome of outcomes) {
+      const queueMsg = msgByOutboxId.get(outcome.id);
       if (outcome.ok) {
         await db
           .update(wakeboxStripeMeterOutbox)
-          .set({ status: "delivered", deliveredAt: new Date(), lastError: null })
+          .set({
+            status: "delivered",
+            deliveredAt: new Date(),
+            attempts: sql`${wakeboxStripeMeterOutbox.attempts} + 1`,
+            lastError: null,
+          })
           .where(eq(wakeboxStripeMeterOutbox.id, outcome.id));
+        queueMsg?.ack();
       } else {
         await db
           .update(wakeboxStripeMeterOutbox)
           .set({
             status: outcome.retryable ? "failed" : "dlq",
+            attempts: sql`${wakeboxStripeMeterOutbox.attempts} + 1`,
             lastError: outcome.error ?? "Delivery failed",
           })
           .where(eq(wakeboxStripeMeterOutbox.id, outcome.id));
-        if (!outcome.retryable) {
+        if (outcome.retryable) {
+          queueMsg?.retry();
+        } else {
+          queueMsg?.ack();
           await env.ALERTS.send({
             orgId,
             agentId: null,
@@ -121,13 +145,48 @@ export async function handleAlertsQueueBatch(
       );
 
     for (const ch of channels) {
-      const rawCfg = await decrypt(
-        ch.configCiphertext,
-        ch.configIv,
-        buildAad("wakeboxAlertChannel", ch.id, "config"),
-      );
-      const config = JSON.parse(rawCfg) as Record<string, unknown>;
-      await dispatchAlertToChannel(alert, { id: ch.id, type: ch.type, config });
+      try {
+        const rawCfg = await decrypt(
+          ch.configCiphertext,
+          ch.configIv,
+          buildAad("wakeboxAlertChannel", ch.id, "config"),
+        );
+        const config = JSON.parse(rawCfg) as Record<string, unknown>;
+        await dispatchAlertToChannel(alert, { id: ch.id, type: ch.type, config });
+      } catch {
+        // Don't fail other channels if one channel delivery errors.
+      }
+    }
+    msg.ack();
+  }
+}
+
+export async function handleWebhookQueueBatch(
+  batch: MessageBatch<WebhookQueueMessage>,
+  _env: Env,
+): Promise<void> {
+  for (const msg of batch.messages) {
+    const { url, payload } = msg.body;
+    const check = validatePublicHttpsUrl(url);
+    if (!check.ok) {
+      msg.ack();
+      continue;
+    }
+    try {
+      const res = await fetch(check.url.toString(), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
+        msg.ack();
+      } else {
+        msg.retry();
+      }
+    } catch {
+      msg.retry();
     }
   }
 }

@@ -297,8 +297,19 @@ export async function handleLlmProxyRequest(
     return Response.json({ error: "Invalid JSON payload" }, { status: 400 });
   }
 
-  // Zero-restart live model hot-swapping: rewrite `model` to the active target upstream model.
-  parsedBody["model"] = spec.upstreamModel;
+  // Zero-restart live model hot-swapping: rewrite `model` to the active target upstream model
+  // for Anthropic & OpenAI (Google Gemini encodes the model in the URL path instead).
+  let effectiveUpstreamPath = upstreamPath;
+  if (provider === "google") {
+    if (spec.provider === "google") {
+      effectiveUpstreamPath = upstreamPath.replace(
+        /(\/models\/)([^/:]+)/,
+        `$1${encodeURIComponent(spec.upstreamModel)}`,
+      );
+    }
+  } else if (spec.provider === provider) {
+    parsedBody["model"] = spec.upstreamModel;
+  }
 
   const estimatedInputTokens = Math.max(1, Math.ceil(rawBody.length / 4));
   const maxOutputTokens =
@@ -332,7 +343,7 @@ export async function handleLlmProxyRequest(
     upstreamHeaders.set("x-goog-api-key", agentCtx.decryptedApiKey);
   }
 
-  const upstreamUrl = `${UPSTREAM_BASES[provider]}${upstreamPath}`;
+  const upstreamUrl = `${UPSTREAM_BASES[provider]}${effectiveUpstreamPath}`;
   const fetcher = deps.fetcher ?? fetch;
   const upstreamRes = await fetcher(upstreamUrl, {
     method: request.method,

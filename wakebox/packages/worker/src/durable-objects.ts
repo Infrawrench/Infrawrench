@@ -112,6 +112,10 @@ export class AgentContainerDO extends DurableObject<Env> {
   public async updateSleepPolicy(neverSleep: boolean, idleTimeoutSeconds: number): Promise<void> {
     if (neverSleep || idleTimeoutSeconds <= 0) {
       await this.ctx.storage.delete("idleMs");
+      if (this.ctx.container?.running) {
+        // Clear any previously configured short idle timeout on a running container.
+        await this.ctx.container.setInactivityTimeout(365 * 24 * 60 * 60 * 1000).catch(() => {});
+      }
       return;
     }
     const idleMs = Math.max(10, idleTimeoutSeconds) * 1000;
@@ -119,6 +123,11 @@ export class AgentContainerDO extends DurableObject<Env> {
     if (this.ctx.container?.running) {
       await this.ctx.container.setInactivityTimeout(idleMs);
     }
+  }
+
+  public async setMachineIdentity(orgId: string, machineId: string): Promise<void> {
+    await this.ctx.storage.put("orgId", orgId);
+    await this.ctx.storage.put("machineId", machineId);
   }
 
   public sleep() {
@@ -171,10 +180,11 @@ export class AgentContainerDO extends DurableObject<Env> {
     }
     const safeDir = cwd.startsWith("/") ? cwd : `/workspace/${cwd}`;
     const escapedDir = safeDir.replace(/'/g, "'\\''");
-    const proc = await container.exec(
-      ["sh", "-lc", `mkdir -p '${escapedDir}' && cd '${escapedDir}' && ${command}`],
-      { stdout: "pipe", stderr: "pipe" },
-    );
+    const wrappedScript = `mkdir -p '${escapedDir}' && cd '${escapedDir}' && if command -v timeout >/dev/null 2>&1; then timeout 60 sh -c "$1"; else sh -c "$1"; fi`;
+    const proc = await container.exec(["sh", "-c", wrappedScript, "_", command], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const out = await proc.output();
     const decoder = new TextDecoder();
     return {
@@ -247,18 +257,115 @@ export class AgentContainerDO extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     const { due } = await this.engine.processDueAlarms(Date.now());
+    const [orgId, machineId] = await Promise.all([
+      this.ctx.storage.get<string>("orgId"),
+      this.ctx.storage.get<string>("machineId"),
+    ]);
     for (const item of due) {
       if (item.skippedBudget) {
-        await this.env.ALERTS.send({
-          orgId: "unknown",
-          agentId: this.ctx.id.toString(),
-          ruleId: null,
-          signal: "budget_threshold",
-          state: "firing",
-          summary: `Scheduled run "${item.id}" skipped because agent is paused on budget.`,
-          details: { scheduleId: item.id },
-        });
+        if (orgId && machineId) {
+          await this.env.ALERTS.send({
+            orgId,
+            agentId: machineId,
+            ruleId: null,
+            signal: "budget_threshold",
+            state: "firing",
+            summary: `Scheduled run "${item.id}" skipped because machine is paused on budget.`,
+            details: { scheduleId: item.id },
+          });
+        }
+        continue;
       }
+      if (!orgId || !machineId) continue;
+      // Execute the due schedule via lazy-loaded DB + turn runner.
+      const [{ withDb, db, newId }, { executeMachineTurn }, schema, drizzle] = await Promise.all([
+        import("./db/client"),
+        import("./runtime/run-turn"),
+        import("@infrawrench/server-core/db/wakebox-schema"),
+        import("drizzle-orm"),
+      ]);
+      await withDb(this.env, this.ctx, async () => {
+        const [machine] = await db
+          .select()
+          .from(schema.wakeboxAgents)
+          .where(
+            drizzle.and(
+              drizzle.eq(schema.wakeboxAgents.id, machineId),
+              drizzle.eq(schema.wakeboxAgents.orgId, orgId),
+              drizzle.isNull(schema.wakeboxAgents.deletedAt),
+            ),
+          )
+          .limit(1);
+        if (!machine || machine.status === "paused_budget" || machine.status === "killed") return;
+        const [sched] = await db
+          .select()
+          .from(schema.wakeboxAgentSchedules)
+          .where(drizzle.eq(schema.wakeboxAgentSchedules.id, item.id))
+          .limit(1);
+        if (!sched || !sched.enabled) return;
+
+        const wakeRes = await this.wakeContainer({
+          agentId: machine.id,
+          runtimeMode: machine.runtimeMode,
+          instanceTier: machine.instanceTier,
+          egressPolicy: machine.egressPolicy,
+          idleTimeoutSeconds: machine.sleepPolicyJson.idleTimeoutSeconds ?? 120,
+          neverSleep: Boolean(machine.sleepPolicyJson.neverSleep),
+        });
+        await db
+          .update(schema.wakeboxAgents)
+          .set({
+            status: "running",
+            activeWakeEpoch: wakeRes.wakeEpoch,
+            lastWokeAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(drizzle.eq(schema.wakeboxAgents.id, machine.id));
+
+        const threadId = newId("wbt");
+        await db.insert(schema.wakeboxThreads).values({
+          id: threadId,
+          orgId,
+          machineId: machine.id,
+          title: `Schedule: ${sched.name}`.slice(0, 80),
+          modelOverride: sched.modelOverride,
+          messageCount: 1,
+          lastMessageAt: new Date(),
+        });
+
+        const runId = newId("wbr");
+        const activeModel = sched.modelOverride ?? machine.model;
+        await db.insert(schema.wakeboxAgentRuns).values({
+          id: runId,
+          agentId: machine.id,
+          orgId,
+          threadId,
+          sessionId: threadId,
+          scheduleId: sched.id,
+          trigger: "schedule",
+          model: activeModel,
+          promptPreview: sched.prompt.slice(0, 240),
+          promptFull: sched.prompt,
+          status: "running",
+          stripeCustomerId: machine.billingJson.stripeCustomerId ?? null,
+          startedAt: new Date(),
+        });
+
+        await executeMachineTurn({
+          env: this.env,
+          orgId,
+          machine,
+          runId,
+          threadId,
+          model: activeModel,
+          prompt: sched.prompt,
+        });
+
+        await db
+          .update(schema.wakeboxAgentSchedules)
+          .set({ lastRunAt: new Date(), lastStatus: "completed", updatedAt: new Date() })
+          .where(drizzle.eq(schema.wakeboxAgentSchedules.id, sched.id));
+      });
     }
   }
 }

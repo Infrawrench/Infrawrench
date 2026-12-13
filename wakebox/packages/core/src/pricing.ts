@@ -361,7 +361,9 @@ export const MANAGED_COMPUTE_RATES = {
   egressMicroUsdPerGb: 18_000,
   /** $0.05 / GB-mo R2 snapshots (first 5 GB/mo free) */
   snapshotMicroUsdPerGbMonth: 50_000,
-  /** $2.00 / agent / month base fee */
+  /** $2.00 / machine / month base fee */
+  machineBaseFeeMicroUsdPerMonth: 2_000_000,
+  /** @deprecated alias for machineBaseFeeMicroUsdPerMonth */
   agentBaseFeeMicroUsdPerMonth: 2_000_000,
   /** $1.00 / 100,000 centralized memories / month (first 10,000 free) */
   memoriesPer100kMicroUsdPerMonth: 1_000_000,
@@ -373,13 +375,24 @@ export const MANAGED_COMPUTE_RATES = {
   proxyRequestsPerMillionMicroUsd: 500_000,
 } as const;
 
+/** First 30 awake hours/month per machine bill at standard hourly rates; hours past 30h down-ramp sharply. */
+export const COMPUTE_DOWNRAMP_THRESHOLD_HOURS = 30;
+export const COMPUTE_DOWNRAMP_THRESHOLD_SECONDS = COMPUTE_DOWNRAMP_THRESHOLD_HOURS * 3600;
+/** Standard 24/7 month length (365 * 24 / 12 = 730 hours). */
+export const HOURS_PER_MONTH = 730;
+
 export interface InstanceTierSpec {
   readonly id: InstanceTier;
   readonly vcpus: number;
   readonly ramGib: number;
   readonly diskGb: number;
   readonly cfListHourlyUsd: number;
+  /** Standard awake hourly rate for the first 30 hours per billing month. */
   readonly wakeboxHourlyUsd: number;
+  /** Down-ramped awake hourly rate after 30 hours per billing month (~53% off). */
+  readonly after30hHourlyUsd: number;
+  /** Estimated 24/7 full-month (730h) compute cost: 30h standard + 700h down-ramped. */
+  readonly monthly24x7Usd: number;
 }
 
 export const INSTANCE_TIERS: ReadonlyArray<InstanceTierSpec> = [
@@ -390,6 +403,8 @@ export const INSTANCE_TIERS: ReadonlyArray<InstanceTierSpec> = [
     diskGb: 2,
     cfListHourlyUsd: 0.0039,
     wakeboxHourlyUsd: 0.0029,
+    after30hHourlyUsd: 0.0014,
+    monthly24x7Usd: 1.07,
   },
   {
     id: "basic",
@@ -398,6 +413,8 @@ export const INSTANCE_TIERS: ReadonlyArray<InstanceTierSpec> = [
     diskGb: 4,
     cfListHourlyUsd: 0.0145,
     wakeboxHourlyUsd: 0.011,
+    after30hHourlyUsd: 0.0052,
+    monthly24x7Usd: 3.97,
   },
   {
     id: "standard-1",
@@ -406,6 +423,8 @@ export const INSTANCE_TIERS: ReadonlyArray<InstanceTierSpec> = [
     diskGb: 8,
     cfListHourlyUsd: 0.047,
     wakeboxHourlyUsd: 0.0356,
+    after30hHourlyUsd: 0.0167,
+    monthly24x7Usd: 12.76,
   },
   {
     id: "standard-2",
@@ -414,6 +433,8 @@ export const INSTANCE_TIERS: ReadonlyArray<InstanceTierSpec> = [
     diskGb: 12,
     cfListHourlyUsd: 0.075,
     wakeboxHourlyUsd: 0.0568,
+    after30hHourlyUsd: 0.0266,
+    monthly24x7Usd: 20.32,
   },
   {
     id: "standard-3",
@@ -422,6 +443,8 @@ export const INSTANCE_TIERS: ReadonlyArray<InstanceTierSpec> = [
     diskGb: 16,
     cfListHourlyUsd: 0.112,
     wakeboxHourlyUsd: 0.0847,
+    after30hHourlyUsd: 0.0396,
+    monthly24x7Usd: 30.26,
   },
   {
     id: "standard-4",
@@ -430,6 +453,8 @@ export const INSTANCE_TIERS: ReadonlyArray<InstanceTierSpec> = [
     diskGb: 20,
     cfListHourlyUsd: 0.185,
     wakeboxHourlyUsd: 0.1398,
+    after30hHourlyUsd: 0.0654,
+    monthly24x7Usd: 49.97,
   },
 ];
 
@@ -437,19 +462,52 @@ export const INSTANCE_TIER_MAP = new Map<InstanceTier, InstanceTierSpec>(
   INSTANCE_TIERS.map((tier) => [tier.id, tier]),
 );
 
-/** Computes awake microVM cost in micro-USD for a given active CPU & wall duration. */
+/**
+ * Computes awake microVM cost in micro-USD for a given active CPU & wall duration.
+ *
+ * The first 30 awake hours per machine per month (`COMPUTE_DOWNRAMP_THRESHOLD_SECONDS`)
+ * bill at the standard rate. Any awake seconds beyond 30 hours automatically receive
+ * the tier's down-ramped sustained rate (`after30hHourlyUsd / wakeboxHourlyUsd`).
+ */
 export function computeAwakeCostMicroUsd(
   tier: InstanceTier,
   awakeWallSeconds: number,
   activeCpuSeconds: number,
+  priorPeriodAwakeSeconds = 0,
 ): number {
   const spec = INSTANCE_TIER_MAP.get(tier) ?? INSTANCE_TIER_MAP.get("basic")!;
   const wall = Math.max(0, awakeWallSeconds);
+  if (wall <= 0) return 0;
   const cpu = Math.max(0, activeCpuSeconds);
-  const cpuCost = cpu * MANAGED_COMPUTE_RATES.activeVcpuMicroUsdPerSec;
-  const ramCost = wall * spec.ramGib * MANAGED_COMPUTE_RATES.allocatedRamMicroUsdPerGibSec;
-  const diskCost = wall * spec.diskGb * MANAGED_COMPUTE_RATES.allocatedDiskMicroUsdPerGbSec;
-  return Math.ceil(cpuCost + ramCost + diskCost);
+  const prior = Math.max(0, priorPeriodAwakeSeconds);
+
+  const remainingStandardSec = Math.max(0, COMPUTE_DOWNRAMP_THRESHOLD_SECONDS - prior);
+  const standardWallSec = Math.min(wall, remainingStandardSec);
+  const downrampedWallSec = Math.max(0, wall - standardWallSec);
+
+  const baseCost =
+    cpu * MANAGED_COMPUTE_RATES.activeVcpuMicroUsdPerSec +
+    wall * spec.ramGib * MANAGED_COMPUTE_RATES.allocatedRamMicroUsdPerGibSec +
+    wall * spec.diskGb * MANAGED_COMPUTE_RATES.allocatedDiskMicroUsdPerGbSec;
+
+  if (downrampedWallSec <= 0) {
+    return Math.ceil(baseCost);
+  }
+
+  const downrampMultiplier = spec.after30hHourlyUsd / spec.wakeboxHourlyUsd;
+  const weightedFraction = (standardWallSec + downrampedWallSec * downrampMultiplier) / wall;
+  return Math.ceil(baseCost * weightedFraction);
+}
+
+/** Computes estimated monthly compute cost in USD for a tier given total awake hours in a month. */
+export function estimateMonthlyComputeUsd(tier: InstanceTier, awakeHours: number): number {
+  const spec = INSTANCE_TIER_MAP.get(tier) ?? INSTANCE_TIER_MAP.get("basic")!;
+  const hrs = Math.max(0, awakeHours);
+  const standardHrs = Math.min(hrs, COMPUTE_DOWNRAMP_THRESHOLD_HOURS);
+  const sustainedHrs = Math.max(0, hrs - COMPUTE_DOWNRAMP_THRESHOLD_HOURS);
+  return Number(
+    (standardHrs * spec.wakeboxHourlyUsd + sustainedHrs * spec.after30hHourlyUsd).toFixed(2),
+  );
 }
 
 export interface PlanAllowance {
@@ -457,6 +515,8 @@ export interface PlanAllowance {
   readonly name: string;
   readonly monthlyBaseUsd: number | null;
   readonly includedUsageCreditUsd: number;
+  readonly includedMachines: number;
+  /** @deprecated alias for includedMachines */
   readonly includedAgents: number;
   readonly unlimitedSeats: true;
   readonly whiteLabelGitConnect: boolean;
@@ -470,6 +530,7 @@ export const WAKEBOX_PLANS: ReadonlyArray<PlanAllowance> = [
     name: "Starter",
     monthlyBaseUsd: 0,
     includedUsageCreditUsd: 0,
+    includedMachines: 3,
     includedAgents: 3,
     unlimitedSeats: true,
     whiteLabelGitConnect: false,
@@ -481,6 +542,7 @@ export const WAKEBOX_PLANS: ReadonlyArray<PlanAllowance> = [
     name: "Platform",
     monthlyBaseUsd: 29,
     includedUsageCreditUsd: 10,
+    includedMachines: 5,
     includedAgents: 5,
     unlimitedSeats: true,
     whiteLabelGitConnect: true,
@@ -492,6 +554,7 @@ export const WAKEBOX_PLANS: ReadonlyArray<PlanAllowance> = [
     name: "Enterprise",
     monthlyBaseUsd: null,
     includedUsageCreditUsd: 0,
+    includedMachines: 50,
     includedAgents: 50,
     unlimitedSeats: true,
     whiteLabelGitConnect: true,

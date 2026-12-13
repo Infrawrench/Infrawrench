@@ -35,8 +35,9 @@ export type WakeboxEgressPolicy = "public_internet" | "proxy_only";
 export type WakeboxAgentStatus =
   "sleeping" | "waking" | "running" | "checkpointing" | "paused_budget" | "killed";
 export type WakeboxProviderFamily = "anthropic" | "openai" | "google";
-export type WakeboxMemoryScope = "agent" | "end_user" | "org";
-export type WakeboxMemoryOrigin = "customer" | "agent";
+export type WakeboxMemoryScope = "machine" | "agent" | "end_user" | "org";
+export type WakeboxMemoryOrigin = "customer" | "machine" | "agent";
+export type WakeboxThreadStatus = "active" | "archived";
 export type WakeboxSecretTarget = "file" | "env" | "http_header";
 export type WakeboxSecretFormat = "raw" | "base64" | "dotenv" | "json";
 export type WakeboxGitProvider = "github" | "ombud";
@@ -64,7 +65,8 @@ export type WakeboxMeterMetric =
   | "container_active_seconds"
   | "container_cpu_seconds"
   | "webhook_tool_calls"
-  | "agent_turns";
+  | "agent_turns"
+  | "machine_turns";
 
 export interface WakeboxBuiltinToolsConfig {
   readonly bash: boolean;
@@ -303,6 +305,9 @@ export const wakeboxAgents = pgTable(
     activeSessionId: text("active_session_id"),
     lastWokeAt: timestamp("last_woke_at"),
     lastSleptAt: timestamp("last_slept_at"),
+    /** Accumulated awake seconds in the current billing month (`YYYY-MM`) for the 30h pricing down-ramp. */
+    periodAwakeSeconds: integer("period_awake_seconds").notNull().default(0),
+    periodAwakeMonth: text("period_awake_month"),
     deletedAt: timestamp("deleted_at"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
     updatedAt: timestamp("updated_at").notNull().defaultNow(),
@@ -406,7 +411,34 @@ export const wakeboxAgentSchedules = pgTable(
   }),
 );
 
-/** Agent message runs (API turns, scheduled triggers, webhook wakes). */
+/** Conversation threads scoped inside a single Wakebox machine (`wbt_...`). */
+export const wakeboxThreads = pgTable(
+  "wakebox_threads",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    machineId: text("machine_id")
+      .notNull()
+      .references(() => wakeboxAgents.id, { onDelete: "cascade" }),
+    title: text("title").notNull().default("New thread"),
+    modelOverride: text("model_override"),
+    systemPromptOverride: text("system_prompt_override"),
+    metadataJson: jsonb("metadata_json").$type<Record<string, unknown>>().notNull().default({}),
+    status: text("status").$type<WakeboxThreadStatus>().notNull().default("active"),
+    messageCount: integer("message_count").notNull().default(0),
+    lastMessageAt: timestamp("last_message_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    machineUpdatedIdx: index("wakebox_threads_machine_updated_idx").on(t.machineId, t.updatedAt),
+    orgIdx: index("wakebox_threads_org_idx").on(t.orgId),
+  }),
+);
+
+/** Machine message runs (API turns, thread messages, scheduled triggers, webhook wakes). */
 export const wakeboxAgentRuns = pgTable(
   "wakebox_agent_runs",
   {
@@ -417,6 +449,7 @@ export const wakeboxAgentRuns = pgTable(
     orgId: text("org_id")
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
+    threadId: text("thread_id").references(() => wakeboxThreads.id, { onDelete: "cascade" }),
     sessionId: text("session_id"),
     scheduleId: text("schedule_id").references(() => wakeboxAgentSchedules.id, {
       onDelete: "set null",
@@ -424,6 +457,7 @@ export const wakeboxAgentRuns = pgTable(
     trigger: text("trigger").$type<"api" | "schedule" | "webhook">().notNull().default("api"),
     model: text("model").notNull(),
     promptPreview: text("prompt_preview").notNull(),
+    promptFull: text("prompt_full"),
     outputText: text("output_text"),
     status: text("status")
       .$type<
@@ -454,6 +488,7 @@ export const wakeboxAgentRuns = pgTable(
   (t) => ({
     agentCreatedIdx: index("wakebox_agent_runs_agent_created_idx").on(t.agentId, t.createdAt),
     orgCreatedIdx: index("wakebox_agent_runs_org_created_idx").on(t.orgId, t.createdAt),
+    threadCreatedIdx: index("wakebox_agent_runs_thread_created_idx").on(t.threadId, t.createdAt),
   }),
 );
 
@@ -941,3 +976,12 @@ export const wakeboxPlatformUsageOutbox = pgTable(
     orgCreatedIdx: index("wakebox_platform_usage_org_created_idx").on(t.orgId, t.createdAt),
   }),
 );
+
+// Canonical machine-oriented table aliases
+export const wakeboxMachines = wakeboxAgents;
+export const wakeboxMachineTools = wakeboxAgentTools;
+export const wakeboxMachineSecrets = wakeboxAgentSecrets;
+export const wakeboxMachineSchedules = wakeboxAgentSchedules;
+export const wakeboxMachineRuns = wakeboxAgentRuns;
+export const wakeboxMachineRepoBindings = wakeboxAgentRepoBindings;
+export const wakeboxMachineThreads = wakeboxThreads;

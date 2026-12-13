@@ -29,6 +29,7 @@ import {
   listStripeMeterRules,
   listStripeMeters,
   putStripeIntegration,
+  replayStripeDeliveries,
   revokeRunnerToken,
   testStripeIntegration,
   type ApiAlertChannel,
@@ -338,15 +339,11 @@ function SettingsPage() {
     setError(null);
     setBusy("stripe-rule");
     try {
-      const matched = discoveredMeters.find((m) => m.eventName === ruleEventName.trim());
       const markupBps = Math.round((100 + Number(ruleMarkupPct || "0")) * 100);
       const created = await createStripeMeterRule({
         name: ruleName.trim(),
         metric: ruleMetric,
-        ...(matched ? { stripeMeterId: matched.id } : {}),
         eventName: ruleEventName.trim(),
-        customerPayloadKey: matched?.customerPayloadKey ?? "stripe_customer_id",
-        valuePayloadKey: matched?.valuePayloadKey ?? "value",
         unitDivisor: Math.max(1, Math.round(Number(ruleDivisor || "1"))),
         markupBps,
       });
@@ -366,6 +363,20 @@ function SettingsPage() {
       setMeterRules((prev) => prev.filter((r) => r.id !== id));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete meter rule.");
+    }
+  };
+
+  const handleReplayDeliveries = async () => {
+    setBusy("stripe-replay");
+    setError(null);
+    try {
+      await replayStripeDeliveries();
+      const refreshed = await listStripeDeliveries();
+      setDeliveries(refreshed.deliveries);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to replay deliveries.");
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -418,12 +429,13 @@ function SettingsPage() {
           ? { email: chanTarget.trim() }
           : chanType === "pagerduty"
             ? { routingKey: chanTarget.trim() }
-            : { url: chanTarget.trim() };
+            : chanType === "slack"
+              ? { webhookUrl: chanTarget.trim() }
+              : { url: chanTarget.trim() };
       const created = await createAlertChannel({
         name: chanName.trim(),
         type: chanType,
         config,
-        enabled: true,
       });
       setChannels((prev) => [created, ...prev]);
       setChanName("");
@@ -522,7 +534,7 @@ function SettingsPage() {
           {checkoutNotice === "success" ? (
             <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-300">
               Subscription active. Your workspace now has Wakebox Platform ($29/mo), 5 included
-              agents, and $10/mo included usage credit.
+              machines, and $10/mo included usage credit.
             </div>
           ) : checkoutNotice === "canceled" ? (
             <div className="rounded-lg border border-border bg-surface-sunken px-4 py-3 text-xs text-on-surface-secondary">
@@ -553,8 +565,8 @@ function SettingsPage() {
                   {sub.monthlyBaseUsd === null
                     ? "Custom enterprise contract with dedicated limits."
                     : sub.monthlyBaseUsd === 0
-                      ? "$0/mo base · up to 3 agents · upgrade anytime for White-Label Connect, Stripe meter sync, and BYO runners."
-                      : `$${sub.monthlyBaseUsd}/mo base · ${sub.includedAgents} included agents · ${formatUsdFromMicros(sub.includedCreditMicroUsd)}/mo usage credit · metered overages via Stripe.`}
+                      ? "$0/mo base · up to 3 machines · upgrade anytime for White-Label Connect, Stripe meter sync, and BYO runners."
+                      : `$${sub.monthlyBaseUsd}/mo base · ${sub.includedMachines} included machines · ${formatUsdFromMicros(sub.includedCreditMicroUsd)}/mo usage credit · metered overages via Stripe.`}
                 </p>
                 {sub.currentPeriodEnd ? (
                   <p className="mt-1 font-mono text-[11px] text-on-surface-muted">
@@ -592,12 +604,12 @@ function SettingsPage() {
 
             <div className="mt-5 grid gap-3 border-t border-border pt-4 sm:grid-cols-3">
               <div className="rounded-md border border-border bg-surface p-3">
-                <div className="text-[11px] text-on-surface-muted">Active Agents</div>
+                <div className="text-[11px] text-on-surface-muted">Active Machines</div>
                 <div className="mt-1 font-mono text-sm font-semibold text-on-surface">
-                  {sub.activeAgents} / {sub.includedAgents} included
+                  {sub.activeMachines} / {sub.includedMachines} included
                 </div>
                 <div className="mt-0.5 text-[11px] text-on-surface-muted">
-                  $2.00 / additional agent / mo
+                  $2.00 / additional machine / mo
                 </div>
               </div>
 
@@ -631,15 +643,17 @@ function SettingsPage() {
 
           <div className="overflow-x-auto rounded-lg border border-border">
             <div className="border-b border-border bg-surface px-4 py-2.5 text-xs font-medium text-on-surface">
-              Managed Cloudflare Containers Rates (billed in 10ms increments while awake, $0 while
-              sleeping)
+              Managed Cloudflare Containers Rates (first 30h/mo standard, ~53% down-ramp after 30h,
+              $0 while sleeping)
             </div>
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-border bg-surface-inset text-on-surface-muted">
                   <th className="px-4 py-2 font-medium">Tier</th>
                   <th className="px-4 py-2 font-medium">Resources</th>
-                  <th className="px-4 py-2 font-medium">Awake / hr</th>
+                  <th className="px-4 py-2 font-medium">First 30h / hr</th>
+                  <th className="px-4 py-2 font-medium">After 30h / hr</th>
+                  <th className="px-4 py-2 font-medium">24/7 Month (730h)</th>
                   <th className="px-4 py-2 font-medium">Sleeping</th>
                 </tr>
               </thead>
@@ -652,6 +666,12 @@ function SettingsPage() {
                     </td>
                     <td className="px-4 py-2 font-mono text-on-surface">
                       ${tier.wakeboxHourlyUsd.toFixed(4)}
+                    </td>
+                    <td className="px-4 py-2 font-mono font-medium text-emerald-600 dark:text-emerald-400">
+                      ${tier.after30hHourlyUsd.toFixed(4)}
+                    </td>
+                    <td className="px-4 py-2 font-mono text-on-surface">
+                      ${tier.monthly24x7Usd.toFixed(2)}/mo
                     </td>
                     <td className="px-4 py-2 font-mono text-on-surface-muted">$0.0000</td>
                   </tr>
@@ -926,7 +946,7 @@ function SettingsPage() {
                   <option value="ai_cost_microusd">AI Cost (micro-USD)</option>
                   <option value="ai_total_tokens">Total AI Tokens</option>
                   <option value="container_active_seconds">Awake Compute Seconds</option>
-                  <option value="agent_turns">Agent Turns</option>
+                  <option value="machine_turns">Machine Turns</option>
                   <option value="webhook_tool_calls">Webhook Tool Calls</option>
                 </select>
                 {discoveredMeters.length > 0 ? (
@@ -1006,8 +1026,18 @@ function SettingsPage() {
 
           {deliveries.length > 0 ? (
             <div className="divide-y divide-border rounded-lg border border-border">
-              <div className="bg-surface px-4 py-2 text-[11px] font-medium text-on-surface-muted">
-                Recent Meter Deliveries ({deliveries.length})
+              <div className="flex items-center justify-between bg-surface px-4 py-2 text-[11px] font-medium text-on-surface-muted">
+                <span>Recent Meter Deliveries ({deliveries.length})</span>
+                {deliveries.some((d) => d.status === "failed" || d.status === "dlq") ? (
+                  <button
+                    type="button"
+                    disabled={busy === "stripe-replay"}
+                    onClick={() => void handleReplayDeliveries()}
+                    className="cursor-pointer rounded border border-border px-2 py-0.5 text-[11px] text-on-surface hover:bg-surface-sunken disabled:opacity-50"
+                  >
+                    {busy === "stripe-replay" ? "Replaying..." : "Replay failed / DLQ"}
+                  </button>
+                ) : null}
               </div>
               {deliveries.slice(0, 10).map((d) => (
                 <div key={d.id} className="flex items-center justify-between px-4 py-2.5 text-xs">

@@ -29,8 +29,8 @@ export interface PlatformSubscriptionSummary {
   readonly stripeConfigured: boolean;
   readonly hasStripeCustomer: boolean;
   readonly monthlyBaseUsd: number | null;
-  readonly includedAgents: number;
-  readonly activeAgents: number;
+  readonly includedMachines: number;
+  readonly activeMachines: number;
   readonly includedCreditMicroUsd: number;
   readonly periodGrossUsageMicroUsd: number;
   readonly periodBillableUsageMicroUsd: number;
@@ -165,8 +165,8 @@ export async function getPlatformSubscriptionSummary(
     stripeConfigured: Boolean(env.STRIPE_SECRET_KEY && env.STRIPE_PLATFORM_PRICE_ID),
     hasStripeCustomer: Boolean(sub?.stripeCustomerId),
     monthlyBaseUsd: planSpec.monthlyBaseUsd,
-    includedAgents: sub?.includedAgents ?? planSpec.includedAgents,
-    activeAgents: Number(agentCountRow?.count ?? 0),
+    includedMachines: sub?.includedAgents ?? planSpec.includedMachines,
+    activeMachines: Number(agentCountRow?.count ?? 0),
     includedCreditMicroUsd:
       sub?.includedCreditMicroUsd ?? planSpec.includedUsageCreditUsd * 1_000_000,
     periodGrossUsageMicroUsd: Number(usageRow?.gross ?? 0),
@@ -506,7 +506,11 @@ interface StripeWebhookPayload {
       readonly current_period_end?: number;
       readonly metadata?: Record<string, string>;
       readonly items?: {
-        readonly data?: ReadonlyArray<{ readonly price?: { readonly id?: string } }>;
+        readonly data?: ReadonlyArray<{
+          readonly price?: { readonly id?: string };
+          readonly current_period_start?: number;
+          readonly current_period_end?: number;
+        }>;
       };
     };
   };
@@ -594,6 +598,7 @@ export async function handlePlatformStripeWebhook(request: Request, env: Env): P
           stripePlatformPriceId: env.STRIPE_PLATFORM_PRICE_ID ?? null,
           includedCreditMicroUsd: PLATFORM_CREDIT_MICRO_USD,
           includedAgents: PLATFORM_INCLUDED_AGENTS,
+          currentPeriodStart: now,
           cancelAtPeriodEnd: false,
           updatedAt: now,
         },
@@ -608,7 +613,10 @@ export async function handlePlatformStripeWebhook(request: Request, env: Env): P
     const plan: WakeboxPlanId = active
       ? ((obj.metadata?.["plan"] as WakeboxPlanId | undefined) ?? "platform")
       : "starter";
-    const basePriceId = obj.items?.data?.[0]?.price?.id ?? env.STRIPE_PLATFORM_PRICE_ID ?? null;
+    const firstItem = obj.items?.data?.[0];
+    const basePriceId = firstItem?.price?.id ?? env.STRIPE_PLATFORM_PRICE_ID ?? null;
+    const periodStartSec = obj.current_period_start ?? firstItem?.current_period_start;
+    const periodEndSec = obj.current_period_end ?? firstItem?.current_period_end;
     await db
       .insert(wakeboxSubscriptions)
       .values({
@@ -620,10 +628,8 @@ export async function handlePlatformStripeWebhook(request: Request, env: Env): P
         stripePlatformPriceId: basePriceId,
         includedCreditMicroUsd: active ? PLATFORM_CREDIT_MICRO_USD : 0,
         includedAgents: active ? PLATFORM_INCLUDED_AGENTS : STARTER_INCLUDED_AGENTS,
-        currentPeriodStart: obj.current_period_start
-          ? new Date(obj.current_period_start * 1000)
-          : null,
-        currentPeriodEnd: obj.current_period_end ? new Date(obj.current_period_end * 1000) : null,
+        currentPeriodStart: periodStartSec ? new Date(periodStartSec * 1000) : null,
+        currentPeriodEnd: periodEndSec ? new Date(periodEndSec * 1000) : null,
         cancelAtPeriodEnd: Boolean(obj.cancel_at_period_end),
         updatedAt: now,
       })
@@ -637,10 +643,8 @@ export async function handlePlatformStripeWebhook(request: Request, env: Env): P
           stripePlatformPriceId: basePriceId,
           includedCreditMicroUsd: active ? PLATFORM_CREDIT_MICRO_USD : 0,
           includedAgents: active ? PLATFORM_INCLUDED_AGENTS : STARTER_INCLUDED_AGENTS,
-          currentPeriodStart: obj.current_period_start
-            ? new Date(obj.current_period_start * 1000)
-            : null,
-          currentPeriodEnd: obj.current_period_end ? new Date(obj.current_period_end * 1000) : null,
+          currentPeriodStart: periodStartSec ? new Date(periodStartSec * 1000) : null,
+          currentPeriodEnd: periodEndSec ? new Date(periodEndSec * 1000) : null,
           cancelAtPeriodEnd: Boolean(obj.cancel_at_period_end),
           updatedAt: now,
         },
@@ -663,10 +667,17 @@ export async function handlePlatformStripeWebhook(request: Request, env: Env): P
       .set({ status: "past_due", updatedAt: now })
       .where(eq(wakeboxSubscriptions.orgId, orgId));
   } else if (event.type === "invoice.paid") {
+    const periodStartSec = obj.current_period_start;
+    const periodEndSec = obj.current_period_end;
     await db
       .update(wakeboxSubscriptions)
-      .set({ status: "active", updatedAt: now })
-      .where(eq(wakeboxSubscriptions.orgId, orgId));
+      .set({
+        status: "active",
+        ...(periodStartSec ? { currentPeriodStart: new Date(periodStartSec * 1000) } : {}),
+        ...(periodEndSec ? { currentPeriodEnd: new Date(periodEndSec * 1000) } : {}),
+        updatedAt: now,
+      })
+      .where(and(eq(wakeboxSubscriptions.orgId, orgId), eq(wakeboxSubscriptions.plan, "platform")));
   }
 
   return Response.json({ received: true });

@@ -331,7 +331,7 @@ function ApiSpecPage() {
             >
               OpenAPI 3.1 JSON ↗
             </a>
-            <Link to="/agents" className="text-on-surface-muted hover:text-on-surface">
+            <Link to="/machines" className="text-on-surface-muted hover:text-on-surface">
               Dashboard
             </Link>
           </nav>

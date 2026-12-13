@@ -33,7 +33,7 @@ export function PageSkeleton({ rows = 3 }: { readonly rows?: number }) {
 
 export function SignInCard({
   title = "Sign in to your Wakebox workspace",
-  description = "Sign in with WorkOS to create agents, manage BYOK provider keys, configure Stripe billing, and view live runs.",
+  description = "Sign in with WorkOS to create machines, run threads, manage BYOK provider keys, configure Stripe billing, and connect repositories.",
 }: {
   readonly title?: string;
   readonly description?: string;
@@ -106,11 +106,14 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
               <span className="text-sm tracking-tight">Wakebox</span>
             </Link>
             <nav className="flex items-center gap-1" aria-label="Primary">
-              <Link to="/agents" className={navLink(pathname.startsWith("/agents"))}>
-                Agents
+              <Link to="/machines" className={navLink(pathname.startsWith("/machines"))}>
+                Machines
               </Link>
               <Link to="/settings" className={navLink(pathname.startsWith("/settings"))}>
                 Settings
+              </Link>
+              <Link to="/docs" className={navLink(pathname.startsWith("/docs"))}>
+                API Spec
               </Link>
             </nav>
           </div>
@@ -141,10 +144,10 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
               </a>
             )}
             <Link
-              to="/agents/new"
+              to="/machines/new"
               className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white no-underline hover:bg-emerald-700"
             >
-              New agent
+              New machine
             </Link>
           </div>
         </div>
@@ -156,6 +159,9 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 text-xs text-on-surface-muted sm:px-6">
           <span>Wakebox by Infrawrench · © 2026 Infrawrench Services, Inc.</span>
           <div className="flex items-center gap-4">
+            <Link to="/docs" className="hover:text-on-surface">
+              API Spec
+            </Link>
             <Link to="/privacy" className="hover:text-on-surface">
               Privacy
             </Link>
