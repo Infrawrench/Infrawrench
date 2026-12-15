@@ -177,6 +177,7 @@ export interface components {
             TemplateUrl?: string | null;
         };
         UpdateEdgeScriptModel: {
+            Integration?: components["schemas"]["SourceCodeIntegrationModel"] | null;
             Name?: string | null;
             ScriptType?: components["schemas"]["EdgeScriptTypes"];
         };

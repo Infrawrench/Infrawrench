@@ -1304,7 +1304,7 @@ export interface components {
             } | null;
         };
         /** @enum {integer} */
-        PullZoneOriginType: 0 | 1 | 2 | 3 | 4 | 5 | 6;
+        PullZoneOriginType: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8;
         PullZonePurgeModel: {
             CacheTag?: string | null;
         };
@@ -1584,6 +1584,7 @@ export interface components {
             Discount?: number;
             /** Format: int64 */
             FilesStored?: number;
+            FtpEnabled?: boolean;
             /** Format: int64 */
             Id: number;
             Name: string;
@@ -1597,6 +1598,7 @@ export interface components {
             ReplicationRegions?: string[] | null;
             Rewrite404To200?: boolean;
             S3Hostname?: string | null;
+            SftpEnabled?: boolean;
             StorageHostname?: string | null;
             /** Format: int64 */
             StorageUsed?: number;
@@ -1605,9 +1607,11 @@ export interface components {
             ZoneTier?: components["schemas"]["StorageZoneTier"];
         };
         StorageZoneModelAdd: {
+            FtpEnabled?: boolean | null;
             Name: string;
             Region: string;
             ReplicationRegions?: string[] | null;
+            SftpEnabled?: boolean | null;
             StorageZoneType?: components["schemas"]["StorageZoneS3Type"];
             ZoneTier?: components["schemas"]["StorageZoneTier"];
         };
@@ -1615,9 +1619,11 @@ export interface components {
         StorageZoneS3Type: 0 | 1;
         StorageZoneSettingsModel: {
             Custom404FilePath?: string | null;
+            FtpEnabled?: boolean | null;
             OriginUrl?: string | null;
             ReplicationZones?: string[] | null;
             Rewrite404To200?: boolean | null;
+            SftpEnabled?: boolean | null;
         };
         StorageZoneStatisticsModel: {
             FileCountChart?: {
