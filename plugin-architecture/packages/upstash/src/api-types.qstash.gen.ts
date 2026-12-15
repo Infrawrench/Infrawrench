@@ -795,15 +795,18 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        endpoints: {
+                        endpoints?: {
                             name?: string;
                             url: string;
                         }[];
+                        headers?: {
+                            [key: string]: string[];
+                        };
                     };
                 };
             };
             responses: {
-                200: {
+                201: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -985,8 +988,16 @@ export interface components {
         };
         URLGroup: {
             createdAt?: number;
+            delay?: number;
             endpoints?: components["schemas"]["Endpoint"][];
+            forwardAllHeaders?: boolean;
+            header?: {
+                [key: string]: string[];
+            };
+            method?: string;
             name?: string;
+            retries?: number;
+            timeout?: number;
             updatedAt?: number;
         };
     };
