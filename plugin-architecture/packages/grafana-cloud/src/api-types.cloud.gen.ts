@@ -571,7 +571,6 @@ export interface components {
             regionLLMGatewayUrl: string;
             regionMachineLearningApiUrl: string;
             regionPublicName: string;
-            regionSigilUrl: string;
             regionSlug: string;
             regionStackStateServiceUrl: string;
             regionSyntheticMonitoringApiUrl: string;
@@ -702,7 +701,7 @@ export interface components {
             userQuota: number;
             wpPlan: string;
         };
-        FormattedApiStackRegion: {
+        FormattedApiPublicStackRegion: {
             acceptingNewStacks: boolean;
             createdAt: string;
             description: string;
@@ -716,87 +715,6 @@ export interface components {
             status: string;
             updatedAt: string | null;
             visibility: string;
-        } | {
-            acceptingNewStacks: boolean;
-            agentO11YUrl: string;
-            agmClusterId: number;
-            agmClusterName: string;
-            agmClusterSlug: string;
-            agmClusterUrl: string;
-            amClusterId: number;
-            amClusterName: string;
-            amClusterSlug: string;
-            amClusterUrl: string;
-            assertsGraphClusterApiUrl?: string | null;
-            assertsGraphClusterId: number;
-            assertsGraphClusterName: string;
-            assertsGraphClusterSlug: string;
-            assistantUrl: string;
-            authApiTokenSet: boolean;
-            authApiUrl: string;
-            complete: boolean;
-            countryCode?: string;
-            createdAt: string;
-            description: string;
-            faroEndpointUrl: string;
-            geoLocation?: number[];
-            hgClusterId: number;
-            hgClusterName: string;
-            hgClusterSlug: string;
-            hgClusterUrl: string;
-            hlClusterId: number;
-            hlClusterName: string;
-            hlClusterSlug: string;
-            hlClusterUrl: string;
-            hmGraphiteClusterId: number;
-            hmGraphiteClusterName: string;
-            hmGraphiteClusterSlug: string;
-            hmGraphiteClusterUrl: string;
-            hmPromClusterId: number;
-            hmPromClusterName: string;
-            hmPromClusterSlug: string;
-            hmPromClusterUrl: string;
-            hostedExportersApiUrl: string;
-            hpClusterId: number;
-            hpClusterName: string;
-            hpClusterSlug: string;
-            hpClusterUrl: string;
-            htClusterId: number;
-            htClusterName: string;
-            htClusterSlug: string;
-            htClusterUrl: string;
-            id: number;
-            incidentApiUrl: string;
-            insightsApiUrl: string;
-            integrationsApiUrl: string;
-            isStub: boolean;
-            labels?: Record<string, never>;
-            llmGatewayUrl: string;
-            machineLearningApiUrl: string;
-            mobileGatewayUrl: string;
-            name: string;
-            oncallApiUrl: string;
-            otlpHttpUrl: string | null;
-            otlpPrivateConnectivityInfo: otlpPrivateConnectivityInfo_282d81d1;
-            pdcClusterSlug: string;
-            pdcHostname: string;
-            pdcPrivateConnectivityInfo: otlpPrivateConnectivityInfo_282d81d1;
-            /** @enum {string} */
-            provider: "aws" | "azure" | "fedramp-palantir" | "gcp" | "metal";
-            providerRegion: string;
-            publicName: string;
-            readyForStacks: boolean;
-            sensitiveDataUrl: string;
-            sigilUrl: string;
-            slackServiceUrl: string;
-            slug: string;
-            sortOrder: number;
-            stackStateServiceUrl: string;
-            status: string;
-            syntheticMonitoringApiUrl: string;
-            updatedAt: string | null;
-            visibility: string;
-            workflowEngineUrl: string;
         };
         FormattedOrgMembership: FormattedOrgMembership_d6b9bff8;
         NewApiKeyResult: {
@@ -1402,6 +1320,7 @@ export interface operations {
                 providerRegion?: string;
                 slug?: string;
                 slugIn?: string[];
+                stackType?: string;
             };
             header?: never;
             path?: never;
@@ -1417,7 +1336,7 @@ export interface operations {
                     "application/json": {
                         /** @enum {string} */
                         direction: "asc" | "desc";
-                        items: components["schemas"]["FormattedApiStackRegion"][];
+                        items: components["schemas"]["FormattedApiPublicStackRegion"][];
                         orderBy: string;
                         page: number;
                         pages: number;
@@ -1664,22 +1583,6 @@ export interface operations {
         };
     };
 }
-type api_f6323610 = {
-    availabilityZoneIds?: string[];
-    availabilityZones?: string[];
-    endpointName?: string;
-    privateDNS: string;
-    regions?: string[];
-    serviceId?: string;
-    serviceName: string;
-} | {
-    domainNames: string[];
-    endpointName: string;
-    serviceAttachment: string;
-} | {
-    alias: string;
-    endpointName?: string;
-};
 type FormattedOrgMembership_d6b9bff8 = {
     allowGCloudTrial: boolean;
     billing: number;
@@ -1800,41 +1703,3 @@ type FormattedOrgMembership_d6b9bff8 = {
     userStatus?: "active" | "deleted" | "pending" | "unknown";
     userUsername: string;
 };
-type otlpPrivateConnectivityInfo_282d81d1 = ({
-    availabilityZoneIds?: string[];
-    availabilityZones?: string[];
-    endpointName?: string;
-    privateDNS: string;
-    regions?: string[];
-    serviceId?: string;
-    serviceName: string;
-} | null) | ({
-    domainNames: string[];
-    endpointName: string;
-    serviceAttachment: string;
-} | null) | ({
-    alias: string;
-    endpointName?: string;
-} | null) | ({
-    api: api_f6323610;
-    gateway: api_f6323610;
-} | null) | ({
-    graphite?: api_f6323610;
-    mimir: api_f6323610;
-    otlp?: ({
-        availabilityZoneIds?: string[];
-        availabilityZones?: string[];
-        endpointName?: string;
-        privateDNS: string;
-        regions?: string[];
-        serviceId?: string;
-        serviceName: string;
-    } | null) | ({
-        domainNames: string[];
-        endpointName: string;
-        serviceAttachment: string;
-    } | null) | ({
-        alias: string;
-        endpointName?: string;
-    } | null);
-} | null);
