@@ -483,7 +483,7 @@ export interface components {
             size: number;
             type?: components["schemas"]["VolumeType"];
         };
-        CreatePodRequest: components["schemas"]["ContainerConfig"] & unknown & {
+        CreatePodRequest: components["schemas"]["ContainerConfig"] & unknown & unknown & {
             /** @default SECURE */
             cloud?: components["schemas"]["Cloud"];
             cpu?: components["schemas"]["CreateCpuConfig"];
@@ -494,10 +494,13 @@ export interface components {
             mounts?: components["schemas"]["Mounts"];
             name: string;
             queue?: components["schemas"]["PodQueueOptions"];
+            restarts?: components["schemas"]["PodRestartsInput"];
             /** @default false */
             startJupyter?: boolean;
             /** @default false */
             startSsh?: boolean;
+            /** Format: date-time */
+            stopAt?: string;
             templateId?: string;
         };
         CreateRegistryRequest: {
@@ -531,7 +534,9 @@ export interface components {
             gpuAvailability?: components["schemas"]["CatalogResourceAvailability"][];
             id: string;
             name: string;
+            networkVolumePrice: components["schemas"]["NetworkVolumePrice"];
             networkVolumeTypes: components["schemas"]["VolumeType"][];
+            podDiskPrice: components["schemas"]["PodDiskPrice"];
             region: components["schemas"]["DataCenterRegion"];
         };
         DataCenterAvailability: {
@@ -761,6 +766,12 @@ export interface components {
             /** Format: int64 */
             timeBilledMs: number;
         };
+        NetworkVolumePrice: {
+            /** Format: double */
+            highPerformancePerGbMonth?: number;
+            /** Format: double */
+            standardPerGbMonth?: number;
+        };
         Paginated: {
             pagination: components["schemas"]["Pagination"];
         };
@@ -795,11 +806,14 @@ export interface components {
             locked: boolean;
             mounts: components["schemas"]["Mounts"];
             name: string;
+            restarts: components["schemas"]["PodRestarts"];
             runtime: components["schemas"]["PodRuntime"] | null;
             ssh: components["schemas"]["PodSsh"];
             /** Format: date-time */
             startedAt: string | null;
             status: components["schemas"]["PodStatus"];
+            /** Format: date-time */
+            stopAt: string | null;
             tags?: components["schemas"]["ResourceTags"];
             template: string | null;
         };
@@ -807,6 +821,8 @@ export interface components {
         PodAction: "start" | "stop" | "restart" | "terminate";
         PodActionRequest: {
             action: components["schemas"]["PodAction"];
+            /** Format: date-time */
+            stopAt?: string;
         };
         PodBillingAmounts: {
             /** Format: double */
@@ -842,6 +858,14 @@ export interface components {
         };
         /** @enum {string} */
         PodClusterRole: "SLURM_CONTROLLER" | "SLURM_COMPUTE" | "RAY_HEAD" | "RAY_WORKER";
+        PodDiskPrice: {
+            /** Format: double */
+            containerDiskPerGbMonth: number;
+            /** Format: double */
+            volumeDiskRunningPerGbMonth: number;
+            /** Format: double */
+            volumeDiskStoppedPerGbMonth: number;
+        };
         PodGlobalNetworking: {
             enabled: boolean;
             internalDns?: string;
@@ -872,6 +896,27 @@ export interface components {
             notifyEmail?: string;
             /** Format: date-time */
             startsAt?: string;
+        };
+        /** @enum {string} */
+        PodRestartPolicy: "ALWAYS" | "ON_FAILURE" | "NEVER";
+        PodRestarts: {
+            readonly count: number;
+            readonly lastExitCode: number | null;
+            max: number | null;
+            policy: components["schemas"]["PodRestartPolicy"];
+            terminateOnExit: boolean;
+        };
+        PodRestartsInput: {
+            max?: number;
+            /** @default ALWAYS */
+            policy?: components["schemas"]["PodRestartPolicy"];
+            /** @default false */
+            terminateOnExit?: boolean;
+        };
+        PodRestartsPatch: {
+            max?: number | null;
+            policy?: components["schemas"]["PodRestartPolicy"] | null;
+            terminateOnExit?: boolean | null;
         };
         PodRuntime: {
             cpu?: components["schemas"]["Utilization"];
@@ -1074,6 +1119,9 @@ export interface components {
             locked?: boolean;
             mounts?: components["schemas"]["UpdatePodMounts"];
             name?: string;
+            restarts?: components["schemas"]["PodRestartsPatch"] | null;
+            /** Format: date-time */
+            stopAt?: string | null;
             templateId?: string;
         };
         UpdateSshKeysRequest: {
@@ -1194,6 +1242,7 @@ export interface components {
         GpuCloudFilter: components["schemas"]["GpuCloudFilter"];
         GpuCountFilter: number;
         GpuProductFilter: components["schemas"]["Product"][];
+        IdempotencyKey: string;
         MinCudaVersionFilter: string;
         MinRamPerGpuFilter: number;
         MinVcpuCountPerGpuFilter: number;
@@ -1381,6 +1430,7 @@ export interface operations {
         responses: {
             200: {
                 headers: {
+                    "Cache-Control": "private";
                     RateLimit: components["headers"]["RateLimit"];
                     "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
                     [name: string]: unknown;
@@ -1584,7 +1634,9 @@ export interface operations {
     createPod: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -1778,7 +1830,9 @@ export interface operations {
     createEndpoint: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path?: never;
             cookie?: never;
         };
