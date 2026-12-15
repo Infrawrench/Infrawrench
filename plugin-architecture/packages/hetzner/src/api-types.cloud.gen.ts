@@ -1264,6 +1264,7 @@ export interface operations {
     list_floating_ips: {
         parameters: {
             query?: {
+                ip?: string;
                 label_selector?: string;
                 name?: string;
                 page?: number;
@@ -1455,6 +1456,7 @@ export interface operations {
                 name?: string;
                 page?: number;
                 per_page?: number;
+                sort?: ("id" | "id:asc" | "id:desc" | "name" | "name:asc" | "name:desc" | "max_connections" | "max_connections:asc" | "max_connections:desc" | "max_services" | "max_services:asc" | "max_services:desc" | "max_targets" | "max_targets:asc" | "max_targets:desc" | "max_assigned_certificates" | "max_assigned_certificates:asc" | "max_assigned_certificates:desc")[];
             };
             header?: never;
             path?: never;
