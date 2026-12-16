@@ -492,7 +492,7 @@ export interface components {
             /** @enum {string} */
             resource_type: "account";
         };
-        BareMetalServerNetworkInterfaceIdentity: components["schemas"]["BareMetalServerNetworkInterfaceIdentityById"] | components["schemas"]["BareMetalServerNetworkInterfaceIdentityByHref"];
+        BareMetalServerNetworkInterfaceIdentity: components["schemas"]["BareMetalServerNetworkInterfaceIdentityByHref"] | components["schemas"]["BareMetalServerNetworkInterfaceIdentityById"];
         BareMetalServerNetworkInterfaceIdentityByHref: {
             href: string;
         };
@@ -542,7 +542,7 @@ export interface components {
             crn: string;
         };
         CIDRv4: string;
-        ClusterNetworkInterfaceIdentity: components["schemas"]["ClusterNetworkInterfaceIdentityById"] | components["schemas"]["ClusterNetworkInterfaceIdentityByHref"];
+        ClusterNetworkInterfaceIdentity: components["schemas"]["ClusterNetworkInterfaceIdentityByHref"] | components["schemas"]["ClusterNetworkInterfaceIdentityById"];
         ClusterNetworkInterfaceIdentityByHref: {
             href: string;
         };
@@ -565,21 +565,21 @@ export interface components {
             /** @enum {string} */
             resource_type: "cluster_network";
         };
-        ClusterNetworkSubnetIdentity: components["schemas"]["ClusterNetworkSubnetIdentityById"] | components["schemas"]["ClusterNetworkSubnetIdentityByHref"];
+        ClusterNetworkSubnetIdentity: components["schemas"]["ClusterNetworkSubnetIdentityByHref"] | components["schemas"]["ClusterNetworkSubnetIdentityById"];
         ClusterNetworkSubnetIdentityByHref: {
             href: string;
         };
         ClusterNetworkSubnetIdentityById: {
             id: string;
         };
-        ClusterNetworkSubnetReservedIPIdentity: components["schemas"]["ClusterNetworkSubnetReservedIPIdentityById"] | components["schemas"]["ClusterNetworkSubnetReservedIPIdentityByHref"];
+        ClusterNetworkSubnetReservedIPIdentity: components["schemas"]["ClusterNetworkSubnetReservedIPIdentityByHref"] | components["schemas"]["ClusterNetworkSubnetReservedIPIdentityById"];
         ClusterNetworkSubnetReservedIPIdentityByHref: {
             href: string;
         };
         ClusterNetworkSubnetReservedIPIdentityById: {
             id: string;
         };
-        ClusterNetworkSubnetReservedIPIdentityClusterNetworkInterfacePrimaryIPContext: components["schemas"]["ClusterNetworkSubnetReservedIPIdentityById"] | components["schemas"]["ClusterNetworkSubnetReservedIPIdentityByHref"];
+        ClusterNetworkSubnetReservedIPIdentityClusterNetworkInterfacePrimaryIPContext: components["schemas"]["ClusterNetworkSubnetReservedIPIdentityByHref"] | components["schemas"]["ClusterNetworkSubnetReservedIPIdentityById"];
         ClusterNetworkSubnetReservedIPPrototypeClusterNetworkInterfacePrimaryIPContext: {
             address?: string;
             /** @default true */
@@ -587,7 +587,7 @@ export interface components {
             name?: string;
         };
         Date: string;
-        DedicatedHostGroupIdentity: components["schemas"]["DedicatedHostGroupIdentityById"] | components["schemas"]["DedicatedHostGroupIdentityByCRN"] | components["schemas"]["DedicatedHostGroupIdentityByHref"];
+        DedicatedHostGroupIdentity: components["schemas"]["DedicatedHostGroupIdentityByCRN"] | components["schemas"]["DedicatedHostGroupIdentityByHref"] | components["schemas"]["DedicatedHostGroupIdentityById"];
         DedicatedHostGroupIdentityByCRN: {
             crn: string;
         };
@@ -606,7 +606,7 @@ export interface components {
             /** @enum {string} */
             resource_type: "dedicated_host_group";
         };
-        DedicatedHostIdentity: components["schemas"]["DedicatedHostIdentityById"] | components["schemas"]["DedicatedHostIdentityByCRN"] | components["schemas"]["DedicatedHostIdentityByHref"];
+        DedicatedHostIdentity: components["schemas"]["DedicatedHostIdentityByCRN"] | components["schemas"]["DedicatedHostIdentityByHref"] | components["schemas"]["DedicatedHostIdentityById"];
         DedicatedHostIdentityByCRN: {
             crn: string;
         };
@@ -714,7 +714,7 @@ export interface components {
             /** Format: int32 */
             total_count: number;
         };
-        FloatingIPIdentity: components["schemas"]["FloatingIPIdentityById"] | components["schemas"]["FloatingIPIdentityByCRN"] | components["schemas"]["FloatingIPIdentityByHref"] | components["schemas"]["FloatingIPIdentityByAddress"];
+        FloatingIPIdentity: components["schemas"]["FloatingIPIdentityByAddress"] | components["schemas"]["FloatingIPIdentityByCRN"] | components["schemas"]["FloatingIPIdentityByHref"] | components["schemas"]["FloatingIPIdentityById"];
         FloatingIPIdentityByAddress: {
             address: string;
         };
@@ -734,7 +734,7 @@ export interface components {
         FloatingIPPrototype: {
             name?: string;
             resource_group?: components["schemas"]["ResourceGroupIdentity"];
-        } & (components["schemas"]["FloatingIPByZone"] | components["schemas"]["FloatingIPByTarget"]);
+        } & (components["schemas"]["FloatingIPByTarget"] | components["schemas"]["FloatingIPByZone"]);
         FloatingIPPrototypeTargetContext: {
             name?: string;
             resource_group?: components["schemas"]["ResourceGroupIdentity"];
@@ -747,7 +747,7 @@ export interface components {
             id: string;
             name: string;
         };
-        FloatingIPTarget: components["schemas"]["NetworkInterfaceReference"] | components["schemas"]["BareMetalServerNetworkInterfaceReference"] | components["schemas"]["PublicGatewayReference"] | components["schemas"]["VirtualNetworkInterfaceReference"];
+        FloatingIPTarget: components["schemas"]["BareMetalServerNetworkInterfaceReference"] | components["schemas"]["NetworkInterfaceReference"] | components["schemas"]["PublicGatewayReference"] | components["schemas"]["VirtualNetworkInterfaceReference"];
         FloatingIPTargetPatch: (components["schemas"]["BareMetalServerNetworkInterfaceIdentity"] | components["schemas"]["NetworkInterfaceIdentity"] | components["schemas"]["VirtualNetworkInterfaceIdentity"]) | null;
         FloatingIPTargetPrototype: components["schemas"]["BareMetalServerNetworkInterfaceIdentity"] | components["schemas"]["NetworkInterfaceIdentity"] | components["schemas"]["VirtualNetworkInterfaceIdentity"];
         /** @enum {string} */
@@ -809,7 +809,7 @@ export interface components {
         ImageFileChecksums: {
             sha256?: string;
         };
-        ImageIdentity: components["schemas"]["ImageIdentityById"] | components["schemas"]["ImageIdentityByCRN"] | components["schemas"]["ImageIdentityByHref"];
+        ImageIdentity: components["schemas"]["ImageIdentityByCRN"] | components["schemas"]["ImageIdentityByHref"] | components["schemas"]["ImageIdentityById"];
         ImageIdentityByCRN: {
             crn: string;
         };
@@ -987,7 +987,7 @@ export interface components {
             catalog_offering: components["schemas"]["InstanceCatalogOfferingPrototype"];
             image: components["schemas"]["ImageIdentity"];
         };
-        InstanceByImageOrCatalogOffering: components["schemas"]["InstanceByImage"] | components["schemas"]["InstanceByCatalogOffering"];
+        InstanceByImageOrCatalogOffering: components["schemas"]["InstanceByCatalogOffering"] | components["schemas"]["InstanceByImage"];
         InstanceByNetworkAttachment: {
             network_attachments?: components["schemas"]["InstanceNetworkAttachmentPrototype"][];
             primary_network_attachment: components["schemas"]["InstanceNetworkAttachmentPrototype"] & unknown;
@@ -1023,7 +1023,7 @@ export interface components {
         InstanceCatalogOfferingPrototype: {
             plan?: components["schemas"]["CatalogOfferingVersionPlanIdentity"];
         } & (components["schemas"]["CatalogOfferingByOffering"] | components["schemas"]["CatalogOfferingByVersion"]);
-        InstanceClusterNetworkAttachmentPrototypeClusterNetworkInterface: components["schemas"]["InstanceClusterNetworkInterfacePrototypeInstanceClusterNetworkAttachment"] | components["schemas"]["ClusterNetworkInterfaceIdentity"];
+        InstanceClusterNetworkAttachmentPrototypeClusterNetworkInterface: components["schemas"]["ClusterNetworkInterfaceIdentity"] | components["schemas"]["InstanceClusterNetworkInterfacePrototypeInstanceClusterNetworkAttachment"];
         InstanceClusterNetworkAttachmentPrototypeInstanceContext: {
             cluster_network_interface: components["schemas"]["InstanceClusterNetworkAttachmentPrototypeClusterNetworkInterface"];
             name?: string;
@@ -1131,7 +1131,7 @@ export interface components {
             name?: string;
             virtual_network_interface: components["schemas"]["InstanceNetworkAttachmentPrototypeVirtualNetworkInterface"];
         };
-        InstanceNetworkAttachmentPrototypeVirtualNetworkInterface: components["schemas"]["VirtualNetworkInterfacePrototypeInstanceNetworkAttachmentContext"] | components["schemas"]["VirtualNetworkInterfaceIdentity"];
+        InstanceNetworkAttachmentPrototypeVirtualNetworkInterface: components["schemas"]["VirtualNetworkInterfaceIdentity"] | components["schemas"]["VirtualNetworkInterfacePrototypeInstanceNetworkAttachmentContext"];
         InstanceNetworkAttachmentReference: {
             deleted?: components["schemas"]["Deleted"];
             href: string;
@@ -1162,8 +1162,8 @@ export interface components {
             volume_bandwidth_qos_mode?: "pooled" | "weighted";
         };
         InstancePlacementTarget: components["schemas"]["DedicatedHostGroupReference"] | components["schemas"]["DedicatedHostReference"] | components["schemas"]["PlacementGroupReference"];
-        InstancePlacementTargetPatch: components["schemas"]["DedicatedHostIdentity"] | components["schemas"]["DedicatedHostGroupIdentity"];
-        InstancePlacementTargetPrototype: components["schemas"]["DedicatedHostIdentity"] | components["schemas"]["DedicatedHostGroupIdentity"] | components["schemas"]["PlacementGroupIdentity"];
+        InstancePlacementTargetPatch: components["schemas"]["DedicatedHostGroupIdentity"] | components["schemas"]["DedicatedHostIdentity"];
+        InstancePlacementTargetPrototype: components["schemas"]["DedicatedHostGroupIdentity"] | components["schemas"]["DedicatedHostIdentity"] | components["schemas"]["PlacementGroupIdentity"];
         InstanceProfile: {
             availability_class: components["schemas"]["InstanceProfileAvailabilityClass"];
             bandwidth: components["schemas"]["InstanceProfileBandwidth"];
@@ -1214,7 +1214,7 @@ export interface components {
             /** @enum {string} */
             value: "spot" | "standard";
         };
-        InstanceProfileBandwidth: components["schemas"]["InstanceProfileBandwidthFixed"] | components["schemas"]["InstanceProfileBandwidthRange"] | components["schemas"]["InstanceProfileBandwidthEnum"] | components["schemas"]["InstanceProfileBandwidthDependent"];
+        InstanceProfileBandwidth: components["schemas"]["InstanceProfileBandwidthDependent"] | components["schemas"]["InstanceProfileBandwidthEnum"] | components["schemas"]["InstanceProfileBandwidthFixed"] | components["schemas"]["InstanceProfileBandwidthRange"];
         InstanceProfileBandwidthDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1270,7 +1270,7 @@ export interface components {
             size: components["schemas"]["InstanceProfileDiskSize"];
             supported_interface_types: components["schemas"]["InstanceProfileDiskSupportedInterfaces"];
         };
-        InstanceProfileDiskQuantity: components["schemas"]["InstanceProfileDiskQuantityFixed"] | components["schemas"]["InstanceProfileDiskQuantityRange"] | components["schemas"]["InstanceProfileDiskQuantityEnum"] | components["schemas"]["InstanceProfileDiskQuantityDependent"];
+        InstanceProfileDiskQuantity: components["schemas"]["InstanceProfileDiskQuantityDependent"] | components["schemas"]["InstanceProfileDiskQuantityEnum"] | components["schemas"]["InstanceProfileDiskQuantityFixed"] | components["schemas"]["InstanceProfileDiskQuantityRange"];
         InstanceProfileDiskQuantityDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1295,7 +1295,7 @@ export interface components {
             type: "range";
         };
         InstanceProfileDisks: components["schemas"]["InstanceProfileDisk"][];
-        InstanceProfileDiskSize: components["schemas"]["InstanceProfileDiskSizeFixed"] | components["schemas"]["InstanceProfileDiskSizeRange"] | components["schemas"]["InstanceProfileDiskSizeEnum"] | components["schemas"]["InstanceProfileDiskSizeDependent"];
+        InstanceProfileDiskSize: components["schemas"]["InstanceProfileDiskSizeDependent"] | components["schemas"]["InstanceProfileDiskSizeEnum"] | components["schemas"]["InstanceProfileDiskSizeFixed"] | components["schemas"]["InstanceProfileDiskSizeRange"];
         InstanceProfileDiskSizeDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1327,7 +1327,7 @@ export interface components {
             values: components["schemas"]["InstanceDiskInterfaceType"][];
         };
         InstanceProfileFamily: string;
-        InstanceProfileGPU: components["schemas"]["InstanceProfileGPUFixed"] | components["schemas"]["InstanceProfileGPURange"] | components["schemas"]["InstanceProfileGPUEnum"] | components["schemas"]["InstanceProfileGPUDependent"];
+        InstanceProfileGPU: components["schemas"]["InstanceProfileGPUDependent"] | components["schemas"]["InstanceProfileGPUEnum"] | components["schemas"]["InstanceProfileGPUFixed"] | components["schemas"]["InstanceProfileGPURange"];
         InstanceProfileGPUDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1348,7 +1348,7 @@ export interface components {
             type: "enum";
             values: ("amd" | "intel" | "nvidia")[];
         };
-        InstanceProfileGPUMemory: components["schemas"]["InstanceProfileGPUMemoryFixed"] | components["schemas"]["InstanceProfileGPUMemoryRange"] | components["schemas"]["InstanceProfileGPUMemoryEnum"] | components["schemas"]["InstanceProfileGPUMemoryDependent"];
+        InstanceProfileGPUMemory: components["schemas"]["InstanceProfileGPUMemoryDependent"] | components["schemas"]["InstanceProfileGPUMemoryEnum"] | components["schemas"]["InstanceProfileGPUMemoryFixed"] | components["schemas"]["InstanceProfileGPUMemoryRange"];
         InstanceProfileGPUMemoryDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1385,14 +1385,14 @@ export interface components {
             /** @enum {string} */
             type: "range";
         };
-        InstanceProfileIdentity: components["schemas"]["InstanceProfileIdentityByName"] | components["schemas"]["InstanceProfileIdentityByHref"];
+        InstanceProfileIdentity: components["schemas"]["InstanceProfileIdentityByHref"] | components["schemas"]["InstanceProfileIdentityByName"];
         InstanceProfileIdentityByHref: {
             href: string;
         };
         InstanceProfileIdentityByName: {
             name: string;
         };
-        InstanceProfileMemory: components["schemas"]["InstanceProfileMemoryFixed"] | components["schemas"]["InstanceProfileMemoryRange"] | components["schemas"]["InstanceProfileMemoryEnum"] | components["schemas"]["InstanceProfileMemoryDependent"];
+        InstanceProfileMemory: components["schemas"]["InstanceProfileMemoryDependent"] | components["schemas"]["InstanceProfileMemoryEnum"] | components["schemas"]["InstanceProfileMemoryFixed"] | components["schemas"]["InstanceProfileMemoryRange"];
         InstanceProfileMemoryDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1416,7 +1416,7 @@ export interface components {
             /** @enum {string} */
             type: "range";
         };
-        InstanceProfileNetworkAttachmentCount: components["schemas"]["InstanceProfileNetworkAttachmentCountRange"] | components["schemas"]["InstanceProfileNetworkAttachmentCountDependent"];
+        InstanceProfileNetworkAttachmentCount: components["schemas"]["InstanceProfileNetworkAttachmentCountDependent"] | components["schemas"]["InstanceProfileNetworkAttachmentCountRange"];
         InstanceProfileNetworkAttachmentCountDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1441,7 +1441,7 @@ export interface components {
             /** @enum {string} */
             value: "divided" | "pooled";
         };
-        InstanceProfileNetworkInterfaceCount: components["schemas"]["InstanceProfileNetworkInterfaceCountRange"] | components["schemas"]["InstanceProfileNetworkInterfaceCountDependent"];
+        InstanceProfileNetworkInterfaceCount: components["schemas"]["InstanceProfileNetworkInterfaceCountDependent"] | components["schemas"]["InstanceProfileNetworkInterfaceCountRange"];
         InstanceProfileNetworkInterfaceCountDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1452,7 +1452,7 @@ export interface components {
             /** @enum {string} */
             type: "range";
         };
-        InstanceProfileNUMACount: components["schemas"]["InstanceProfileNUMACountFixed"] | components["schemas"]["InstanceProfileNUMACountDependent"];
+        InstanceProfileNUMACount: components["schemas"]["InstanceProfileNUMACountDependent"] | components["schemas"]["InstanceProfileNUMACountFixed"];
         InstanceProfileNUMACountDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1468,7 +1468,7 @@ export interface components {
             type: "enum";
             values: components["schemas"]["OperatingSystemArchitecture"][];
         };
-        InstanceProfilePortSpeed: components["schemas"]["InstanceProfilePortSpeedFixed"] | components["schemas"]["InstanceProfilePortSpeedDependent"];
+        InstanceProfilePortSpeed: components["schemas"]["InstanceProfilePortSpeedDependent"] | components["schemas"]["InstanceProfilePortSpeedFixed"];
         InstanceProfilePortSpeedDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1511,7 +1511,7 @@ export interface components {
             type: "enum";
             values: number[];
         };
-        InstanceProfileVCPU: components["schemas"]["InstanceProfileVCPUFixed"] | components["schemas"]["InstanceProfileVCPURange"] | components["schemas"]["InstanceProfileVCPUEnum"] | components["schemas"]["InstanceProfileVCPUDependent"];
+        InstanceProfileVCPU: components["schemas"]["InstanceProfileVCPUDependent"] | components["schemas"]["InstanceProfileVCPUEnum"] | components["schemas"]["InstanceProfileVCPUFixed"] | components["schemas"]["InstanceProfileVCPURange"];
         InstanceProfileVCPUArchitecture: {
             /** @enum {string} */
             type: "fixed";
@@ -1539,7 +1539,7 @@ export interface components {
             type: "fixed";
             value: number;
         };
-        InstanceProfileVCPUManufacturer: components["schemas"]["InstanceProfileVCPUManufacturerFixed"] | components["schemas"]["InstanceProfileVCPUManufacturerDependent"];
+        InstanceProfileVCPUManufacturer: components["schemas"]["InstanceProfileVCPUManufacturerDependent"] | components["schemas"]["InstanceProfileVCPUManufacturerFixed"];
         InstanceProfileVCPUManufacturerDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1564,7 +1564,7 @@ export interface components {
             /** @enum {string} */
             type: "range";
         };
-        InstanceProfileVolumeBandwidth: components["schemas"]["InstanceProfileVolumeBandwidthFixed"] | components["schemas"]["InstanceProfileVolumeBandwidthRange"] | components["schemas"]["InstanceProfileVolumeBandwidthEnum"] | components["schemas"]["InstanceProfileVolumeBandwidthDependent"];
+        InstanceProfileVolumeBandwidth: components["schemas"]["InstanceProfileVolumeBandwidthDependent"] | components["schemas"]["InstanceProfileVolumeBandwidthEnum"] | components["schemas"]["InstanceProfileVolumeBandwidthFixed"] | components["schemas"]["InstanceProfileVolumeBandwidthRange"];
         InstanceProfileVolumeBandwidthDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1580,7 +1580,7 @@ export interface components {
             type: "fixed";
             value: number;
         };
-        InstanceProfileVolumeBandwidthQoSModes: components["schemas"]["InstanceProfileVolumeBandwidthQoSModesEnum"] | components["schemas"]["InstanceProfileVolumeBandwidthQoSModesDependent"];
+        InstanceProfileVolumeBandwidthQoSModes: components["schemas"]["InstanceProfileVolumeBandwidthQoSModesDependent"] | components["schemas"]["InstanceProfileVolumeBandwidthQoSModesEnum"];
         InstanceProfileVolumeBandwidthQoSModesDependent: {
             /** @enum {string} */
             type: "dependent";
@@ -1627,7 +1627,7 @@ export interface components {
             /** @enum {string} */
             volume_bandwidth_qos_mode?: "pooled" | "weighted";
             vpc?: components["schemas"]["VPCIdentity"] & unknown;
-        } & (components["schemas"]["InstanceByImage"] | components["schemas"]["InstanceByCatalogOffering"] | components["schemas"]["InstanceByVolume"] | components["schemas"]["InstanceBySourceSnapshot"] | components["schemas"]["InstanceBySourceTemplate"]);
+        } & (components["schemas"]["InstanceByCatalogOffering"] | components["schemas"]["InstanceByImage"] | components["schemas"]["InstanceBySourceSnapshot"] | components["schemas"]["InstanceBySourceTemplate"] | components["schemas"]["InstanceByVolume"]);
         InstanceReference: {
             crn: string;
             deleted?: components["schemas"]["Deleted"];
@@ -1669,7 +1669,7 @@ export interface components {
             message: string;
             more_info?: string;
         };
-        InstanceTemplateIdentity: components["schemas"]["InstanceTemplateIdentityById"] | components["schemas"]["InstanceTemplateIdentityByHref"] | components["schemas"]["InstanceTemplateIdentityByCRN"];
+        InstanceTemplateIdentity: components["schemas"]["InstanceTemplateIdentityByCRN"] | components["schemas"]["InstanceTemplateIdentityByHref"] | components["schemas"]["InstanceTemplateIdentityById"];
         InstanceTemplateIdentityByCRN: {
             crn: string;
         };
@@ -1739,7 +1739,7 @@ export interface components {
             /** Format: int32 */
             total_count: number;
         };
-        KeyIdentity: components["schemas"]["KeyIdentityById"] | components["schemas"]["KeyIdentityByCRN"] | components["schemas"]["KeyIdentityByHref"] | components["schemas"]["KeyIdentityByFingerprint"];
+        KeyIdentity: components["schemas"]["KeyIdentityByCRN"] | components["schemas"]["KeyIdentityByFingerprint"] | components["schemas"]["KeyIdentityByHref"] | components["schemas"]["KeyIdentityById"];
         KeyIdentityByCRN: {
             crn: string;
         };
@@ -1877,7 +1877,7 @@ export interface components {
             /** @enum {string} */
             resource_type: "load_balancer";
         };
-        NetworkACLIdentity: components["schemas"]["NetworkACLIdentityById"] | components["schemas"]["NetworkACLIdentityByCRN"] | components["schemas"]["NetworkACLIdentityByHref"];
+        NetworkACLIdentity: components["schemas"]["NetworkACLIdentityByCRN"] | components["schemas"]["NetworkACLIdentityByHref"] | components["schemas"]["NetworkACLIdentityById"];
         NetworkACLIdentityByCRN: {
             crn: string;
         };
@@ -1894,7 +1894,7 @@ export interface components {
             id: string;
             name: string;
         };
-        NetworkInterfaceIdentity: components["schemas"]["NetworkInterfaceIdentityById"] | components["schemas"]["NetworkInterfaceIdentityByHref"];
+        NetworkInterfaceIdentity: components["schemas"]["NetworkInterfaceIdentityByHref"] | components["schemas"]["NetworkInterfaceIdentityById"];
         NetworkInterfaceIdentityByHref: {
             href: string;
         };
@@ -1960,7 +1960,7 @@ export interface components {
         PageLink: {
             href: string;
         };
-        PlacementGroupIdentity: components["schemas"]["PlacementGroupIdentityById"] | components["schemas"]["PlacementGroupIdentityByCRN"] | components["schemas"]["PlacementGroupIdentityByHref"];
+        PlacementGroupIdentity: components["schemas"]["PlacementGroupIdentityByCRN"] | components["schemas"]["PlacementGroupIdentityByHref"] | components["schemas"]["PlacementGroupIdentityById"];
         PlacementGroupIdentityByCRN: {
             crn: string;
         };
@@ -1992,7 +1992,7 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             crn: string;
-            floating_ip: unknown & components["schemas"]["FloatingIPReference"];
+            floating_ip: components["schemas"]["FloatingIPReference"] & unknown;
             href: string;
             id: string;
             name: string;
@@ -2014,7 +2014,7 @@ export interface components {
             total_count: number;
         };
         PublicGatewayFloatingIPPrototype: components["schemas"]["FloatingIPIdentity"] | components["schemas"]["FloatingIPPrototypeTargetContext"];
-        PublicGatewayIdentity: components["schemas"]["PublicGatewayIdentityById"] | components["schemas"]["PublicGatewayIdentityByCRN"] | components["schemas"]["PublicGatewayIdentityByHref"];
+        PublicGatewayIdentity: components["schemas"]["PublicGatewayIdentityByCRN"] | components["schemas"]["PublicGatewayIdentityByHref"] | components["schemas"]["PublicGatewayIdentityById"];
         PublicGatewayIdentityByCRN: {
             crn: string;
         };
@@ -2054,7 +2054,7 @@ export interface components {
             href: string;
             name: string;
         };
-        ReservationIdentity: components["schemas"]["ReservationIdentityById"] | components["schemas"]["ReservationIdentityByCRN"] | components["schemas"]["ReservationIdentityByHref"];
+        ReservationIdentity: components["schemas"]["ReservationIdentityByCRN"] | components["schemas"]["ReservationIdentityByHref"] | components["schemas"]["ReservationIdentityById"];
         ReservationIdentityByCRN: {
             crn: string;
         };
@@ -2073,15 +2073,15 @@ export interface components {
             /** @enum {string} */
             resource_type: "reservation";
         };
-        ReservedIPIdentity: components["schemas"]["ReservedIPIdentityById"] | components["schemas"]["ReservedIPIdentityByHref"];
+        ReservedIPIdentity: components["schemas"]["ReservedIPIdentityByHref"] | components["schemas"]["ReservedIPIdentityById"];
         ReservedIPIdentityByHref: {
             href: string;
         };
         ReservedIPIdentityById: {
             id: string;
         };
-        ReservedIPIdentityVirtualNetworkInterfaceIPsContext: components["schemas"]["ReservedIPIdentityById"] | components["schemas"]["ReservedIPIdentityByHref"];
-        ReservedIPIdentityVirtualNetworkInterfacePrimaryIPContext: components["schemas"]["ReservedIPIdentityById"] | components["schemas"]["ReservedIPIdentityByHref"];
+        ReservedIPIdentityVirtualNetworkInterfaceIPsContext: components["schemas"]["ReservedIPIdentityByHref"] | components["schemas"]["ReservedIPIdentityById"];
+        ReservedIPIdentityVirtualNetworkInterfacePrimaryIPContext: components["schemas"]["ReservedIPIdentityByHref"] | components["schemas"]["ReservedIPIdentityById"];
         ReservedIPPrototypeNetworkInterfaceContext: {
             address?: string;
             /** @default true */
@@ -2119,7 +2119,7 @@ export interface components {
             name: string;
         };
         ResourceType: string;
-        RoutingTableIdentity: components["schemas"]["RoutingTableIdentityById"] | components["schemas"]["RoutingTableIdentityByCRN"] | components["schemas"]["RoutingTableIdentityByHref"];
+        RoutingTableIdentity: components["schemas"]["RoutingTableIdentityByCRN"] | components["schemas"]["RoutingTableIdentityByHref"] | components["schemas"]["RoutingTableIdentityById"];
         RoutingTableIdentityByCRN: {
             crn: string;
         };
@@ -2159,7 +2159,7 @@ export interface components {
             /** Format: int32 */
             total_count: number;
         };
-        SecurityGroupIdentity: components["schemas"]["SecurityGroupIdentityById"] | components["schemas"]["SecurityGroupIdentityByCRN"] | components["schemas"]["SecurityGroupIdentityByHref"];
+        SecurityGroupIdentity: components["schemas"]["SecurityGroupIdentityByCRN"] | components["schemas"]["SecurityGroupIdentityByHref"] | components["schemas"]["SecurityGroupIdentityById"];
         SecurityGroupIdentityByCRN: {
             crn: string;
         };
@@ -2199,7 +2199,7 @@ export interface components {
             remote: components["schemas"]["SecurityGroupRuleRemote"];
             /** @enum {string} */
             resource_type: "security_group_rule";
-        } & (components["schemas"]["SecurityGroupRuleProtocolAny"] | components["schemas"]["SecurityGroupRuleProtocolICMPTCPUDP"] | components["schemas"]["SecurityGroupRuleProtocolICMP"] | components["schemas"]["SecurityGroupRuleProtocolTCPUDP"] | components["schemas"]["SecurityGroupRuleProtocolIndividual"]);
+        } & (components["schemas"]["SecurityGroupRuleProtocolAny"] | components["schemas"]["SecurityGroupRuleProtocolICMP"] | components["schemas"]["SecurityGroupRuleProtocolICMPTCPUDP"] | components["schemas"]["SecurityGroupRuleProtocolIndividual"] | components["schemas"]["SecurityGroupRuleProtocolTCPUDP"]);
         SecurityGroupRuleCIDR: {
             cidr_block: components["schemas"]["SecurityGroupRuleCIDRBlock"];
         };
@@ -2216,13 +2216,13 @@ export interface components {
         SecurityGroupRuleIPPrototype: {
             address: components["schemas"]["SecurityGroupRuleIPAddressPrototype"];
         };
-        SecurityGroupRuleLocal: components["schemas"]["SecurityGroupRuleIP"] | components["schemas"]["SecurityGroupRuleCIDR"];
+        SecurityGroupRuleLocal: components["schemas"]["SecurityGroupRuleCIDR"] | components["schemas"]["SecurityGroupRuleIP"];
         /**
          * @default {
          *       "cidr_block": "0.0.0.0/0"
          *     }
          */
-        SecurityGroupRuleLocalPrototype: components["schemas"]["SecurityGroupRuleIPPrototype"] | components["schemas"]["SecurityGroupRuleCIDRPrototype"];
+        SecurityGroupRuleLocalPrototype: components["schemas"]["SecurityGroupRuleCIDRPrototype"] | components["schemas"]["SecurityGroupRuleIPPrototype"];
         SecurityGroupRuleProtocolAny: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -2299,16 +2299,16 @@ export interface components {
             /** @enum {string} */
             protocol: protocol_a4c3c7ed;
             remote?: components["schemas"]["SecurityGroupRuleRemotePrototype"];
-        } & (components["schemas"]["SecurityGroupRuleProtocolAnyPrototype"] | components["schemas"]["SecurityGroupRuleProtocolICMPTCPUDPPrototype"] | components["schemas"]["SecurityGroupRuleProtocolICMPPrototype"] | components["schemas"]["SecurityGroupRuleProtocolTCPUDPPrototype"] | components["schemas"]["SecurityGroupRuleProtocolIndividualPrototype"]);
-        SecurityGroupRuleRemote: components["schemas"]["SecurityGroupRuleIP"] | components["schemas"]["SecurityGroupRuleCIDR"] | components["schemas"]["SecurityGroupReference"];
+        } & (components["schemas"]["SecurityGroupRuleProtocolAnyPrototype"] | components["schemas"]["SecurityGroupRuleProtocolICMPPrototype"] | components["schemas"]["SecurityGroupRuleProtocolICMPTCPUDPPrototype"] | components["schemas"]["SecurityGroupRuleProtocolIndividualPrototype"] | components["schemas"]["SecurityGroupRuleProtocolTCPUDPPrototype"]);
+        SecurityGroupRuleRemote: components["schemas"]["SecurityGroupReference"] | components["schemas"]["SecurityGroupRuleCIDR"] | components["schemas"]["SecurityGroupRuleIP"];
         /**
          * @default {
          *       "cidr_block": "0.0.0.0/0"
          *     }
          */
-        SecurityGroupRuleRemotePrototype: components["schemas"]["SecurityGroupRuleIPPrototype"] | components["schemas"]["SecurityGroupRuleCIDRPrototype"] | components["schemas"]["SecurityGroupIdentity"];
+        SecurityGroupRuleRemotePrototype: components["schemas"]["SecurityGroupIdentity"] | components["schemas"]["SecurityGroupRuleCIDRPrototype"] | components["schemas"]["SecurityGroupRuleIPPrototype"];
         SecurityGroupTargetReference: components["schemas"]["BareMetalServerNetworkInterfaceReferenceTargetContext"] | components["schemas"]["EndpointGatewayReference"] | components["schemas"]["LoadBalancerReference"] | components["schemas"]["NetworkInterfaceReferenceTargetContext"] | components["schemas"]["VirtualNetworkInterfaceReference"] | components["schemas"]["VPNServerReference"];
-        SnapshotIdentity: components["schemas"]["SnapshotIdentityById"] | components["schemas"]["SnapshotIdentityByCRN"] | components["schemas"]["SnapshotIdentityByHref"];
+        SnapshotIdentity: components["schemas"]["SnapshotIdentityByCRN"] | components["schemas"]["SnapshotIdentityByHref"] | components["schemas"]["SnapshotIdentityById"];
         SnapshotIdentityByCRN: {
             crn: string;
         };
@@ -2377,7 +2377,7 @@ export interface components {
             /** Format: int32 */
             total_count: number;
         };
-        SubnetIdentity: components["schemas"]["SubnetIdentityById"] | components["schemas"]["SubnetIdentityByCRN"] | components["schemas"]["SubnetIdentityByHref"];
+        SubnetIdentity: components["schemas"]["SubnetIdentityByCRN"] | components["schemas"]["SubnetIdentityByHref"] | components["schemas"]["SubnetIdentityById"];
         SubnetIdentityByCRN: {
             crn: string;
         };
@@ -2405,8 +2405,8 @@ export interface components {
             resource_group?: components["schemas"]["ResourceGroupIdentity"];
             routing_table?: components["schemas"]["RoutingTableIdentity"];
             vpc: components["schemas"]["VPCIdentity"] & unknown;
-        } & (components["schemas"]["SubnetByTotalCount"] | components["schemas"]["SubnetByCIDR"]);
-        SubnetPublicGatewayPatch: components["schemas"]["PublicGatewayIdentityById"] | components["schemas"]["PublicGatewayIdentityByCRN"] | components["schemas"]["PublicGatewayIdentityByHref"];
+        } & (components["schemas"]["SubnetByCIDR"] | components["schemas"]["SubnetByTotalCount"]);
+        SubnetPublicGatewayPatch: components["schemas"]["PublicGatewayIdentityByCRN"] | components["schemas"]["PublicGatewayIdentityByHref"] | components["schemas"]["PublicGatewayIdentityById"];
         SubnetReference: {
             crn: string;
             deleted?: components["schemas"]["Deleted"];
@@ -2417,14 +2417,14 @@ export interface components {
             resource_type: "subnet";
         };
         Tag: string;
-        TrustedProfileIdentity: components["schemas"]["TrustedProfileIdentityById"] | components["schemas"]["TrustedProfileIdentityByCRN"];
+        TrustedProfileIdentity: components["schemas"]["TrustedProfileIdentityByCRN"] | components["schemas"]["TrustedProfileIdentityById"];
         TrustedProfileIdentityByCRN: {
             crn: string;
         };
         TrustedProfileIdentityById: {
             id: string;
         };
-        VirtualNetworkInterfaceIdentity: components["schemas"]["VirtualNetworkInterfaceIdentityById"] | components["schemas"]["VirtualNetworkInterfaceIdentityByHref"] | components["schemas"]["VirtualNetworkInterfaceIdentityByCRN"];
+        VirtualNetworkInterfaceIdentity: components["schemas"]["VirtualNetworkInterfaceIdentityByCRN"] | components["schemas"]["VirtualNetworkInterfaceIdentityByHref"] | components["schemas"]["VirtualNetworkInterfaceIdentityById"];
         VirtualNetworkInterfaceIdentityByCRN: {
             crn: string;
         };
@@ -2623,7 +2623,7 @@ export interface components {
             message: string;
             more_info?: string;
         };
-        VolumeIdentity: components["schemas"]["VolumeIdentityById"] | components["schemas"]["VolumeIdentityByCRN"] | components["schemas"]["VolumeIdentityByHref"];
+        VolumeIdentity: components["schemas"]["VolumeIdentityByCRN"] | components["schemas"]["VolumeIdentityByHref"] | components["schemas"]["VolumeIdentityById"];
         VolumeIdentityByCRN: {
             crn: string;
         };
@@ -2643,7 +2643,7 @@ export interface components {
             profile?: components["schemas"]["VolumeProfileIdentity"] & unknown;
             user_tags?: components["schemas"]["Tag"][];
         };
-        VolumeProfileIdentity: components["schemas"]["VolumeProfileIdentityByName"] | components["schemas"]["VolumeProfileIdentityByHref"];
+        VolumeProfileIdentity: components["schemas"]["VolumeProfileIdentityByHref"] | components["schemas"]["VolumeProfileIdentityByName"];
         VolumeProfileIdentityByHref: {
             href: string;
         };
@@ -2751,9 +2751,9 @@ export interface components {
             created_at: string;
             crn: string;
             cse_source_ips: components["schemas"]["VPCCSESourceIP"][];
-            default_network_acl: components["schemas"]["NetworkACLReference"] & unknown;
-            default_routing_table: components["schemas"]["RoutingTableReference"] & unknown;
-            default_security_group: components["schemas"]["SecurityGroupReference"] & unknown;
+            default_network_acl: components["schemas"]["NetworkACLReference"];
+            default_routing_table: components["schemas"]["RoutingTableReference"];
+            default_security_group: components["schemas"]["SecurityGroupReference"];
             dns: components["schemas"]["VPCDNS"];
             health_reasons: components["schemas"]["VPCHealthReason"][];
             health_state: components["schemas"]["HealthState"];
@@ -2855,7 +2855,7 @@ export interface components {
             message: string;
             more_info?: string;
         };
-        VPCIdentity: components["schemas"]["VPCIdentityById"] | components["schemas"]["VPCIdentityByCRN"] | components["schemas"]["VPCIdentityByHref"];
+        VPCIdentity: components["schemas"]["VPCIdentityByCRN"] | components["schemas"]["VPCIdentityByHref"] | components["schemas"]["VPCIdentityById"];
         VPCIdentityByCRN: {
             crn: string;
         };
@@ -2928,7 +2928,7 @@ export interface components {
             zones: components["schemas"]["Zone"][];
         };
         ZoneDataCenter: string;
-        ZoneIdentity: components["schemas"]["ZoneIdentityByName"] | components["schemas"]["ZoneIdentityByHref"];
+        ZoneIdentity: components["schemas"]["ZoneIdentityByHref"] | components["schemas"]["ZoneIdentityByName"];
         ZoneIdentityByHref: {
             href: string;
         };
