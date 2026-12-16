@@ -1040,6 +1040,7 @@ export interface components {
             signal_grouping?: components["schemas"]["MonitorSignalGrouping"];
             sli?: components["schemas"]["configv1SLI"];
             slug?: string;
+            source_system?: components["schemas"]["configv1SourceSystem"];
             /** Format: date-time */
             readonly updated_at?: string;
         };
