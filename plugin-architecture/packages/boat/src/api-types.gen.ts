@@ -456,6 +456,7 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         ApiKey: {
+            cost?: components["schemas"]["ApiKeyCost"];
             /** Format: date-time */
             createdAt: string;
             /** @enum {string} */
@@ -471,6 +472,7 @@ export interface components {
             lastUsedAt: string | null;
             name: string;
             resources: components["schemas"]["ApiKeyResourceTotals"];
+            running?: number;
             sandboxId: string | null;
             scope?: {
                 actions?: string[];
@@ -496,6 +498,12 @@ export interface components {
                 environments: components["schemas"]["ApiKeyScopeResource"][];
                 sandboxes: components["schemas"]["ApiKeyScopeResource"][];
             };
+        };
+        ApiKeyCost: {
+            dollars: number;
+            seconds: number;
+            /** Format: date-time */
+            since: string;
         };
         ApiKeyRequestUsage: {
             requests: number;
@@ -526,11 +534,13 @@ export interface components {
             safeForThirdParties?: boolean;
         };
         CreateSandboxRequest: {
+            /** @default false */
+            ci?: boolean;
             /** @default 1 */
             count?: number;
             env?: {
                 [key: string]: string;
-            };
+            } | components["schemas"]["SealedJson"];
             /** @default base */
             environment?: string;
             /** @default false */
@@ -558,6 +568,7 @@ export interface components {
             /** @default false */
             noEnv?: boolean;
             org?: string;
+            requireDiskRetention?: boolean;
             setupScript?: string;
             /** @default true */
             snapshots?: boolean;
@@ -644,6 +655,7 @@ export interface components {
         };
         EnvironmentNetworkPolicy: {
             allow?: string[];
+            httpsAllow?: string[];
             /** @enum {string} */
             inbound?: "open" | "boat-only";
             inboundAllow?: string[];
@@ -713,6 +725,14 @@ export interface components {
             } & {
                 [key: string]: unknown;
             };
+            features?: {
+                available: boolean;
+                kept: boolean;
+                key: string;
+                label: string;
+                minPlanDollars: number;
+                newAccountMinPlanDollars: number;
+            }[];
             giftLimit?: {
                 line?: string | null;
                 maxActiveSandboxes?: number | null;
@@ -829,7 +849,23 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        LimitsResponse: components["schemas"]["SuccessBase"] & components["schemas"]["LimitsFields"];
+        LimitsResponse: components["schemas"]["SuccessBase"] & components["schemas"]["LimitsFields"] & {
+            linearSeats?: number;
+            nextSeat?: {
+                maxActiveSandboxes: number;
+                startsPerDay: number;
+                startsPerHour: number;
+                startsPerMinute: number;
+            } | null;
+            pastDue?: boolean;
+            startRateMultiplier?: number;
+            startsByHour?: {
+                /** Format: date-time */
+                at: string;
+                starts: number;
+            }[];
+            trialBlocked?: boolean;
+        };
         MeResponse: components["schemas"]["SuccessBase"] & {
             /** @constant */
             type?: "user.info";
@@ -844,6 +880,8 @@ export interface components {
                 /** @enum {string} */
                 connectionMethod?: "github" | "google" | "email" | "agentid" | "service";
                 connectionMethods?: string[];
+                /** Format: date-time */
+                createdAt?: string | null;
                 displayName?: string;
                 email?: string | null;
                 id?: string;
@@ -852,6 +890,7 @@ export interface components {
                 purgeAt?: string | null;
                 /** Format: date-time */
                 purgedAt?: string | null;
+                reopenable?: boolean;
                 serviceAccount?: boolean;
                 suspended?: boolean;
                 /** Format: date-time */
@@ -864,6 +903,8 @@ export interface components {
         };
         NetworkPolicyRequest: {
             allow?: string[];
+            httpsAllow?: string[];
+            httpsAllowAdd?: string[];
             /** @enum {string} */
             inbound?: "open" | "boat-only";
             inboundAllow?: string[];
@@ -877,7 +918,7 @@ export interface components {
             memberCount: number;
             name: string;
             /** @enum {string} */
-            role: "owner" | "member";
+            role: "owner" | "admin" | "member";
             subscriptionStatus?: string;
             /** @enum {string} */
             type: "personal" | "org";
@@ -982,6 +1023,8 @@ export interface components {
             access?: "owner" | "use" | "view";
             /** Format: date-time */
             archiveAfter?: string | null;
+            /** Format: date-time */
+            awakeSince?: string | null;
             billingMultiplier?: number;
             cost?: {
                 dollars: number;
@@ -992,15 +1035,22 @@ export interface components {
             /** Format: date-time */
             createdAt?: string | null;
             createdBy?: string | null;
+            createdByApiKey?: {
+                id: string;
+                name: string | null;
+            } | null;
             createdById?: string | null;
             /** Format: date-time */
             dataExpiredAt?: string | null;
+            /** Format: date-time */
+            dataExpiresAt?: string | null;
             /** Format: date-time */
             degradedSince?: string | null;
             desktopAvailable: boolean;
             /** Format: uri */
             desktopUrl?: string | null;
             environment?: string | null;
+            environmentId?: string | null;
             environmentVersion?: number | null;
             error?: string | null;
             /** @enum {string} */
@@ -1018,6 +1068,8 @@ export interface components {
             };
             id: string;
             ip?: string | null;
+            ipv6?: string | null;
+            keyLocked?: boolean;
             labels?: {
                 [key: string]: string;
             };
@@ -1036,6 +1088,7 @@ export interface components {
              * @enum {string}
              */
             machineProvider?: "baremetal";
+            madePrivate?: boolean;
             memoryGB?: number;
             monitoring?: boolean;
             name: string;
@@ -1067,6 +1120,7 @@ export interface components {
             updatedAt?: string | null;
             /** Format: uri */
             url?: string | null;
+            variables?: string[];
             vcpu?: number;
             /** @enum {string|null} */
             visibility?: "shared" | "private" | null;
@@ -1103,7 +1157,7 @@ export interface components {
             safeForThirdParties: boolean;
             /** Format: date-time */
             safetyAnsweredAt?: string | null;
-            secretFiles: components["schemas"]["SecretFile"][];
+            secretFiles: components["schemas"]["SecretFile"][] | components["schemas"]["SealedJson"];
             selectedRepositories?: components["schemas"]["SelectedRepository"][];
             versions: components["schemas"]["SandboxEnvironmentVersionSummary"][];
         };
@@ -1131,6 +1185,12 @@ export interface components {
             type?: string;
         };
         SandboxListResponse: components["schemas"]["SuccessBase"] & {
+            counts?: {
+                states: {
+                    [key: string]: number;
+                };
+                total: number;
+            };
             deletedCost?: {
                 dollars: number;
                 seconds: number;
@@ -1145,6 +1205,7 @@ export interface components {
         SandboxNetwork: {
             allow: string[];
             apiBound?: boolean | null;
+            httpsAllow?: string[];
             /** @enum {string} */
             inbound?: "open" | "boat-only";
             inboundAllow?: string[];
@@ -1161,7 +1222,16 @@ export interface components {
         };
         SandboxUsageResponse: components["schemas"]["SuccessBase"] & {
             billingMultiplier: number;
+            /** Format: date-time */
+            deletedAt?: string | null;
             dollars: number;
+            labels?: {
+                [key: string]: string;
+            };
+            oomKills?: number;
+            peakCpu?: number | null;
+            /** Format: int64 */
+            peakMemoryBytes?: number | null;
             running: boolean;
             sandboxId: string;
             /** @enum {string} */
@@ -1177,11 +1247,29 @@ export interface components {
         SavedSnapshot: {
             /** Format: date-time */
             createdAt: string;
+            environment?: string | null;
+            environmentId?: string | null;
+            environmentVersion?: number | null;
             error?: string;
             name: string;
+            network?: null | {
+                allow: string[];
+                fromEnvironment: boolean;
+                /** @enum {string} */
+                inbound: "open" | "boat-only";
+                inboundAllowCount: number;
+                /** @enum {string} */
+                mode: "open" | "deny" | "allow";
+            };
+            noEnv?: boolean;
+            /** Format: date-time */
+            savedAt?: string | null;
+            savedBy?: string | null;
+            savedById?: string | null;
             sizeBytes?: number;
             snapshotId?: string;
             sourceSandboxId: string;
+            starts?: number;
             /** @enum {string} */
             status: "saving" | "ready" | "failed";
             type?: string;
@@ -1218,6 +1306,8 @@ export interface components {
             type?: "snapshot.saved.list";
         };
         SavedSnapshotSaveRequest: {
+            /** @default false */
+            exact?: boolean;
             name: string;
             sandboxId: string;
         };
@@ -1227,6 +1317,9 @@ export interface components {
             status: "saving";
             /** @constant */
             type?: "snapshot.saved.saving";
+        };
+        SealedJson: {
+            $sealedJson: string;
         };
         SecretFile: {
             contents: string;
@@ -1268,11 +1361,14 @@ export interface components {
             /** Format: date-time */
             requestedAt: string | null;
             /** @enum {string} */
-            status: "pending" | "failing" | "completed" | "superseded";
+            status: "pending" | "failing" | "completed" | "superseded" | "failed";
         };
         StopRequest: {
             /** @default false */
+            exact?: boolean;
+            /** @default false */
             force?: boolean;
+            requireDiskRetention?: boolean;
         };
         SuccessBase: {
             ok: boolean;
@@ -1280,6 +1376,7 @@ export interface components {
         };
         UpdateSandboxEnvironmentRequest: {
             access?: components["schemas"]["ResourceAccessUpdate"];
+            basedOnVersion?: number;
             credentialProfileId?: string | null;
             envContents?: string;
             isDefault?: boolean;
@@ -1298,7 +1395,7 @@ export interface components {
                 setupScript?: string;
             }[];
             safeForThirdParties?: boolean;
-            secretFiles?: components["schemas"]["SecretFile"][];
+            secretFiles?: components["schemas"]["SecretFile"][] | string;
         };
         UpdateSandboxRequest: {
             /** @default false */
@@ -1317,7 +1414,7 @@ export interface components {
             failed: number;
             failures?: {
                 /** @enum {string} */
-                error?: "network_policy_unsupported" | "network_policy_agent_outdated" | "network_policy_pending" | "upgrade_failed";
+                error?: "network_policy_unsupported" | "network_policy_agent_outdated" | "network_policy_pending" | "upgrade_failed" | "owned_by_your_key";
                 message?: string;
                 sandboxId?: string | null;
             }[];
@@ -1456,7 +1553,7 @@ export interface components {
         Cursor: string | null;
         IdempotencyKey: string;
         IncludeCaller: "caller"[];
-        IncludeInboundAllow: "inboundAllow"[];
+        IncludeInboundAllow: ("inboundAllow" | "httpsAllow")[];
         Limit: number;
         OrgHeader: string;
         OrgId: string;
@@ -1475,7 +1572,9 @@ export type $defs = Record<string, never>;
 export interface operations {
     apiKeys: {
         parameters: {
-            query?: never;
+            query?: {
+                include?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1695,6 +1794,7 @@ export interface operations {
     limits: {
         parameters: {
             query?: {
+                include?: ("features" | "startsByHour" | "pastDue" | "nextSeat" | "trialBlocked")[];
                 org?: components["parameters"]["OrgId"];
                 teamId?: string;
             };
@@ -1718,7 +1818,9 @@ export interface operations {
     };
     me: {
         parameters: {
-            query?: never;
+            query?: {
+                include?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1757,17 +1859,30 @@ export interface operations {
     sandboxes: {
         parameters: {
             query?: {
+                ci?: boolean;
+                createdByApiKeyId?: string;
+                createdById?: string;
                 cursor?: components["parameters"]["Cursor"];
                 dataExpired?: boolean;
+                day?: string;
+                environment?: string;
+                environmentId?: string;
+                from?: string;
                 include?: string;
                 label?: string[];
                 limit?: components["parameters"]["Limit"];
                 name?: string;
                 namePrefix?: string;
+                network?: string;
+                orderBy?: "createdAt" | "name" | "state" | "type" | "awakeSince" | "archiveAfter";
                 org?: components["parameters"]["OrgId"];
+                q?: string;
+                snapshots?: string;
                 sort?: components["parameters"]["Sort"];
                 state?: string;
                 stoppedBefore?: string;
+                type?: string;
+                tz?: string;
             };
             header?: {
                 "X-Boat-Org"?: components["parameters"]["OrgHeader"];
@@ -1819,7 +1934,9 @@ export interface operations {
     };
     get: {
         parameters: {
-            query?: never;
+            query?: {
+                include?: string;
+            };
             header?: never;
             path: {
                 sandboxId: components["parameters"]["SandboxId"];
@@ -1942,6 +2059,7 @@ export interface operations {
                     monitoring?: boolean;
                     network?: components["schemas"]["NetworkPolicyRequest"];
                     noEnv?: boolean;
+                    requireDiskRetention?: boolean;
                     /** @default 3600 */
                     ttlSeconds?: number | null;
                     /** @enum {string} */
@@ -2174,6 +2292,7 @@ export interface operations {
     usage: {
         parameters: {
             query?: {
+                include?: string;
                 since?: string;
                 until?: string;
             };
@@ -2198,6 +2317,7 @@ export interface operations {
     listSavedSnapshots: {
         parameters: {
             query?: {
+                include?: string;
                 name?: string;
                 namePrefix?: string;
                 org?: components["parameters"]["OrgId"];
@@ -2245,7 +2365,9 @@ export interface operations {
     };
     getSavedSnapshot: {
         parameters: {
-            query?: never;
+            query?: {
+                include?: string;
+            };
             header?: never;
             path: {
                 name: string;
