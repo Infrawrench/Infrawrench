@@ -1066,7 +1066,18 @@ export interface operations {
                     file: string;
                     language: string;
                     model: string;
+                    /**
+                     * @default json
+                     * @enum {string}
+                     */
+                    response_format?: "json" | "verbose_json";
                     temperature?: number;
+                    timestamp_granularities?: "word"[];
+                    /**
+                     * @default verbatim
+                     * @enum {string}
+                     */
+                    transcript_mode?: "verbatim" | "clean";
                 };
             };
         };
@@ -1077,6 +1088,16 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        duration: number;
+                        language: string;
+                        segments: Record<string, never>[];
+                        text: string;
+                        words?: {
+                            end: number;
+                            start: number;
+                            word: string;
+                        }[];
+                    } | {
                         text: string;
                     };
                 };
