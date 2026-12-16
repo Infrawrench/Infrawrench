@@ -741,10 +741,13 @@ export interface components {
         };
         /** @enum {string} */
         "ClusterMajorVersionSupportStatus.Type": "UNSUPPORTED" | "SUPPORTED" | "PREVIEW";
+        ClusterSecuritySettingsUpdate: {
+            tls_policy?: components["schemas"]["TLSPolicy.Type"];
+        };
         /** @enum {string} */
         "ClusterState.Type": "CREATING" | "CREATED" | "CREATION_FAILED" | "DELETED" | "LOCKED";
         /** @enum {string} */
-        "ClusterStatus.Type": "UNSPECIFIED" | "CRDB_MAJOR_UPGRADE_RUNNING" | "CRDB_MAJOR_UPGRADE_FAILED" | "CRDB_MAJOR_ROLLBACK_RUNNING" | "CRDB_MAJOR_ROLLBACK_FAILED" | "CRDB_PATCH_RUNNING" | "CRDB_PATCH_FAILED" | "CRDB_SCALE_RUNNING" | "CRDB_SCALE_FAILED" | "MAINTENANCE_RUNNING" | "CRDB_INSTANCE_UPDATE_RUNNING" | "CRDB_INSTANCE_UPDATE_FAILED" | "CRDB_EDIT_CLUSTER_RUNNING" | "CRDB_EDIT_CLUSTER_FAILED" | "CRDB_CMEK_OPERATION_RUNNING" | "CRDB_CMEK_OPERATION_FAILED" | "TENANT_RESTORE_RUNNING" | "TENANT_RESTORE_FAILED" | "CRDB_LOG_EXPORT_OPERATION_RUNNING" | "CRDB_LOG_EXPORT_OPERATION_FAILED" | "CRDB_CLUSTER_DISRUPTION_RUNNING" | "CRDB_CLUSTER_DISRUPTION_FAILED" | "CRDB_REPAVE_RUNNING" | "CRDB_REPAVE_FAILED" | "CRDB_CUSTOM_CLIENT_CA_RUNNING" | "CRDB_CUSTOM_CLIENT_CA_FAILED" | "DEDICATED_FULL_CLUSTER_RESTORE_RUNNING" | "DEDICATED_FULL_CLUSTER_RESTORE_FAILED";
+        "ClusterStatus.Type": "UNSPECIFIED" | "CRDB_MAJOR_UPGRADE_RUNNING" | "CRDB_MAJOR_UPGRADE_FAILED" | "CRDB_MAJOR_ROLLBACK_RUNNING" | "CRDB_MAJOR_ROLLBACK_FAILED" | "CRDB_PATCH_RUNNING" | "CRDB_PATCH_FAILED" | "CRDB_SCALE_RUNNING" | "CRDB_SCALE_FAILED" | "MAINTENANCE_RUNNING" | "CRDB_INSTANCE_UPDATE_RUNNING" | "CRDB_INSTANCE_UPDATE_FAILED" | "CRDB_EDIT_CLUSTER_RUNNING" | "CRDB_EDIT_CLUSTER_FAILED" | "CRDB_CMEK_OPERATION_RUNNING" | "CRDB_CMEK_OPERATION_FAILED" | "TENANT_RESTORE_RUNNING" | "TENANT_RESTORE_FAILED" | "CRDB_LOG_EXPORT_OPERATION_RUNNING" | "CRDB_LOG_EXPORT_OPERATION_FAILED" | "CRDB_CLUSTER_DISRUPTION_RUNNING" | "CRDB_CLUSTER_DISRUPTION_FAILED" | "CRDB_REPAVE_RUNNING" | "CRDB_REPAVE_FAILED" | "CRDB_CUSTOM_CLIENT_CA_RUNNING" | "CRDB_CUSTOM_CLIENT_CA_FAILED" | "DEDICATED_FULL_CLUSTER_RESTORE_RUNNING" | "DEDICATED_FULL_CLUSTER_RESTORE_FAILED" | "SECURITY_SETTINGS_UPDATE_RUNNING";
         /** @enum {string} */
         "ClusterUpgradeStatus.Type": "FINALIZED" | "MAJOR_UPGRADE_RUNNING" | "UPGRADE_AVAILABLE" | "PENDING_FINALIZATION" | "ROLLBACK_RUNNING";
         ClusterVersionDeferral: {
@@ -833,6 +836,7 @@ export interface components {
             };
             parent_id?: string;
             plan?: string;
+            security_settings?: components["schemas"]["ClusterSecuritySettingsUpdate"];
             serverless?: components["schemas"]["ServerlessClusterCreateSpecification"];
         };
         CreateDatabaseBody: {
@@ -904,7 +908,16 @@ export interface components {
             restrict_egress_traffic?: boolean;
             supports_cluster_virtualization?: boolean;
         };
-        DedicatedClusterUpdateSpecification: DedicatedClusterUpdateSpecification_074e51c7;
+        DedicatedClusterUpdateSpecification: {
+            cmek_region_specs?: components["schemas"]["CMEKRegionSpecification"][];
+            hardware?: components["schemas"]["DedicatedHardwareUpdateSpecification"];
+            region_machine_specs?: {
+                [key: string]: components["schemas"]["DedicatedMachineTypeSpecification"];
+            };
+            region_nodes?: {
+                [key: string]: number;
+            };
+        };
         DedicatedHardwareConfig: {
             /** Format: int32 */
             disk_iops: number;
@@ -1032,6 +1045,7 @@ export interface components {
             num_virtual_cpus: number;
             /** Format: int32 */
             storage_gib: number;
+            warm_pool?: components["schemas"]["HostWarmPool"];
         };
         HostClusterCreateSpecification: {
             cidr_range?: string;
@@ -1045,8 +1059,28 @@ export interface components {
                 [key: string]: number;
             };
             restrict_egress_traffic?: boolean;
+            /** Format: int32 */
+            warm_sql_pods?: number;
         };
-        HostClusterUpdateSpecification: DedicatedClusterUpdateSpecification_074e51c7;
+        HostClusterUpdateSpecification: {
+            cmek_region_specs?: components["schemas"]["CMEKRegionSpecification"][];
+            hardware?: components["schemas"]["DedicatedHardwareUpdateSpecification"];
+            region_machine_specs?: {
+                [key: string]: components["schemas"]["DedicatedMachineTypeSpecification"];
+            };
+            region_nodes?: {
+                [key: string]: number;
+            };
+            /** Format: int32 */
+            warm_sql_pods?: number;
+        };
+        HostWarmPool: {
+            /** Format: int32 */
+            count_per_region: number;
+            region_targets: {
+                [key: string]: number;
+            };
+        };
         Invoice: {
             adjustments?: components["schemas"]["InvoiceAdjustment"][];
             balances: components["schemas"]["CurrencyAmount"][];
@@ -1273,6 +1307,7 @@ export interface components {
             destination_cluster_name: string;
             id: string;
             objects?: components["schemas"]["RestoreItem"][];
+            pause_reason: string;
             restore_opts?: components["schemas"]["RestoreOpts"];
             source_cluster_name: string;
             status: components["schemas"]["RestoreStatus.Type"];
@@ -1286,6 +1321,7 @@ export interface components {
         RestoreOpts: {
             into_db?: string;
             new_db_name?: string;
+            online_restore?: boolean;
             schema_only?: boolean;
             skip_localities_check?: boolean;
             skip_missing_foreign_keys?: boolean;
@@ -1293,7 +1329,7 @@ export interface components {
             skip_missing_views?: boolean;
         };
         /** @enum {string} */
-        "RestoreStatus.Type": "PENDING" | "SUCCESS" | "FAILED";
+        "RestoreStatus.Type": "PENDING" | "SUCCESS" | "FAILED" | "DOWNLOADING" | "PAUSED";
         /** @enum {string} */
         "RestoreType.Type": "CLUSTER" | "DATABASE" | "TABLE";
         ServerlessClusterConfig: {
@@ -1333,6 +1369,8 @@ export interface components {
             details?: components["schemas"]["Any"][];
             message?: string;
         };
+        /** @enum {string} */
+        "TLSPolicy.Type": "DEFAULT" | "TLS_1_3_ONLY";
         UpdateApiKeySpecification: {
             name?: string;
         };
@@ -2853,16 +2891,6 @@ type CockroachCloud_GetPrometheusMetricExportInfo_cd9b6b1e = {
                 "application/json": components["schemas"]["PrometheusMetricExportInfo"];
             };
         };
-    };
-};
-type DedicatedClusterUpdateSpecification_074e51c7 = {
-    cmek_region_specs?: components["schemas"]["CMEKRegionSpecification"][];
-    hardware?: components["schemas"]["DedicatedHardwareUpdateSpecification"];
-    region_machine_specs?: {
-        [key: string]: components["schemas"]["DedicatedMachineTypeSpecification"];
-    };
-    region_nodes?: {
-        [key: string]: number;
     };
 };
 type Shared_304a0ae4 = "BILLING_COORDINATOR" | "ORG_ADMIN" | "ORG_MEMBER" | "CLUSTER_ADMIN" | "CLUSTER_OPERATOR_WRITER" | "CLUSTER_DEVELOPER" | "CLUSTER_CREATOR" | "FOLDER_ADMIN" | "FOLDER_MOVER" | "METRICS_VIEWER" | "CLUSTER_MONITOR" | "BILLING_VIEWER" | "AUDITOR" | "CLUSTER_DATA_ACCESSOR";
