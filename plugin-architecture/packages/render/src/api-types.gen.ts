@@ -1418,6 +1418,10 @@ export interface components {
             }[];
             serviceIds?: string[];
         };
+        envGroupWithCursor: {
+            cursor: components["schemas"]["cursor"];
+            envGroup: components["schemas"]["envGroupMeta"];
+        };
         environment: {
             databasesIds: string[];
             envGroupIds: string[];
@@ -1614,8 +1618,10 @@ export interface components {
             highAvailabilityEnabled: boolean;
             id: string;
             ipAllowList: components["schemas"]["cidrBlockAndDescription"][];
+            minorVersion?: string;
             name: string;
             owner: components["schemas"]["owner"];
+            readonly passwordEncryption?: string;
             /** @enum {string} */
             plan: plan_9b8e6da9;
             primaryPostgresID?: string;
@@ -1669,8 +1675,10 @@ export interface components {
                 state: "scheduled" | "in_progress" | "user_fix_required" | "cancelled" | "succeeded" | "failed";
                 type: string;
             };
+            minorVersion?: string;
             name: string;
             owner: components["schemas"]["owner"];
+            readonly passwordEncryption?: string;
             /** @enum {string} */
             plan: plan_9b8e6da9;
             primaryPostgresID?: string;
@@ -1695,6 +1703,7 @@ export interface components {
             enableHighAvailability?: boolean;
             ipAllowList?: components["schemas"]["cidrBlockAndDescription"][];
             name?: string;
+            passwordEncryption?: string;
             plan?: string;
             readReplicas?: components["schemas"]["readReplicasInput"];
         };
@@ -2170,13 +2179,15 @@ export interface components {
                 /** Format: date-time */
                 timestamp: string;
                 /** @enum {string} */
-                type: type_c376f95e;
+                type: type_33e95b28;
             };
         };
         serviceInstance: {
             /** Format: date-time */
             createdAt: string;
             id: string;
+            ready?: boolean;
+            status?: string;
         };
         serviceList: components["schemas"]["serviceWithCursor"][];
         servicePATCH: {
@@ -2524,7 +2535,7 @@ export interface components {
         /** @deprecated */
         envParam: components["schemas"]["serviceRuntime"][];
         envVarKeyParam: string;
-        eventTypeParam: type_c376f95e;
+        eventTypeParam: type_33e95b28;
         includePreviewsParam: boolean;
         includeReplicasParam: boolean;
         limitParam: number;
@@ -2863,7 +2874,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            201: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2913,7 +2924,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["envGroupMeta"][];
+                    "application/json": components["schemas"]["envGroupWithCursor"][];
                 };
             };
         };
@@ -3108,11 +3119,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            204: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["envGroup"];
+                };
             };
         };
     };
@@ -3882,7 +3895,7 @@ export interface operations {
             };
         };
         responses: {
-            202: {
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3902,7 +3915,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            200: {
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4422,7 +4435,7 @@ export interface operations {
             };
         };
         responses: {
-            202: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5258,4 +5271,4 @@ type Shared_ee75c5cd = {
         };
     };
 };
-type type_c376f95e = "artifact_fetch_failed" | "artifact_source_changed" | "autoscaling_config_changed" | "autoscaling_ended" | "autoscaling_started" | "branch_deleted" | "build_ended" | "build_started" | "commit_ignored" | "cron_job_run_ended" | "cron_job_run_started" | "deploy_ended" | "deploy_started" | "disk_created" | "disk_updated" | "disk_deleted" | "disk_snapshot_restored" | "service_disk_usage_high" | "service_disk_usage_recovered" | "image_pull_failed" | "initial_deploy_hook_ended" | "initial_deploy_hook_started" | "instance_count_changed" | "job_run_ended" | "maintenance_mode_enabled" | "maintenance_mode_uri_updated" | "maintenance_ended" | "maintenance_started" | "pipeline_minutes_exhausted" | "plan_changed" | "pre_deploy_ended" | "pre_deploy_started" | "server_available" | "server_failed" | "server_hardware_failure" | "server_restarted" | "service_resumed" | "service_suspended" | "suspender_added" | "suspender_removed" | "zero_downtime_redeploy_ended" | "zero_downtime_redeploy_started" | "auto_deploy_disabled" | "auto_deploy_enabled";
+type type_33e95b28 = "artifact_fetch_failed" | "artifact_source_changed" | "autoscaling_config_changed" | "autoscaling_ended" | "autoscaling_started" | "branch_deleted" | "build_ended" | "build_started" | "commit_ignored" | "cron_job_run_ended" | "cron_job_run_started" | "deploy_ended" | "deploy_started" | "disk_created" | "disk_updated" | "disk_deleted" | "disk_snapshot_restored" | "edge_cache_disabled" | "edge_cache_enabled" | "edge_cache_purged" | "service_disk_usage_high" | "service_disk_usage_recovered" | "image_pull_failed" | "initial_deploy_hook_ended" | "initial_deploy_hook_started" | "instance_count_changed" | "job_run_ended" | "maintenance_mode_enabled" | "maintenance_mode_uri_updated" | "maintenance_ended" | "maintenance_started" | "pipeline_minutes_exhausted" | "plan_changed" | "pre_deploy_ended" | "pre_deploy_started" | "server_available" | "server_failed" | "server_hardware_failure" | "server_restarted" | "service_resumed" | "service_suspended" | "suspender_added" | "suspender_removed" | "zero_downtime_redeploy_ended" | "zero_downtime_redeploy_started" | "auto_deploy_disabled" | "auto_deploy_enabled";
