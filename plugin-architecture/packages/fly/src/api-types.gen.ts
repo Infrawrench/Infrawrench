@@ -558,6 +558,7 @@ export interface components {
             dns_records?: components["schemas"]["DNSRecords"];
             dns_requirements?: components["schemas"]["DNSRequirements"];
             hostname?: string;
+            key_types?: string[];
             rate_limited_until?: string;
             status?: string;
             validation?: components["schemas"]["CertificateValidation"];
@@ -570,6 +571,7 @@ export interface components {
             dns_provider?: string;
             dns_requirements?: components["schemas"]["DNSRequirements"];
             hostname?: string;
+            key_types?: string[];
             rate_limited_until?: string;
             status?: string;
             validation?: components["schemas"]["CertificateValidation"];
@@ -596,6 +598,7 @@ export interface components {
             has_custom_certificate?: boolean;
             has_fly_certificate?: boolean;
             hostname?: string;
+            key_types?: string[];
             ownership_txt_configured?: boolean;
             status?: string;
             updated_at?: string;
@@ -621,6 +624,7 @@ export interface components {
         };
         createAcmeCertificateRequest: {
             hostname?: string;
+            key_types?: ("ecdsa-p256" | "ecdsa-p384" | "rsa-2048" | "rsa-3072")[];
         };
         CreateAppDeployTokenRequest: {
             expiry?: string;
@@ -1040,6 +1044,8 @@ export interface components {
         IssuedCertificate: {
             certificate_authority?: string;
             expires_at?: string;
+            /** @enum {string} */
+            key_type?: "ecdsa-p256" | "ecdsa-p384" | "rsa-2048" | "rsa-3072";
             /** @enum {string} */
             type?: "rsa" | "ecdsa";
         };
