@@ -249,7 +249,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["v1-scrape-project-metrics"];
+        /** @deprecated */
+        get: operations["v1-scrape-project-metrics-legacy"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1549,6 +1550,7 @@ export interface components {
             status?: string;
         };
         CreateThirdPartyAuthBody: {
+            /** @deprecated */
             custom_jwks?: unknown;
             jwks_url?: string;
             oidc_issuer_url?: string;
@@ -1565,6 +1567,7 @@ export interface components {
             import_map_path?: string;
             name: string;
             slug: string;
+            source_sha256?: string;
             /** @enum {string} */
             status: "ACTIVE" | "REMOVED" | "THROTTLED";
             /** Format: int64 */
@@ -1618,8 +1621,8 @@ export interface components {
                 verify_jwt?: boolean;
             };
         };
-        FunctionResponse_Output: FunctionResponse_Output_45d74bd0;
-        FunctionSlugResponse_Output: FunctionResponse_Output_45d74bd0;
+        FunctionResponse_Output: FunctionResponse_Output_8b21f9b6;
+        FunctionSlugResponse_Output: FunctionResponse_Output_8b21f9b6;
         JsonValue_Output: unknown;
         LegacyApiKeysResponse_Output: {
             enabled: boolean;
@@ -1688,7 +1691,7 @@ export interface components {
                     disk_volume_size_gb?: number;
                     identifier: string;
                     /** @enum {string} */
-                    infra_compute_size?: "pico" | "nano" | "micro" | "small" | "medium" | "large" | "xlarge" | "2xlarge" | "4xlarge" | "8xlarge" | "12xlarge" | "16xlarge" | "24xlarge" | "24xlarge_optimized_memory" | "24xlarge_optimized_cpu" | "24xlarge_high_memory" | "48xlarge" | "48xlarge_optimized_memory" | "48xlarge_optimized_cpu" | "48xlarge_high_memory";
+                    infra_compute_size?: "spark" | "pico" | "nano" | "micro" | "small" | "medium" | "large" | "xlarge" | "2xlarge" | "4xlarge" | "8xlarge" | "12xlarge" | "16xlarge" | "24xlarge" | "24xlarge_optimized_memory" | "24xlarge_optimized_cpu" | "24xlarge_high_memory" | "48xlarge" | "48xlarge_optimized_memory" | "48xlarge_optimized_cpu" | "48xlarge_high_memory";
                     region: string;
                     /** @enum {string} */
                     status: "ACTIVE_HEALTHY" | "ACTIVE_UNHEALTHY" | "COMING_UP" | "GOING_DOWN" | "INIT_FAILED" | "REMOVED" | "RESTORING" | "UNKNOWN" | "INIT_READ_REPLICA" | "INIT_READ_REPLICA_FAILED" | "RESTARTING" | "RESIZING";
@@ -1844,6 +1847,13 @@ export interface components {
                 type: "table_using_reg_type";
                 type_name: string;
             } | {
+                column_name: string;
+                schema_name: string;
+                table_name: string;
+                /** @enum {string} */
+                type: "table_using_aclitem_type";
+                type_name: string;
+            } | {
                 /** @enum {string} */
                 type: "x86_architecture";
             } | {
@@ -1900,7 +1910,7 @@ export interface components {
                     /** @enum {string} */
                     type: "smartGroup";
                 }[];
-                specific: Shared_5e87dff1[];
+                specific: Shared_e88b8d1c[];
             };
             recommendations: {
                 smartGroup: {
@@ -1910,7 +1920,7 @@ export interface components {
                     /** @enum {string} */
                     type: "smartGroup";
                 };
-                specific: Shared_5e87dff1[];
+                specific: Shared_e88b8d1c[];
             };
         };
         RemoveNetworkBanRequest: {
@@ -1998,6 +2008,7 @@ export interface components {
             pool_mode: "transaction" | "session";
         };
         ThirdPartyAuth_Output: {
+            /** @deprecated */
             custom_jwks?: unknown;
             /** Format: uuid */
             id: string;
@@ -3102,9 +3113,11 @@ export interface operations {
             };
         };
     };
-    "v1-scrape-project-metrics": {
+    "v1-scrape-project-metrics-legacy": {
         parameters: {
-            query?: never;
+            query?: {
+                instance_id?: string;
+            };
             header?: never;
             path: {
                 ref: string;
@@ -4166,6 +4179,7 @@ export interface operations {
                 import_map_path?: string;
                 name?: string;
                 slug?: string;
+                source_sha256?: string;
                 verify_jwt?: string;
             };
             header?: never;
@@ -4196,6 +4210,7 @@ export interface operations {
         parameters: {
             query?: {
                 bundleOnly?: string;
+                forceBundle?: string;
                 slug?: string;
             };
             header?: never;
@@ -4776,7 +4791,7 @@ type CreateProviderResponse_Output_498cdaa7 = {
     };
     updated_at?: string;
 };
-type FunctionResponse_Output_45d74bd0 = {
+type FunctionResponse_Output_8b21f9b6 = {
     /** Format: int64 */
     created_at: number;
     entrypoint_path?: string;
@@ -4786,6 +4801,7 @@ type FunctionResponse_Output_45d74bd0 = {
     import_map_path?: string;
     name: string;
     slug: string;
+    source_sha256?: string;
     /** @enum {string} */
     status: "ACTIVE" | "REMOVED" | "THROTTLED";
     /** Format: int64 */
@@ -4832,17 +4848,6 @@ type Shared_3898cc03 = {
         };
     };
 };
-type Shared_5e87dff1 = {
-    /** @enum {string} */
-    code: "us-east-1" | "us-east-2" | "us-west-1" | "us-west-2" | "ap-southeast-1" | "ap-northeast-1" | "ap-northeast-2" | "ap-east-1" | "ap-southeast-2" | "eu-west-1" | "eu-west-2" | "eu-west-3" | "eu-north-1" | "eu-central-1" | "eu-central-2" | "ca-central-1" | "ap-south-1" | "sa-east-1";
-    name: string;
-    /** @enum {string} */
-    provider: "AWS" | "AWS_K8S" | "AWS_NIMBUS";
-    /** @enum {string} */
-    status?: "capacity" | "other";
-    /** @enum {string} */
-    type: "specific";
-};
 type Shared_7a9a0c6d = {
     parameters: {
         query?: never;
@@ -4885,6 +4890,17 @@ type Shared_e6bfe51b = {
             };
         };
     };
+};
+type Shared_e88b8d1c = {
+    /** @enum {string} */
+    code: "us-east-1" | "us-east-2" | "us-west-1" | "us-west-2" | "ap-southeast-1" | "ap-northeast-1" | "ap-northeast-2" | "ap-east-1" | "ap-southeast-2" | "eu-west-1" | "eu-west-2" | "eu-west-3" | "eu-north-1" | "eu-central-1" | "eu-central-2" | "ca-central-1" | "ap-south-1" | "sa-east-1";
+    name: string;
+    /** @enum {string} */
+    provider: "AWS" | "AWS_K8S" | "AWS_NIMBUS" | "AWS_SPARK";
+    /** @enum {string} */
+    status?: "capacity" | "other";
+    /** @enum {string} */
+    type: "specific";
 };
 type SigningKeyResponse_Output_e971ce5f = {
     /** @enum {string} */
