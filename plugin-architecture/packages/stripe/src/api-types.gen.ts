@@ -804,6 +804,8 @@ export interface components {
             /** @enum {string} */
             us_bank_transfer_payments?: "active" | "inactive" | "pending";
             /** @enum {string} */
+            vipps_payments?: "active" | "inactive" | "pending";
+            /** @enum {string} */
             wero_payments?: "active" | "inactive" | "pending";
             /** @enum {string} */
             zip_payments?: "active" | "inactive" | "pending";
@@ -953,7 +955,7 @@ export interface components {
             advice_code?: string;
             charge?: string;
             /** @enum {string} */
-            code?: "account_closed" | "account_country_invalid_address" | "account_error_country_change_requires_additional_steps" | "account_information_mismatch" | "account_invalid" | "account_number_invalid" | "account_token_required_for_v2_account" | "acss_debit_session_incomplete" | "action_blocked" | "alipay_upgrade_required" | "amount_too_large" | "amount_too_small" | "anomalous_money_movement_request" | "api_key_expired" | "application_fees_not_allowed" | "approval_required" | "authentication_failure" | "authentication_required" | "balance_insufficient" | "balance_invalid_parameter" | "bank_account_bad_routing_numbers" | "bank_account_declined" | "bank_account_exists" | "bank_account_restricted" | "bank_account_unusable" | "bank_account_unverified" | "bank_account_verification_failed" | "billing_invalid_mandate" | "bitcoin_upgrade_required" | "capability_not_active" | "capture_charge_authorization_expired" | "capture_unauthorized_payment" | "card_decline_rate_limit_exceeded" | "card_declined" | "cardholder_phone_number_required" | "charge_already_captured" | "charge_already_refunded" | "charge_disputed" | "charge_exceeds_source_limit" | "charge_exceeds_transaction_limit" | "charge_expired_for_capture" | "charge_invalid_parameter" | "charge_not_refundable" | "clearing_code_unsupported" | "country_code_invalid" | "country_unsupported" | "coupon_expired" | "customer_max_payment_methods" | "customer_max_subscriptions" | "customer_session_expired" | "customer_tax_location_invalid" | "debit_not_authorized" | "dispute_evidence_page_limit_exceeded" | "email_invalid" | "expired_card" | "expired_payment_method" | "failed_tax_calculation" | "financial_account_balance_does_not_support_currency" | "financial_account_capability_not_enabled" | "financial_account_capability_restricted" | "financial_connections_account_inactive" | "financial_connections_account_pending_account_numbers" | "financial_connections_account_unavailable_account_numbers" | "financial_connections_consent_locale_invalid" | "financial_connections_consent_locale_unsupported" | "financial_connections_no_successful_transaction_refresh" | "forwarding_api_inactive" | "forwarding_api_invalid_parameter" | "forwarding_api_retryable_upstream_error" | "forwarding_api_upstream_connection_error" | "forwarding_api_upstream_connection_timeout" | "forwarding_api_upstream_error" | "idempotency_key_in_use" | "inactive_api_operation_confirmation_required" | "incorrect_address" | "incorrect_cvc" | "incorrect_number" | "incorrect_postal_code" | "incorrect_zip" | "india_recurring_payment_mandate_canceled" | "instant_payouts_config_disabled" | "instant_payouts_currency_disabled" | "instant_payouts_limit_exceeded" | "instant_payouts_unsupported" | "insufficient_funds" | "intent_invalid_state" | "intent_verification_method_missing" | "invalid_canceled_subscription_fields" | "invalid_card_type" | "invalid_characters" | "invalid_charge_amount" | "invalid_cvc" | "invalid_expiry_month" | "invalid_expiry_year" | "invalid_mandate_reference_prefix_format" | "invalid_number" | "invalid_source_usage" | "invalid_tax_location" | "invoice_no_customer_line_items" | "invoice_no_payment_method_types" | "invoice_no_subscription_line_items" | "invoice_not_editable" | "invoice_on_behalf_of_not_editable" | "invoice_payment_intent_requires_action" | "invoice_upcoming_none" | "livemode_mismatch" | "lock_timeout" | "missing" | "no_account" | "not_allowed_on_standard_account" | "out_of_inventory" | "ownership_declaration_not_allowed" | "parameter_invalid_empty" | "parameter_invalid_integer" | "parameter_invalid_string_blank" | "parameter_invalid_string_empty" | "parameter_missing" | "parameter_unknown" | "parameters_exclusive" | "payment_evaluation_on_api_version_not_supported" | "payment_intent_action_required" | "payment_intent_authentication_failure" | "payment_intent_incompatible_payment_method" | "payment_intent_invalid_parameter" | "payment_intent_konbini_rejected_confirmation_number" | "payment_intent_mandate_invalid" | "payment_intent_payment_attempt_expired" | "payment_intent_payment_attempt_failed" | "payment_intent_rate_limit_exceeded" | "payment_intent_unexpected_state" | "payment_method_bank_account_already_verified" | "payment_method_bank_account_blocked" | "payment_method_billing_details_address_missing" | "payment_method_configuration_failures" | "payment_method_currency_mismatch" | "payment_method_customer_decline" | "payment_method_invalid_parameter" | "payment_method_invalid_parameter_testmode" | "payment_method_microdeposit_failed" | "payment_method_microdeposit_processing_error" | "payment_method_microdeposit_verification_amounts_invalid" | "payment_method_microdeposit_verification_amounts_mismatch" | "payment_method_microdeposit_verification_attempts_exceeded" | "payment_method_microdeposit_verification_descriptor_code_mismatch" | "payment_method_microdeposit_verification_timeout" | "payment_method_not_available" | "payment_method_provider_decline" | "payment_method_provider_timeout" | "payment_method_restricted" | "payment_method_unactivated" | "payment_method_unexpected_state" | "payment_method_unsupported_type" | "payout_reconciliation_not_ready" | "payouts_limit_exceeded" | "payouts_not_allowed" | "platform_account_required" | "platform_api_key_expired" | "postal_code_invalid" | "processing_error" | "product_inactive" | "progressive_onboarding_limit_exceeded" | "rate_limit" | "refer_to_customer" | "refund_disputed_payment" | "request_blocked" | "resource_already_exists" | "resource_missing" | "return_intent_already_processed" | "routing_number_invalid" | "secret_key_required" | "sepa_unsupported_account" | "service_period_coupon_with_metered_tiered_item_unsupported" | "setup_attempt_failed" | "setup_intent_authentication_failure" | "setup_intent_invalid_parameter" | "setup_intent_mandate_invalid" | "setup_intent_mobile_wallet_unsupported" | "setup_intent_setup_attempt_expired" | "setup_intent_unexpected_state" | "shipping_address_invalid" | "shipping_calculation_failed" | "siret_invalid" | "sku_inactive" | "smart_disputes_not_available" | "state_unsupported" | "status_transition_invalid" | "storer_capability_missing" | "storer_capability_not_active" | "stripe_tax_inactive" | "subscription_update_trial_after_billing_cycle_anchor" | "tax_id_invalid" | "tax_id_prohibited" | "taxes_calculation_failed" | "terminal_location_country_unsupported" | "terminal_reader_busy" | "terminal_reader_hardware_fault" | "terminal_reader_invalid_location_for_activation" | "terminal_reader_invalid_location_for_payment" | "terminal_reader_offline" | "terminal_reader_timeout" | "testmode_charges_only" | "three_d_secure_authentication_not_supported" | "three_d_secure_authentication_upstream_error" | "tls_version_unsupported" | "token_already_used" | "token_card_network_invalid" | "token_in_use" | "transfer_source_balance_parameters_mismatch" | "transfers_not_allowed" | "url_invalid";
+            code?: "account_closed" | "account_country_invalid_address" | "account_error_country_change_requires_additional_steps" | "account_information_mismatch" | "account_invalid" | "account_number_invalid" | "account_token_required_for_v2_account" | "acss_debit_session_incomplete" | "action_blocked" | "alipay_upgrade_required" | "amount_too_large" | "amount_too_small" | "anomalous_money_movement_request" | "api_key_expired" | "application_fees_not_allowed" | "approval_required" | "authentication_failure" | "authentication_required" | "balance_insufficient" | "balance_invalid_parameter" | "bank_account_bad_routing_numbers" | "bank_account_declined" | "bank_account_exists" | "bank_account_restricted" | "bank_account_unusable" | "bank_account_unverified" | "bank_account_verification_failed" | "billing_cycle_anchor_invalid_timestamp" | "billing_invalid_mandate" | "bitcoin_upgrade_required" | "capability_not_active" | "capture_charge_authorization_expired" | "capture_unauthorized_payment" | "card_decline_rate_limit_exceeded" | "card_declined" | "cardholder_phone_number_required" | "charge_already_captured" | "charge_already_refunded" | "charge_disputed" | "charge_exceeds_source_limit" | "charge_exceeds_transaction_limit" | "charge_expired_for_capture" | "charge_invalid_parameter" | "charge_not_refundable" | "clearing_code_unsupported" | "country_code_invalid" | "country_unsupported" | "coupon_expired" | "customer_max_payment_methods" | "customer_max_subscriptions" | "customer_session_expired" | "customer_tax_location_invalid" | "debit_not_authorized" | "dispute_evidence_page_limit_exceeded" | "email_invalid" | "expired_card" | "expired_payment_method" | "failed_tax_calculation" | "financial_account_balance_does_not_support_currency" | "financial_account_capability_not_enabled" | "financial_account_capability_restricted" | "financial_connections_account_inactive" | "financial_connections_account_pending_account_numbers" | "financial_connections_account_unavailable_account_numbers" | "financial_connections_consent_locale_invalid" | "financial_connections_consent_locale_unsupported" | "financial_connections_no_successful_transaction_refresh" | "forwarding_api_inactive" | "forwarding_api_invalid_parameter" | "forwarding_api_retryable_upstream_error" | "forwarding_api_upstream_connection_error" | "forwarding_api_upstream_connection_timeout" | "forwarding_api_upstream_error" | "idempotency_key_in_use" | "inactive_api_operation_confirmation_required" | "incorrect_address" | "incorrect_cvc" | "incorrect_number" | "incorrect_postal_code" | "incorrect_zip" | "india_recurring_payment_mandate_canceled" | "instant_payouts_config_disabled" | "instant_payouts_currency_disabled" | "instant_payouts_limit_exceeded" | "instant_payouts_unsupported" | "insufficient_funds" | "intent_invalid_state" | "intent_verification_method_missing" | "invalid_canceled_subscription_fields" | "invalid_card_type" | "invalid_characters" | "invalid_charge_amount" | "invalid_cvc" | "invalid_expiry_month" | "invalid_expiry_year" | "invalid_mandate_reference_prefix_format" | "invalid_number" | "invalid_source_usage" | "invalid_tax_location" | "invoice_no_customer_line_items" | "invoice_no_payment_method_types" | "invoice_no_subscription_line_items" | "invoice_not_editable" | "invoice_on_behalf_of_not_editable" | "invoice_payment_intent_requires_action" | "invoice_upcoming_none" | "livemode_mismatch" | "lock_timeout" | "missing" | "no_account" | "not_allowed_on_standard_account" | "out_of_inventory" | "ownership_declaration_not_allowed" | "parameter_invalid_empty" | "parameter_invalid_integer" | "parameter_invalid_string_blank" | "parameter_invalid_string_empty" | "parameter_missing" | "parameter_unknown" | "parameters_exclusive" | "payment_evaluation_on_api_version_not_supported" | "payment_intent_action_required" | "payment_intent_authentication_failure" | "payment_intent_incompatible_payment_method" | "payment_intent_invalid_parameter" | "payment_intent_konbini_rejected_confirmation_number" | "payment_intent_mandate_invalid" | "payment_intent_payment_attempt_expired" | "payment_intent_payment_attempt_failed" | "payment_intent_rate_limit_exceeded" | "payment_intent_unexpected_state" | "payment_method_bank_account_already_verified" | "payment_method_bank_account_blocked" | "payment_method_billing_details_address_missing" | "payment_method_configuration_failures" | "payment_method_currency_mismatch" | "payment_method_customer_decline" | "payment_method_invalid_parameter" | "payment_method_invalid_parameter_testmode" | "payment_method_microdeposit_failed" | "payment_method_microdeposit_processing_error" | "payment_method_microdeposit_verification_amounts_invalid" | "payment_method_microdeposit_verification_amounts_mismatch" | "payment_method_microdeposit_verification_attempts_exceeded" | "payment_method_microdeposit_verification_descriptor_code_mismatch" | "payment_method_microdeposit_verification_timeout" | "payment_method_not_available" | "payment_method_provider_decline" | "payment_method_provider_timeout" | "payment_method_restricted" | "payment_method_unactivated" | "payment_method_unexpected_state" | "payment_method_unsupported_type" | "payout_reconciliation_not_ready" | "payouts_limit_exceeded" | "payouts_not_allowed" | "platform_account_required" | "platform_api_key_expired" | "postal_code_invalid" | "processing_error" | "product_inactive" | "progressive_onboarding_limit_exceeded" | "rate_limit" | "refer_to_customer" | "refund_disputed_payment" | "request_blocked" | "resource_already_exists" | "resource_missing" | "return_intent_already_processed" | "routing_number_invalid" | "secret_key_required" | "sepa_unsupported_account" | "service_period_coupon_with_metered_tiered_item_unsupported" | "setup_attempt_failed" | "setup_intent_authentication_failure" | "setup_intent_invalid_parameter" | "setup_intent_mandate_invalid" | "setup_intent_mobile_wallet_unsupported" | "setup_intent_setup_attempt_expired" | "setup_intent_unexpected_state" | "shipping_address_invalid" | "shipping_calculation_failed" | "siret_invalid" | "sku_inactive" | "smart_disputes_not_available" | "state_unsupported" | "status_transition_invalid" | "storer_capability_missing" | "storer_capability_not_active" | "stripe_tax_inactive" | "subscription_update_trial_after_billing_cycle_anchor" | "tax_id_invalid" | "tax_id_prohibited" | "taxes_calculation_failed" | "terminal_location_country_unsupported" | "terminal_reader_busy" | "terminal_reader_hardware_fault" | "terminal_reader_invalid_location_for_activation" | "terminal_reader_invalid_location_for_payment" | "terminal_reader_offline" | "terminal_reader_timeout" | "testmode_charges_only" | "three_d_secure_authentication_not_supported" | "three_d_secure_authentication_upstream_error" | "tls_version_unsupported" | "token_already_used" | "token_card_network_invalid" | "token_in_use" | "transfer_source_balance_parameters_mismatch" | "transfers_not_allowed" | "url_invalid";
             decline_code?: string;
             doc_url?: string;
             message?: string;
@@ -1966,6 +1968,8 @@ export interface components {
             uncategorized_text: string | null;
         };
         dispute_evidence_details: {
+            /** @enum {string} */
+            appeal_method?: "manual" | "not_applicable" | "not_submitted" | "smart_disputes";
             /** Format: unix-time */
             due_by: number | null;
             enhanced_eligibility: components["schemas"]["dispute_enhanced_eligibility"];
@@ -1996,6 +2000,7 @@ export interface components {
         };
         dispute_payment_method_details_klarna: {
             chargeback_loss_reason_code?: string;
+            dispute_id?: string;
             reason_code: string | null;
         };
         dispute_payment_method_details_paypal: {
@@ -2053,7 +2058,7 @@ export interface components {
             pending_webhooks: number;
             request: components["schemas"]["notification_event_request"] | null;
             /** @enum {string} */
-            type: "account.application.authorized" | "account.application.deauthorized" | "account.external_account.created" | "account.external_account.deleted" | "account.external_account.updated" | "account.updated" | "application_fee.created" | "application_fee.refund.updated" | "application_fee.refunded" | "apps.install.created" | "apps.install.deleted" | "apps.install.updated" | "balance.available" | "balance_settings.updated" | "billing.alert.triggered" | "billing.credit_balance_transaction.created" | "billing.credit_grant.created" | "billing.credit_grant.updated" | "billing.meter.created" | "billing.meter.deactivated" | "billing.meter.reactivated" | "billing.meter.updated" | "billing_portal.configuration.created" | "billing_portal.configuration.updated" | "billing_portal.session.created" | "capability.updated" | "cash_balance.funds_available" | "charge.captured" | "charge.dispute.closed" | "charge.dispute.created" | "charge.dispute.funds_reinstated" | "charge.dispute.funds_withdrawn" | "charge.dispute.updated" | "charge.expired" | "charge.failed" | "charge.pending" | "charge.refund.updated" | "charge.refunded" | "charge.succeeded" | "charge.updated" | "checkout.session.async_payment_failed" | "checkout.session.async_payment_succeeded" | "checkout.session.completed" | "checkout.session.expired" | "climate.order.canceled" | "climate.order.created" | "climate.order.delayed" | "climate.order.delivered" | "climate.order.product_substituted" | "climate.product.created" | "climate.product.pricing_updated" | "coupon.created" | "coupon.deleted" | "coupon.updated" | "credit_note.created" | "credit_note.updated" | "credit_note.voided" | "customer.created" | "customer.deleted" | "customer.discount.created" | "customer.discount.deleted" | "customer.discount.updated" | "customer.source.created" | "customer.source.deleted" | "customer.source.expiring" | "customer.source.updated" | "customer.subscription.created" | "customer.subscription.deleted" | "customer.subscription.paused" | "customer.subscription.pending_update_applied" | "customer.subscription.pending_update_expired" | "customer.subscription.resumed" | "customer.subscription.trial_will_end" | "customer.subscription.updated" | "customer.tax_id.created" | "customer.tax_id.deleted" | "customer.tax_id.updated" | "customer.updated" | "customer_cash_balance_transaction.created" | "entitlements.active_entitlement_summary.updated" | "file.created" | "financial_connections.account.account_numbers_updated" | "financial_connections.account.created" | "financial_connections.account.deactivated" | "financial_connections.account.disconnected" | "financial_connections.account.expected_deactivation_date_updated" | "financial_connections.account.reactivated" | "financial_connections.account.refreshed_balance" | "financial_connections.account.refreshed_ownership" | "financial_connections.account.refreshed_transactions" | "financial_connections.account.supported_payment_method_types_updated" | "financial_connections.account.upcoming_account_number_expiry" | "financial_connections.account.upcoming_deactivation" | "financial_connections.authorization.expected_deactivation_date_updated" | "financial_connections.authorization.upcoming_deactivation" | "identity.verification_session.canceled" | "identity.verification_session.created" | "identity.verification_session.processing" | "identity.verification_session.redacted" | "identity.verification_session.requires_input" | "identity.verification_session.verified" | "invoice.created" | "invoice.deleted" | "invoice.finalization_failed" | "invoice.finalized" | "invoice.marked_uncollectible" | "invoice.overdue" | "invoice.overpaid" | "invoice.paid" | "invoice.payment_action_required" | "invoice.payment_attempt_required" | "invoice.payment_failed" | "invoice.payment_succeeded" | "invoice.sent" | "invoice.upcoming" | "invoice.updated" | "invoice.voided" | "invoice.will_be_due" | "invoice_payment.paid" | "invoiceitem.created" | "invoiceitem.deleted" | "issuing_authorization.created" | "issuing_authorization.request" | "issuing_authorization.updated" | "issuing_card.created" | "issuing_card.updated" | "issuing_cardholder.created" | "issuing_cardholder.updated" | "issuing_dispute.closed" | "issuing_dispute.created" | "issuing_dispute.funds_reinstated" | "issuing_dispute.funds_rescinded" | "issuing_dispute.submitted" | "issuing_dispute.updated" | "issuing_personalization_design.activated" | "issuing_personalization_design.deactivated" | "issuing_personalization_design.rejected" | "issuing_personalization_design.updated" | "issuing_token.created" | "issuing_token.updated" | "issuing_transaction.created" | "issuing_transaction.purchase_details_receipt_updated" | "issuing_transaction.updated" | "mandate.updated" | "payment_intent.amount_capturable_updated" | "payment_intent.canceled" | "payment_intent.created" | "payment_intent.partially_funded" | "payment_intent.payment_failed" | "payment_intent.processing" | "payment_intent.requires_action" | "payment_intent.succeeded" | "payment_link.created" | "payment_link.updated" | "payment_method.attached" | "payment_method.automatically_updated" | "payment_method.detached" | "payment_method.updated" | "payout.canceled" | "payout.created" | "payout.failed" | "payout.paid" | "payout.reconciliation_completed" | "payout.updated" | "person.created" | "person.deleted" | "person.updated" | "plan.created" | "plan.deleted" | "plan.updated" | "price.created" | "price.deleted" | "price.updated" | "product.created" | "product.deleted" | "product.updated" | "promotion_code.created" | "promotion_code.updated" | "quote.accepted" | "quote.canceled" | "quote.created" | "quote.finalized" | "radar.early_fraud_warning.created" | "radar.early_fraud_warning.updated" | "refund.created" | "refund.failed" | "refund.updated" | "reporting.report_run.failed" | "reporting.report_run.succeeded" | "reporting.report_type.updated" | "reserve.hold.created" | "reserve.hold.updated" | "reserve.plan.created" | "reserve.plan.disabled" | "reserve.plan.expired" | "reserve.plan.updated" | "reserve.release.created" | "review.closed" | "review.opened" | "setup_intent.canceled" | "setup_intent.created" | "setup_intent.requires_action" | "setup_intent.setup_failed" | "setup_intent.succeeded" | "sigma.scheduled_query_run.created" | "source.canceled" | "source.chargeable" | "source.failed" | "source.mandate_notification" | "source.refund_attributes_required" | "source.transaction.created" | "source.transaction.updated" | "subscription_schedule.aborted" | "subscription_schedule.canceled" | "subscription_schedule.completed" | "subscription_schedule.created" | "subscription_schedule.expiring" | "subscription_schedule.released" | "subscription_schedule.updated" | "tax.settings.updated" | "tax_rate.created" | "tax_rate.updated" | "terminal.reader.action_failed" | "terminal.reader.action_succeeded" | "terminal.reader.action_updated" | "test_helpers.test_clock.advancing" | "test_helpers.test_clock.created" | "test_helpers.test_clock.deleted" | "test_helpers.test_clock.internal_failure" | "test_helpers.test_clock.ready" | "three_d_secure.authentication.canceled" | "three_d_secure.authentication.challenge_started" | "three_d_secure.authentication.errored" | "three_d_secure.authentication.failed" | "three_d_secure.authentication.requires_challenge" | "three_d_secure.authentication.requires_submission" | "three_d_secure.authentication.succeeded" | "topup.canceled" | "topup.created" | "topup.failed" | "topup.reversed" | "topup.succeeded" | "transfer.created" | "transfer.reversed" | "transfer.updated" | "treasury.credit_reversal.created" | "treasury.credit_reversal.posted" | "treasury.debit_reversal.completed" | "treasury.debit_reversal.created" | "treasury.debit_reversal.initial_credit_granted" | "treasury.financial_account.closed" | "treasury.financial_account.created" | "treasury.financial_account.features_status_updated" | "treasury.inbound_transfer.canceled" | "treasury.inbound_transfer.created" | "treasury.inbound_transfer.failed" | "treasury.inbound_transfer.succeeded" | "treasury.outbound_payment.canceled" | "treasury.outbound_payment.created" | "treasury.outbound_payment.expected_arrival_date_updated" | "treasury.outbound_payment.failed" | "treasury.outbound_payment.posted" | "treasury.outbound_payment.returned" | "treasury.outbound_payment.tracking_details_updated" | "treasury.outbound_transfer.canceled" | "treasury.outbound_transfer.created" | "treasury.outbound_transfer.expected_arrival_date_updated" | "treasury.outbound_transfer.failed" | "treasury.outbound_transfer.posted" | "treasury.outbound_transfer.returned" | "treasury.outbound_transfer.tracking_details_updated" | "treasury.received_credit.created" | "treasury.received_credit.failed" | "treasury.received_credit.succeeded" | "treasury.received_debit.created";
+            type: "account.application.authorized" | "account.application.deauthorized" | "account.external_account.created" | "account.external_account.deleted" | "account.external_account.updated" | "account.updated" | "application_fee.created" | "application_fee.refund.updated" | "application_fee.refunded" | "apps.install.created" | "apps.install.deleted" | "apps.install.updated" | "balance.available" | "balance_settings.updated" | "billing.alert.triggered" | "billing.credit_balance_transaction.created" | "billing.credit_grant.created" | "billing.credit_grant.updated" | "billing.meter.created" | "billing.meter.deactivated" | "billing.meter.reactivated" | "billing.meter.updated" | "billing_portal.configuration.created" | "billing_portal.configuration.updated" | "billing_portal.session.created" | "capability.updated" | "cash_balance.funds_available" | "charge.captured" | "charge.dispute.closed" | "charge.dispute.created" | "charge.dispute.funds_reinstated" | "charge.dispute.funds_withdrawn" | "charge.dispute.updated" | "charge.expired" | "charge.failed" | "charge.pending" | "charge.refund.updated" | "charge.refunded" | "charge.succeeded" | "charge.updated" | "checkout.session.async_payment_failed" | "checkout.session.async_payment_succeeded" | "checkout.session.completed" | "checkout.session.expired" | "climate.order.canceled" | "climate.order.created" | "climate.order.delayed" | "climate.order.delivered" | "climate.order.product_substituted" | "climate.product.created" | "climate.product.pricing_updated" | "coupon.created" | "coupon.deleted" | "coupon.updated" | "credit_note.created" | "credit_note.updated" | "credit_note.voided" | "customer.created" | "customer.deleted" | "customer.discount.created" | "customer.discount.deleted" | "customer.discount.updated" | "customer.source.created" | "customer.source.deleted" | "customer.source.expiring" | "customer.source.updated" | "customer.subscription.created" | "customer.subscription.deleted" | "customer.subscription.paused" | "customer.subscription.pending_update_applied" | "customer.subscription.pending_update_expired" | "customer.subscription.resumed" | "customer.subscription.trial_will_end" | "customer.subscription.updated" | "customer.tax_id.created" | "customer.tax_id.deleted" | "customer.tax_id.updated" | "customer.updated" | "customer_cash_balance_transaction.created" | "entitlements.active_entitlement_summary.updated" | "file.created" | "financial_connections.account.account_numbers_updated" | "financial_connections.account.created" | "financial_connections.account.deactivated" | "financial_connections.account.disconnected" | "financial_connections.account.expected_deactivation_date_updated" | "financial_connections.account.reactivated" | "financial_connections.account.refreshed_balance" | "financial_connections.account.refreshed_ownership" | "financial_connections.account.refreshed_transactions" | "financial_connections.account.supported_payment_method_types_updated" | "financial_connections.account.upcoming_account_number_expiry" | "financial_connections.account.upcoming_deactivation" | "financial_connections.authorization.expected_deactivation_date_updated" | "financial_connections.authorization.upcoming_deactivation" | "identity.verification_session.canceled" | "identity.verification_session.created" | "identity.verification_session.processing" | "identity.verification_session.redacted" | "identity.verification_session.requires_input" | "identity.verification_session.verified" | "invoice.created" | "invoice.deleted" | "invoice.finalization_failed" | "invoice.finalized" | "invoice.marked_uncollectible" | "invoice.overdue" | "invoice.overpaid" | "invoice.paid" | "invoice.payment_action_required" | "invoice.payment_attempt_required" | "invoice.payment_failed" | "invoice.payment_succeeded" | "invoice.sent" | "invoice.upcoming" | "invoice.updated" | "invoice.voided" | "invoice.will_be_due" | "invoice_payment.paid" | "invoiceitem.created" | "invoiceitem.deleted" | "issuing_authorization.created" | "issuing_authorization.request" | "issuing_authorization.updated" | "issuing_card.created" | "issuing_card.updated" | "issuing_cardholder.created" | "issuing_cardholder.updated" | "issuing_dispute.closed" | "issuing_dispute.created" | "issuing_dispute.funds_reinstated" | "issuing_dispute.funds_rescinded" | "issuing_dispute.submitted" | "issuing_dispute.updated" | "issuing_personalization_design.activated" | "issuing_personalization_design.deactivated" | "issuing_personalization_design.rejected" | "issuing_personalization_design.updated" | "issuing_token.created" | "issuing_token.updated" | "issuing_transaction.created" | "issuing_transaction.purchase_details_receipt_updated" | "issuing_transaction.updated" | "mandate.updated" | "payment_intent.amount_capturable_updated" | "payment_intent.canceled" | "payment_intent.created" | "payment_intent.partially_funded" | "payment_intent.payment_failed" | "payment_intent.processing" | "payment_intent.requires_action" | "payment_intent.succeeded" | "payment_link.created" | "payment_link.updated" | "payment_method.attached" | "payment_method.automatically_updated" | "payment_method.detached" | "payment_method.updated" | "payout.canceled" | "payout.created" | "payout.failed" | "payout.paid" | "payout.reconciliation_completed" | "payout.updated" | "person.created" | "person.deleted" | "person.updated" | "plan.created" | "plan.deleted" | "plan.updated" | "price.created" | "price.deleted" | "price.updated" | "product.created" | "product.deleted" | "product.updated" | "promotion_code.created" | "promotion_code.updated" | "quote.accepted" | "quote.canceled" | "quote.created" | "quote.finalized" | "radar.early_fraud_warning.created" | "radar.early_fraud_warning.updated" | "refund.created" | "refund.failed" | "refund.updated" | "reporting.report_run.failed" | "reporting.report_run.succeeded" | "reporting.report_type.updated" | "reserve.hold.created" | "reserve.hold.updated" | "reserve.plan.created" | "reserve.plan.disabled" | "reserve.plan.expired" | "reserve.plan.updated" | "reserve.release.created" | "review.closed" | "review.opened" | "setup_intent.canceled" | "setup_intent.created" | "setup_intent.requires_action" | "setup_intent.setup_failed" | "setup_intent.succeeded" | "sigma.scheduled_query_run.created" | "source.canceled" | "source.chargeable" | "source.failed" | "source.mandate_notification" | "source.refund_attributes_required" | "source.transaction.created" | "source.transaction.updated" | "subscription_schedule.aborted" | "subscription_schedule.canceled" | "subscription_schedule.completed" | "subscription_schedule.created" | "subscription_schedule.expiring" | "subscription_schedule.released" | "subscription_schedule.updated" | "tax.settings.updated" | "tax_rate.created" | "tax_rate.updated" | "terminal.device_asset_version.app_review_approved" | "terminal.device_asset_version.app_review_rejected" | "terminal.reader.action_failed" | "terminal.reader.action_succeeded" | "terminal.reader.action_updated" | "terminal.reader.deployment_deferred" | "terminal.reader.deployment_failed" | "terminal.reader.deployment_succeeded" | "test_helpers.test_clock.advancing" | "test_helpers.test_clock.created" | "test_helpers.test_clock.deleted" | "test_helpers.test_clock.internal_failure" | "test_helpers.test_clock.ready" | "three_d_secure.authentication.canceled" | "three_d_secure.authentication.challenge_started" | "three_d_secure.authentication.errored" | "three_d_secure.authentication.failed" | "three_d_secure.authentication.requires_challenge" | "three_d_secure.authentication.requires_submission" | "three_d_secure.authentication.succeeded" | "topup.canceled" | "topup.created" | "topup.failed" | "topup.reversed" | "topup.succeeded" | "transfer.created" | "transfer.reversed" | "transfer.updated" | "treasury.credit_reversal.created" | "treasury.credit_reversal.posted" | "treasury.debit_reversal.completed" | "treasury.debit_reversal.created" | "treasury.debit_reversal.initial_credit_granted" | "treasury.financial_account.closed" | "treasury.financial_account.created" | "treasury.financial_account.features_status_updated" | "treasury.inbound_transfer.canceled" | "treasury.inbound_transfer.created" | "treasury.inbound_transfer.failed" | "treasury.inbound_transfer.succeeded" | "treasury.outbound_payment.canceled" | "treasury.outbound_payment.created" | "treasury.outbound_payment.expected_arrival_date_updated" | "treasury.outbound_payment.failed" | "treasury.outbound_payment.posted" | "treasury.outbound_payment.returned" | "treasury.outbound_payment.tracking_details_updated" | "treasury.outbound_transfer.canceled" | "treasury.outbound_transfer.created" | "treasury.outbound_transfer.expected_arrival_date_updated" | "treasury.outbound_transfer.failed" | "treasury.outbound_transfer.posted" | "treasury.outbound_transfer.returned" | "treasury.outbound_transfer.tracking_details_updated" | "treasury.received_credit.created" | "treasury.received_credit.failed" | "treasury.received_credit.succeeded" | "treasury.received_debit.created";
         };
         external_account: components["schemas"]["bank_account"] | components["schemas"]["card"];
         external_account_requirements: {
@@ -2740,7 +2745,7 @@ export interface components {
             address_validation: components["schemas"]["issuing_card_shipping_address_validation"] | null;
             business_name: string | null;
             /** @enum {string|null} */
-            carrier: "correos" | "dhl" | "fedex" | "royal_mail" | "usps" | null;
+            carrier: "australia_post" | "correos" | "dhl" | "fedex" | "royal_mail" | "usps" | null;
             customs: components["schemas"]["issuing_card_shipping_customs"] | null;
             /** Format: unix-time */
             delivered_at: number | null;
@@ -3951,7 +3956,7 @@ export interface components {
             customer: (string | components["schemas"]["customer"] | components["schemas"]["deleted_customer"]) | null;
             customer_account: string | null;
             description: string | null;
-            excluded_payment_method_types: excluded_payment_method_types_8dc4de9e;
+            excluded_payment_method_types: excluded_payment_method_types_b26c4818;
             hooks?: components["schemas"]["payment_flows_payment_intent_async_workflows"];
             id: string;
             last_payment_error: components["schemas"]["api_errors"] | null;
@@ -4123,11 +4128,11 @@ export interface components {
             image_url_svg: string;
         };
         payment_intent_next_action_pix_display_qr_code: {
-            data?: string;
-            expires_at?: number;
-            hosted_instructions_url?: string;
-            image_url_png?: string;
-            image_url_svg?: string;
+            data: string;
+            expires_at: number;
+            hosted_instructions_url: string;
+            image_url_png: string;
+            image_url_svg: string;
         };
         payment_intent_next_action_promptpay_display_qr_code: {
             data: string;
@@ -4245,6 +4250,7 @@ export interface components {
             upi?: components["schemas"]["payment_method_options_upi"];
             us_bank_account?: components["schemas"]["payment_intent_payment_method_options_us_bank_account"];
             wechat_pay?: components["schemas"]["payment_method_options_wechat_pay"];
+            wero?: components["schemas"]["payment_method_options_wero"];
             zip?: components["schemas"]["payment_method_options_zip"];
         };
         payment_intent_payment_method_options_acss_debit: {
@@ -4460,10 +4466,11 @@ export interface components {
             swish?: components["schemas"]["payment_method_swish"];
             twint?: components["schemas"]["payment_method_twint"];
             /** @enum {string} */
-            type: "acss_debit" | "affirm" | "afterpay_clearpay" | "alipay" | "alma" | "amazon_pay" | "au_becs_debit" | "bacs_debit" | "bancontact" | "billie" | "bizum" | "blik" | "boleto" | "card" | "card_present" | "cashapp" | "crypto" | "custom" | "customer_balance" | "eps" | "fpx" | "giropay" | "grabpay" | "ideal" | "interac_present" | "kakao_pay" | "klarna" | "konbini" | "kr_card" | "link" | "mb_way" | "mobilepay" | "multibanco" | "naver_pay" | "nz_bank_account" | "oxxo" | "p24" | "pay_by_bank" | "payco" | "paynow" | "paypal" | "paypay" | "payto" | "pix" | "promptpay" | "revolut_pay" | "samsung_pay" | "satispay" | "scalapay" | "sepa_debit" | "sequra" | "sofort" | "sunbit" | "swish" | "twint" | "upi" | "us_bank_account" | "wechat_pay" | "zip";
+            type: "acss_debit" | "affirm" | "afterpay_clearpay" | "alipay" | "alma" | "amazon_pay" | "au_becs_debit" | "bacs_debit" | "bancontact" | "billie" | "bizum" | "blik" | "boleto" | "card" | "card_present" | "cashapp" | "crypto" | "custom" | "customer_balance" | "eps" | "fpx" | "giropay" | "grabpay" | "ideal" | "interac_present" | "kakao_pay" | "klarna" | "konbini" | "kr_card" | "link" | "mb_way" | "mobilepay" | "multibanco" | "naver_pay" | "nz_bank_account" | "oxxo" | "p24" | "pay_by_bank" | "payco" | "paynow" | "paypal" | "paypay" | "payto" | "pix" | "promptpay" | "revolut_pay" | "samsung_pay" | "satispay" | "scalapay" | "sepa_debit" | "sequra" | "sofort" | "sunbit" | "swish" | "twint" | "upi" | "us_bank_account" | "wechat_pay" | "wero" | "zip";
             upi?: components["schemas"]["payment_method_upi"];
             us_bank_account?: components["schemas"]["payment_method_us_bank_account"];
             wechat_pay?: components["schemas"]["payment_method_wechat_pay"];
+            wero?: components["schemas"]["payment_method_wero"];
             zip?: components["schemas"]["payment_method_zip"];
         };
         payment_method_acss_debit: {
@@ -4660,6 +4667,7 @@ export interface components {
             us_bank_account?: components["schemas"]["payment_method_details_us_bank_account"];
             wechat?: components["schemas"]["payment_method_details_wechat"];
             wechat_pay?: components["schemas"]["payment_method_details_wechat_pay"];
+            wero?: components["schemas"]["payment_method_details_wero"];
             zip?: components["schemas"]["payment_method_details_zip"];
         };
         payment_method_details_ach_credit_transfer: {
@@ -5120,6 +5128,7 @@ export interface components {
         payment_method_details_payment_record_link: {
             country: string | null;
             funding_source_group?: string;
+            funding_sources?: components["schemas"]["payments_primitives_payment_records_api_resource_payment_method_link_details_resource_funding_sources"][];
         };
         payment_method_details_payment_record_mb_way: Record<string, never>;
         payment_method_details_payment_record_mobilepay: {
@@ -5170,7 +5179,7 @@ export interface components {
             pay_id: string | null;
         };
         payment_method_details_payment_record_pix: {
-            bank_transaction_id?: string | null;
+            bank_transaction_id: string | null;
             mandate?: string;
         };
         payment_method_details_payment_record_promptpay: {
@@ -5224,6 +5233,7 @@ export interface components {
             reader?: string;
             transaction_id: string | null;
         };
+        payment_method_details_payment_record_wero: Record<string, never>;
         payment_method_details_payment_record_zip: Record<string, never>;
         payment_method_details_paynow: {
             location?: string;
@@ -5248,7 +5258,7 @@ export interface components {
             pay_id: string | null;
         };
         payment_method_details_pix: {
-            bank_transaction_id?: string | null;
+            bank_transaction_id: string | null;
             fingerprint?: string | null;
             mandate?: string;
         };
@@ -5310,6 +5320,7 @@ export interface components {
             reader?: string;
             transaction_id: string | null;
         };
+        payment_method_details_wero: Record<string, never>;
         payment_method_details_zip: Record<string, never>;
         payment_method_eps: {
             /** @enum {string|null} */
@@ -5638,6 +5649,10 @@ export interface components {
             /** @enum {string} */
             setup_future_usage?: "none";
         };
+        payment_method_options_wero: {
+            /** @enum {string} */
+            setup_future_usage?: "none";
+        };
         payment_method_options_zip: {
             /** @enum {string} */
             setup_future_usage?: "none";
@@ -5710,6 +5725,7 @@ export interface components {
             blocked?: components["schemas"]["payment_method_us_bank_account_blocked"];
         };
         payment_method_wechat_pay: Record<string, never>;
+        payment_method_wero: Record<string, never>;
         payment_method_zip: Record<string, never>;
         payment_record: {
             amount: components["schemas"]["payments_primitives_payment_records_resource_amount"];
@@ -5741,6 +5757,34 @@ export interface components {
             shipping_details: components["schemas"]["payments_primitives_payment_records_resource_shipping_details"] | null;
         };
         payment_source: components["schemas"]["account"] | components["schemas"]["bank_account"] | components["schemas"]["card"] | components["schemas"]["source"];
+        payments_primitives_payment_records_api_resource_payment_method_link_details_resource_funding_sources: {
+            card?: components["schemas"]["payments_primitives_payment_records_api_resource_payment_method_link_details_resource_funding_sources_card"];
+            /** @enum {string|null} */
+            type: "card" | null;
+        };
+        payments_primitives_payment_records_api_resource_payment_method_link_details_resource_funding_sources_card: {
+            authorization_code: string | null;
+            /** @enum {string|null} */
+            brand: "amex" | "cartes_bancaires" | "diners" | "discover" | "eftpos_au" | "interac" | "jcb" | "link" | "mastercard" | "unionpay" | "unknown" | "visa" | null;
+            checks: components["schemas"]["payments_primitives_payment_records_resource_payment_method_card_details_resource_checks"] | null;
+            country: string | null;
+            description?: string | null;
+            exp_month: number | null;
+            exp_year: number | null;
+            fingerprint?: string | null;
+            /** @enum {string|null} */
+            funding: "credit" | "debit" | "prepaid" | "unknown" | null;
+            iin?: string | null;
+            issuer?: string | null;
+            last4: string | null;
+            /** @enum {string|null} */
+            network: "amex" | "cartes_bancaires" | "diners" | "discover" | "eftpos_au" | "interac" | "jcb" | "link" | "mastercard" | "unionpay" | "unknown" | "visa" | null;
+            network_advice_code: string | null;
+            network_decline_code: string | null;
+            network_token?: components["schemas"]["payments_primitives_payment_records_resource_payment_method_card_details_resource_network_token"] | null;
+            network_transaction_id: string | null;
+            three_d_secure: components["schemas"]["payments_primitives_payment_records_resource_payment_method_card_details_resource_three_d_secure"] | null;
+        };
         payments_primitives_payment_records_resource_address: {
             city: string | null;
             country: string | null;
@@ -5859,7 +5903,9 @@ export interface components {
             type: string;
         };
         payments_primitives_payment_records_resource_payment_method_card_details_resource_wallet_resource_google_pay: Record<string, never>;
-        payments_primitives_payment_records_resource_payment_method_card_details_resource_wallet_resource_link: Record<string, never>;
+        payments_primitives_payment_records_resource_payment_method_card_details_resource_wallet_resource_link: {
+            funding_source_group: string | null;
+        };
         payments_primitives_payment_records_resource_payment_method_custom_details: {
             display_name: string;
             type: string | null;
@@ -5932,6 +5978,7 @@ export interface components {
             us_bank_account?: components["schemas"]["payment_method_details_payment_record_us_bank_account"];
             wechat?: components["schemas"]["payment_method_details_wechat"];
             wechat_pay?: components["schemas"]["payment_method_details_payment_record_wechat_pay"];
+            wero?: components["schemas"]["payment_method_details_payment_record_wero"];
             zip?: components["schemas"]["payment_method_details_payment_record_zip"];
         };
         payments_primitives_payment_records_resource_payment_method_klarna_details_resource_payer_details: {
@@ -6691,7 +6738,7 @@ export interface components {
             customer: (string | components["schemas"]["customer"] | components["schemas"]["deleted_customer"]) | null;
             customer_account?: string | null;
             description: string | null;
-            excluded_payment_method_types: excluded_payment_method_types_8dc4de9e;
+            excluded_payment_method_types: excluded_payment_method_types_b26c4818;
             flow_directions?: ("inbound" | "outbound")[] | null;
             id: string;
             last_setup_error: components["schemas"]["api_errors"] | null;
@@ -7252,6 +7299,7 @@ export interface components {
             /** Format: unix-time */
             canceled_at: number | null;
             cancellation_details: components["schemas"]["cancellation_details"] | null;
+            collection_details?: components["schemas"]["subscriptions_resource_collection_details"] | null;
             /** @enum {string} */
             collection_method: "charge_automatically" | "send_invoice";
             /** Format: unix-time */
@@ -7630,6 +7678,14 @@ export interface components {
             interval: "day" | "month" | "week" | "year";
             interval_count: number | null;
         };
+        subscriptions_resource_collection_details: {
+            requires_attention: components["schemas"]["subscriptions_resource_requires_attention"] | null;
+        };
+        subscriptions_resource_failed_invoice_finalization: {
+            /** Format: unix-time */
+            failed_at: number;
+            invoice: string | components["schemas"]["invoice"];
+        };
         subscriptions_resource_pause_collection: {
             /** @enum {string} */
             behavior: "keep_as_draft" | "mark_uncollectible" | "void";
@@ -7682,6 +7738,11 @@ export interface components {
             /** Format: unix-time */
             trial_end: number | null;
             trial_from_plan: boolean | null;
+        };
+        subscriptions_resource_requires_attention: {
+            failed_invoice_finalization: components["schemas"]["subscriptions_resource_failed_invoice_finalization"];
+            /** @enum {string} */
+            reason: "failed_invoice_finalization";
         };
         subscriptions_resource_status_details_public: {
             paused: components["schemas"]["subscriptions_resource_paused_status_details_public"];
@@ -9655,6 +9716,8 @@ export interface operations {
                     };
                     name: string;
                     snapshot_api_version?: string;
+                    /** @enum {string} */
+                    status?: "disabled" | "enabled";
                     type: string;
                     webhook_endpoint?: {
                         url: string;
@@ -9860,7 +9923,7 @@ type currency_options_86aa0782 = {
         unit_amount_decimal?: string;
     };
 };
-type excluded_payment_method_types_8dc4de9e = ("acss_debit" | "affirm" | "afterpay_clearpay" | "alipay" | "alma" | "amazon_pay" | "au_becs_debit" | "bacs_debit" | "bancontact" | "billie" | "bizum" | "blik" | "boleto" | "card" | "cashapp" | "crypto" | "customer_balance" | "eps" | "fpx" | "giropay" | "grabpay" | "ideal" | "kakao_pay" | "klarna" | "konbini" | "kr_card" | "mb_way" | "mobilepay" | "multibanco" | "naver_pay" | "nz_bank_account" | "oxxo" | "p24" | "pay_by_bank" | "payco" | "paynow" | "paypal" | "paypay" | "payto" | "pix" | "promptpay" | "revolut_pay" | "samsung_pay" | "satispay" | "scalapay" | "sepa_debit" | "sequra" | "sofort" | "sunbit" | "swish" | "twint" | "upi" | "us_bank_account" | "wechat_pay" | "zip")[] | null;
+type excluded_payment_method_types_b26c4818 = ("acss_debit" | "affirm" | "afterpay_clearpay" | "alipay" | "alma" | "amazon_pay" | "au_becs_debit" | "bacs_debit" | "bancontact" | "billie" | "bizum" | "blik" | "boleto" | "card" | "cashapp" | "crypto" | "customer_balance" | "eps" | "fpx" | "giropay" | "grabpay" | "ideal" | "kakao_pay" | "klarna" | "konbini" | "kr_card" | "mb_way" | "mobilepay" | "multibanco" | "naver_pay" | "nz_bank_account" | "oxxo" | "p24" | "pay_by_bank" | "payco" | "paynow" | "paypal" | "paypay" | "payto" | "pix" | "promptpay" | "revolut_pay" | "samsung_pay" | "satispay" | "scalapay" | "sepa_debit" | "sequra" | "sofort" | "sunbit" | "swish" | "twint" | "upi" | "us_bank_account" | "wechat_pay" | "wero" | "zip")[] | null;
 type issuing_card_spending_limit_6ab33a15 = {
     amount: number;
     categories: allowed_categories_8cc12953;
