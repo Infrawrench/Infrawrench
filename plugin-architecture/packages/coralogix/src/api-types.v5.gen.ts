@@ -662,7 +662,10 @@ export interface components {
             override: components["schemas"]["AlertDefOverride"];
         };
         AnalyticsResultCountRuleCondition: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @default 0
+             */
             countThreshold?: number;
             expression?: string;
         };
@@ -1768,7 +1771,7 @@ export interface components {
     responses: never;
     parameters: {
         dashboard_id: string;
-        id_5: string;
+        id_6: string;
     };
     requestBodies: never;
     headers: never;
@@ -2520,7 +2523,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: components["parameters"]["id_5"];
+                id: components["parameters"]["id_6"];
             };
             cookie?: never;
         };
@@ -2541,7 +2544,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: components["parameters"]["id_5"];
+                id: components["parameters"]["id_6"];
             };
             cookie?: never;
         };
