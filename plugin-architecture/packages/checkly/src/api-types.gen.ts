@@ -2306,7 +2306,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default null */
             setupSnippetId?: number | null;
             /** @default false */
@@ -2441,7 +2441,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default null */
             setupSnippetId?: number | null;
             /** @default false */
@@ -2590,7 +2590,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             script: string | null;
             /** @default false */
             shouldFail?: boolean;
@@ -2765,7 +2765,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -2907,7 +2907,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -3070,7 +3070,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             script?: string | null;
             scriptPath?: string | null;
             setupScriptDependencies?: components["schemas"]["ChecksV1DependencyList"];
@@ -3115,6 +3115,7 @@ export interface components {
             bfbsContent?: unknown;
             encoding?: unknown;
             message?: unknown;
+            messages?: unknown;
             metadata?: components["schemas"]["ChecksV1GrpcMetadataItem"][];
             method?: unknown;
             /** @enum {string} */
@@ -3122,12 +3123,14 @@ export interface components {
             protoContent?: unknown;
             service?: unknown;
             serviceDefinition?: unknown;
+            streamTermination?: unknown;
             tls?: boolean;
         };
         ChecksV1GrpcConfigRead: {
             bfbsContent?: string | null;
             encoding?: ("PROTOBUF" | "FLATBUFFERS") | "" | unknown;
             message?: string | null;
+            messages?: components["schemas"]["ChecksV1GrpcMessages"];
             /** @default [] */
             metadata?: components["schemas"]["ChecksV1GrpcMetadataItem"][];
             method?: string | null;
@@ -3136,8 +3139,13 @@ export interface components {
             protoContent?: string | null;
             service?: string | null;
             serviceDefinition?: ("REFLECTION" | "PROTO_FILE") | "" | unknown;
+            streamTermination?: components["schemas"]["ChecksV1GrpcStreamTermination"];
             tls?: boolean;
         };
+        ChecksV1GrpcMessage: ((string | null) | number | boolean | components["schemas"]["ChecksV1GrpcMessage"][] | {
+            [key: string]: components["schemas"]["ChecksV1GrpcMessage"];
+        }) | null;
+        ChecksV1GrpcMessages: components["schemas"]["ChecksV1GrpcMessage"][] | null;
         ChecksV1GrpcMetadataItem: {
             key: string;
             value: string;
@@ -3198,7 +3206,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -3272,15 +3280,21 @@ export interface components {
             timeout?: number | null;
             url?: string;
         };
+        ChecksV1GrpcStreamTermination: {
+            durationSeconds?: number;
+            maxMessages?: number;
+        } | null;
         ChecksV1Heartbeat: {
+            expression?: string | null;
             grace: number;
             /** @enum {string} */
             graceUnit: "seconds" | "minutes" | "hours" | "days";
-            period: number;
-            /** @enum {string} */
-            periodUnit: "seconds" | "minutes" | "hours" | "days";
+            period: number | null;
+            /** @enum {string|null} */
+            periodUnit: "seconds" | "minutes" | "hours" | "days" | null;
             pingToken?: string | null;
             pingUrl?: string;
+            timezone?: string | null;
         };
         ChecksV1HeartbeatCheck: {
             /** @default true */
@@ -3558,13 +3572,15 @@ export interface components {
             useGlobalAlertSettings?: boolean;
         };
         ChecksV1HeartbeatRequest: {
+            expression?: string | null;
             grace: number;
             /** @enum {string} */
             graceUnit: "seconds" | "minutes" | "hours" | "days";
-            period: number;
-            /** @enum {string} */
-            periodUnit: "seconds" | "minutes" | "hours" | "days";
+            period: number | null;
+            /** @enum {string|null} */
+            periodUnit: "seconds" | "minutes" | "hours" | "days" | null;
             pingToken?: string | null;
+            timezone?: string | null;
         };
         ChecksV1HeartbeatResponseAlertChannels: {
             email?: components["schemas"]["ChecksV1HeartbeatResponseAlertEmail"][];
@@ -3713,7 +3729,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -3927,7 +3943,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             script: string | null;
             /** @default false */
             shouldFail?: boolean;
@@ -4066,7 +4082,7 @@ export interface components {
         ChecksV1SslConfigPatch: {
             alertDaysBeforeExpiry?: number;
             /** @enum {string} */
-            clientCertificateMode?: "auto" | "explicit";
+            clientCertificateMode?: "auto" | "explicit" | "none";
             handshakeTimeoutMs?: number;
             hostname: string;
             /** @enum {string} */
@@ -4079,7 +4095,7 @@ export interface components {
         ChecksV1SslConfigRead: {
             alertDaysBeforeExpiry?: number;
             /** @enum {string} */
-            clientCertificateMode?: "auto" | "explicit";
+            clientCertificateMode?: "auto" | "explicit" | "none";
             handshakeTimeoutMs?: number;
             hostname: string;
             /** @enum {string} */
@@ -4145,7 +4161,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4207,7 +4223,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4351,7 +4367,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4470,7 +4486,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4614,7 +4630,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4777,7 +4793,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4896,7 +4912,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            runtimeId?: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+            runtimeId?: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
             /** @default false */
             shouldFail?: boolean;
             /** @default [] */
@@ -4970,8 +4986,8 @@ export interface components {
         checkType: "AGENTIC" | "API" | "BROWSER" | "HEARTBEAT" | "ICMP" | "MULTI_STEP" | "TCP" | "PLAYWRIGHT" | "TRACEROUTE" | "URL" | "DNS" | "SSL" | "GRPC";
         commonPrivateLocationSchemaResponse: {
             /** Format: date */
-            created_at: string;
-            icon?: string;
+            created_at: string | null;
+            icon?: string | null;
             id: string;
             keys?: components["schemas"]["keys"];
             name: string;
@@ -5516,7 +5532,7 @@ export interface components {
         };
         privateLocationKeys: {
             /** Format: date */
-            created_at: string;
+            created_at: string | null;
             id: string;
             maskedKey: string;
             rawKey: string;
@@ -5533,8 +5549,8 @@ export interface components {
         privateLocationsSchema: {
             agentCount?: number | null;
             /** Format: date */
-            created_at: string;
-            icon?: string;
+            created_at: string | null;
+            icon?: string | null;
             id: string;
             keys?: components["schemas"]["keys"];
             /** Format: date */
@@ -5659,7 +5675,7 @@ export interface components {
         };
         runningAgents: components["schemas"]["RunningAgent"][];
         /** @enum {string|null} */
-        runtimeId: "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
+        runtimeId: "2026.12" | "2026.04" | "2025.04" | "2024.09" | "2024.02" | "2023.09" | "2023.02" | "2022.10" | null;
         serviceIds: string[];
         silenceAlertsTags: string[];
         statusPageIds: string[];
@@ -5714,7 +5730,7 @@ export interface components {
             };
             pricingRule: components["schemas"]["UsageV2PricingRule"];
             /** @enum {string} */
-            pricingRuleKey: pricingRuleKey_2ca99dad;
+            pricingRuleKey: pricingRuleKey_9a20b30f;
             unitsUsed: number | null;
             /** Format: uuid */
             usageTermsId: string;
@@ -5764,6 +5780,9 @@ export interface components {
             }[];
             unit: string;
         } | {
+            committed?: {
+                quantity: number;
+            };
             /** @enum {string} */
             method: "per_period";
             /** @enum {string} */
@@ -5815,6 +5834,7 @@ export interface components {
                 browserAndPlaywrightChecks?: components["schemas"]["UsageV2PricingRule"];
                 browserChecks?: components["schemas"]["UsageV2PricingRule"];
                 multistepChecks?: components["schemas"]["UsageV2PricingRule"];
+                onCall?: components["schemas"]["UsageV2PricingRule"];
                 playwrightCheckSuites?: components["schemas"]["UsageV2PricingRule"];
                 statusPageAdditionalServices?: components["schemas"]["UsageV2PricingRule"];
                 statusPageAdditionalSubscribers?: components["schemas"]["UsageV2PricingRule"];
@@ -7684,7 +7704,7 @@ export interface operations {
             query?: {
                 accountIds?: string[];
                 from?: string;
-                pricingRuleKeys?: (pricingRuleKey_2ca99dad)[];
+                pricingRuleKeys?: (pricingRuleKey_9a20b30f)[];
                 to?: string;
                 usageTermsIds?: string[];
             };
@@ -8080,7 +8100,7 @@ type parameters_bf8e32d4 = {
     };
     cookie?: never;
 };
-type pricingRuleKey_2ca99dad = "apiChecks" | "multistepChecks" | "browserChecks" | "playwrightCheckSuites" | "apiAndMultistepChecks" | "browserAndPlaywrightChecks" | "uptimeMonitors" | "aiInvocations" | "statusPages" | "statusPageAdditionalServices" | "statusPageAdditionalSubscribers" | "additionalSms" | "additionalPhoneAlerts";
+type pricingRuleKey_9a20b30f = "apiChecks" | "multistepChecks" | "browserChecks" | "playwrightCheckSuites" | "apiAndMultistepChecks" | "browserAndPlaywrightChecks" | "uptimeMonitors" | "aiInvocations" | "statusPages" | "statusPageAdditionalServices" | "statusPageAdditionalSubscribers" | "onCall" | "additionalSms" | "additionalPhoneAlerts";
 type retryStrategy_abae1760 = {
     /** @default 60 */
     baseBackoffSeconds?: number;
