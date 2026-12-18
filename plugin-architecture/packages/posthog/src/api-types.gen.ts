@@ -659,6 +659,32 @@ export interface components {
             readonly team_id: number;
             readonly user_access_level: string | null;
         };
+        ActionDetail: {
+            _create_in_folder?: string;
+            readonly bytecode_error: string | null;
+            /** Format: date-time */
+            readonly created_at: string;
+            readonly created_by: components["schemas"]["UserBasic"];
+            readonly creation_context: string | null;
+            deleted?: boolean;
+            description?: string;
+            readonly id: number;
+            /** @default true */
+            readonly is_action: boolean;
+            readonly is_calculating: boolean;
+            /** Format: date-time */
+            last_calculated_at?: string;
+            name?: string | null;
+            /** Format: date-time */
+            pinned_at?: string | null;
+            post_to_slack?: boolean;
+            readonly reference_count: number | null;
+            slack_message_format?: string;
+            steps?: components["schemas"]["ActionStepJSON"][];
+            tags?: unknown[];
+            readonly team_id: number;
+            readonly user_access_level: string | null;
+        };
         ActionListResponse: {
             count: number;
             results: components["schemas"]["Action"][];
@@ -804,7 +830,6 @@ export interface components {
              * @enum {string}
              */
             type: "AwsS3";
-            use_new_events_schema?: boolean;
         };
         AzureBlobDestinationConfig: {
             compression?: components["schemas"]["CompressionEnum"] | components["schemas"]["NullEnum"];
@@ -820,7 +845,6 @@ export interface components {
              * @enum {string}
              */
             type: "AzureBlob";
-            use_new_events_schema?: boolean;
         };
         /** @enum {string} */
         BaseCurrencyEnum: BaseCurrencyEnum_6f395811;
@@ -865,7 +889,7 @@ export interface components {
         };
         BatchExportDestinationConfig: components["schemas"]["DatabricksDestinationConfig"] | components["schemas"]["AzureBlobDestinationConfig"] | components["schemas"]["BigQueryDestinationConfig"] | components["schemas"]["PostgresDestinationConfig"] | components["schemas"]["AwsS3DestinationConfig"] | components["schemas"]["S3CompatibleDestinationConfig"] | components["schemas"]["SnowflakeDestinationConfig"] | components["schemas"]["RedshiftDestinationConfig"];
         /** @enum {string} */
-        BatchExportDestinationTypeEnum: "AwsS3" | "S3Compatible" | "Snowflake" | "Postgres" | "Redshift" | "BigQuery" | "Databricks" | "AzureBlob" | "Workflows" | "HTTP" | "NoOp" | "FileDownload";
+        BatchExportDestinationTypeEnum: "AwsS3" | "S3Compatible" | "Snowflake" | "Postgres" | "Redshift" | "BigQuery" | "Databricks" | "AzureBlob" | "HTTP" | "NoOp" | "FileDownload";
         /** @enum {string} */
         BatchExportIntervalEnum: "hour" | "day" | "week" | "every 5 minutes" | "every 15 minutes";
         /** @enum {string} */
@@ -989,7 +1013,6 @@ export interface components {
             type: "BigQuery";
             /** @default false */
             use_json_type?: boolean;
-            use_new_events_schema?: boolean;
         };
         BillingManagedByPartner: {
             partner_name: string;
@@ -1358,6 +1381,7 @@ export interface components {
             } | null;
             pinned?: boolean;
             quick_filter_ids?: string[] | null;
+            readonly skipped_insights: number[];
             tags?: string[];
             readonly team_id: number;
             readonly tiles: {
@@ -1438,10 +1462,12 @@ export interface components {
             date_to?: string | null;
             filterTestAccounts?: boolean | null;
             interval?: components["schemas"]["IntervalTypeEnum"] | components["schemas"]["NullEnum"];
+            metricVariables?: components["schemas"]["MetricsDashboardVariable"][] | null;
             properties?: unknown;
         };
         DashboardPatchTileOpenApi: {
             badge?: components["schemas"]["DashboardTileBadgeEnum"] | components["schemas"]["NullEnum"];
+            color?: components["schemas"]["DashboardTileColorEnum"] | components["schemas"]["NullEnum"];
             group_key?: string | null;
             id?: number;
             layouts?: components["schemas"]["_DashboardPatchTileLayoutsOpenApi"];
@@ -1463,6 +1489,8 @@ export interface components {
             deleted?: boolean | null;
             readonly id: number;
         };
+        /** @enum {string} */
+        DashboardTileColorEnum: "black" | "blue" | "green" | "purple";
         DashboardTileGroup: {
             collapsed?: boolean;
             color?: components["schemas"]["DashboardTileGroupColorEnum"] | components["schemas"]["NullEnum"];
@@ -1485,7 +1513,6 @@ export interface components {
             type: "Databricks";
             /** @default true */
             use_automatic_schema_evolution?: boolean;
-            use_new_events_schema?: boolean;
             /** @default true */
             use_variant_type?: boolean;
         };
@@ -1525,6 +1552,8 @@ export interface components {
             /** @default null */
             data_is_current?: boolean | null;
             message: string;
+            /** @default null */
+            saved_query_id?: string | null;
             schema_name: string;
             /** @default null */
             source_id?: string | null;
@@ -2107,7 +2136,7 @@ export interface components {
             test_account_filter_count: number;
         };
         /** @enum {string} */
-        ExperimentHealthCheckKeyEnum: "flag_state" | "flag_shared" | "flag_history" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "flag_variants_mismatch" | "forced_variant_release_condition" | "new_flag_no_traffic" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filters" | "early_significance" | "metrics_not_matured" | "result_ready" | "secondary_significance" | "stale_experiment" | "zero_exposures" | "test_account_filter_removes_exposures" | "srm" | "unserved_variant_exposures" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "events_billing_limit" | "feature_flags_billing_limit" | "exposure_rows_left_out" | "pre_exposure_difference";
+        ExperimentHealthCheckKeyEnum: "flag_state" | "flag_shared" | "flag_history" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "flag_variants_mismatch" | "forced_variant_release_condition" | "new_flag_no_traffic" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filters" | "early_significance" | "metrics_not_matured" | "result_ready" | "secondary_significance" | "stale_experiment" | "zero_exposures" | "test_account_filter_removes_exposures" | "srm" | "unserved_variant_exposures" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "events_billing_limit" | "feature_flags_billing_limit" | "exposure_rows_left_out" | "pre_exposure_difference" | "rule_changed_since_launch";
         ExperimentHealthCheckResult: {
             /** Format: date-time */
             as_of: string;
@@ -2161,7 +2190,7 @@ export interface components {
         /** @enum {string} */
         ExperimentHealthFindingActionKindEnum: "open_feature_flag" | "open_feature_flag_history" | "adjust_distribution" | "use_first_seen_variant" | "add_primary_metric" | "add_secondary_metric" | "edit_exposure_criteria" | "edit_release_conditions" | "end_experiment" | "freeze_exposure" | "move_start_date" | "show_setup_code";
         /** @enum {string} */
-        ExperimentHealthFindingCodeEnum: "flag_off_while_running" | "variant_shipped_while_running" | "flag_live_after_end" | "flag_live_before_launch" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filter_on_dynamic_cohort" | "srm" | "zero_exposures" | "test_account_filter_removes_exposures" | "unserved_variant_exposures" | "events_billing_limit" | "feature_flags_billing_limit" | "forced_variant_release_condition" | "flag_variants_mismatch" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "new_flag_no_traffic" | "early_significance" | "metrics_not_matured" | "result_ready" | "secondary_significance" | "flag_shared" | "stale_experiment" | "exposure_rows_left_out" | "pre_exposure_difference";
+        ExperimentHealthFindingCodeEnum: "flag_off_while_running" | "variant_shipped_while_running" | "flag_live_after_end" | "flag_live_before_launch" | "bias_risk_multiple_excluded" | "multiple_variants_share" | "no_metric" | "metric_event_not_ingested" | "metric_uses_feature_flag_called" | "metric_cannot_compile" | "metric_calculation_failed" | "metric_all_zero" | "exposure_criteria_cannot_match" | "exposure_filter_on_dynamic_cohort" | "srm" | "zero_exposures" | "test_account_filter_removes_exposures" | "unserved_variant_exposures" | "events_billing_limit" | "feature_flags_billing_limit" | "forced_variant_release_condition" | "flag_variants_mismatch" | "split_changed_mid_run" | "bucketing_changed_mid_run" | "release_conditions_changed_mid_run" | "new_flag_no_traffic" | "early_significance" | "metrics_not_matured" | "result_ready" | "secondary_significance" | "flag_shared" | "stale_experiment" | "exposure_rows_left_out" | "pre_exposure_difference" | "rule_changed_since_launch";
         /** @enum {string} */
         ExperimentHealthFindingSeverityEnum: "critical" | "warning" | "info";
         /** @enum {string} */
@@ -2195,7 +2224,7 @@ export interface components {
             release_conditions: components["schemas"]["ExperimentHealthReleaseCondition"][];
         };
         /** @enum {string} */
-        ExperimentHealthValueKeyEnum: "exposed_count" | "compared_count" | "multiple_variant_count" | "multiple_variant_percentage" | "multiple_variant_handling" | "p_value" | "since_launch_hours" | "exposed_without_test_account_filter_count" | "kept_by_test_account_filter_percentage" | "unserved_exposed_count" | "unserved_exposed_percentage" | "only_count_matured_users" | "primary_metric_count" | "secondary_metric_count" | "significant_secondary_metric_count" | "stats_method" | "confidence_level_percentage" | "waiting_metric_count" | "metric_count" | "completed_metric_count" | "failed_metric_count" | "calculated_at" | "flag_active" | "flag_deleted" | "flag_rolled_out" | "shipped_variant" | "flag_last_called_at" | "flag_called" | "since_start_hours" | "daily_calculation_ends_at" | "events_billing_limit_reached" | "events_billing_limit_ends_at" | "feature_flags_billing_limit_reached" | "feature_flags_billing_limit_ends_at" | "metric_name" | "metric_role" | "ratio_side" | "sample_count" | "planned_sample_count" | "data_hours" | "variant" | "difference_percentage" | "detectable_difference_percentage" | "significant" | "significant_since_at" | "forced_condition_count" | "matched_count" | "variant_matched_count" | "forced_count" | "forced_percentage" | "traffic_since_at" | "history_since_at" | "change_count" | "changed_at" | "before_exposure" | "changed_setting" | "before" | "after" | "before_filters" | "after_filters" | "flag_service_call_percentage" | "cohort_count" | "dynamic_cohort_count" | "event" | "event_received" | "invalid_metric_count" | "unchecked_metric_count" | "flag_split" | "baseline_variant" | "other_running_experiment_count" | "assigned_outside_count" | "other_draft_experiment_count" | "filters_test_accounts" | "left_out_row_count" | "unknown_variant_row_count" | "empty_id_row_count" | "pre_exposure_days" | "pre_exposure_difference_percentage" | "pre_exposure_p_value" | "cuped_shift_percentage";
+        ExperimentHealthValueKeyEnum: "exposed_count" | "compared_count" | "multiple_variant_count" | "multiple_variant_percentage" | "multiple_variant_handling" | "p_value" | "since_launch_hours" | "exposed_without_test_account_filter_count" | "kept_by_test_account_filter_percentage" | "unserved_exposed_count" | "unserved_exposed_percentage" | "only_count_matured_users" | "primary_metric_count" | "secondary_metric_count" | "significant_secondary_metric_count" | "stats_method" | "confidence_level_percentage" | "waiting_metric_count" | "metric_count" | "completed_metric_count" | "failed_metric_count" | "calculated_at" | "flag_active" | "flag_deleted" | "flag_rolled_out" | "shipped_variant" | "flag_last_called_at" | "flag_called" | "since_start_hours" | "daily_calculation_ends_at" | "events_billing_limit_reached" | "feature_flags_billing_limit_reached" | "metric_name" | "metric_role" | "ratio_side" | "sample_count" | "planned_sample_count" | "data_hours" | "variant" | "difference_percentage" | "detectable_difference_percentage" | "significant" | "significant_since_at" | "forced_condition_count" | "matched_count" | "variant_matched_count" | "forced_count" | "forced_percentage" | "traffic_since_at" | "history_since_at" | "change_count" | "changed_at" | "before_exposure" | "changed_setting" | "before" | "after" | "before_filters" | "after_filters" | "flag_service_call_percentage" | "cohort_count" | "dynamic_cohort_count" | "event" | "event_received" | "invalid_metric_count" | "unchecked_metric_count" | "flag_split" | "flag_key" | "flag_key_at_launch" | "rule_split" | "rule_split_at_launch" | "rule_rollout_percentage" | "rule_rollout_at_launch_percentage" | "rule_holdout_percentage" | "rule_holdout_at_launch_percentage" | "baseline_variant" | "other_running_experiment_count" | "assigned_outside_count" | "other_draft_experiment_count" | "filters_test_accounts" | "left_out_row_count" | "unknown_variant_row_count" | "empty_id_row_count" | "pre_exposure_days" | "pre_exposure_difference_percentage" | "pre_exposure_p_value" | "cuped_shift_percentage";
         ExperimentHoldout: {
             /** Format: date-time */
             readonly created_at: string;
@@ -2915,9 +2944,13 @@ export interface components {
             /** @default null */
             formatCsvAllowDoubleQuotes?: boolean | null;
             /** @default null */
+            ignoreUnreadColumnSkipIndexes?: boolean | null;
+            /** @default null */
             inCohortVia?: components["schemas"]["InCohortVia"] | null;
             /** @default null */
             inlineCohortCalculation?: components["schemas"]["InlineCohortCalculation"] | null;
+            /** @default null */
+            keepBotClassificationOutOfPrewhere?: boolean | null;
             /** @default null */
             materializationMode?: components["schemas"]["MaterializationMode"] | null;
             /** @default null */
@@ -3101,6 +3134,8 @@ export interface components {
         IntervalType: "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year";
         /** @enum {string} */
         IntervalTypeEnum: "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year";
+        /** @enum {string} */
+        IPRestrictionFeatureAreaEnum: "scim";
         /** @enum {string} */
         Key10: "tag_name" | "text" | "href" | "selector";
         /** @enum {string} */
@@ -3465,6 +3500,7 @@ export interface components {
             /** Format: uuid */
             default_role_id?: string | null;
             enforce_2fa?: boolean | null;
+            enforce_exclusive_membership?: boolean;
             enforce_verified_domains?: boolean | null;
             readonly external_project_links: components["schemas"]["OrganizationExternalProjectLink"][];
             readonly has_signed_baa: boolean;
@@ -3472,6 +3508,9 @@ export interface components {
             readonly id: string;
             ip_restrictions?: string[];
             ip_restrictions_enabled?: boolean;
+            ip_restrictions_excluded_feature_areas?: components["schemas"]["IPRestrictionFeatureAreaEnum"][];
+            ip_restrictions_excluded_user_ids?: number[];
+            ip_restrictions_expected_excluded_user_ids?: number[];
             readonly ip_restrictions_warning: string | null;
             readonly is_active: boolean | null;
             is_ai_data_processing_approved?: boolean | null;
@@ -4038,7 +4077,6 @@ export interface components {
              * @enum {string}
              */
             type: "Postgres";
-            use_new_events_schema?: boolean;
         };
         ProjectBackwardCompat: {
             access_control?: boolean;
@@ -4188,7 +4226,7 @@ export interface components {
         /** @enum {string} */
         PropertyGroupsMode: "enabled" | "disabled" | "optimized";
         /** @enum {string} */
-        PropertyGroupTypeEnum: "cohort" | "person" | "group";
+        PropertyGroupTypeEnum: "cohort" | "person" | "group" | "account_custom_property";
         /** @enum {string} */
         PropertyMathType: "avg" | "sum" | "min" | "max" | "median" | "p75" | "p90" | "p95" | "p99";
         /** @enum {string} */
@@ -4234,7 +4272,6 @@ export interface components {
              * @enum {string}
              */
             type: "Redshift";
-            use_new_events_schema?: boolean;
         };
         /** @enum {string} */
         RedshiftExportModeEnum: "INSERT" | "COPY";
@@ -4275,7 +4312,6 @@ export interface components {
              * @enum {string}
              */
             type: "S3Compatible";
-            use_new_events_schema?: boolean;
             /** @default false */
             use_virtual_style_addressing?: boolean;
         };
@@ -4339,7 +4375,6 @@ export interface components {
              * @enum {string}
              */
             type: "Snowflake";
-            use_new_events_schema?: boolean;
             warehouse: string;
         };
         SourceMap: {
@@ -4663,6 +4698,8 @@ export interface operations {
                 order?: "-joined_at" | "joined_at";
                 outside_verified_domains?: boolean;
                 search?: string;
+                updated_after?: string;
+                user_type?: "human" | "service_account";
             };
             header?: never;
             path: {
@@ -4813,6 +4850,7 @@ export interface operations {
         parameters: {
             query?: {
                 format?: "csv" | "json";
+                include_reference_count?: boolean;
             };
             header?: never;
             path: {
@@ -4828,8 +4866,8 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Action"];
-                    "text/csv": components["schemas"]["Action"];
+                    "application/json": components["schemas"]["ActionDetail"];
+                    "text/csv": components["schemas"]["ActionDetail"];
                 };
             };
         };
