@@ -112,6 +112,14 @@ export interface components {
             always?: components["schemas"]["ApprovalFilter"] | null;
             never?: components["schemas"]["ApprovalFilter"] | null;
         };
+        BrowserTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "browser";
+        };
         BuiltinSkill: {
             /** @enum {string} */
             name: "office" | "office/docx" | "office/pdf" | "office/pptx" | "office/xlsx";
@@ -120,6 +128,17 @@ export interface components {
              * @enum {string}
              */
             type: "builtin";
+        };
+        ChildAgentConfig: {
+            instructions?: string;
+            /** Format: int32 */
+            max_output_tokens?: number;
+            /** Format: int32 */
+            max_steps?: number;
+            model?: string;
+            /** @enum {string} */
+            reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+            tools?: ("web_search" | "fetch_url" | "sandbox" | "finance_search")[];
         };
         ConnectorTool: {
             allowed_tools?: string[];
@@ -165,8 +184,9 @@ export interface components {
             type?: string;
         };
         /** @enum {string} */
-        EventType: "response.created" | "response.in_progress" | "response.completed" | "response.failed" | "response.output_item.added" | "response.output_item.done" | "response.output_text.delta" | "response.output_text.done" | "response.reasoning.started" | "response.reasoning.search_queries" | "response.reasoning.search_results" | "response.reasoning.image_search_queries" | "response.reasoning.image_search_results" | "response.reasoning.fetch_url_queries" | "response.reasoning.fetch_url_results" | "response.reasoning.stopped";
+        EventType: "response.created" | "response.in_progress" | "response.completed" | "response.failed" | "response.incomplete" | "response.cancelled" | "response.output_item.added" | "response.output_item.done" | "response.output_text.delta" | "response.output_text.done" | "response.reasoning.search_queries" | "response.reasoning.search_results" | "response.reasoning.image_search_queries" | "response.reasoning.image_search_results" | "response.reasoning.fetch_url_queries" | "response.reasoning.fetch_url_results" | "response.sandbox.created" | "response.sandbox.results" | "response.agent.spawned";
         FetchUrlQueriesEvent: {
+            call_id: string;
             /** Format: int64 */
             sequence_number: number;
             thought?: string;
@@ -178,6 +198,7 @@ export interface components {
             urls: string[];
         };
         FetchUrlResultsEvent: {
+            call_id: string;
             contents: components["schemas"]["UrlContent"][];
             /** Format: int64 */
             sequence_number: number;
@@ -208,6 +229,93 @@ export interface components {
              * @enum {string}
              */
             type: "fetch_url";
+        };
+        FileSearchCallAnswer: {
+            answer: {
+                [key: string]: unknown;
+            };
+            namespace: string;
+        };
+        FileSearchCallError: {
+            message: string;
+            namespace: string;
+            reason?: string;
+            type: string;
+        };
+        FileSearchCallOutputItem: {
+            action?: string;
+            answers?: components["schemas"]["FileSearchCallAnswer"][];
+            arguments?: string;
+            error?: string;
+            errors?: components["schemas"]["FileSearchCallError"][];
+            filters?: {
+                [key: string]: unknown;
+            };
+            id: string;
+            queries: string[];
+            results?: components["schemas"]["FileSearchCallResult"][] | null;
+            status: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "file_search_call";
+        };
+        FileSearchCallResult: {
+            attributes?: {
+                [key: string]: unknown;
+            };
+            file_id: string;
+            filename: string;
+            namespace?: string;
+            page_numbers?: number[];
+            /** Format: double */
+            score: number;
+            text: string;
+            title?: string;
+        };
+        FileSearchHybridSearch: {
+            /** Format: double */
+            dense_weight?: number;
+            /** Format: double */
+            embedding_weight?: number;
+            /** Format: double */
+            lexical_weight?: number;
+            /** Format: double */
+            text_weight?: number;
+        };
+        FileSearchNamespace: string | components["schemas"]["FileSearchNamespaceObject"];
+        FileSearchNamespaceObject: {
+            namespace: string;
+            permission?: components["schemas"]["FileSearchPermission"];
+        };
+        /**
+         * @default read
+         * @enum {string}
+         */
+        FileSearchPermission: "read" | "read_write";
+        FileSearchRankingOptions: {
+            hybrid_search?: components["schemas"]["FileSearchHybridSearch"];
+            /** @default auto */
+            ranker?: string;
+            /** Format: double */
+            score_threshold?: number;
+        };
+        FileSearchTool: {
+            allowed_callers?: components["schemas"]["AllowedToolCallers"];
+            filters?: {
+                [key: string]: unknown;
+            };
+            /** Format: int32 */
+            max_num_results?: number;
+            namespaces?: components["schemas"]["FileSearchNamespace"][];
+            ranking_options?: components["schemas"]["FileSearchRankingOptions"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "file_search";
+            vector_store_ids?: string[];
         };
         FinanceResult: {
             category: string;
@@ -249,7 +357,7 @@ export interface components {
         };
         FunctionTool: {
             allowed_callers?: components["schemas"]["AllowedToolCallers"];
-            description?: string;
+            description: string;
             name: string;
             output_schema?: {
                 [key: string]: unknown;
@@ -328,6 +436,9 @@ export interface components {
              */
             type: "image_search";
         };
+        IncompleteDetails: {
+            reason: string;
+        };
         InlineSkill: {
             description: string;
             instructions: string;
@@ -353,7 +464,7 @@ export interface components {
         };
         JSONSchemaFormat: {
             description?: string;
-            name: string;
+            name?: string;
             schema: {
                 [key: string]: unknown;
             };
@@ -461,6 +572,27 @@ export interface components {
             /** @enum {string} */
             object: "model";
             owned_by: string;
+            pricing: components["schemas"]["ModelPricing"];
+        };
+        ModelPricing: {
+            /** Format: double */
+            cache_read?: number;
+            /** Format: double */
+            cache_write?: number;
+            /** Format: double */
+            input: number;
+            /** Format: double */
+            output: number;
+            /** @enum {string} */
+            unit: "usd_per_1m_tokens";
+        };
+        MultiAgentConfig: components["schemas"]["ChildAgentConfig"] & {
+            enabled: boolean;
+            /** Format: int32 */
+            max_agents?: number;
+            /** Format: int32 */
+            max_concurrent_agents?: number;
+            predefined_agents?: components["schemas"]["PredefinedAgent"][];
         };
         NamespaceTool: {
             description: string;
@@ -478,7 +610,7 @@ export interface components {
             /** @enum {string} */
             type: "function";
         };
-        OutputItem: components["schemas"]["MessageOutputItem"] | components["schemas"]["SearchResultsOutputItem"] | components["schemas"]["ImageSearchResultsOutputItem"] | components["schemas"]["FetchUrlResultsOutputItem"] | components["schemas"]["FinanceResultsOutputItem"] | components["schemas"]["PeopleSearchResultsOutputItem"] | components["schemas"]["FunctionCallOutputItem"] | components["schemas"]["SandboxResultsOutputItem"] | components["schemas"]["SandboxWriteFileOutputItem"] | components["schemas"]["SandboxReadFileOutputItem"] | components["schemas"]["ShareFileOutputItem"] | components["schemas"]["SkillLoadedOutputItem"] | components["schemas"]["McpListToolsOutputItem"] | components["schemas"]["McpCallOutputItem"] | components["schemas"]["McpApprovalRequestOutputItem"] | components["schemas"]["ToolSearchOutputItem"] | components["schemas"]["ProgramOutputItem"] | components["schemas"]["ProgramResultOutputItem"];
+        OutputItem: components["schemas"]["MessageOutputItem"] | components["schemas"]["SearchResultsOutputItem"] | components["schemas"]["ImageSearchResultsOutputItem"] | components["schemas"]["FetchUrlResultsOutputItem"] | components["schemas"]["FinanceResultsOutputItem"] | components["schemas"]["PeopleSearchResultsOutputItem"] | components["schemas"]["FunctionCallOutputItem"] | components["schemas"]["SandboxResultsOutputItem"] | components["schemas"]["SandboxWriteFileOutputItem"] | components["schemas"]["SandboxReadFileOutputItem"] | components["schemas"]["ShareFileOutputItem"] | components["schemas"]["SkillLoadedOutputItem"] | components["schemas"]["McpListToolsOutputItem"] | components["schemas"]["McpCallOutputItem"] | components["schemas"]["McpApprovalRequestOutputItem"] | components["schemas"]["ToolSearchOutputItem"] | components["schemas"]["ProgramOutputItem"] | components["schemas"]["ProgramResultOutputItem"] | components["schemas"]["FileSearchCallOutputItem"];
         OutputItemAddedEvent: {
             item: components["schemas"]["OutputItem"];
             /** Format: int64 */
@@ -527,6 +659,10 @@ export interface components {
              * @enum {string}
              */
             type: "people_search";
+        };
+        PredefinedAgent: components["schemas"]["ChildAgentConfig"] & {
+            description: string;
+            name: string;
         };
         ProfileReference: {
             id: string;
@@ -578,27 +714,32 @@ export interface components {
             /** @enum {string} */
             effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
         };
-        ReasoningStartedEvent: {
-            /** Format: int64 */
-            sequence_number: number;
-            thought?: string;
-            /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
-             */
-            type: "response.reasoning.started";
-        };
-        ReasoningStoppedEvent: {
-            /** Format: int64 */
-            sequence_number: number;
-            thought?: string;
-            /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
-             */
-            type: "response.reasoning.stopped";
-        };
         RequireApproval: ("always" | "never") | components["schemas"]["ApprovalFilters"] | null;
+        ResponseAgentSpawnedEvent: {
+            agent_id: string;
+            agent_type: string;
+            response_id?: string;
+            /** Format: int64 */
+            sequence_number: number;
+            task_name: string;
+            /** Format: int32 */
+            turn_index?: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "response.agent.spawned";
+        };
+        ResponseCancelledEvent: {
+            error: components["schemas"]["ErrorInfo"];
+            /** Format: int64 */
+            sequence_number: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "response.cancelled";
+        };
         ResponseCompletedEvent: {
             response?: components["schemas"]["ResponsesResponse"];
             /** Format: int64 */
@@ -634,6 +775,18 @@ export interface components {
             /** @enum {string} */
             type: "json_schema";
         };
+        /** @enum {string} */
+        ResponseIncludable: "file_search_call.results";
+        ResponseIncompleteEvent: {
+            response: components["schemas"]["ResponsesResponse"];
+            /** Format: int64 */
+            sequence_number: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "response.incomplete";
+        };
         ResponseInProgressEvent: {
             response?: components["schemas"]["ResponsesResponse"];
             /** Format: int64 */
@@ -643,6 +796,34 @@ export interface components {
              * @enum {string}
              */
             type: "response.in_progress";
+        };
+        ResponseSandboxCreatedEvent: {
+            container_id: string;
+            domain: string;
+            /** Format: int64 */
+            sequence_number: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "response.sandbox.created";
+        };
+        ResponseSandboxResultsEvent: {
+            call_id: string;
+            code: string;
+            container_id?: string;
+            /** @enum {string} */
+            language: "python" | "bash";
+            results: components["schemas"]["SandboxResult"][];
+            /** Format: int64 */
+            sequence_number: number;
+            /** @enum {string} */
+            status: "in_progress" | "completed" | "failed" | "timed_out";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "response.sandbox.results";
         };
         ResponsesCost: {
             /** Format: double */
@@ -667,6 +848,7 @@ export interface components {
         ResponsesRequest: {
             background?: boolean;
             effort?: string;
+            include?: components["schemas"]["ResponseIncludable"][];
             input: components["schemas"]["Input"];
             instructions?: string;
             language_preference?: string;
@@ -676,6 +858,7 @@ export interface components {
             max_steps?: number;
             model?: string;
             models?: string[];
+            multi_agent?: components["schemas"]["MultiAgentConfig"];
             previous_response_id?: string;
             profile?: components["schemas"]["ProfileReference"];
             prompt_cache_key?: string;
@@ -698,13 +881,14 @@ export interface components {
             effort?: string;
             error?: components["schemas"]["ErrorInfo"] | null;
             id: string;
+            incomplete_details?: components["schemas"]["IncompleteDetails"] | null;
             model: string;
             object: components["schemas"]["ResponsesObjectType"];
             output: components["schemas"]["OutputItem"][];
             status: components["schemas"]["Status"];
             usage?: components["schemas"]["ResponsesUsage"] | null;
         };
-        ResponseStreamEvent: components["schemas"]["ResponseCreatedEvent"] | components["schemas"]["ResponseInProgressEvent"] | components["schemas"]["ResponseCompletedEvent"] | components["schemas"]["ResponseFailedEvent"] | components["schemas"]["OutputItemAddedEvent"] | components["schemas"]["OutputItemDoneEvent"] | components["schemas"]["TextDeltaEvent"] | components["schemas"]["TextDoneEvent"] | components["schemas"]["ReasoningStartedEvent"] | components["schemas"]["SearchQueriesEvent"] | components["schemas"]["SearchResultsEvent"] | components["schemas"]["ImageSearchQueriesEvent"] | components["schemas"]["ImageSearchResultsEvent"] | components["schemas"]["FetchUrlQueriesEvent"] | components["schemas"]["FetchUrlResultsEvent"] | components["schemas"]["ReasoningStoppedEvent"];
+        ResponseStreamEvent: components["schemas"]["ResponseCreatedEvent"] | components["schemas"]["ResponseInProgressEvent"] | components["schemas"]["ResponseCompletedEvent"] | components["schemas"]["ResponseFailedEvent"] | components["schemas"]["ResponseIncompleteEvent"] | components["schemas"]["ResponseCancelledEvent"] | components["schemas"]["OutputItemAddedEvent"] | components["schemas"]["OutputItemDoneEvent"] | components["schemas"]["TextDeltaEvent"] | components["schemas"]["TextDoneEvent"] | components["schemas"]["SearchQueriesEvent"] | components["schemas"]["SearchResultsEvent"] | components["schemas"]["ImageSearchQueriesEvent"] | components["schemas"]["ImageSearchResultsEvent"] | components["schemas"]["FetchUrlQueriesEvent"] | components["schemas"]["FetchUrlResultsEvent"] | components["schemas"]["ResponseSandboxCreatedEvent"] | components["schemas"]["ResponseSandboxResultsEvent"] | components["schemas"]["ResponseAgentSpawnedEvent"];
         ResponsesUsage: {
             cost?: components["schemas"]["ResponsesCost"];
             /** Format: int64 */
@@ -739,6 +923,16 @@ export interface components {
              * @enum {string}
              */
             type: "sandbox_read_file";
+        };
+        SandboxResult: {
+            /** Format: int64 */
+            duration_ms: number;
+            /** Format: int32 */
+            exit_code: number;
+            /** @enum {string} */
+            status: "in_progress" | "completed" | "failed" | "timed_out";
+            stderr: string;
+            stdout: string;
         };
         SandboxResultsOutputItem: {
             code?: string;
@@ -780,6 +974,7 @@ export interface components {
             search_domain_filter?: string[];
         };
         SearchQueriesEvent: {
+            call_id: string;
             queries: string[];
             /** Format: int64 */
             sequence_number: number;
@@ -803,6 +998,7 @@ export interface components {
             url: string;
         };
         SearchResultsEvent: {
+            call_id: string;
             results: components["schemas"]["SearchResult"][];
             /** Format: int64 */
             sequence_number: number;
@@ -903,7 +1099,7 @@ export interface components {
              */
             type: "response.output_text.done";
         };
-        Tool: components["schemas"]["WebSearchTool"] | components["schemas"]["ImageSearchTool"] | components["schemas"]["FinanceSearchTool"] | components["schemas"]["PeopleSearchTool"] | components["schemas"]["FetchUrlTool"] | components["schemas"]["FunctionTool"] | components["schemas"]["SandboxTool"] | components["schemas"]["McpTool"] | components["schemas"]["ConnectorTool"] | components["schemas"]["ProgrammaticToolCallingTool"];
+        Tool: components["schemas"]["WebSearchTool"] | components["schemas"]["ImageSearchTool"] | components["schemas"]["FinanceSearchTool"] | components["schemas"]["PeopleSearchTool"] | components["schemas"]["FetchUrlTool"] | components["schemas"]["FunctionTool"] | components["schemas"]["SandboxTool"] | components["schemas"]["McpTool"] | components["schemas"]["ConnectorTool"] | components["schemas"]["ProgrammaticToolCallingTool"] | components["schemas"]["BrowserTool"] | components["schemas"]["FileSearchTool"];
         ToolCallDetails: {
             /** Format: double */
             cost_usd?: number;
