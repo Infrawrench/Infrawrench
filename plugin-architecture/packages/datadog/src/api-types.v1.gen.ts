@@ -469,6 +469,24 @@ export interface components {
             message?: string;
             override?: boolean;
         };
+        JSONAPIErrorItem: {
+            code?: string;
+            detail?: string;
+            meta?: {
+                [key: string]: unknown;
+            };
+            source?: components["schemas"]["JSONAPIErrorItemSource"];
+            status?: string;
+            title?: string;
+        };
+        JSONAPIErrorItemSource: {
+            header?: string;
+            parameter?: string;
+            pointer?: string;
+        };
+        JSONAPIErrorResponse: {
+            errors: components["schemas"]["JSONAPIErrorItem"][];
+        };
         MatchingDowntime: {
             /** Format: int64 */
             end?: number | null;
@@ -625,6 +643,7 @@ export interface components {
             query: string;
         };
         MonitorFormulaAndFunctionDataJobsMonitorOptions: {
+            /** @deprecated */
             alert_on_every_failure?: boolean;
         };
         MonitorFormulaAndFunctionDataJobsQueryDefinition: {
@@ -1800,7 +1819,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": components["schemas"]["APIErrorResponse"];
+                "application/json": components["schemas"]["JSONAPIErrorResponse"];
             };
         };
     };
