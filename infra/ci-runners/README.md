@@ -248,49 +248,48 @@ virtualization on (`CpuOptions` `NestedVirtualization=enabled`, which the
 AWS CLI before about 2.32 does not know; boto3 1.44 does). AMD's virtual
 sizes (C8a, M8a, R8a) have no nested virtualization; their `.metal` sizes
 give the host AMD-V directly (`kvm_amd`) and refuse the `CpuOptions`
-setting. ci-2 runs on either (below). To check a host after applying: `journalctl -u iwci | grep
-machines:` names anything missing, and `curl` of `/v1/capacity` on the
-listen address lists the platforms.
+setting. ci-2 uses the Intel template (below). After applying, check
+`journalctl -u iwci | grep machines:` for missing prerequisites and
+`/v1/capacity` for the available platforms.
 
 ## ci-2: AWS spot in us-east-1
 
-ci-2 is an AWS spot instance in us-east-1, launched by an EC2 fleet from two
-launch templates with the same image and settings (Ubuntu 24.04, 400 GB
-gp3, security group `ci-2` with SSH from the operator only, key `pogair`):
-`ci-2-metal` for the AMD bare-metal types and `ci-2` for the Intel ones.
-Three things decide where it can run:
+The separate Terraform root in [ci-2-fleet](ci-2-fleet/main.tf) manages
+one Spot instance through the existing EC2 fleet. Its import block adopts
+the fleet on a fresh checkout. Keep the host provisioner in this directory
+and the fleet in separate states. Run from the repository root with AWS
+credentials for the runner account.
 
-- **KVM.** Machines need `/dev/kvm`. An 8th generation Intel instance only
-  has it when launched with `CpuOptions.NestedVirtualization = enabled`,
-  which the `ci-2` template sets (AWS CLI 2.31 cannot set it, boto3 1.44
-  can). An AMD `.metal` instance has it without that setting and refuses a
-  launch that asks for it ("does not support Nested Virtualization"), which
-  is why `ci-2-metal` is a template of its own without `CpuOptions`.
-  Without KVM the runner offers no `linux` platform.
-- **Per-core speed.** The remaining slow steps in CI are single-threaded
-  (bundlers, type checkers, emulated tests). AMD's 8th generation runs at
-  4.5 GHz against 3.9 GHz for the Intel types, and the same jobs in machines
-  ran 15 to 35% faster on an m8a.metal-24xl than on an m8i, with machines
-  booting in about 0.6 s instead of 1.2 s (no nested virtualization).
-  r8a.metal-24xl was also the cheapest and steadiest spot price of the
-  96-vCPU types in us-east-1 in November 2026.
-- **Spot capacity.** A single type in a single zone was reclaimed about five
-  times a day in us-east-2 (AWS's spot placement score for one m8i.16xlarge
-  there is 1 of 10). The fleet takes, in order of priority, r8a.metal-24xl
-  and m8a.metal-24xl (from `ci-2-metal`), then m8i.16xlarge, r8i.16xlarge,
-  m8i.24xlarge or r8i.24xlarge (from `ci-2`), in any of five us-east-1
-  zones. Its strategy, `capacity-optimized-prioritized`, honours the
-  priorities only as far as capacity allows, so a reclaim can still land
-  on Intel. The account's us-east-1 spot vCPU quota was raised from 32 for
-  it (a metal-24xl is 96 vCPUs).
-- **Sizing.** ci-2 is a `size = "auto"` host with `zram = "auto"` (above),
-  so its image sizes itself at every boot and the runner uses all of
-  whichever type the fleet launched: 64 vCPUs and 200 GiB on an
-  m8i.16xlarge, 96 vCPUs and about 300 GiB on an m8a.metal-24xl. With the fixed
-  `cpus = 64` and `memory = "200GiB"` it had before, every type ran as an
-  m8i.16xlarge and a larger one left the rest idle. Only an image baked
-  from a host provisioned with `size = "auto"` does this; one baked
-  earlier boots with the fixed sizes it was baked with.
+```sh
+export AWS_PROFILE=infrawrench
+terraform -chdir=infra/ci-runners/ci-2-fleet init
+terraform -chdir=infra/ci-runners/ci-2-fleet plan -out=/tmp/ci-2.plan
+# Review the plan for an in-place update of the existing fleet.
+terraform -chdir=infra/ci-runners/ci-2-fleet apply /tmp/ci-2.plan
+```
+
+- **Cost.** Every pool has the same $0.61/hour ceiling. At 744 hours
+  that's at most $453.84 for compute, leaving $46.16 of the $500 target
+  for the 400 GiB gp3 disk, public IPv4 address and image snapshot.
+  Check those costs and data transfer separately. If every pool is above
+  the ceiling or out of capacity, the fleet waits for Spot capacity.
+- **Placement.** Prefer 48 vCPUs and as much RAM as possible for parallel
+  Linux jobs. The 32-vCPU fallbacks offer 128 GiB across more zones.
+  `capacity-optimized-prioritized` takes capacity into account before
+  priority. The five subnets span five availability zones.
+- **KVM and sizing.** The pinned `ci-2` launch template has nested
+  virtualization enabled. Keep that setting for Linux machines. The
+  baked image uses `size = "auto"` and `zram = "auto"` at every boot.
+
+Updating the fleet changes future launches. To rotate the running host,
+verify ci-1 has spare capacity and identify ci-2 with
+`aws ec2 describe-fleet-instances`. Send authenticated `POST /v1/drain`
+directly to ci-2. Wait for `GET /v1/capacity` to report draining, zero
+active and helping runs and all slots free. Terminate only that instance.
+Wait for the fleet to refill and check the new Spot request's price limit,
+the runner version, CPU and memory, `native_sandbox` and both `wasm` and
+`linux` platforms. Two instances sharing a tunnel would split requests for
+the same run.
 
 The fleet is of type `maintain`: when AWS takes an instance back, the fleet
 launches another from the version of the matching template it names, whose
@@ -313,14 +312,11 @@ from its release channel either way. To bake:
 2. `aws ec2 create-image --no-reboot` of the host, and wait until the
    image is `available` (about ten minutes for the 400 GB disk; the CLI's
    waiter gives up first).
-3. A new version of **both** templates with the new `ImageId`, each made
-   the default. The image boots on either vendor: Ubuntu loads `kvm_intel`
-   or `kvm_amd` for the CPU it finds, and `size = "auto"` sizes it.
-4. Point the fleet at the new versions with `aws ec2 modify-fleet`: the
-   same `--launch-template-configs` it has, overrides included, with each
-   template's new version. The fleet names a version of each template by
-   number (`aws ec2 describe-fleets` shows them), so a new default version
-   alone changes nothing it launches.
+3. Create a new version of the `ci-2` launch template with the new
+   `ImageId`, preserving nested virtualization.
+4. Update the template version in `ci-2-fleet/main.tf` and apply the
+   reviewed plan above. The fleet pins a version by number, so changing
+   the template's default alone has no effect.
 5. Check it before relying on it: a replacement that boots without the
    runner leaves CI down until someone looks. `systemctl is-enabled iwci`
    on a host booted from it says `enabled`, never `masked`.
@@ -333,14 +329,14 @@ from its release channel either way. To bake:
    `pending_fulfillment`, and the reason is only in
    `aws ec2 describe-fleet-history`.
 
-A new instance has a new address: put it in the host's `ssh_host` before
-`terraform apply`, and check its SSH host key against the fingerprints
-cloud-init prints to the console (`aws ec2 get-console-output`). One that replaces a host this state already has is a new
-machine, not a reprovision: `terraform state rm 'terraform_data.host["ci-2"]'`
-first, or the destroy provisioner waits on the old address. Build the
-machine image on the new host (see above) before it takes `platform: linux`
-runs; until then it lists only `wasm`. Only one host may run with a
-tunnel's token at a time, or the proxy's requests are shared between them.
+For an SSH provisioning change in the parent root, put the current
+instance address in the host's `ssh_host` and check its SSH host key
+against the fingerprints cloud-init prints to the console
+(`aws ec2 get-console-output`). If the parent state still tracks a
+terminated instance, run `terraform state rm 'terraform_data.host["ci-2"]'`
+in that root before applying or the destroy provisioner will wait on the
+old address. A fresh host without the baked machine image needs one
+built (see above) before it takes `platform: linux` runs.
 
 ## Not covered
 

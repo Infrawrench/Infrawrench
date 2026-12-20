@@ -51,7 +51,7 @@ inode() {
 
 secret='s3cr3t-"value"-not-to-print'
 
-# ci-2 today: an m8i.16xlarge, 64 vCPUs and 247.7 GiB of MemTotal, which ran
+# ci-2's original m8i.16xlarge, 64 vCPUs and 247.7 GiB of MemTotal, ran
 # with cpus = 64, memory = "200GiB" and zram = "40GiB". The env file is a
 # Terraform one from another instance type (no newline at the end), and
 # machines are on.
@@ -143,6 +143,11 @@ show() { # CPUs, nominal GiB, then the lines wanted
   host "$n" $((gib * 1048576 * 2477 / 2560)) "show-$n-$gib"
   expect "show $n CPUs, $gib GiB" "$(printf '%s|' "$@")" "$(run show | tail -n +2 | tr '\n' '|')"
 }
+# ci-2's R, M and C 12xlarge pools and the M 8xlarge fallback.
+show 48 384 IWCI_CPUS=48 IWCI_MEMORY=300GiB IWCI_ZRAM_SIZE=60GiB vm.nr_overcommit_hugepages=142675
+show 48 192 IWCI_CPUS=48 IWCI_MEMORY=150GiB IWCI_ZRAM_SIZE=30GiB vm.nr_overcommit_hugepages=71337
+show 48 96 IWCI_CPUS=48 IWCI_MEMORY=75GiB IWCI_ZRAM_SIZE=15GiB vm.nr_overcommit_hugepages=35668
+show 32 128 IWCI_CPUS=32 IWCI_MEMORY=100GiB IWCI_ZRAM_SIZE=20GiB vm.nr_overcommit_hugepages=47558
 show 64 256 IWCI_CPUS=64 IWCI_MEMORY=200GiB IWCI_ZRAM_SIZE=40GiB vm.nr_overcommit_hugepages=95116
 show 192 768 IWCI_CPUS=192 IWCI_MEMORY=601GiB IWCI_ZRAM_SIZE=120GiB vm.nr_overcommit_hugepages=285350
 show 192 384 IWCI_CPUS=192 IWCI_MEMORY=300GiB IWCI_ZRAM_SIZE=60GiB vm.nr_overcommit_hugepages=142675
