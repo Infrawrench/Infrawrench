@@ -453,6 +453,9 @@ export interface components {
             any: components["schemas"]["AutomationConditionGroup"][];
         };
         AutomationEmailNotification: {
+            events?: ("start_success" | "end_success" | "failed")[] | null;
+            /** @default false */
+            include_final_response?: boolean;
             recipients?: string[] | null;
             /** @enum {string} */
             when: "always" | "dispatch_failed" | "dispatch_succeeded";
@@ -564,6 +567,7 @@ export interface components {
         AutomationNotifications: {
             email?: components["schemas"]["AutomationEmailNotification"] | null;
             slack?: components["schemas"]["AutomationSlackNotification"] | null;
+            teams?: components["schemas"]["AutomationTeamsNotification"] | null;
         };
         AutomationNumericCondition: {
             field: string;
@@ -711,6 +715,7 @@ export interface components {
         };
         AutomationSlackNotification: {
             channel_id: string;
+            events?: ("start_success" | "end_success" | "failed")[] | null;
             /** @enum {string} */
             when: "always" | "dispatch_failed" | "dispatch_succeeded";
         };
@@ -745,6 +750,11 @@ export interface components {
             channel_id: string;
             team_id: string;
         };
+        AutomationTeamsNotification: {
+            channel_id: string;
+            events: ("start_success" | "end_success" | "failed")[];
+            team_id: string;
+        };
         AutomationTools: {
             jira_projects?: string[] | null;
             linear_enabled?: boolean | null;
@@ -760,7 +770,7 @@ export interface components {
         "AutomationTriggerRequest-Input": {
             conditions?: components["schemas"]["AutomationConditions-Input"] | null;
             /** @enum {string} */
-            event_type: "github:issue_comment" | "github:issues" | "github:pull_request" | "github:pull_request_review" | "github:pull_request_review_comment" | "github:check_run" | "github:workflow_run" | "github:push" | "gitlab:merge_request" | "gitlab:note" | "gitlab:issue" | "gitlab:issue_note" | "gitlab:push" | "gitlab:pipeline" | "azure_devops:pull_request" | "azure_devops:pull_request_comment" | "azure_devops:push" | "azure_devops:build" | "bitbucket_data_center:pull_request" | "bitbucket_data_center:pull_request_comment" | "bitbucket_data_center:push" | "schedule:recurring" | "slack:message" | "slack:reaction_added" | "slack:usergroup_mentioned" | "slack:app_mentioned" | "teams:message" | "teams:reaction_added" | "linear:create" | "linear:label_added" | "linear:assigned" | "linear:status_changed" | "linear:priority_changed" | "linear:moved" | "jira:issue_created" | "jira:issue_updated" | "jira:label_added" | "jira:status_changed" | "jira:assigned" | "jira:commented" | "pylon:issue_created" | "pylon:issue_tag_added" | "pylon:issue_status_changed" | "incident_io:incident_created" | "incident_io:status_changed" | "incident_io:severity_changed" | "incident_io:follow_up_created" | "incident_io:alert_created" | "incident_io:alert_resolved" | "pagerduty:incident_triggered" | "pagerduty:incident_acknowledged" | "pagerduty:incident_resolved" | "pagerduty:incident_updated" | "webhook:incoming" | "webhook:managed" | "snapshot_build:completed" | "board:ticket_updated" | "security_threat:published" | "gmail:message_received";
+            event_type: "github:issue_comment" | "github:issues" | "github:pull_request" | "github:pull_request_review" | "github:pull_request_review_comment" | "github:check_run" | "github:workflow_run" | "github:push" | "gitlab:merge_request" | "gitlab:note" | "gitlab:issue" | "gitlab:issue_note" | "gitlab:push" | "gitlab:pipeline" | "gitlab:deployment" | "azure_devops:pull_request" | "azure_devops:pull_request_comment" | "azure_devops:push" | "azure_devops:build" | "bitbucket_data_center:pull_request" | "bitbucket_data_center:pull_request_comment" | "bitbucket_data_center:push" | "schedule:recurring" | "slack:message" | "slack:reaction_added" | "slack:usergroup_mentioned" | "slack:app_mentioned" | "teams:message" | "teams:reaction_added" | "linear:create" | "linear:label_added" | "linear:assigned" | "linear:status_changed" | "linear:priority_changed" | "linear:moved" | "jira:issue_created" | "jira:issue_updated" | "jira:label_added" | "jira:status_changed" | "jira:assigned" | "jira:commented" | "pylon:issue_created" | "pylon:issue_tag_added" | "pylon:issue_status_changed" | "incident_io:incident_created" | "incident_io:status_changed" | "incident_io:severity_changed" | "incident_io:follow_up_created" | "incident_io:alert_created" | "incident_io:alert_resolved" | "pagerduty:incident_triggered" | "pagerduty:incident_acknowledged" | "pagerduty:incident_resolved" | "pagerduty:incident_updated" | "sentry:issue_created" | "sentry:issue_resolved" | "sentry:issue_assigned" | "sentry:issue_unresolved" | "sentry:issue_ignored" | "sentry:alert_triggered" | "sentry:error_created" | "sentry:comment" | "sentry:seer" | "sentry:preprod_artifact" | "webhook:incoming" | "webhook:managed" | "snapshot_build:completed" | "board:ticket_updated" | "security_threat:published" | "gmail:message_received";
             managed_webhook_id?: string | null;
             /** @default [] */
             replies?: components["schemas"]["AutomationReply"][];
