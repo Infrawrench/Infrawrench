@@ -517,8 +517,12 @@ export interface components {
         };
         AudioSpeechCapabilities: {
             /** @default false */
+            expressiveness?: boolean;
+            /** @default false */
             instruction?: boolean;
             modes?: string[];
+            /** @default false */
+            phoneme_hints?: boolean;
             response_formats?: string[];
         };
         AudioTranscriptionCapabilities: {
@@ -528,6 +532,8 @@ export interface components {
             diarization?: boolean;
             languages?: string[];
             modes?: string[];
+            /** @default false */
+            multi_language?: boolean;
             streaming_delays_ms?: components["schemas"]["StreamingDelayRange"][];
             timestamp_granularities?: string[];
             /** @default false */
@@ -581,6 +587,7 @@ export interface components {
             object?: string;
             /** @default mistralai */
             owned_by?: string;
+            released_at?: string | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -639,7 +646,7 @@ export interface components {
             custom_id?: string | null;
         };
         /** @enum {string} */
-        BillingEventType: "api_tokens" | "api_pages" | "api_audio_seconds" | "api_audio_characters" | "api_connectors" | "api_libraries_tokens" | "api_libraries_pages" | "api_libraries_audio" | "api_managed_index_storage_bytes" | "api_managed_index_written_bytes" | "api_managed_index_searches" | "deployment_tokens" | "gpu_hour" | "reserved_instance" | "vibe_tokens" | "vibe_connectors" | "vibe_pages" | "vibe_audio_seconds" | "vibe_audio_characters";
+        BillingEventType: "api_tokens" | "api_pages" | "api_audio_seconds" | "api_audio_characters" | "api_connectors" | "api_libraries_tokens" | "api_libraries_pages" | "api_libraries_audio" | "api_managed_index_storage_bytes" | "api_managed_index_written_bytes" | "api_managed_index_searches" | "api_workflow_executions" | "deployment_tokens" | "gpu_hour" | "reserved_instance" | "vibe_tokens" | "vibe_connectors" | "vibe_pages" | "vibe_audio_seconds" | "vibe_audio_characters";
         CodeInterpreterTool: {
             tool_configuration?: components["schemas"]["ToolConfiguration"] | null;
             /**
@@ -1135,7 +1142,7 @@ export interface components {
             detail: components["schemas"]["ObservabilityErrorDetail"];
         };
         /** @enum {string} */
-        ObservabilityErrorCode: "UNKNOWN_ERROR" | "VALIDATION_ERROR" | "AUTH_FORBIDDEN" | "AUTH_FORBIDDEN_NOT_WORKSPACE_ADMIN" | "AUTH_FORBIDDEN_WORKSPACE_NOT_FOUND" | "AUTH_FORBIDDEN_ROLE_NOT_FOUND" | "AUTH_UNAUTHORIZED" | "FEATURE_NOT_SUPPORTED" | "FIELDS_BAD_REQUEST" | "SEARCH_BAD_REQUEST" | "DATABASE_ERROR" | "DATABASE_TIMEOUT" | "DATABASE_UNAVAILABLE" | "DATABASE_QUERY_ERROR" | "SEARCH_FILTER_TO_SQL_CONVERSION_ERROR" | "JUDGE_CONVERSATION_FORMAT_ERROR" | "JUDGE_MISTRAL_API_ERROR" | "JUDGE_MISTRAL_API_TIMEOUT" | "JUDGE_NAME_ALREADY_EXISTS" | "JUDGE_NOT_FOUND" | "JUDGE_DID_NOT_CHANGE" | "JUDGE_WRITES_FROZEN" | "DATASET_NOT_FOUND" | "DATASET_TASK_NOT_FOUND" | "DATASET_RECORD_NOT_FOUND" | "DATASET_RECORD_ID_CONFLICT" | "DATASET_RECORD_FORMAT_ERROR" | "AGENT_NOT_FOUND" | "AGENT_MISTRAL_API_ERROR" | "EVALUATION_NOT_FOUND" | "EVALUATION_CURRENTLY_RUNNING" | "EVALUATION_RECORD_NOT_FOUND" | "EVALUATION_RUN_NOT_FOUND" | "EVALUATION_RUN_TRANSITION_IS_INVALID" | "EVALUATION_RUN_TRANSITION_IS_RUNNING_ALREADY" | "EVALUATION_RUN_TRANSITION_ERROR" | "EVALUATION_RUN_OUTPUT_RECORD_CONFLICT" | "EVALUATION_RUN_INPUT_RECORD_CONFLICT" | "TEMPLATE_ERROR" | "TEMPLATE_SYNTAX_ERROR" | "PROJECT_NOT_FOUND" | "PROJECT_NAME_ALREADY_EXISTS" | "PIPELINE_CONFIG_NOT_FOUND" | "PIPELINE_CONFIG_ALREADY_EXISTS" | "DESTINATION_NOT_FOUND" | "DESTINATION_ALREADY_EXISTS" | "PIPELINE_NOT_FOUND" | "PIPELINE_ALREADY_EXISTS" | "SCORER_NOT_FOUND" | "SCORER_ALREADY_EXISTS" | "SCORER_CONFIG_KIND_MISMATCH" | "EVALUATION_NAME_ALREADY_EXISTS" | "EVALUATION_RUN_NOT_IN_EVALUATION" | "COMPARISON_WORK_LIMIT_EXCEEDED" | "COMPARISON_RUNS_CHANGED" | "OPTIMIZATION_NOT_FOUND" | "OPTIMIZATION_TRIAL_KEY_ALREADY_EXISTS" | "OPTIMIZATION_TRIAL_OBSERVATION_ALREADY_EXISTS" | "TRACES_FILTER_QUERY_PARSE_ERROR" | "TRACE_NOT_FOUND" | "SPAN_NOT_FOUND" | "OCSF_NOT_ENABLED";
+        ObservabilityErrorCode: "UNKNOWN_ERROR" | "VALIDATION_ERROR" | "AUTH_FORBIDDEN" | "AUTH_FORBIDDEN_NOT_WORKSPACE_ADMIN" | "AUTH_FORBIDDEN_WORKSPACE_NOT_FOUND" | "AUTH_FORBIDDEN_ROLE_NOT_FOUND" | "AUTH_UNAUTHORIZED" | "FEATURE_NOT_SUPPORTED" | "FIELDS_BAD_REQUEST" | "SEARCH_BAD_REQUEST" | "DATABASE_ERROR" | "DATABASE_TIMEOUT" | "DATABASE_UNAVAILABLE" | "DATABASE_QUERY_ERROR" | "SEARCH_FILTER_TO_SQL_CONVERSION_ERROR" | "JUDGE_CONVERSATION_FORMAT_ERROR" | "JUDGE_MISTRAL_API_ERROR" | "JUDGE_MISTRAL_API_TIMEOUT" | "JUDGE_NAME_ALREADY_EXISTS" | "JUDGE_NOT_FOUND" | "JUDGE_DID_NOT_CHANGE" | "JUDGE_WRITES_FROZEN" | "DATASET_NOT_FOUND" | "DATASET_TASK_NOT_FOUND" | "DATASET_RECORD_NOT_FOUND" | "DATASET_RECORD_ID_CONFLICT" | "DATASET_RECORD_FORMAT_ERROR" | "AGENT_NOT_FOUND" | "AGENT_MISTRAL_API_ERROR" | "EVALUATION_NOT_FOUND" | "EVALUATION_CURRENTLY_RUNNING" | "EVALUATION_RECORD_NOT_FOUND" | "EVALUATION_RUN_NOT_FOUND" | "EVALUATION_RUN_TRANSITION_IS_INVALID" | "EVALUATION_RUN_TRANSITION_IS_RUNNING_ALREADY" | "EVALUATION_RUN_TRANSITION_ERROR" | "EVALUATION_RUN_OUTPUT_RECORD_CONFLICT" | "EVALUATION_RUN_INPUT_RECORD_CONFLICT" | "TEMPLATE_ERROR" | "TEMPLATE_SYNTAX_ERROR" | "PROJECT_NOT_FOUND" | "PROJECT_NAME_ALREADY_EXISTS" | "PIPELINE_CONFIG_NOT_FOUND" | "PIPELINE_CONFIG_ALREADY_EXISTS" | "DESTINATION_NOT_FOUND" | "DESTINATION_ALREADY_EXISTS" | "WORKSPACE_NOT_FOUND" | "PIPELINE_NOT_FOUND" | "PIPELINE_ALREADY_EXISTS" | "SCORER_NOT_FOUND" | "SCORER_ALREADY_EXISTS" | "SCORER_IN_USE" | "SCORER_CONFIG_KIND_MISMATCH" | "SCORER_TEMPLATE_NOT_FOUND" | "EVALUATION_NAME_ALREADY_EXISTS" | "EVALUATION_RUN_NOT_IN_EVALUATION" | "COMPARISON_WORK_LIMIT_EXCEEDED" | "COMPARISON_RUNS_CHANGED" | "OPTIMIZATION_NOT_FOUND" | "OPTIMIZATION_TRIAL_KEY_ALREADY_EXISTS" | "OPTIMIZATION_TRIAL_OBSERVATION_ALREADY_EXISTS" | "TRACES_FILTER_QUERY_PARSE_ERROR" | "TRACE_NOT_FOUND" | "SPAN_NOT_FOUND" | "OCSF_NOT_ENABLED";
         ObservabilityErrorDetail: {
             error_code: components["schemas"]["ObservabilityErrorCode"] | null;
             message: string;
@@ -1169,7 +1176,7 @@ export interface components {
             billing_group: string;
             billing_metric: string;
             event_type: components["schemas"]["BillingEventType"] | null;
-            price: number | string;
+            price: string;
             service_tier: components["schemas"]["ServiceTier"];
         };
         PromptTokensDetails: {
@@ -1177,6 +1184,12 @@ export interface components {
             audio_tokens?: number;
             /** @default 0 */
             cached_tokens?: number;
+        };
+        RateLimitExceededOUT: {
+            detail: string;
+            /** @enum {integer} */
+            error_code: 16002 | 16001;
+            retry_after?: number;
         };
         RawAudio: {
             data: string;
@@ -1213,9 +1226,11 @@ export interface components {
         /** @enum {string} */
         SpeechOutputFormat: "pcm" | "wav" | "mp3" | "flac" | "opus";
         SpeechRequest: {
+            /** @deprecated */
             conversation_history?: (components["schemas"]["SpeechUserTurn"] | components["schemas"]["SpeechAssistantTurn"])[] | null;
             expressiveness?: number | null;
             input: string;
+            language?: string | null;
             metadata?: components["schemas"]["MetadataDict"] | null;
             model?: string | null;
             phoneme_hints?: {
@@ -1228,6 +1243,7 @@ export interface components {
             /** @default false */
             stream?: boolean;
             voice_id?: string | null;
+            voice_locale?: string | null;
             watermarking?: boolean | null;
         } & {
             [key: string]: unknown;
