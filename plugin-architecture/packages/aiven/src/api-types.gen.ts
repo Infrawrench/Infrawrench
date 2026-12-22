@@ -291,6 +291,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["ProjectGetEventLogs"];
         put?: never;
         post?: never;
@@ -1011,13 +1012,13 @@ export interface components {
                 line_total_local?: string;
                 line_total_usd: string;
                 /** @enum {string} */
-                line_type: "commitment_fee" | "credit_consumption" | "extra_charge" | "multiplier" | "other_event" | "pro_platform_charge" | "rounding" | "service_charge" | "support_charge";
+                line_type: "ai_credit_consumption" | "commitment_fee" | "credit_consumption" | "extra_charge" | "multiplier" | "other_event" | "pro_platform_charge" | "rounding" | "service_charge" | "support_charge";
                 local_currency?: string;
                 project_name?: string;
                 service_name?: string;
                 service_plan?: string;
                 /** @enum {string} */
-                service_type?: "alert_triage" | "alertmanager" | "application" | "clickhouse" | "context_catalog" | "copepod" | "datahub" | "elasticsearch" | "flink" | "grafana" | "kafka" | "kafka_connect" | "kafka_mirrormaker" | "mysql" | "nomadclient" | "opensearch" | "pg" | "sandbox" | "sandbox_api" | "sparkpool" | "stresstester" | "sw" | "thanos" | "thanoscompactor" | "thanosparquet" | "thanosquery" | "thanosreceiver" | "thanosruler" | "thanosstore" | "valkey" | "vector" | "vmalert";
+                service_type?: "alert_triage" | "alertmanager" | "application" | "clickhouse" | "context_catalog" | "copepod" | "datahub" | "elasticsearch" | "flink" | "grafana" | "kafka" | "kafka_connect" | "kafka_mirrormaker" | "mysql" | "nomadclient" | "opensearch" | "pg" | "reef" | "sandbox" | "sandbox_api" | "sparkpool" | "stresstester" | "sw" | "thanos" | "thanoscompactor" | "thanosparquet" | "thanosquery" | "thanosreceiver" | "thanosruler" | "thanosstore" | "valkey" | "vector" | "vmalert";
                 tags?: {
                     [key: string]: string;
                 };
@@ -1148,7 +1149,7 @@ export interface components {
                 description?: string;
                 end_time?: string;
                 /** @enum {string} */
-                line_type: "commitment_fee" | "credit_consumption" | "extra_charge" | "multiplier" | "other_event" | "pro_platform_charge" | "rounding" | "service_charge" | "support_charge";
+                line_type: "ai_credit_consumption" | "commitment_fee" | "credit_consumption" | "extra_charge" | "multiplier" | "other_event" | "pro_platform_charge" | "rounding" | "service_charge" | "support_charge";
                 plan?: string;
                 project_id?: string;
                 service_id?: string;
@@ -1356,7 +1357,7 @@ export interface components {
             message?: string;
             project_membership: {
                 /** @enum {string} */
-                ANY?: "admin" | "application:access:connect" | "developer" | "operator" | "organization:app_users:write" | "organization:billing:read" | "organization:billing:write" | "organization:domains:write" | "organization:event_logs:read" | "organization:groups:read" | "organization:groups:write" | "organization:networking:read" | "organization:networking:write" | "organization:projects:write" | "organization:sustainability:read" | "organization:users:read" | "organization:users:write" | "project:ai_gateway_keys:read" | "project:ai_gateway_keys:write" | "project:audit_logs:read" | "project:event_logs:read" | "project:integrations:read" | "project:integrations:write" | "project:networking:read" | "project:networking:write" | "project:permissions:read" | "project:services:read" | "project:services:write" | "read_only" | "role:organization:admin" | "role:project:admin" | "role:project:manager" | "role:project:read" | "role:services:maintenance" | "role:services:recover" | "service:configuration:write" | "service:data:write" | "service:logs:read" | "service:metrics:read" | "service:secrets:read" | "service:users:write";
+                ANY?: "admin" | "application:access:connect" | "developer" | "operator" | "organization:app_users:write" | "organization:billing:read" | "organization:billing:write" | "organization:domains:write" | "organization:event_logs:read" | "organization:groups:read" | "organization:groups:write" | "organization:networking:read" | "organization:networking:write" | "organization:projects:write" | "organization:sustainability:read" | "organization:users:read" | "organization:users:write" | "project:ai_gateway_keys:read" | "project:ai_gateway_keys:write" | "project:audit_logs:read" | "project:event_logs:read" | "project:integrations:read" | "project:integrations:write" | "project:networking:read" | "project:networking:write" | "project:permissions:read" | "project:services:read" | "project:services:write" | "read_only" | "role:organization:admin" | "role:project:admin" | "role:project:manager" | "role:project:read" | "role:services:maintenance" | "role:services:recover" | "service:configuration:write" | "service:data:read" | "service:data:write" | "service:logs:read" | "service:metrics:read" | "service:secrets:read" | "service:users:write";
             };
             project_memberships: {
                 ANY?: string[];
@@ -1449,6 +1450,8 @@ export interface components {
                 service_plan: string;
                 service_type: string;
                 shard_count?: number;
+                /** @enum {string} */
+                state?: "active" | "deprecated";
             }[];
         };
         ProjectServiceTagsReplaceRequestBody: {
@@ -1641,7 +1644,7 @@ export interface components {
             termination_protection?: boolean;
             user_config?: Record<string, never>;
         };
-        ServiceCreateResponse: ServiceCreateResponse_9690e915;
+        ServiceCreateResponse: ServiceCreateResponse_59e91d50;
         ServiceDatabaseCreateRequestBody: {
             database: string;
             /** @default en_US.UTF-8 */
@@ -1673,7 +1676,7 @@ export interface components {
             }[];
             message?: string;
         };
-        ServiceGetResponse: ServiceCreateResponse_9690e915;
+        ServiceGetResponse: ServiceCreateResponse_59e91d50;
         ServiceIntegrationCreateRequestBody: {
             dest_endpoint_id?: string;
             dest_project?: string;
@@ -1845,7 +1848,7 @@ export interface components {
         ServiceKafkaTopicCreateRequestBody: {
             /** @enum {string} */
             cleanup_policy?: "delete" | "compact" | "compact,delete";
-            config?: config_c57c8396;
+            config?: config_ab71bf2e;
             min_insync_replicas?: number;
             owner_user_group_id?: string;
             partitions?: number;
@@ -1929,7 +1932,7 @@ export interface components {
                             value: string;
                         }[];
                         /** @enum {string} */
-                        value: "0.8.0" | "0.8.1" | "0.8.2" | "0.9.0" | "0.10.0" | "0.10.0-IV0" | "0.10.0-IV1" | "0.10.1" | "0.10.1-IV0" | "0.10.1-IV1" | "0.10.1-IV2" | "0.10.2" | "0.10.2-IV0" | "0.11.0" | "0.11.0-IV0" | "0.11.0-IV1" | "0.11.0-IV2" | "1.0" | "1.0-IV0" | "1.1" | "1.1-IV0" | "2.0" | "2.0-IV0" | "2.0-IV1" | "2.1" | "2.1-IV0" | "2.1-IV1" | "2.1-IV2" | "2.2" | "2.2-IV0" | "2.2-IV1" | "2.3" | "2.3-IV0" | "2.3-IV1" | "2.4" | "2.4-IV0" | "2.4-IV1" | "2.5" | "2.5-IV0" | "2.6" | "2.6-IV0" | "2.7" | "2.7-IV0" | "2.7-IV1" | "2.7-IV2" | "2.8" | "2.8-IV0" | "2.8-IV1" | "3.0" | "3.0-IV0" | "3.0-IV1" | "3.1" | "3.1-IV0" | "3.2" | "3.2-IV0" | "3.3" | "3.3-IV0" | "3.3-IV1" | "3.3-IV2" | "3.3-IV3" | "3.4" | "3.4-IV0" | "3.5" | "3.5-IV0" | "3.5-IV1" | "3.5-IV2" | "3.6" | "3.6-IV0" | "3.6-IV1" | "3.6-IV2" | "3.7" | "3.7-IV0" | "3.7-IV1" | "3.7-IV2" | "3.7-IV3" | "3.7-IV4" | "3.8" | "3.8-IV0" | "3.9" | "3.9-IV0" | "3.9-IV1" | "4.0" | "4.0-IV0" | "4.1" | "4.1-IV0" | "4.2" | "4.2-IV0" | "4.3" | "4.3-IV0" | "None";
+                        value: "0.8.0" | "0.8.1" | "0.8.2" | "0.9.0" | "0.10.0" | "0.10.0-IV0" | "0.10.0-IV1" | "0.10.1" | "0.10.1-IV0" | "0.10.1-IV1" | "0.10.1-IV2" | "0.10.2" | "0.10.2-IV0" | "0.11.0" | "0.11.0-IV0" | "0.11.0-IV1" | "0.11.0-IV2" | "1.0" | "1.0-IV0" | "1.1" | "1.1-IV0" | "2.0" | "2.0-IV0" | "2.0-IV1" | "2.1" | "2.1-IV0" | "2.1-IV1" | "2.1-IV2" | "2.2" | "2.2-IV0" | "2.2-IV1" | "2.3" | "2.3-IV0" | "2.3-IV1" | "2.4" | "2.4-IV0" | "2.4-IV1" | "2.5" | "2.5-IV0" | "2.6" | "2.6-IV0" | "2.7" | "2.7-IV0" | "2.7-IV1" | "2.7-IV2" | "2.8" | "2.8-IV0" | "2.8-IV1" | "3.0" | "3.0-IV0" | "3.0-IV1" | "3.1" | "3.1-IV0" | "3.2" | "3.2-IV0" | "3.3" | "3.3-IV0" | "3.3-IV1" | "3.3-IV2" | "3.3-IV3" | "3.4" | "3.4-IV0" | "3.5" | "3.5-IV0" | "3.5-IV1" | "3.5-IV2" | "3.6" | "3.6-IV0" | "3.6-IV1" | "3.6-IV2" | "3.7" | "3.7-IV0" | "3.7-IV1" | "3.7-IV2" | "3.7-IV3" | "3.7-IV4" | "3.8" | "3.8-IV0" | "3.9" | "3.9-IV0" | "3.9-IV1" | "4.0" | "4.0-IV0" | "4.1" | "4.1-IV0" | "4.2" | "4.2-IV0" | "4.3" | "4.3-IV0" | "4.4" | "4.4-IV0" | "4.4-IV1" | "4.4-IV2" | "None";
                     };
                     message_timestamp_after_max_ms?: delete_retention_ms_8d6b67a9;
                     message_timestamp_before_max_ms?: delete_retention_ms_8d6b67a9;
@@ -2048,7 +2051,7 @@ export interface components {
             value_schema_id?: number;
         };
         ServiceKafkaTopicUpdateRequestBody: {
-            config?: config_c57c8396;
+            config?: config_ab71bf2e;
             min_insync_replicas?: number;
             owner_user_group_id?: string;
             partitions?: number;
@@ -2076,7 +2079,7 @@ export interface components {
                 status: number;
             }[];
             message?: string;
-            services: service_def8a969[];
+            services: service_a1eaaf84[];
         };
         ServiceMaintenanceStartResponse: {
             errors?: {
@@ -2227,7 +2230,7 @@ export interface components {
             termination_protection?: boolean;
             user_config?: Record<string, never>;
         };
-        ServiceUpdateResponse: ServiceCreateResponse_9690e915;
+        ServiceUpdateResponse: ServiceCreateResponse_59e91d50;
         ServiceUserCreateRequestBody: {
             access_control?: access_control_d98472df;
             /** @enum {string} */
@@ -2284,7 +2287,7 @@ export interface components {
                 cloud_description?: string;
                 cloud_name: string;
                 cmk_id?: string;
-                components?: Shared_7fa3da96[];
+                components?: Shared_a00e375a[];
                 connection_info?: Record<string, never>;
                 connection_pools?: {
                     connection_uri: string;
@@ -4383,7 +4386,7 @@ type BillingGroupCreditsClaimResponse_09a5b53c = {
 type BillingGroupCreditsListResponse_ad0ff17b = {
     credits: credit_960cb864[];
 };
-type config_c57c8396 = {
+type config_ab71bf2e = {
     cleanup_policy?: string;
     /** @enum {string} */
     compression_type?: "snappy" | "gzip" | "lz4" | "producer" | "uncompressed" | "zstd";
@@ -4399,7 +4402,7 @@ type config_c57c8396 = {
     max_message_bytes?: number;
     message_downconversion_enable?: boolean;
     /** @enum {string} */
-    message_format_version?: "0.8.0" | "0.8.1" | "0.8.2" | "0.9.0" | "0.10.0" | "0.10.0-IV0" | "0.10.0-IV1" | "0.10.1" | "0.10.1-IV0" | "0.10.1-IV1" | "0.10.1-IV2" | "0.10.2" | "0.10.2-IV0" | "0.11.0" | "0.11.0-IV0" | "0.11.0-IV1" | "0.11.0-IV2" | "1.0" | "1.0-IV0" | "1.1" | "1.1-IV0" | "2.0" | "2.0-IV0" | "2.0-IV1" | "2.1" | "2.1-IV0" | "2.1-IV1" | "2.1-IV2" | "2.2" | "2.2-IV0" | "2.2-IV1" | "2.3" | "2.3-IV0" | "2.3-IV1" | "2.4" | "2.4-IV0" | "2.4-IV1" | "2.5" | "2.5-IV0" | "2.6" | "2.6-IV0" | "2.7" | "2.7-IV0" | "2.7-IV1" | "2.7-IV2" | "2.8" | "2.8-IV0" | "2.8-IV1" | "3.0" | "3.0-IV0" | "3.0-IV1" | "3.1" | "3.1-IV0" | "3.2" | "3.2-IV0" | "3.3" | "3.3-IV0" | "3.3-IV1" | "3.3-IV2" | "3.3-IV3" | "3.4" | "3.4-IV0" | "3.5" | "3.5-IV0" | "3.5-IV1" | "3.5-IV2" | "3.6" | "3.6-IV0" | "3.6-IV1" | "3.6-IV2" | "3.7" | "3.7-IV0" | "3.7-IV1" | "3.7-IV2" | "3.7-IV3" | "3.7-IV4" | "3.8" | "3.8-IV0" | "3.9" | "3.9-IV0" | "3.9-IV1" | "4.0" | "4.0-IV0" | "4.1" | "4.1-IV0" | "4.2" | "4.2-IV0" | "4.3" | "4.3-IV0";
+    message_format_version?: "0.8.0" | "0.8.1" | "0.8.2" | "0.9.0" | "0.10.0" | "0.10.0-IV0" | "0.10.0-IV1" | "0.10.1" | "0.10.1-IV0" | "0.10.1-IV1" | "0.10.1-IV2" | "0.10.2" | "0.10.2-IV0" | "0.11.0" | "0.11.0-IV0" | "0.11.0-IV1" | "0.11.0-IV2" | "1.0" | "1.0-IV0" | "1.1" | "1.1-IV0" | "2.0" | "2.0-IV0" | "2.0-IV1" | "2.1" | "2.1-IV0" | "2.1-IV1" | "2.1-IV2" | "2.2" | "2.2-IV0" | "2.2-IV1" | "2.3" | "2.3-IV0" | "2.3-IV1" | "2.4" | "2.4-IV0" | "2.4-IV1" | "2.5" | "2.5-IV0" | "2.6" | "2.6-IV0" | "2.7" | "2.7-IV0" | "2.7-IV1" | "2.7-IV2" | "2.8" | "2.8-IV0" | "2.8-IV1" | "3.0" | "3.0-IV0" | "3.0-IV1" | "3.1" | "3.1-IV0" | "3.2" | "3.2-IV0" | "3.3" | "3.3-IV0" | "3.3-IV1" | "3.3-IV2" | "3.3-IV3" | "3.4" | "3.4-IV0" | "3.5" | "3.5-IV0" | "3.5-IV1" | "3.5-IV2" | "3.6" | "3.6-IV0" | "3.6-IV1" | "3.6-IV2" | "3.7" | "3.7-IV0" | "3.7-IV1" | "3.7-IV2" | "3.7-IV3" | "3.7-IV4" | "3.8" | "3.8-IV0" | "3.9" | "3.9-IV0" | "3.9-IV1" | "4.0" | "4.0-IV0" | "4.1" | "4.1-IV0" | "4.2" | "4.2-IV0" | "4.3" | "4.3-IV0" | "4.4" | "4.4-IV0" | "4.4-IV1" | "4.4-IV2";
     message_timestamp_after_max_ms?: number;
     message_timestamp_before_max_ms?: number;
     message_timestamp_difference_max_ms?: number;
@@ -4602,7 +4605,7 @@ type ProjectCreateResponse_0e6ecb91 = {
         zip_code?: string;
     };
 };
-type service_def8a969 = {
+type service_a1eaaf84 = {
     acl?: {
         id?: string;
         /** @enum {string} */
@@ -4627,7 +4630,7 @@ type service_def8a969 = {
     cloud_description?: string;
     cloud_name: string;
     cmk_id?: string;
-    components?: Shared_7fa3da96[];
+    components?: Shared_a00e375a[];
     connection_info?: Record<string, never>;
     connection_pools?: {
         connection_uri: string;
@@ -4702,14 +4705,14 @@ type service_def8a969 = {
     };
     users?: Shared_efde2fce[];
 };
-type ServiceCreateResponse_9690e915 = {
+type ServiceCreateResponse_59e91d50 = {
     errors?: {
         message: string;
         more_info?: string;
         status: number;
     }[];
     message?: string;
-    service: service_def8a969;
+    service: service_a1eaaf84;
 };
 type ServiceKafkaConnectCreateConnectorResponse_c8a006bf = {
     connector: connector_6e27ca17;
@@ -4765,26 +4768,6 @@ type Shared_765d88e4 = {
     source_service_type: string;
     user_config?: Record<string, never>;
 };
-type Shared_7fa3da96 = {
-    az?: string;
-    component: string;
-    host: string;
-    /** @enum {string} */
-    kafka_authentication_method?: "certificate" | "sasl";
-    /** @enum {string} */
-    kafka_ssl_ca?: "project_ca" | "letsencrypt";
-    node_position?: number;
-    path?: string;
-    port: number;
-    privatelink_connection_id?: string;
-    /** @enum {string} */
-    route: "dynamic" | "public" | "private" | "privatelink";
-    security_redirect_uris?: string[];
-    shard_position?: number;
-    ssl?: boolean;
-    /** @enum {string} */
-    usage: "disaster_recovery" | "primary" | "replica" | "ha_replica" | "shard" | "node";
-};
 type Shared_8a3b4aca = {
     availability_zone: string;
     name: string;
@@ -4813,6 +4796,28 @@ type Shared_8a3b4aca = {
     };
     /** @enum {string} */
     state: "leaving" | "running" | "setting_up_vm" | "syncing_data" | "timing_out" | "unknown";
+};
+type Shared_a00e375a = {
+    az?: string;
+    component: string;
+    /** @enum {string} */
+    deployment_state?: "deployed" | "stale" | "not_deployed";
+    host: string;
+    /** @enum {string} */
+    kafka_authentication_method?: "certificate" | "sasl";
+    /** @enum {string} */
+    kafka_ssl_ca?: "project_ca" | "letsencrypt";
+    node_position?: number;
+    path?: string;
+    port: number;
+    privatelink_connection_id?: string;
+    /** @enum {string} */
+    route: "dynamic" | "public" | "private" | "privatelink";
+    security_redirect_uris?: string[];
+    shard_position?: number;
+    ssl?: boolean;
+    /** @enum {string} */
+    usage: "disaster_recovery" | "primary" | "replica" | "ha_replica" | "shard" | "node";
 };
 type Shared_bdf4f24c = {
     host: string;
