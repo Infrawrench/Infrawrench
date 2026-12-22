@@ -619,6 +619,7 @@ export interface components {
             environment?: components["schemas"]["billing.v1.Environment"] | null;
             id?: string;
         };
+        BooleanFilter: boolean;
         "byok.v1.AwsKey": {
             key_arn: string;
             /**
@@ -909,6 +910,7 @@ export interface components {
             };
         };
         "fcpm.v2.ComputePoolSpec": {
+            byok?: components["schemas"]["GlobalObjectReference"];
             cloud?: string;
             /** @default false */
             default_pool?: boolean;
@@ -992,8 +994,11 @@ export interface components {
             };
         };
         "iam.v2.ApiKeySpec": {
+            readonly created_by?: string;
             description?: string;
             display_name?: string;
+            /** Format: date */
+            expires_at?: string;
             owner?: components["schemas"]["TypedGlobalObjectReference"];
             resource?: components["schemas"]["TypedEnvScopedObjectReference"] | null;
             readonly secret?: string;
@@ -2012,6 +2017,7 @@ export interface operations {
                     "application/json": components["schemas"]["fcpm.v2.ComputePoolList"] & {
                         data?: {
                             spec?: {
+                                byok?: unknown;
                                 environment?: unknown;
                                 network?: unknown;
                             };
@@ -2040,6 +2046,7 @@ export interface operations {
                     };
                 } & {
                     spec?: {
+                        byok?: unknown;
                         environment?: unknown;
                         network?: unknown;
                     };
@@ -2061,6 +2068,7 @@ export interface operations {
                         spec: Record<string, never>;
                     } & {
                         spec?: {
+                            byok?: unknown;
                             environment?: unknown;
                             network?: unknown;
                         };
@@ -2081,7 +2089,7 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
-        responses: responses_878a1254;
+        responses: responses_b423f0a1;
     };
     deleteFcpmV2ComputePool: deleteCmkV2Cluster_04253e98;
     updateFcpmV2ComputePool: {
@@ -2102,7 +2110,7 @@ export interface operations {
                 };
             };
         };
-        responses: responses_878a1254;
+        responses: responses_b423f0a1;
     };
     listFcpmV2Regions: {
         parameters: {
@@ -2137,6 +2145,7 @@ export interface operations {
             query?: {
                 page_size?: number;
                 page_token?: string;
+                show_expired?: components["schemas"]["BooleanFilter"];
                 "spec.owner"?: components["schemas"]["SearchFilter"];
                 "spec.resource"?: components["schemas"]["SearchFilter"];
             };
@@ -3025,27 +3034,6 @@ type responses_678f0768 = {
         };
     };
 };
-type responses_878a1254 = {
-    200: {
-        headers: {
-            "X-RateLimit-Limit"?: number;
-            "X-RateLimit-Remaining"?: number;
-            "X-RateLimit-Reset"?: number;
-            "X-Request-Id"?: string;
-            [name: string]: unknown;
-        };
-        content: {
-            "application/json": components["schemas"]["fcpm.v2.ComputePool"] & {
-                spec: Record<string, never>;
-            } & {
-                spec?: {
-                    environment?: unknown;
-                    network?: unknown;
-                };
-            };
-        };
-    };
-};
 type responses_91c2a451 = {
     200: {
         headers: {
@@ -3076,6 +3064,28 @@ type responses_a94d2827 = {
                 spec?: {
                     owner?: unknown;
                     resource?: unknown;
+                };
+            };
+        };
+    };
+};
+type responses_b423f0a1 = {
+    200: {
+        headers: {
+            "X-RateLimit-Limit"?: number;
+            "X-RateLimit-Remaining"?: number;
+            "X-RateLimit-Reset"?: number;
+            "X-Request-Id"?: string;
+            [name: string]: unknown;
+        };
+        content: {
+            "application/json": components["schemas"]["fcpm.v2.ComputePool"] & {
+                spec: Record<string, never>;
+            } & {
+                spec?: {
+                    byok?: unknown;
+                    environment?: unknown;
+                    network?: unknown;
                 };
             };
         };
