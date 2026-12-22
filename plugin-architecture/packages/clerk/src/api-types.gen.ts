@@ -1179,6 +1179,14 @@ export interface components {
             /** Format: int64 */
             updated_at: number;
         };
+        OrganizationCursorPage: {
+            cursor: {
+                ending_before: string | null;
+                has_next_page: boolean;
+                starting_after: string | null;
+            };
+            data: components["schemas"]["Organization"][];
+        };
         OrganizationInvitation: {
             /** Format: int64 */
             created_at: number;
@@ -1277,6 +1285,9 @@ export interface components {
             /** @enum {string} */
             object: "organization_settings";
             slug_disabled?: boolean;
+        };
+        OrganizationsWithoutTotalCount: {
+            data: components["schemas"]["Organization"][];
         };
         Passkey: {
             id?: string;
@@ -2025,12 +2036,12 @@ export interface components {
                 "application/json": components["schemas"]["OrganizationMemberships"];
             };
         };
-        Organizations: {
+        "Organizations.ListOrCursorPage": {
             headers: {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": components["schemas"]["Organizations"];
+                "application/json": components["schemas"]["Organizations"] | components["schemas"]["OrganizationsWithoutTotalCount"] | components["schemas"]["OrganizationCursorPage"];
             };
         };
         OrganizationSettings: {
@@ -3098,10 +3109,13 @@ export interface operations {
                 include_members_count?: boolean;
                 include_missing_member_with_elevated_permissions?: boolean;
                 limit?: components["parameters"]["LimitParameter"];
+                metadata?: string[];
                 offset?: components["parameters"]["OffsetParameter"];
                 order_by?: string;
                 organization_id?: string[];
+                pagination?: "offset" | "cursor";
                 query?: string;
+                starting_after?: string;
                 user_id?: string[];
             };
             header?: never;
@@ -3110,7 +3124,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            200: components["responses"]["Organizations"];
+            200: components["responses"]["Organizations.ListOrCursorPage"];
         };
     };
     CreateOrganization: {
