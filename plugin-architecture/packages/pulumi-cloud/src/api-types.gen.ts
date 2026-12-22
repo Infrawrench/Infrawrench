@@ -760,7 +760,7 @@ export interface components {
         };
         AccessTokenRole: {
             /** @enum {string} */
-            defaultIdentifier: "member" | "admin" | "billing-manager" | "reader" | "builder" | "maintainer" | "stack-read" | "stack-write" | "stack-admin" | "environment-read" | "environment-write" | "environment-admin" | "environment-open" | "insights-account-read" | "insights-account-write" | "insights-account-admin";
+            defaultIdentifier: defaultIdentifier_66f94434;
             id: string;
             name: string;
         };
@@ -804,6 +804,7 @@ export interface components {
         };
         AppImportStackResponse: {
             updateId: string;
+            warnings?: string[];
         };
         AppInsightsAccountReference: {
             name: string;
@@ -939,7 +940,7 @@ export interface components {
             /** Format: int64 */
             resourceCount?: number;
             /** @enum {string} */
-            result: "not-started" | "in-progress" | "succeeded" | "failed";
+            result: "not-started" | "in-progress" | "succeeded" | "failed" | "awaiting";
             /** Format: int64 */
             startTime: number;
             /** Format: int64 */
@@ -1075,7 +1076,7 @@ export interface components {
             kind: "update" | "preview" | "refresh" | "rename" | "destroy" | "import" | "resource-import" | "Pupdate" | "Prefresh" | "Pdestroy" | "Pimport" | "Prename";
             message: string;
             /** @enum {string} */
-            result: "not-started" | "in-progress" | "succeeded" | "failed";
+            result: "not-started" | "in-progress" | "succeeded" | "failed" | "awaiting";
             /** Format: int64 */
             startTime: number;
             updateID: string;
@@ -1083,12 +1084,14 @@ export interface components {
             version: number;
         };
         DeploymentRole: {
-            defaultIdentifier?: string;
+            /** @enum {string} */
+            defaultIdentifier?: defaultIdentifier_66f94434;
             id: string;
             name?: string;
         };
         DeploymentRoleRequest: {
-            defaultIdentifier?: string;
+            /** @enum {string} */
+            defaultIdentifier?: defaultIdentifier_66f94434;
             id?: string;
             name?: string;
         };
@@ -1309,8 +1312,12 @@ export interface components {
             /** Format: int64 */
             replacement: number;
         };
+        EnvironmentSecretRotationSettings: {
+            servicePrincipal?: components["schemas"]["AssignmentPrincipal"];
+        };
         EnvironmentSettings: {
             deletionProtected: boolean;
+            secretRotation?: components["schemas"]["EnvironmentSecretRotationSettings"];
         };
         EnvironmentStackReferrer: {
             project: string;
@@ -1980,7 +1987,7 @@ export interface components {
             active: boolean;
             displayName: string;
             envName?: string;
-            filters?: string[];
+            filters?: ("stack_created" | "stack_deleted" | "preview_succeeded" | "preview_failed" | "update_succeeded" | "update_failed" | "destroy_succeeded" | "destroy_failed" | "refresh_succeeded" | "refresh_failed" | "import_succeeded" | "import_failed" | "deployment_queued" | "deployment_started" | "deployment_succeeded" | "deployment_failed" | "deployment_file_ingestion_failed" | "drift_detected" | "drift_detection_succeeded" | "drift_detection_failed" | "drift_remediation_succeeded" | "drift_remediation_failed" | "environment_created" | "environment_deleted" | "environment_revision_created" | "environment_revision_retracted" | "environment_revision_tag_created" | "environment_revision_tag_deleted" | "environment_revision_tag_updated" | "environment_tag_created" | "environment_tag_deleted" | "environment_tag_updated" | "imported_environment_changed" | "environment_rotation_succeeded" | "environment_rotation_failed" | "policy_violation_mandatory" | "policy_violation_advisory" | "policy_finding_opened" | "policy_finding_reopened" | "policy_finding_resolved" | "change_request_created" | "change_request_updated" | "change_request_submitted" | "change_request_approved" | "change_request_unapproved" | "change_request_closed" | "change_request_applied")[];
             format?: string;
             groups?: string[];
             name?: string;
@@ -3363,6 +3370,7 @@ export interface operations {
         };
     };
 }
+type defaultIdentifier_66f94434 = "member" | "admin" | "billing-manager" | "reader" | "builder" | "maintainer" | "stack-read" | "stack-write" | "stack-admin" | "environment-read" | "environment-write" | "environment-admin" | "environment-open" | "insights-account-read" | "insights-account-write" | "insights-account-admin" | "org-settings-billing" | "org-settings-standard" | "org-settings-read-only";
 type DeleteScheduledDeployment_26132f35 = {
     parameters: {
         query?: never;
