@@ -476,6 +476,10 @@ export interface components {
             accessPolicy?: string;
             permissions?: components["schemas"]["AlertDefPermissions"];
         };
+        AlertDefCaseAutoResolve: {
+            enabled: boolean;
+            inactivePeriod: string;
+        };
         /** @enum {string} */
         AlertDefCaseAutoResolveMode: "ALERT_DEF_CASE_AUTO_RESOLVE_MODE_UNSPECIFIED" | "ALERT_DEF_CASE_AUTO_RESOLVE_MODE_ENABLED" | "ALERT_DEF_CASE_AUTO_RESOLVE_MODE_DISABLED";
         AlertDefCaseDestination: {
@@ -519,8 +523,11 @@ export interface components {
             overrides?: components["schemas"]["AlertDefCaseSettingsOverrides"];
         };
         AlertDefCaseSettingsOverrides: {
+            autoResolve?: components["schemas"]["AlertDefCaseAutoResolve"];
             kpi?: components["schemas"]["AlertDefCaseKpis"];
             priorityEscalation?: components["schemas"]["AlertDefCasePriorityEscalation"];
+            resolutionSnoozePeriod?: string;
+            suppressionPeriod?: string;
         };
         AlertDefDataSource: {
             dataSet?: string;
@@ -583,9 +590,13 @@ export interface components {
         };
         AlertDefProperties: {
             activeOn?: components["schemas"]["ActivitySchedule"];
+            /** @deprecated */
             analyticsResultCount?: components["schemas"]["AnalyticsResultCountType"];
+            /** @deprecated */
             analyticsThreshold?: components["schemas"]["AnalyticsThresholdType"];
             caseSettings?: components["schemas"]["AlertDefCaseSettings"];
+            dataprimeResultCount?: components["schemas"]["DataprimeResultCountType"];
+            dataprimeThreshold?: components["schemas"]["DataprimeThresholdType"];
             dataSources?: components["schemas"]["AlertDefDataSource"][];
             /** @default false */
             deleted?: boolean;
@@ -595,6 +606,7 @@ export interface components {
             entityLabels?: {
                 [key: string]: string;
             };
+            evaluationSchedule?: components["schemas"]["EvaluationSchedule"];
             flow?: components["schemas"]["FlowType"];
             groupByKeys?: string[];
             incidentsSettings?: components["schemas"]["AlertDefIncidentSettings"];
@@ -611,6 +623,7 @@ export interface components {
             notificationGroup?: components["schemas"]["AlertDefNotificationGroup"];
             /** @deprecated */
             notificationGroupExcess?: components["schemas"]["AlertDefNotificationGroup"][];
+            ollyWatcher?: components["schemas"]["OllyWatcherType"];
             /** @default false */
             phantomMode?: boolean;
             priority?: components["schemas"]["AlertDefPriority"];
@@ -630,7 +643,7 @@ export interface components {
             status?: components["schemas"]["AlertDefStatus"][];
         };
         /** @enum {string} */
-        AlertDefType: "ALERT_DEF_TYPE_LOGS_IMMEDIATE_OR_UNSPECIFIED" | "ALERT_DEF_TYPE_LOGS_THRESHOLD" | "ALERT_DEF_TYPE_LOGS_ANOMALY" | "ALERT_DEF_TYPE_LOGS_RATIO_THRESHOLD" | "ALERT_DEF_TYPE_LOGS_NEW_VALUE" | "ALERT_DEF_TYPE_LOGS_UNIQUE_COUNT" | "ALERT_DEF_TYPE_LOGS_TIME_RELATIVE_THRESHOLD" | "ALERT_DEF_TYPE_METRIC_THRESHOLD" | "ALERT_DEF_TYPE_METRIC_ANOMALY" | "ALERT_DEF_TYPE_TRACING_IMMEDIATE" | "ALERT_DEF_TYPE_TRACING_THRESHOLD" | "ALERT_DEF_TYPE_FLOW" | "ALERT_DEF_TYPE_SLO_THRESHOLD" | "ALERT_DEF_TYPE_ANALYTICS_RESULT_COUNT" | "ALERT_DEF_TYPE_ANALYTICS_THRESHOLD";
+        AlertDefType: "ALERT_DEF_TYPE_LOGS_IMMEDIATE_OR_UNSPECIFIED" | "ALERT_DEF_TYPE_LOGS_THRESHOLD" | "ALERT_DEF_TYPE_LOGS_ANOMALY" | "ALERT_DEF_TYPE_LOGS_RATIO_THRESHOLD" | "ALERT_DEF_TYPE_LOGS_NEW_VALUE" | "ALERT_DEF_TYPE_LOGS_UNIQUE_COUNT" | "ALERT_DEF_TYPE_LOGS_TIME_RELATIVE_THRESHOLD" | "ALERT_DEF_TYPE_METRIC_THRESHOLD" | "ALERT_DEF_TYPE_METRIC_ANOMALY" | "ALERT_DEF_TYPE_TRACING_IMMEDIATE" | "ALERT_DEF_TYPE_TRACING_THRESHOLD" | "ALERT_DEF_TYPE_FLOW" | "ALERT_DEF_TYPE_SLO_THRESHOLD" | "ALERT_DEF_TYPE_ANALYTICS_RESULT_COUNT" | "ALERT_DEF_TYPE_ANALYTICS_THRESHOLD" | "ALERT_DEF_TYPE_OLLY_WATCHER" | "ALERT_DEF_TYPE_DATAPRIME_RESULT_COUNT" | "ALERT_DEF_TYPE_DATAPRIME_THRESHOLD";
         AlertDefTypeFilter: {
             matcher?: components["schemas"]["alerts.v3.FilterMatcher"];
             type?: components["schemas"]["AlertDefType"][];
@@ -662,7 +675,10 @@ export interface components {
             override: components["schemas"]["AlertDefOverride"];
         };
         AnalyticsResultCountRuleCondition: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @default 0
+             */
             countThreshold?: number;
             expression?: string;
         };
@@ -823,6 +839,55 @@ export interface components {
         DataprimeAlertQuery: {
             query?: string;
         };
+        DataprimeResultCountRule: {
+            condition?: components["schemas"]["DataprimeResultCountRuleCondition"];
+            override: components["schemas"]["AlertDefOverride"];
+        };
+        DataprimeResultCountRuleCondition: {
+            /**
+             * Format: int64
+             * @default 0
+             */
+            countThreshold?: number;
+            expression?: string;
+        };
+        DataprimeResultCountType: {
+            dataprimeQuery?: components["schemas"]["DataprimeAlertQuery"];
+            /** Format: int32 */
+            readonly effectiveEvaluationPeriodMinutes?: number;
+            /** Format: int32 */
+            evaluationDelayMs?: number;
+            noDataPolicy?: components["schemas"]["NoDataPolicy"];
+            /** @default DATAPRIME_THRESHOLD_OPERATOR_MORE_THAN */
+            operator?: components["schemas"]["DataprimeThresholdOperator"];
+            rules?: components["schemas"]["DataprimeResultCountRule"][];
+            /** Format: int32 */
+            timeframeMinutes?: number;
+        };
+        /** @enum {string} */
+        DataprimeThresholdOperator: "DATAPRIME_THRESHOLD_OPERATOR_UNSPECIFIED" | "DATAPRIME_THRESHOLD_OPERATOR_LESS_THAN" | "DATAPRIME_THRESHOLD_OPERATOR_MORE_THAN_OR_EQUALS" | "DATAPRIME_THRESHOLD_OPERATOR_LESS_THAN_OR_EQUALS" | "DATAPRIME_THRESHOLD_OPERATOR_EQUALS" | "DATAPRIME_THRESHOLD_OPERATOR_NOT_EQUALS" | "DATAPRIME_THRESHOLD_OPERATOR_MORE_THAN";
+        DataprimeThresholdRule: {
+            condition?: components["schemas"]["DataprimeThresholdRuleCondition"];
+            override?: components["schemas"]["AlertDefOverride"];
+        };
+        DataprimeThresholdRuleCondition: {
+            /** @default DATAPRIME_THRESHOLD_OPERATOR_MORE_THAN */
+            operator?: components["schemas"]["DataprimeThresholdOperator"];
+            targetExpression?: string;
+            /** Format: double */
+            threshold?: number;
+        };
+        DataprimeThresholdType: {
+            dataprimeQuery?: components["schemas"]["DataprimeAlertQuery"];
+            /** Format: int32 */
+            readonly effectiveEvaluationPeriodMinutes?: number;
+            /** Format: int32 */
+            evaluationDelayMs?: number;
+            noDataPolicy?: components["schemas"]["NoDataPolicy"];
+            rules?: components["schemas"]["DataprimeThresholdRule"][];
+            /** Format: int32 */
+            timeframeMinutes?: number;
+        };
         DatasetTarget: {
             dataset?: string;
         };
@@ -918,6 +983,9 @@ export interface components {
         };
         ErrorBudgetThreshold: {
             rules?: components["schemas"]["SloThresholdRule"][];
+        };
+        EvaluationSchedule: {
+            periodic: components["schemas"]["PeriodicSchedule"];
         };
         /** @enum {string} */
         "events.v3.OrderByDirection": "ORDER_BY_DIRECTION_UNSPECIFIED" | "ORDER_BY_DIRECTION_ASC" | "ORDER_BY_DIRECTION_DESC";
@@ -1332,6 +1400,11 @@ export interface components {
         };
         /** @enum {string} */
         NotifyOn: "NOTIFY_ON_TRIGGERED_ONLY_UNSPECIFIED" | "NOTIFY_ON_TRIGGERED_AND_RESOLVED";
+        OllyWatcherType: {
+            environments: string[];
+            noDataPolicy?: components["schemas"]["NoDataPolicy"];
+            services: string[];
+        };
         OutgoingWebhookExtendedSummary: {
             /** Format: date-time */
             createdAt: string;
@@ -1347,6 +1420,10 @@ export interface components {
         ParseParameters: {
             destinationField: string;
             rule: string;
+        };
+        PeriodicSchedule: {
+            /** Format: int32 */
+            evaluationPeriodMinutes: number;
         };
         PinDashboardResponse: Record<string, never>;
         Policy: {
@@ -1768,7 +1845,7 @@ export interface components {
     responses: never;
     parameters: {
         dashboard_id: string;
-        id_5: string;
+        id_6: string;
     };
     requestBodies: never;
     headers: never;
@@ -2520,7 +2597,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: components["parameters"]["id_5"];
+                id: components["parameters"]["id_6"];
             };
             cookie?: never;
         };
@@ -2541,7 +2618,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: components["parameters"]["id_5"];
+                id: components["parameters"]["id_6"];
             };
             cookie?: never;
         };
