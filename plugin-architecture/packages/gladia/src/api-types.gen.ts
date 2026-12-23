@@ -349,6 +349,13 @@ export interface components {
             /** @enum {string} */
             processed_text_type?: "MARKER" | "MASK";
         };
+        PiiRedactionDTO: {
+            error: components["schemas"]["AddonErrorDTO"] | null;
+            exec_time: number;
+            is_empty: boolean;
+            results: string | null;
+            success: boolean;
+        };
         /** @enum {string} */
         PiiRedactionEntityTypeEnum: "APPI" | "APPI_SENSITIVE" | "CCI" | "CORE_ENTITIES" | "CPRA" | "GDPR" | "GDPR_SENSITIVE" | "HEALTH_INFORMATION" | "HIPAA_SAFE_HARBOR" | "LIDI" | "NUMERICAL_EXCL_PCI" | "PCI" | "QUEBEC_PRIVACY_ACT" | "ACCOUNT_NUMBER" | "AGE" | "DATE" | "DATE_INTERVAL" | "DOB" | "DRIVER_LICENSE" | "DURATION" | "EMAIL_ADDRESS" | "EVENT" | "FILENAME" | "GENDER" | "HEALTHCARE_NUMBER" | "IP_ADDRESS" | "LANGUAGE" | "LOCATION" | "LOCATION_ADDRESS" | "LOCATION_ADDRESS_STREET" | "LOCATION_CITY" | "LOCATION_COORDINATE" | "LOCATION_COUNTRY" | "LOCATION_STATE" | "LOCATION_ZIP" | "MARITAL_STATUS" | "MONEY" | "NAME" | "NAME_FAMILY" | "NAME_GIVEN" | "NAME_MEDICAL_PROFESSIONAL" | "NUMERICAL_PII" | "OCCUPATION" | "ORGANIZATION" | "ORGANIZATION_MEDICAL_FACILITY" | "ORIGIN" | "PASSPORT_NUMBER" | "PASSWORD" | "PHONE_NUMBER" | "PHYSICAL_ATTRIBUTE" | "POLITICAL_AFFILIATION" | "RELIGION" | "SEXUALITY" | "SSN" | "TIME" | "URL" | "USERNAME" | "VEHICLE_ID" | "ZODIAC_SIGN" | "BLOOD_TYPE" | "CONDITION" | "DOSE" | "DRUG" | "INJURY" | "MEDICAL_PROCESS" | "STATISTICS" | "BANK_ACCOUNT" | "CREDIT_CARD" | "CREDIT_CARD_EXPIRATION" | "CVV" | "ROUTING_NUMBER" | "CORPORATE_ACTION" | "DAY" | "EFFECT" | "FINANCIAL_METRIC" | "MEDICAL_CODE" | "MONTH" | "ORGANIZATION_ID" | "PRODUCT" | "PROJECT" | "TREND" | "YEAR";
         PostProcessingConfig: {
@@ -586,6 +593,7 @@ export interface components {
             metadata: components["schemas"]["TranscriptionMetadataDTO"];
             name_consistency?: components["schemas"]["NamesConsistencyDTO"];
             named_entity_recognition?: components["schemas"]["NamedEntityRecognitionDTO"];
+            pii_redaction?: components["schemas"]["PiiRedactionDTO"];
             /** @deprecated */
             sentences?: components["schemas"]["SentencesDTO"];
             sentiment_analysis?: components["schemas"]["SentimentAnalysisDTO"];
