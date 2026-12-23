@@ -785,6 +785,13 @@ export interface components {
                 value_name: string;
             }[];
         };
+        Error: {
+            error?: {
+                readonly code?: number;
+                readonly errors?: string[];
+                readonly message?: string;
+            };
+        };
         EscalationPolicy: {
             /** Format: url */
             readonly html_url?: string | null;
@@ -1495,13 +1502,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    error?: {
-                        readonly code?: number;
-                        readonly errors?: string[];
-                        readonly message?: string;
-                    };
-                };
+                "application/json": components["schemas"]["Error"];
             };
         };
         Conflict: {
@@ -1509,13 +1510,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    error?: {
-                        readonly code?: number;
-                        readonly errors?: string[];
-                        readonly message?: string;
-                    };
-                };
+                "application/json": components["schemas"]["Error"];
             };
         };
         Forbidden: {
@@ -1523,13 +1518,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    error?: {
-                        readonly code?: number;
-                        readonly errors?: string[];
-                        readonly message?: string;
-                    };
-                };
+                "application/json": components["schemas"]["Error"];
             };
         };
         NotAllowed: {
@@ -1537,13 +1526,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    error?: {
-                        readonly code?: number;
-                        readonly errors?: string[];
-                        readonly message?: string;
-                    };
-                };
+                "application/json": components["schemas"]["Error"];
             };
         };
         NotFound: {
@@ -1551,13 +1534,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    error?: {
-                        readonly code?: number;
-                        readonly errors?: string[];
-                        readonly message?: string;
-                    };
-                };
+                "application/json": components["schemas"]["Error"];
             };
         };
         PaymentRequired: {
@@ -1565,13 +1542,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    error?: {
-                        readonly code?: number;
-                        readonly errors?: string[];
-                        readonly message?: string;
-                    };
-                };
+                "application/json": components["schemas"]["Error"];
             };
         };
         TooManyRequests: {
@@ -1579,13 +1550,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    error?: {
-                        readonly code?: number;
-                        readonly errors?: string[];
-                        readonly message?: string;
-                    };
-                };
+                "application/json": components["schemas"]["Error"];
             };
         };
         Unauthorized: {
@@ -1593,13 +1558,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    error?: {
-                        readonly code?: number;
-                        readonly errors?: string[];
-                        readonly message?: string;
-                    };
-                };
+                "application/json": components["schemas"]["Error"];
             };
         };
         WebhookBadRequest: {
