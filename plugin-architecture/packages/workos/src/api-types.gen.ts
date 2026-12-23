@@ -852,6 +852,27 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        AuthenticationFactor: {
+            /** Format: date-time */
+            created_at: string;
+            id: string;
+            /** Format: date-time */
+            last_verified_at: string | null;
+            /** @constant */
+            object: "authentication_factor";
+            sms?: {
+                phone_number: string;
+            };
+            totp?: {
+                issuer: string;
+                user: string;
+            };
+            /** @enum {string} */
+            type: "generic_otp" | "sms" | "totp" | "webauthn";
+            /** Format: date-time */
+            updated_at: string;
+            user_id?: string;
+        };
         AuthorizationPermission: {
             /** Format: date-time */
             created_at: string;
@@ -877,7 +898,7 @@ export interface components {
         };
         Connection: {
             /** @enum {string} */
-            connection_type: "Pending" | "ADFSSAML" | "AdpOidc" | "AppleOAuth" | "Auth0Migration" | "Auth0SAML" | "AzureSAML" | "BitbucketOAuth" | "CasSAML" | "ClassLinkSAML" | "CleverOIDC" | "CloudflareSAML" | "CyberArkSAML" | "DuoSAML" | "EntraIdOIDC" | "GenericOIDC" | "GenericSAML" | "GitHubOAuth" | "GitLabOAuth" | "GoogleOAuth" | "GoogleOIDC" | "GoogleSAML" | "IntuitOAuth" | "JumpCloudSAML" | "KeycloakSAML" | "LastPassSAML" | "LinkedInOAuth" | "LoginGovOidc" | "MagicLink" | "MicrosoftOAuth" | "MiniOrangeSAML" | "NetIqSAML" | "OktaOIDC" | "OktaSAML" | "OneLoginSAML" | "OracleSAML" | "PingFederateSAML" | "PingOneSAML" | "RipplingSAML" | "SalesforceSAML" | "ShibbolethGenericSAML" | "ShibbolethSAML" | "SimpleSamlPhpSAML" | "SalesforceOAuth" | "SlackOAuth" | "TestIdp" | "VercelMarketplaceOAuth" | "VercelOAuth" | "VMwareSAML" | "XeroOAuth";
+            connection_type: "Pending" | "ADFSSAML" | "AdpOidc" | "AppleOAuth" | "Auth0Migration" | "Auth0SAML" | "AzureSAML" | "BitbucketOAuth" | "CasSAML" | "ClassLinkSAML" | "CleverOIDC" | "CloudflareSAML" | "CyberArkSAML" | "DuoSAML" | "EntraIdOIDC" | "GenericOIDC" | "GenericSAML" | "GitHubOAuth" | "GitLabOAuth" | "GoogleOAuth" | "AuthentikOIDC" | "GoogleOIDC" | "GoogleSAML" | "IntuitOAuth" | "JumpCloudSAML" | "AuthentikSAML" | "KeycloakOIDC" | "KeycloakSAML" | "LastPassSAML" | "LinkedInOAuth" | "LoginGovOidc" | "MagicLink" | "MicrosoftOAuth" | "MiniOrangeSAML" | "NetIqSAML" | "OktaOIDC" | "OktaSAML" | "OneLoginSAML" | "OracleSAML" | "PingFederateSAML" | "PingOneSAML" | "RipplingSAML" | "SalesforceSAML" | "ShibbolethGenericSAML" | "ShibbolethSAML" | "SimpleSamlPhpSAML" | "SalesforceOAuth" | "SlackOAuth" | "TestIdp" | "VercelMarketplaceOAuth" | "VercelOAuth" | "VMwareSAML" | "XeroOAuth";
             /** Format: date-time */
             created_at: string;
             domains: {
@@ -992,6 +1013,11 @@ export interface components {
             endpoint_url: string;
             events: string[];
         };
+        DeprecatedEventsErrorBody: {
+            /** @constant */
+            code: "deprecated_events";
+            message: string;
+        };
         Directory: {
             /** Format: date-time */
             created_at: string;
@@ -1012,7 +1038,7 @@ export interface components {
             /** @enum {string} */
             state: "linked" | "validating" | "invalid_credentials" | "unlinked" | "deleting";
             /** @enum {string} */
-            type: "azure scim v2.0" | "bamboohr" | "breathe hr" | "cezanne hr" | "cyberark scim v2.0" | "fourth hr" | "generic scim v2.0" | "gsuite directory" | "hibob" | "sailpoint scim v2.0" | "jump cloud scim v2.0" | "okta scim v2.0" | "onelogin scim v2.0" | "people hr" | "personio" | "pingfederate scim v2.0" | "rippling scim v2.0" | "s3" | "sftp" | "sftp workday" | "workday";
+            type: "authentik scim v2.0" | "azure scim v2.0" | "bamboohr" | "breathe hr" | "cezanne hr" | "cyberark scim v2.0" | "fourth hr" | "generic scim v2.0" | "gsuite directory" | "hibob" | "sailpoint scim v2.0" | "jump cloud scim v2.0" | "okta scim v2.0" | "onelogin scim v2.0" | "people hr" | "personio" | "pingfederate scim v2.0" | "rippling scim v2.0" | "s3" | "sftp" | "sftp workday" | "workday";
             /** Format: date-time */
             updated_at: string;
         };
@@ -1285,7 +1311,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: data_f4a38374;
+            data: data_22d81f83;
             /** @constant */
             event: "agent.blueprint.created";
             id: string;
@@ -1312,7 +1338,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: data_f4a38374;
+            data: data_22d81f83;
             /** @constant */
             event: "agent.blueprint.updated";
             id: string;
@@ -1644,7 +1670,7 @@ export interface components {
                 client_name: string;
                 known_client_family: string | null;
                 point: string;
-                protected_resource_id: string;
+                protected_resource_id: string | null;
                 reason: string;
             };
             /** @constant */
@@ -1685,13 +1711,13 @@ export interface components {
                 authkit_oauth_resource: {
                     id: string;
                     /** @enum {string} */
-                    kind: "registered" | "environment" | "unregistered";
+                    kind: "registered" | "environment" | "application" | "unregistered";
                     uri: string;
                 };
                 created_at: string;
                 id: string;
                 /** @enum {string} */
-                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous";
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous" | "agent_autonomous";
                 /** @constant */
                 object: "application_grant";
                 organization_id: string | null;
@@ -1716,7 +1742,7 @@ export interface components {
                 authkit_oauth_resource_id: string;
                 id: string;
                 /** @enum {string} */
-                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous";
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous" | "agent_autonomous";
                 /** @constant */
                 object: "application_grant";
                 organization_id: string | null;
@@ -1739,7 +1765,7 @@ export interface components {
                 authkit_oauth_resource_id: string;
                 id: string;
                 /** @enum {string} */
-                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous";
+                kind: "connect" | "connect_ema" | "connect_m2m" | "connect_exchange" | "agent_user" | "agent_user_ema" | "agent_anonymous" | "agent_autonomous";
                 /** @constant */
                 object: "application_grant";
                 organization_id: string | null;
@@ -1763,6 +1789,7 @@ export interface components {
                 grant_type: string;
                 issuer: string | null;
                 signature_verified?: boolean;
+                unverified_email?: string | null;
                 unverified_email_domain?: string | null;
             };
             /** @constant */
@@ -1829,6 +1856,36 @@ export interface components {
             };
             /** @constant */
             event: "authentication.email_verification_succeeded";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: components["schemas"]["AuthenticationFactor"];
+            /** @constant */
+            event: "authentication_factor.created";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: components["schemas"]["AuthenticationFactor"];
+            /** @constant */
+            event: "authentication_factor.deleted";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: components["schemas"]["AuthenticationFactor"];
+            /** @constant */
+            event: "authentication_factor.verified";
             id: string;
             /** @constant */
             object: "event";
@@ -2199,7 +2256,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: data_fcad1e46;
+            data: data_ad9d5a73;
             /** @constant */
             event: "connection.activated";
             id: string;
@@ -2209,7 +2266,7 @@ export interface components {
             context?: components["schemas"]["EventContextDto"];
             /** Format: date-time */
             created_at: string;
-            data: data_fcad1e46;
+            data: data_ad9d5a73;
             /** @constant */
             event: "connection.deactivated";
             id: string;
@@ -2221,7 +2278,7 @@ export interface components {
             created_at: string;
             data: {
                 /** @enum {string} */
-                connection_type: connection_type_e8387afa;
+                connection_type: connection_type_18d761f5;
                 /** Format: date-time */
                 created_at: string;
                 id: string;
@@ -2315,6 +2372,29 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             data: {
+                certificate: {
+                    /** @enum {string} */
+                    certificate_type: "ResponseSigning" | "RequestSigning" | "ResponseEncryption";
+                    /** Format: date-time */
+                    expiry_date?: string;
+                };
+                connection: {
+                    id: string;
+                    organization_id?: string;
+                };
+                /** Format: date-time */
+                retired_at: string;
+            };
+            /** @constant */
+            event: "connection.saml_certificate_retired";
+            id: string;
+            /** @constant */
+            object: "event";
+        } | {
+            context?: components["schemas"]["EventContextDto"];
+            /** Format: date-time */
+            created_at: string;
+            data: {
                 /** Format: date-time */
                 created_at: string;
                 domains: {
@@ -2332,7 +2412,7 @@ export interface components {
                 /** @enum {string} */
                 state: "active" | "validating" | "invalid_credentials" | "inactive" | "deleting";
                 /** @enum {string} */
-                type: type_f2dccc74;
+                type: type_99d8e361;
                 /** Format: date-time */
                 updated_at: string;
             };
@@ -2356,7 +2436,7 @@ export interface components {
                 /** @enum {string} */
                 state: "active" | "validating" | "invalid_credentials" | "inactive" | "deleting";
                 /** @enum {string} */
-                type: type_f2dccc74;
+                type: type_99d8e361;
                 /** Format: date-time */
                 updated_at: string;
             };
@@ -3862,6 +3942,12 @@ export interface components {
             code: "idp_metadata_fetch_failed";
             message: string;
         };
+        InsufficientScopeErrorBodyWithRequiredScope: {
+            /** @constant */
+            code: "insufficient_scope";
+            message: string;
+            required_scope?: string;
+        };
         InvalidEmailErrorBody: {
             /** @constant */
             code: "invalid_email";
@@ -3912,8 +3998,8 @@ export interface components {
             /** @constant */
             object: "issuer_trust";
             organization_id: string;
-            /** @constant */
-            type: "claude";
+            /** @enum {string} */
+            type: "claude" | "openai";
             /** Format: date-time */
             updated_at: string;
         };
@@ -4109,7 +4195,7 @@ export interface components {
             scopes: string[];
             /** @enum {string} */
             state: "connected" | "needs_reauthorization";
-            state_reason?: "establishing_member_membership_ended" | null;
+            state_reason?: ("establishing_member_membership_ended" | "client_rejected" | "provider_endpoint_changed") | null;
             /** Format: date-time */
             updated_at: string;
             user_id: string | null;
@@ -4333,7 +4419,7 @@ export interface components {
             id: string;
             /** @constant */
             object: "webhook_endpoint";
-            secret: string;
+            secret?: string;
             /** @enum {string} */
             status: "enabled" | "disabled";
             /** Format: date-time */
@@ -4721,7 +4807,7 @@ export interface operations {
             query?: {
                 after?: string;
                 before?: string;
-                connection_type?: "ADFSSAML" | "AdpOidc" | "AppleOAuth" | "Auth0SAML" | "AzureSAML" | "BitbucketOAuth" | "CasSAML" | "CloudflareSAML" | "ClassLinkSAML" | "CleverOIDC" | "CyberArkSAML" | "DuoSAML" | "EntraIdOIDC" | "GenericOIDC" | "GenericSAML" | "GithubOAuth" | "GitLabOAuth" | "GoogleOAuth" | "GoogleOIDC" | "GoogleSAML" | "IntuitOAuth" | "JumpCloudSAML" | "KeycloakSAML" | "LastPassSAML" | "LinkedInOAuth" | "LoginGovOidc" | "MagicLink" | "MicrosoftOAuth" | "MiniOrangeSAML" | "NetIqSAML" | "OktaOIDC" | "OktaSAML" | "OneLoginSAML" | "OracleSAML" | "PingFederateSAML" | "PingOneSAML" | "RipplingSAML" | "SalesforceSAML" | "ShibbolethGenericSAML" | "ShibbolethSAML" | "SimpleSamlPhpSAML" | "SalesforceOAuth" | "SlackOAuth" | "VercelMarketplaceOAuth" | "VercelOAuth" | "VMwareSAML" | "XeroOAuth";
+                connection_type?: "ADFSSAML" | "AdpOidc" | "AppleOAuth" | "Auth0SAML" | "AzureSAML" | "BitbucketOAuth" | "CasSAML" | "CloudflareSAML" | "ClassLinkSAML" | "CleverOIDC" | "CyberArkSAML" | "DuoSAML" | "EntraIdOIDC" | "GenericOIDC" | "GenericSAML" | "GithubOAuth" | "GitLabOAuth" | "GoogleOAuth" | "AuthentikOIDC" | "GoogleOIDC" | "GoogleSAML" | "IntuitOAuth" | "JumpCloudSAML" | "AuthentikSAML" | "KeycloakOIDC" | "KeycloakSAML" | "LastPassSAML" | "LinkedInOAuth" | "LoginGovOidc" | "MagicLink" | "MicrosoftOAuth" | "MiniOrangeSAML" | "NetIqSAML" | "OktaOIDC" | "OktaSAML" | "OneLoginSAML" | "OracleSAML" | "PingFederateSAML" | "PingOneSAML" | "RipplingSAML" | "SalesforceSAML" | "ShibbolethGenericSAML" | "ShibbolethSAML" | "SimpleSamlPhpSAML" | "SalesforceOAuth" | "SlackOAuth" | "VercelMarketplaceOAuth" | "VercelOAuth" | "VMwareSAML" | "XeroOAuth";
                 domain?: string;
                 limit?: number;
                 order?: components["schemas"]["PaginationOrder"];
@@ -6105,7 +6191,7 @@ export interface operations {
         };
     };
 }
-type connection_type_e8387afa = "ADFSSAML" | "AdpOidc" | "AppleOAuth" | "Auth0Migration" | "Auth0SAML" | "AzureSAML" | "BitbucketOAuth" | "CasSAML" | "ClassLinkSAML" | "CleverOIDC" | "CloudflareSAML" | "CyberArkSAML" | "DuoSAML" | "EntraIdOIDC" | "GenericOIDC" | "GenericSAML" | "GitHubOAuth" | "GitLabOAuth" | "GoogleOAuth" | "GoogleOIDC" | "GoogleSAML" | "IntuitOAuth" | "JumpCloudSAML" | "KeycloakSAML" | "LastPassSAML" | "LinkedInOAuth" | "LoginGovOidc" | "MagicLink" | "MicrosoftOAuth" | "MiniOrangeSAML" | "NetIqSAML" | "OktaOIDC" | "OktaSAML" | "OneLoginSAML" | "OracleSAML" | "PingFederateSAML" | "PingOneSAML" | "RipplingSAML" | "SalesforceSAML" | "ShibbolethGenericSAML" | "ShibbolethSAML" | "SimpleSamlPhpSAML" | "SalesforceOAuth" | "SlackOAuth" | "TestIdp" | "VercelMarketplaceOAuth" | "VercelOAuth" | "VMwareSAML" | "XeroOAuth";
+type connection_type_18d761f5 = "ADFSSAML" | "AdpOidc" | "AppleOAuth" | "Auth0Migration" | "Auth0SAML" | "AzureSAML" | "BitbucketOAuth" | "CasSAML" | "ClassLinkSAML" | "CleverOIDC" | "CloudflareSAML" | "CyberArkSAML" | "DuoSAML" | "EntraIdOIDC" | "GenericOIDC" | "GenericSAML" | "GitHubOAuth" | "GitLabOAuth" | "GoogleOAuth" | "AuthentikOIDC" | "GoogleOIDC" | "GoogleSAML" | "IntuitOAuth" | "JumpCloudSAML" | "AuthentikSAML" | "KeycloakOIDC" | "KeycloakSAML" | "LastPassSAML" | "LinkedInOAuth" | "LoginGovOidc" | "MagicLink" | "MicrosoftOAuth" | "MiniOrangeSAML" | "NetIqSAML" | "OktaOIDC" | "OktaSAML" | "OneLoginSAML" | "OracleSAML" | "PingFederateSAML" | "PingOneSAML" | "RipplingSAML" | "SalesforceSAML" | "ShibbolethGenericSAML" | "ShibbolethSAML" | "SimpleSamlPhpSAML" | "SalesforceOAuth" | "SlackOAuth" | "TestIdp" | "VercelMarketplaceOAuth" | "VercelOAuth" | "VMwareSAML" | "XeroOAuth";
 type context_e15f8596 = {
     actor: {
         id: string;
@@ -6128,6 +6214,41 @@ type context_e15f8596 = {
             tags?: string[];
         };
     };
+};
+type data_22d81f83 = {
+    allowed_auth_methods?: ("api_key" | "mcp" | "ema" | "agent_registration")[];
+    connectors?: {
+        /** @enum {string} */
+        connection_owner: "user" | "organization";
+        slug: string;
+    }[];
+    created_at: string;
+    description: string | null;
+    id: string;
+    invocable_as: {
+        instance_types: ("delegated" | "autonomous" | "anonymous")[];
+    };
+    invocable_by: {
+        organization_ids: string[];
+        role_slugs: string[];
+    };
+    name: string;
+    /** @constant */
+    object: "agent_blueprint";
+    /** @deprecated */
+    permissions: string[];
+    /** @enum {string} */
+    permissions_enforcement?: "rbac" | "static";
+    scoped_permissions?: {
+        instance_types: ("delegated" | "autonomous" | "anonymous")[];
+        slug: string;
+    }[];
+    session_settings: {
+        access_token_ttl_seconds: number;
+        max_age_seconds: number;
+        refresh_token_ttl_seconds: number;
+    };
+    updated_at: string;
 };
 type data_2d90d736 = {
     /** @enum {string} */
@@ -6229,6 +6350,30 @@ type data_665a571e = {
     updated_at: string;
     user_id: string;
 };
+type data_ad9d5a73 = {
+    /** @enum {string} */
+    connection_type: connection_type_18d761f5;
+    /** Format: date-time */
+    created_at: string;
+    domains: {
+        domain: string;
+        id: string;
+        /** @constant */
+        object: "connection_domain";
+    }[];
+    external_key: string;
+    id: string;
+    name: string;
+    /** @constant */
+    object: "connection";
+    organization_id?: string;
+    /** @enum {string} */
+    state: "draft" | "active" | "validating" | "inactive" | "deleting";
+    /** @enum {string} */
+    status: "linked" | "unlinked";
+    /** Format: date-time */
+    updated_at: string;
+};
 type data_babd301c = {
     /** Format: date-time */
     created_at: string;
@@ -6295,60 +6440,6 @@ type data_eaa897a8 = {
     provider_error_description: string | null;
     provider_slug: string;
     user_id: string | null;
-};
-type data_f4a38374 = {
-    allowed_auth_methods?: ("api_key" | "mcp" | "ema" | "agent_registration")[];
-    created_at: string;
-    description: string | null;
-    id: string;
-    invocable_as: {
-        instance_types: ("delegated" | "autonomous" | "anonymous")[];
-    };
-    invocable_by: {
-        organization_ids: string[];
-        role_slugs: string[];
-    };
-    name: string;
-    /** @constant */
-    object: "agent_blueprint";
-    /** @deprecated */
-    permissions: string[];
-    /** @enum {string} */
-    permissions_enforcement?: "rbac" | "static";
-    scoped_permissions?: {
-        instance_types: ("delegated" | "autonomous" | "anonymous")[];
-        slug: string;
-    }[];
-    session_settings: {
-        access_token_ttl_seconds: number;
-        max_age_seconds: number;
-        refresh_token_ttl_seconds: number;
-    };
-    updated_at: string;
-};
-type data_fcad1e46 = {
-    /** @enum {string} */
-    connection_type: connection_type_e8387afa;
-    /** Format: date-time */
-    created_at: string;
-    domains: {
-        domain: string;
-        id: string;
-        /** @constant */
-        object: "connection_domain";
-    }[];
-    external_key: string;
-    id: string;
-    name: string;
-    /** @constant */
-    object: "connection";
-    organization_id?: string;
-    /** @enum {string} */
-    state: "draft" | "active" | "validating" | "inactive" | "deleting";
-    /** @enum {string} */
-    status: "linked" | "unlinked";
-    /** Format: date-time */
-    updated_at: string;
 };
 type FeatureFlagsController_disableFlag_022b9ce3 = {
     parameters: {
@@ -6451,7 +6542,7 @@ type Shared_fe69bf0c = {
         "application/json": Role_99550c3a;
     };
 };
-type type_f2dccc74 = "azure scim v2.0" | "bamboohr" | "breathe hr" | "cezanne hr" | "cyberark scim v2.0" | "fourth hr" | "generic scim v2.0" | "gsuite directory" | "gusto" | "hibob" | "jump cloud scim v2.0" | "okta scim v2.0" | "onelogin scim v2.0" | "people hr" | "personio" | "pingfederate scim v2.0" | "rippling scim v2.0" | "rippling" | "sailpoint scim v2.0" | "s3" | "sftp" | "sftp workday" | "workday";
+type type_99d8e361 = "authentik scim v2.0" | "azure scim v2.0" | "bamboohr" | "breathe hr" | "cezanne hr" | "cyberark scim v2.0" | "fourth hr" | "generic scim v2.0" | "gsuite directory" | "gusto" | "hibob" | "jump cloud scim v2.0" | "okta scim v2.0" | "onelogin scim v2.0" | "people hr" | "personio" | "pingfederate scim v2.0" | "rippling scim v2.0" | "rippling" | "sailpoint scim v2.0" | "s3" | "sftp" | "sftp workday" | "workday";
 type UserlandUserInvite_e26a1133 = {
     /** Format: password */
     accept_invitation_url: string;
