@@ -189,8 +189,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["listPaginatedFineTuningJobs"];
         put?: never;
+        /** @deprecated */
         post: operations["createFineTuningJob"];
         delete?: never;
         options?: never;
@@ -205,6 +207,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["retrieveFineTuningJob"];
         put?: never;
         post?: never;
@@ -223,6 +226,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["cancelFineTuningJob"];
         delete?: never;
         options?: never;
@@ -239,6 +243,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["pauseFineTuningJob"];
         delete?: never;
         options?: never;
@@ -255,6 +260,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["resumeFineTuningJob"];
         delete?: never;
         options?: never;
@@ -941,13 +947,13 @@ export interface components {
         ApiKeySpendLimitBody: {
             /**
              * @default USD
-             * @enum {string}
+             * @constant
              */
             currency: "USD";
             enforcement: components["schemas"]["ApiKeySpendLimitEnforcementBody"];
             /**
              * @default month
-             * @enum {string}
+             * @constant
              */
             interval: "month";
             threshold_amount: number;
@@ -1427,6 +1433,7 @@ export interface components {
             object: string;
             status: string;
         };
+        CostModelFamily: string | ("gpt-5.5" | "gpt-5.4" | "gpt-5.2" | "gpt-5.1" | "gpt-5" | "gpt-4.1" | "gpt-4o" | "o3" | "o4-mini");
         CostsResult: {
             amount?: {
                 currency?: string;
@@ -1530,12 +1537,12 @@ export interface components {
         CreateSpendLimitParams: {
             /**
              * @default USD
-             * @enum {string}
+             * @constant
              */
             currency: "USD";
             /**
              * @default month
-             * @enum {string}
+             * @constant
              */
             interval: "month";
             threshold_amount: number;
@@ -1623,7 +1630,7 @@ export interface components {
             subject_prefix?: string | null;
             /**
              * @default email
-             * @enum {string}
+             * @constant
              */
             type: "email";
         };
@@ -1827,6 +1834,7 @@ export interface components {
             training_file: string;
             validation_file: string | null;
         };
+        first_id: string | null;
         GcpExternalStorageProviderResponse: {
             audience: string;
             bucket: string;
@@ -1916,6 +1924,7 @@ export interface components {
              */
             type: "text_similarity";
         };
+        has_more: boolean;
         InlineSkillParam: {
             description: string;
             name: string;
@@ -1930,12 +1939,12 @@ export interface components {
             data: string;
             /**
              * @default application/zip
-             * @enum {string}
+             * @constant
              */
             media_type: "application/zip";
             /**
              * @default base64
-             * @enum {string}
+             * @constant
              */
             type: "base64";
         };
@@ -1953,7 +1962,7 @@ export interface components {
             text: string;
             /**
              * @default input_text
-             * @enum {string}
+             * @constant
              */
             type: "input_text";
         };
@@ -1998,6 +2007,7 @@ export interface components {
             }[];
             role: string;
         };
+        last_id: string | null;
         ListAuditLogsResponse: {
             data: components["schemas"]["AuditLog"][];
             first_id?: string | null;
@@ -2023,6 +2033,9 @@ export interface components {
         };
         ListModelsResponse: {
             data: components["schemas"]["Model"][];
+            first_id: components["schemas"]["first_id"];
+            has_more: components["schemas"]["has_more"];
+            last_id: components["schemas"]["last_id"];
             /** @constant */
             object: "list";
         };
@@ -2121,7 +2134,7 @@ export interface components {
             deleted: boolean;
             /**
              * @default organization.spend_limit.deleted
-             * @enum {string}
+             * @constant
              */
             object: "organization.spend_limit.deleted";
         };
@@ -2132,7 +2145,7 @@ export interface components {
             notification_channel: components["schemas"]["EmailNotificationChannel"];
             /**
              * @default organization.spend_limit
-             * @enum {string}
+             * @constant
              */
             object: "organization.spend_limit";
             threshold_amount: number;
@@ -2141,6 +2154,7 @@ export interface components {
             error: components["schemas"]["Error"] | string;
         };
         Project: {
+            access_programs?: components["schemas"]["PublicProjectAccessPrograms"];
             archived_at?: number | null;
             /** Format: unixtime */
             created_at: number;
@@ -2214,6 +2228,8 @@ export interface components {
             name: string;
             residency?: string;
         };
+        /** @enum {string} */
+        ProjectCyberAccessParam: "standard" | "daybreak_blue";
         ProjectListResponse: {
             data: components["schemas"]["Project"][];
             first_id?: string | null;
@@ -2331,7 +2347,7 @@ export interface components {
             deleted: boolean;
             /**
              * @default project.spend_limit.deleted
-             * @enum {string}
+             * @constant
              */
             object: "project.spend_limit.deleted";
         };
@@ -2342,12 +2358,13 @@ export interface components {
             notification_channel: components["schemas"]["EmailNotificationChannel"];
             /**
              * @default project.spend_limit
-             * @enum {string}
+             * @constant
              */
             object: "project.spend_limit";
             threshold_amount: number;
         };
         ProjectUpdateRequest: {
+            access_programs?: components["schemas"]["UpdateProjectAccessProgramsParam"];
             external_key_id?: string | null;
             /** @deprecated */
             geography?: string | null;
@@ -2387,7 +2404,7 @@ export interface components {
         PromptCacheBreakpointConfig: {
             /**
              * @default explicit
-             * @enum {string}
+             * @constant
              */
             mode: "explicit";
             /** @enum {string} */
@@ -2398,7 +2415,7 @@ export interface components {
             end_time: number;
             /**
              * @default bucket
-             * @enum {string}
+             * @constant
              */
             object: "bucket";
             results: components["schemas"]["PublicOrganizationCostResultModel"][];
@@ -2410,10 +2427,12 @@ export interface components {
             api_source?: string | null;
             completion_window?: components["schemas"]["ReportedCompletionWindow"] | null;
             line_item: string | null;
+            list_amount?: components["schemas"]["OrganizationCostAmountModel"] | null;
             model?: string | null;
+            model_family?: string | null;
             /**
              * @default organization.costs.result
-             * @enum {string}
+             * @constant
              */
             object: "organization.costs.result";
             project_id: string | null;
@@ -2428,12 +2447,19 @@ export interface components {
             next_page: string | null;
             /**
              * @default page
-             * @enum {string}
+             * @constant
              */
             object: "page";
         };
+        PublicProjectAccessPrograms: {
+            cyber: components["schemas"]["PublicProjectCyberAccess"];
+        };
+        /** @enum {string} */
+        PublicProjectCyberAccess: "standard" | "daybreak_blue" | "daybreak_red" | "organization_managed";
         /** @enum {string} */
         PublicProjectResidency: "GLOBAL" | "US_STORAGE_PROCESSING" | "EU_STORAGE_PROCESSING" | "JP_STORAGE" | "JP_STORAGE_PROCESSING" | "KR_STORAGE" | "CA_STORAGE" | "SG_STORAGE" | "IN_STORAGE" | "IN_STORAGE_PROCESSING" | "AU_STORAGE" | "AU_STORAGE_PROCESSING" | "GB_STORAGE" | "AE_STORAGE" | "AE_STORAGE_PROCESSING";
+        /** @enum {string} */
+        PublicUsageApiSource: "agents_api" | "unlabeled";
         ReasoningEffort: ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") | null;
         /** @enum {string} */
         ReportedCompletionWindow: "2h" | "8h" | "unlabeled";
@@ -2445,7 +2471,7 @@ export interface components {
             name: string;
             /**
              * @default organization.project.service_account.api_key
-             * @enum {string}
+             * @constant
              */
             object: "organization.project.service_account.api_key";
             spend_limit?: components["schemas"]["ApiKeySpendLimitBody"] | null;
@@ -2487,7 +2513,7 @@ export interface components {
             subject_prefix?: string | null;
             /**
              * @default email
-             * @enum {string}
+             * @constant
              */
             type: "email";
         };
@@ -2610,6 +2636,9 @@ export interface components {
             interval: "month";
             notification_channel?: components["schemas"]["SpendLimitEmailNotificationChannelParams"] | null;
             threshold_amount: number;
+        };
+        UpdateProjectAccessProgramsParam: {
+            cyber?: components["schemas"]["ProjectCyberAccessParam"];
         };
         UpdateProjectServiceAccountBody: {
             name?: string;
@@ -2915,7 +2944,10 @@ export interface components {
             };
         };
     };
-    parameters: never;
+    parameters: {
+        0: components["schemas"]["PublicUsageApiSource"];
+        7: components["schemas"]["CostModelFamily"] | components["schemas"]["CostModelFamily"][];
+    };
     requestBodies: never;
     headers: never;
     pathItems: never;
@@ -3377,7 +3409,11 @@ export interface operations {
     resumeFineTuningJob: retrieveFineTuningJob_83967bda;
     listModels: {
         parameters: {
-            query?: never;
+            query?: {
+                after?: string;
+                limit?: number;
+                order?: "asc" | "desc";
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3545,11 +3581,13 @@ export interface operations {
         parameters: {
             query: {
                 api_key_ids?: string[];
+                api_source?: components["parameters"]["0"];
                 bucket_width?: "1d";
                 end_time?: number;
-                group_by?: ("project_id" | "user_id" | "line_item" | "api_key_id" | "api_source" | "completion_window")[];
+                group_by?: ("project_id" | "user_id" | "line_item" | "api_key_id" | "model_family" | "api_source" | "completion_window")[];
                 limit?: number;
                 line_items?: string[];
+                model_families?: components["parameters"]["7"];
                 page?: string;
                 project_ids?: string[];
                 start_time: number;
@@ -4559,6 +4597,7 @@ export interface operations {
         parameters: {
             query: {
                 api_key_ids?: string[];
+                api_source?: components["parameters"]["0"];
                 batch?: boolean;
                 bucket_width?: "1m" | "1h" | "1d";
                 end_time?: number;
